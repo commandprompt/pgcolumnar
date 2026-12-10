@@ -689,10 +689,175 @@ row_tag_mode(LockTupleMode mode)
 }
 
 /*
+ * THE GATES (#2095 gate review). A storage has five gate locks, all class
+ * PGCOLUMNAR_LOCKCLASS_ROW_GATE:
+ *
+ *	- the escalators' gate, field 3 = 0. Only a transaction past the budget
+ *	  takes it, in row_tag_mode of its row-lock mode, to commit. Those four
+ *	  modes are heap's 4x4 matrix, so two escalators meet exactly as heap's
+ *	  row locks do.
+ *	- one mode gate per row-lock mode m, field 3 = 1 + m. An escalator in mode
+ *	  m holds mode gate m in ShareLock to commit. A passer, which is a locker
+ *	  below the budget or a writer testing its row, takes RowExclusiveLock on
+ *	  mode gate m' for each m' that conflicts with its mode, and releases it
+ *	  at once. RowExclusiveLock conflicts with ShareLock but not with itself:
+ *	  passers never meet each other, and a passer meets each escalator heap's
+ *	  matrix says it conflicts with.
+ *
+ * One gate could not do both: a passer for FOR UPDATE must meet an escalated
+ * FOR KEY SHARE, which holds AccessShareLock, and only AccessExclusiveLock
+ * conflicts with that, and it conflicts with itself. So passers met each other,
+ * and a NOWAIT or SKIP LOCKED passer read another's pass as a row lock.
+ *
+ * Two rules keep every wait visible to the deadlock detector:
+ *
+ *	- A passer never waits holding a mode gate. Refused at one, it releases the
+ *	  ones it took and waits at that one holding none.
+ *	- So a granted RowExclusiveLock on a mode gate is always a passer between
+ *	  two of its own steps, which ends without waiting: an escalator holds only
+ *	  ShareLock there. An escalator refused by granted holders only tries again
+ *	  after a short sleep, and does not enter the gate's queue, where its
+ *	  ShareLock would make the lock manager refuse every later NOWAIT or SKIP
+ *	  LOCKED passer (lock.c tests the wait queue's mask too). An escalator
+ *	  refused by the queue alone, with no conflicting holder, waits in the queue.
+ */
+#define ROW_GATE_ESCALATORS	0
+
+static void
+row_gate_tag(LOCKTAG *tag, uint64 storageId, int gate)
+{
+	SET_LOCKTAG_ADVISORY(*tag, MyDatabaseId, (uint32) storageId,
+						 (uint32) gate, PGCOLUMNAR_LOCKCLASS_ROW_GATE);
+}
+
+/* the mode gate of row-lock mode m */
+static void
+row_mode_gate_tag(LOCKTAG *tag, uint64 storageId, LockTupleMode m)
+{
+	row_gate_tag(tag, storageId, 1 + (int) m);
+}
+
+/* do heap's row locks in modes a and b conflict? */
+static bool
+row_modes_conflict(LockTupleMode a, LockTupleMode b)
+{
+	if (a == LockTupleExclusive || b == LockTupleExclusive)
+		return true;
+	if (a == LockTupleKeyShare || b == LockTupleKeyShare)
+		return false;
+	/* both are Share or NoKeyExclusive: only Share with Share goes together */
+	return !(a == LockTupleShare && b == LockTupleShare);
+}
+
+/*
+ * row_pass_try
+ *		A passer in mode: take RowExclusiveLock on each mode gate that
+ *		conflicts with mode, in mode order, without waiting. Returns -1 when it
+ *		holds them all. Refused, it releases the ones it took and returns the
+ *		mode whose gate refused it.
+ */
+static int
+row_pass_try(uint64 storageId, LockTupleMode mode)
+{
+	LOCKTAG		tag;
+	int			m;
+	int			k;
+
+	for (m = LockTupleKeyShare; m <= LockTupleExclusive; m++)
+	{
+		if (!row_modes_conflict(mode, (LockTupleMode) m))
+			continue;
+		row_mode_gate_tag(&tag, storageId, (LockTupleMode) m);
+		if (LockAcquire(&tag, RowExclusiveLock, false, true) == LOCKACQUIRE_NOT_AVAIL)
+		{
+			for (k = LockTupleKeyShare; k < m; k++)
+			{
+				if (!row_modes_conflict(mode, (LockTupleMode) k))
+					continue;
+				row_mode_gate_tag(&tag, storageId, (LockTupleMode) k);
+				LockRelease(&tag, RowExclusiveLock, false);
+			}
+			return m;
+		}
+	}
+	return -1;
+}
+
+/* release what row_pass_try took */
+static void
+row_pass_release(uint64 storageId, LockTupleMode mode)
+{
+	LOCKTAG		tag;
+	int			m;
+
+	for (m = LockTupleKeyShare; m <= LockTupleExclusive; m++)
+	{
+		if (!row_modes_conflict(mode, (LockTupleMode) m))
+			continue;
+		row_mode_gate_tag(&tag, storageId, (LockTupleMode) m);
+		LockRelease(&tag, RowExclusiveLock, false);
+	}
+}
+
+/* wait at mode m's gate holding no other gate, then let it go */
+static void
+row_pass_wait_one(uint64 storageId, int m)
+{
+	LOCKTAG		tag;
+
+	row_mode_gate_tag(&tag, storageId, (LockTupleMode) m);
+	(void) LockAcquire(&tag, RowExclusiveLock, false, false);
+	LockRelease(&tag, RowExclusiveLock, false);
+}
+
+/*
+ * row_esc_take
+ *		Past the budget: hold the escalators' gate in row_tag_mode(mode) and
+ *		mode's gate in ShareLock, to commit. Returns false when the caller may
+ *		not wait and a conflicting holder is there, or the queue alone refuses.
+ */
+static bool
+row_esc_take(uint64 storageId, LockTupleMode mode, bool mayWait)
+{
+	LOCKMODE	lockmode = row_tag_mode(mode);
+	LOCKTAG		tag;
+
+	row_gate_tag(&tag, storageId, ROW_GATE_ESCALATORS);
+	if (mayWait)
+		(void) LockAcquire(&tag, lockmode, false, false);
+	else if (LockAcquire(&tag, lockmode, false, true) == LOCKACQUIRE_NOT_AVAIL)
+		return false;
+
+	row_mode_gate_tag(&tag, storageId, mode);
+	for (;;)
+	{
+		int			n = 0;
+		VirtualTransactionId *holders;
+
+		if (LockAcquire(&tag, ShareLock, false, true) != LOCKACQUIRE_NOT_AVAIL)
+			return true;
+		holders = GetLockConflicts(&tag, ShareLock, &n);
+		pfree(holders);
+		if (n == 0)
+		{
+			/* refused by the queue alone: wait in it, where the detector sees */
+			if (!mayWait)
+				return false;
+			(void) LockAcquire(&tag, ShareLock, false, false);
+			return true;
+		}
+		/* passers between their steps: they end without waiting */
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(1000L);
+	}
+}
+
+/*
  * PgColumnarRowLockHeldByMe
  *		Does this transaction hold a row lock on (rel's storage, rowNumber), in
- *		any mode? That is its tag, or the storage's gate, which a transaction
- *		past the budget holds to commit in place of its tags (section 6a).
+ *		any mode? That is its tag, or the storage's escalators' gate, which a
+ *		transaction past the budget holds to commit in place of its tags
+ *		(section 6a).
  */
 bool
 PgColumnarRowLockHeldByMe(Relation rel, uint64 rowNumber)
@@ -706,8 +871,7 @@ PgColumnarRowLockHeldByMe(Relation rel, uint64 rowNumber)
 
 	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
 						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
-	SET_LOCKTAG_ADVISORY(gate, MyDatabaseId, (uint32) storageId, 0,
-						 PGCOLUMNAR_LOCKCLASS_ROW_GATE);
+	row_gate_tag(&gate, storageId, ROW_GATE_ESCALATORS);
 	for (i = 0; i < lengthof(modes); i++)
 	{
 #if PG_VERSION_NUM >= 170000
@@ -788,13 +952,10 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 	LOCKMODE	lockmode = row_tag_mode(mode);
 	bool		mayWait = (waitPolicy == LockWaitBlock);
 	LOCKTAG		rowTag;
-	LOCKTAG		gate;
 	bool		counted;
 
 	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
 						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
-	SET_LOCKTAG_ADVISORY(gate, MyDatabaseId, (uint32) storageId, 0,
-						 PGCOLUMNAR_LOCKCLASS_ROW_GATE);
 
 	/*
 	 * Every wait below is a heavyweight-lock wait, and none may run under an
@@ -820,10 +981,8 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 
 	if (*row_lock_granted() >= (uint64) pgcolumnar_row_lock_buckets)
 	{
-		/* past the budget: the gate to commit, and a test of the row's tag */
-		if (mayWait)
-			(void) LockAcquire(&gate, lockmode, false, false);
-		else if (!row_tag_try(&gate, lockmode, false))
+		/* past the budget: the gates to commit, and a test of the row's tag */
+		if (!row_esc_take(storageId, mode, mayWait))
 			return row_tag_busy(rel, waitPolicy);
 
 		if (mayWait)
@@ -836,22 +995,29 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 
 	for (;;)
 	{
+		int			refused;
+
 		CHECK_FOR_INTERRUPTS();
 
-		if (mayWait)
-			(void) LockAcquire(&gate, lockmode, false, false);
-		else if (!row_tag_try(&gate, lockmode, false))
-			return row_tag_busy(rel, waitPolicy);
+		/* the mode gates, never waited for while another is held */
+		refused = row_pass_try(storageId, mode);
+		if (refused >= 0)
+		{
+			if (!mayWait)
+				return row_tag_busy(rel, waitPolicy);
+			row_pass_wait_one(storageId, refused);
+			continue;
+		}
 
 		if (row_tag_try(&rowTag, lockmode, true))
 		{
-			LockRelease(&gate, lockmode, false);
+			row_pass_release(storageId, mode);
 			*fresh = true;
 			PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_LOCKER);
 			return TM_Ok;
 		}
 
-		LockRelease(&gate, lockmode, false);
+		row_pass_release(storageId, mode);
 		if (!mayWait)
 			return row_tag_busy(rel, waitPolicy);
 
@@ -859,19 +1025,19 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 		counted = (LockAcquire(&rowTag, lockmode, false, false) == LOCKACQUIRE_OK);
 		if (counted)
 			(*row_lock_granted())++;
-		if (row_tag_try(&gate, lockmode, false))
+		refused = row_pass_try(storageId, mode);
+		if (refused < 0)
 		{
-			LockRelease(&gate, lockmode, false);
+			row_pass_release(storageId, mode);
 			*fresh = counted;
 			return TM_Ok;
 		}
 
-		/* an escalator holds the gate: give the row back and queue there */
+		/* an escalator holds a gate: give the row back and wait there */
 		LockRelease(&rowTag, lockmode, false);
 		if (counted)
 			(*row_lock_granted())--;
-		(void) LockAcquire(&gate, lockmode, false, false);
-		LockRelease(&gate, lockmode, false);
+		row_pass_wait_one(storageId, refused);
 	}
 }
 
@@ -1077,16 +1243,27 @@ PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber, LockTupleMode mode)
 	LOCKMODE	lockmode = row_tag_mode(mode);
 	LOCKTAG		rowTag;
 	LOCKTAG		gate;
+	int			m;
 
 	Assert(InterruptHoldoffCount == 0);
 
-	SET_LOCKTAG_ADVISORY(gate, MyDatabaseId, (uint32) storageId, 0,
-						 PGCOLUMNAR_LOCKCLASS_ROW_GATE);
 	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
 						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
 
-	if (LockAcquire(&gate, lockmode, false, false) == LOCKACQUIRE_OK)
-		LockRelease(&gate, lockmode, false);
+	/* each conflicting mode gate in turn, holding none while waiting for one */
+	for (m = LockTupleKeyShare; m <= LockTupleExclusive; m++)
+	{
+		if (!row_modes_conflict(mode, (LockTupleMode) m))
+			continue;
+		row_mode_gate_tag(&gate, storageId, (LockTupleMode) m);
+		if (LockAcquire(&gate, RowExclusiveLock, false, false) == LOCKACQUIRE_OK)
+		{
+			/* test hold: at the gate an escalator in the write's mode takes */
+			if (m == (int) mode)
+				PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_GATE);
+			LockRelease(&gate, RowExclusiveLock, false);
+		}
+	}
 	if (LockAcquire(&rowTag, lockmode, false, false) == LOCKACQUIRE_OK)
 		LockRelease(&rowTag, lockmode, false);
 }

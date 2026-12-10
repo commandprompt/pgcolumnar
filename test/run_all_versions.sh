@@ -69,6 +69,7 @@ SUITES=(
 	avro_manifest
 	base_scan_io
 	batch_fold_explain
+	before_row_triggers
 	bench_guards
 	bitmap_scan
 	bloom_lazy
@@ -111,6 +112,7 @@ SUITES=(
 	estimate_deleted
 	export_sink
 	fdw_plan_privilege
+	fk_columnar_parent
 	fk_crosscheck
 	fk_referencing
 	fk_self_liveness
