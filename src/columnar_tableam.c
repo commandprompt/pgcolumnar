@@ -137,6 +137,7 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"pointer", PGCOLUMNAR_COUNT_HOLD_POINTER, false},
 	{"locker", PGCOLUMNAR_COUNT_HOLD_LOCKER, false},
 	{"pin", PGCOLUMNAR_COUNT_HOLD_PIN, false},
+	{"test", PGCOLUMNAR_COUNT_HOLD_TEST, false},
 	{NULL, 0, false}
 };
 
@@ -3902,6 +3903,8 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		PgColumnarRowCountFastWrite();
 		return TM_Ok;
 	}
+	/* a test pauses here, published but not yet tested (#2461) */
+	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_TEST);
 	PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 	pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), rowNumber, snapshot,
 							tid, XLTW_Delete);
@@ -3985,7 +3988,11 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind, otid,
 											XLTW_Update, &holders4d);
 	if (holders4d)
+	{
+		/* a test pauses here, published but not yet tested (#2461) */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_TEST);
 		PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
+	}
 	else
 		PgColumnarRowCountFastWrite();	/* step 4d: no tag to test */
 
@@ -4393,6 +4400,13 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			result = r;
 			goto done;
 		}
+
+		/*
+		 * step 5: each version's group is pinned as the first row's is. A wait
+		 * for the pin gives back this version's fresh tag and takes it again
+		 * (#2461), so it joins the list only once the pin is held.
+		 */
+		r = PgColumnarRowGroupPin(rel, forward, mode, wait_policy, &fresh);
 		if (fresh)
 		{
 			if (ntaken == maxtaken)
@@ -4403,9 +4417,6 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			}
 			taken[ntaken++] = forward;
 		}
-
-		/* step 5: each version's group is pinned as the first row's is */
-		r = PgColumnarRowGroupPin(rel, forward, wait_policy);
 		if (r != TM_Ok)
 		{
 			pgcolumnar_follow_release(rel, taken, ntaken, mode, r);
@@ -4425,6 +4436,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		}
 
 		row = forward;
+reread:
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
 			bool		onward;
@@ -4452,7 +4464,43 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		/* a delete, key update or move by an open writer: wait for it */
 		tmfd->xmax = xwait;
 		if (wait_policy == LockWaitBlock)
+		{
+			/*
+			 * #2461: the writer tests this version's tag after it publishes its
+			 * mark, so wait holding no tag of it taken fresh in this call, then
+			 * take it again. The earlier versions' tags stay. One that carries
+			 * an open non-key mark makes its writer wait for the updater in the
+			 * publish, or fail, before the tag test. Since DEF-2 one can carry
+			 * a committed non-key mark instead. Then a writer whose snapshot
+			 * still sees it passes the publish, waits on this tag until this
+			 * wait ends, and only then fails with 40001. Heap fails it at once
+			 * (measured, review N2: the "documented:" arm in row_lock_pin).
+			 */
+			if (fresh)
+			{
+				Assert(ntaken > 0 && taken[ntaken - 1] == row);
+				ntaken--;
+				PgColumnarRowTagRelease(rel, row, mode);
+			}
 			XactLockTableWait(xwait, rel, NULL, XLTW_None);
+			if (fresh)
+			{
+				(void) PgColumnarRowTagLock(rel, row, mode, LockWaitBlock, &fresh);
+				if (fresh)
+					taken[ntaken++] = row;
+			}
+
+			/*
+			 * It aborted: another writer may have marked the version while
+			 * this held no tag of it, so read the marks again. One that marked
+			 * it, passed its tag test and committed meanwhile shows no open
+			 * mark; pgcolumnar_follow_live (D2) then decides: the version is
+			 * gone, or a non-key UPDATE moved it on and the follow continues
+			 * (DEF-2).
+			 */
+			if (!TransactionIdDidCommit(xwait))
+				goto reread;
+		}
 #if PG_VERSION_NUM >= 180000
 		else if (!ConditionalXactLockTableWait(xwait,
 											   wait_policy == LockWaitError &&
@@ -4585,8 +4633,11 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if (result != TM_Ok)
 		return result;
 
-	/* step 5: pin the row's group before the reads below (D2) */
-	result = PgColumnarRowGroupPin(rel, rowNumber, wait_policy);
+	/*
+	 * step 5: pin the row's group before the reads below (D2). A wait for the
+	 * pin gives back the tag taken fresh and takes it again (#2461).
+	 */
+	result = PgColumnarRowGroupPin(rel, rowNumber, mode, wait_policy, &fresh);
 	if (result != TM_Ok)
 	{
 		/* SKIP LOCKED: a skipped row must not stay locked */
@@ -4669,7 +4720,20 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		kind = k;
 		tmfd->xmax = xwait;
 		if (wait_policy == LockWaitBlock)
+		{
+			/*
+			 * #2461: the writer tests the tag after it publishes its mark. Wait
+			 * holding no tag taken fresh in this call, or the writer waits on
+			 * it while this waits on the writer: 40P01, where heap has none.
+			 * Then take it again; the loop reads the marks again after it.
+			 */
+			if (fresh)
+				PgColumnarRowTagRelease(rel, rowNumber, mode);
 			XactLockTableWait(xwait, rel, tid, XLTW_Lock);
+			if (fresh)
+				(void) PgColumnarRowTagLock(rel, rowNumber, mode, LockWaitBlock,
+											&fresh);
+		}
 #if PG_VERSION_NUM >= 180000
 		else if (!ConditionalXactLockTableWait(xwait,
 											   wait_policy == LockWaitError &&
@@ -4688,6 +4752,14 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 				PgColumnarRowTagRelease(rel, rowNumber, mode);
 			return TM_WouldBlock;
 		}
+
+		/*
+		 * #2461 (STALEKIND): the kind belongs to a writer that committed. One
+		 * that aborted leaves none, or a row an online rewrite moved since
+		 * would be taken for deleted by it, and skipped.
+		 */
+		if (!TransactionIdDidCommit(xwait))
+			kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 	}
 
 	/*
@@ -8868,8 +8940,8 @@ _PG_init(void)
 							NULL, NULL, NULL);
 
 	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
-							 "Dev/test: the step 4d or step 5 point that pauses for row_lock_hold_ms.",
-							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group.",
+							 "Dev/test: the step 4d, step 5 or #2461 point that pauses for row_lock_hold_ms.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag.",
 							 &pgcolumnar_row_lock_count_hold,
 							 PGCOLUMNAR_COUNT_HOLD_NONE,
 							 pgcolumnar_count_hold_options,
