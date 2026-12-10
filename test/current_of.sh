@@ -512,6 +512,15 @@ check "premise: on heap, a small table under a row-level security policy, update
 	"$(small rh update "" co_peon)" "fetched:4|changed:4|rows:9"
 check "on columnar, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched, as heap does (#2464)" \
 	"$(small rc update "" co_peon)" "$(small rh update "" co_peon)"
+# A cursor declared FOR UPDATE locks each row it returns (#2095), and core then finds
+# the CURRENT OF row through the cursor's row mark, not its scan position. Main
+# refused the lock (0A000), so #2464's arms above could not cover this shape.
+for op in update delete; do
+	check "premise: on heap, a small table's cursor declared FOR UPDATE, then $op ... WHERE CURRENT OF, changes the row fetched" \
+		"$(small sh $op "FOR UPDATE")" "fetched:4|changed:4|rows:$([ $op = delete ] && echo 9 || echo 10)"
+	check "on columnar, a small table's cursor declared FOR UPDATE, then $op ... WHERE CURRENT OF, changes the row fetched, as heap does (#2095)" \
+		"$(small sc $op "FOR UPDATE")" "$(small sh $op "FOR UPDATE")"
+done
 check "on columnar, the small table's plain SELECT still uses the custom scan (#2464)" \
 	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At \
 	   -c "EXPLAIN (COSTS OFF) SELECT id FROM sc WHERE id > 3" | grep -oE 'Custom Scan \(PgColumnarScan\)' | head -1)" \

@@ -720,6 +720,20 @@ def test_small_rls_columnar(co, small, expect):
                 "on columnar, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched, as heap does (#2464)")
 
 
+@pytest.mark.parametrize("op", ["update", "delete"])
+def test_small_for_update_heap(small, expect, op):
+    expect.text(_small(small, "sh", op, "FOR UPDATE"), f"fetched:4|changed:4|rows:{9 if op == 'delete' else 10}",
+                f"premise: on heap, a small table's cursor declared FOR UPDATE, then {op} ... WHERE CURRENT OF, "
+                "changes the row fetched")
+
+
+@pytest.mark.parametrize("op", ["update", "delete"])
+def test_small_for_update_columnar(small, expect, op):
+    expect.text(_small(small, "sc", op, "FOR UPDATE"), _small(small, "sh", op, "FOR UPDATE"),
+                f"on columnar, a small table's cursor declared FOR UPDATE, then {op} ... WHERE CURRENT OF, "
+                "changes the row fetched, as heap does (#2095)")
+
+
 def test_small_select_keeps_the_custom_scan(small, expect):
     with psycopg.connect(small, autocommit=True) as c:
         plan = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) SELECT id FROM sc WHERE id > 3"))
