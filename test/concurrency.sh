@@ -599,11 +599,11 @@ check "G both deleting-then-updating transactions commit" \
 check "G both DELETEs and both UPDATEs took effect" \
 	"$(ctl_q "SELECT string_agg(id::text, ',' ORDER BY id) FROM t7;")" "0,40000,40003,40004"
 
-# H: what serializes two writers of one row now is the chunk-group lock, taken for
-# every group of the flush before the same-row check. s2's UPDATE marks a row of
-# each of two groups; the second is the row s1 updated and has not committed.
-# s2 must wait for s1 before it checks, or it finds no committed conflict, and
-# both new versions of that row survive.
+# H: s2's UPDATE marks a row of each of two groups; the second is the row s1 updated
+# and has not committed. s2 must wait for s1 before it checks, or it finds no
+# committed conflict, and both new versions of that row survive. s1's read flushed
+# its marks, so since #2095 s2 waits for s1's transaction when it publishes its mark
+# (a dirty read finds s1's catalog mark), before its flush would take the group lock.
 ctl_q "CREATE TABLE t8 (id int) USING pgcolumnar;" >/dev/null
 ctl_q "INSERT INTO t8 SELECT g FROM generate_series(1,4) g;" >/dev/null
 ctl_q "INSERT INTO t8 SELECT g FROM generate_series(5,8) g;" >/dev/null
@@ -613,8 +613,8 @@ send_wait s1 h_upd "BEGIN; UPDATE t8 SET id = -6 WHERE id = 6; SELECT count(*) F
 send s2 "UPDATE t8 SET id = id + 100 WHERE id IN (2, 6);"
 send s2 "\\echo <<h_upd2>>"
 wait_blocked cc_s2 || true
-check "premise: H s2's UPDATE waits on a group lock while s1 is open" \
-	"$(lks cc_s2 101)" "ExclusiveLock,ExclusiveLock(waiting)"
+check "premise: H s2's UPDATE waits for s1's transaction while s1 is open, holding no group lock" \
+	"$(ctl_q "SELECT wait_event FROM pg_stat_activity WHERE application_name = 'cc_s2';")|$(lks cc_s2 101)" "transactionid|<none>"
 send_wait s1 h_commit "COMMIT;"
 wait_sentinel s2 h_upd2
 check "H once s1 commits, s2's UPDATE of the same row fails with serialization_failure" \
@@ -722,7 +722,9 @@ done
 # s1's flush holds the first group's lock and waits. s2 then updates a row of
 # that first group that s1 is updating, and waits on its lock. If s1 gave the
 # lock back before its check, s2 would get it, both checks would run before
-# either commits, and both new versions of the row would survive.
+# either commits, and both new versions of the row would survive. Since row locks
+# (#2095), s2 waits for s1's mark of the row, before the group lock; the premise
+# is that s2 waits for s1, whatever the lock.
 ctl_q "CREATE TABLE tl (id int) USING pgcolumnar;" >/dev/null
 ctl_q "INSERT INTO tl SELECT g FROM generate_series(1,4) g;" >/dev/null
 ctl_q "INSERT INTO tl SELECT g FROM generate_series(5,8) g;" >/dev/null
@@ -739,8 +741,8 @@ check "premise: L s1's UPDATE holds its first group's lock and waits on the seco
 send s2 "BEGIN; UPDATE tl SET id = -2 WHERE id = 2;"
 send s2 "\\echo <<l_upd2>>"
 wait_blocked cc_s2 || true
-check "premise: L s2's UPDATE of a row s1 is updating waits on that row's group lock" \
-	"$(lks cc_s2 101)" "ExclusiveLock(waiting)"
+check "premise: L s2's UPDATE of a row s1 is updating waits for s1" \
+	"$(ctl_q "SELECT CASE WHEN (SELECT pid FROM pg_stat_activity WHERE application_name = 'cc_s1') = ANY (pg_blocking_pids((SELECT pid FROM pg_stat_activity WHERE application_name = 'cc_s2'))) THEN 's1' ELSE 'not s1' END;")" "s1"
 send_wait s3 l_c3 "COMMIT;"
 wait_sentinel s1 l_upd1
 send_wait s1 l_c1 "COMMIT;"

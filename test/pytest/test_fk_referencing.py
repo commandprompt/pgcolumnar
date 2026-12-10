@@ -1,14 +1,14 @@
-"""A foreign key that references a columnar table is refused where it is chosen
-(#1341). The pytest twin of `test/fk_referencing.sh`, every check by the shell's name.
+"""A foreign key may refer to a columnar table (#2095). The pytest twin of
+`test/fk_referencing.sh`, every check by the shell's name.
 
-Referential integrity reads the referenced row with FOR KEY SHARE, and row locking is
-not implemented for columnar tables, so a constraint referencing one would make every
-insert into the referencing table fail. It is refused at DDL instead, by either route
-into that state: creating the constraint against a columnar table, or converting a
-referenced table to columnar. Only the REFERENCED side is refused: a columnar table may
-reference a heap table, and the controls hold everything else steady -- other
-constraints, heap-to-heap keys, conversions of an unreferenced table, of the
-referencing side, back to heap, and of the referenced table to a row store.
+Referential integrity reads the referenced row with FOR KEY SHARE. Until row locks
+(#2095) a columnar table could not take that lock, so such a constraint was refused at
+DDL (#1341), by both routes: creating the constraint, and converting a referenced table
+to columnar. Now each route is accepted and the constraint is enforced: a child row with
+a parent row is accepted, an orphan fails with 23503, and a DELETE of a referenced parent
+row fails with 23503. The controls kept from the refusal hold everything else steady:
+other constraints, heap-to-heap keys, a columnar table referring to a heap table, and
+conversions of an unreferenced table, of the referencing side and back to heap.
 
 The tests from `test_an_update_of_a_committed_columnar_referencing_row` on hold an
 UPDATE of a columnar row that references a heap parent (#2450): from PG 17 every one
@@ -49,22 +49,25 @@ def _run(conn, *sqls):
             cur.execute(sql)
 
 
-def test_the_referenced_side_is_refused_at_ddl(pgc_conn, expect):
+def test_a_foreign_key_may_refer_to_a_columnar_table(pgc_conn, expect):
     conn = pgc_conn
     _run(conn, "CREATE TABLE fk_parent (id int PRIMARY KEY) USING pgcolumnar",
          "INSERT INTO fk_parent VALUES (1), (2)")
-    err = _err(conn, "CREATE TABLE fk_child (id int REFERENCES fk_parent(id))")
-    expect.text(_has(err, "cannot create a foreign key referencing columnar table"), "yes",
-                "a foreign key referencing a columnar table is refused")
-    expect.text(_has(err, "row locking is not supported"), "yes", "and the error says why")
-    expect.num(_one(conn, "SELECT count(*) FROM pg_class WHERE relname = 'fk_child' "
-                          "AND relnamespace = current_schema()::regnamespace"), 0,
-               "the refused table was not left behind")
+    expect.text(_ok(_err(conn, "CREATE TABLE fk_child (id int REFERENCES fk_parent(id))")), "yes",
+                "a foreign key can refer to a columnar table")
+    expect.text(_ok(_err(conn, "INSERT INTO fk_child VALUES (1)")), "yes",
+                "a child row whose parent row exists is accepted")
+    expect.text(_has(_err(conn, "INSERT INTO fk_child VALUES (9)"), "violates foreign key constraint"), "yes",
+                "a child row with no parent row fails with 23503")
+    expect.text(_has(_err(conn, "DELETE FROM fk_parent WHERE id = 1"), "violates foreign key constraint"), "yes",
+                "a DELETE of a parent row a child refers to fails with 23503")
 
-    _run(conn, "CREATE TABLE fk_child2 (id int)")
-    err2 = _err(conn, "ALTER TABLE fk_child2 ADD CONSTRAINT fk_c2 FOREIGN KEY (id) REFERENCES fk_parent(id)")
-    expect.text(_has(err2, "cannot create a foreign key referencing columnar table"), "yes",
-                "ALTER TABLE ADD CONSTRAINT is refused by the same rule")
+    _run(conn, "CREATE TABLE fk_child2 (id int)", "INSERT INTO fk_child2 VALUES (2), (7)")
+    add = "ALTER TABLE fk_child2 ADD CONSTRAINT fk_c2 FOREIGN KEY (id) REFERENCES fk_parent(id)"
+    expect.text(_has(_err(conn, add), "violates foreign key constraint"), "yes",
+                "ALTER TABLE ADD CONSTRAINT referring to a columnar table refuses an existing orphan row")
+    _run(conn, "DELETE FROM fk_child2 WHERE id = 7")
+    expect.text(_ok(_err(conn, add)), "yes", "and once the orphan is gone the constraint is added")
 
 
 def test_the_referencing_side_still_works(pgc_conn, expect):
@@ -104,25 +107,28 @@ def test_constraints_that_need_no_row_lock_are_unaffected(pgc_conn, expect):
                 "a foreign key between two heap tables is unaffected")
 
 
-def test_converting_a_referenced_table_is_refused_and_nothing_else_is(pgc_conn, expect):
+def test_converting_a_referenced_table(pgc_conn, expect):
     conn = pgc_conn
     _run(conn, "CREATE TABLE fk_conv_parent (id int PRIMARY KEY)",
          "CREATE TABLE fk_conv_child (id int REFERENCES fk_conv_parent(id))",
          "INSERT INTO fk_conv_parent VALUES (1)", "INSERT INTO fk_conv_child VALUES (1)")
-    conv = _err(conn, "ALTER TABLE fk_conv_parent SET ACCESS METHOD pgcolumnar")
-    expect.text(_has(conv, "referenced by a foreign key"), "yes",
-                "converting an FK-referenced table to columnar is refused")
-    expect.text(_has(conv, "row locking is not supported"), "yes", "and the error names the constraint")
+    expect.text(_ok(_err(conn, "ALTER TABLE fk_conv_parent SET ACCESS METHOD pgcolumnar")), "yes",
+                "an FK-referenced table converts to columnar")
     expect.text(_one(conn, "SELECT am.amname::text FROM pg_class c JOIN pg_am am ON am.oid = c.relam "
-                           "WHERE c.oid = 'fk_conv_parent'::regclass"), "heap", "the parent is still a row store")
+                           "WHERE c.oid = 'fk_conv_parent'::regclass"), "pgcolumnar", "and the parent is columnar")
     _err(conn, "INSERT INTO fk_conv_parent VALUES (2)")
     expect.text(_ok(_err(conn, "INSERT INTO fk_conv_child VALUES (2)")), "yes",
                 "the child is still writable afterwards")
-    expect.text(_has(_err(conn, "SELECT pgcolumnar.alter_table_set_access_method('fk_conv_parent', 'pgcolumnar')"),
-                     "referenced by a foreign key"), "yes", "the conversion helper is refused identically")
+    expect.text(_has(_err(conn, "INSERT INTO fk_conv_child VALUES (9)"), "violates foreign key constraint"), "yes",
+                "and a child row with no parent row still fails with 23503 after the conversion")
+    _run(conn, "CREATE TABLE fk_hconv_parent (id int PRIMARY KEY)",
+         "CREATE TABLE fk_hconv_child (id int REFERENCES fk_hconv_parent(id))")
+    helper = _ok(_err(conn, "SELECT pgcolumnar.alter_table_set_access_method('fk_hconv_parent', 'pgcolumnar')"))
+    am = _one(conn, "SELECT am.amname::text FROM pg_class c JOIN pg_am am ON am.oid = c.relam "
+                    "WHERE c.oid = 'fk_hconv_parent'::regclass")
+    expect.text(f"{helper}/{am}", "yes/pgcolumnar", "the conversion helper converts an FK-referenced table too")
 
-    # The over-rejection controls: a rule keyed on the wrong side, or firing for any
-    # ALTER TABLE or any target, passes every arm above and fails one of these.
+    # Controls kept from the refusal (#1341).
     _run(conn, "CREATE TABLE fk_conv_plain (id int PRIMARY KEY)", "INSERT INTO fk_conv_plain VALUES (1)")
     expect.text(_ok(_err(conn, "ALTER TABLE fk_conv_plain SET ACCESS METHOD pgcolumnar")), "yes",
                 "a table with no foreign key still converts")
@@ -132,33 +138,40 @@ def test_converting_a_referenced_table_is_refused_and_nothing_else_is(pgc_conn, 
                 "an unrelated ALTER TABLE on a referenced table is unaffected")
     expect.text(_ok(_err(conn, "ALTER TABLE fk_conv_plain SET ACCESS METHOD heap")), "yes",
                 "converting back to heap is unaffected")
-    # The control above has no foreign key; this one is the referenced table itself.
+    # And the referenced table itself, back to a row store.
     expect.text(_ok(_err(conn, "ALTER TABLE fk_conv_parent SET ACCESS METHOD heap")), "yes",
                 "an FK-referenced table may still be set to a row store")
 
 
 def test_a_partitioned_referenced_parent(pgc_conn, expect):
-    """Setting a partitioned parent's access method chooses what every later partition
-    inherits, and core clones the foreign key to each, so it is refused too (#201)."""
+    """Core clones the foreign key to each new partition. A columnar partition of a
+    referenced parent, and setting the parent's access method, were refused until row
+    locks (#201). Now both go through, and the constraint holds."""
     conn = pgc_conn
     _run(conn, "CREATE TABLE fk_pp (id int PRIMARY KEY) PARTITION BY RANGE (id)",
          "CREATE TABLE fk_pp1 PARTITION OF fk_pp FOR VALUES FROM (1) TO (100)",
          "CREATE TABLE fk_pc (id int REFERENCES fk_pp(id))")
-    expect.text(_has(_err(conn, "CREATE TABLE fk_pp2 PARTITION OF fk_pp FOR VALUES FROM (100) TO (200) "
-                                "USING pgcolumnar"), "cannot create a foreign key referencing columnar table"),
-                "yes", "a columnar partition of an FK-referenced parent is refused")
-    expect.text(_has(_err(conn, "ALTER TABLE fk_pp SET ACCESS METHOD pgcolumnar"), "cannot convert table"), "yes",
-                "and setting the parent's access method is refused as well")
-    # "did it become columnar", not "is it heap": a partitioned table never given an
-    # access method has relam = 0, which joins to no pg_am row.
-    expect.num(_one(conn, "SELECT count(*) FROM pg_class c JOIN pg_am a ON a.oid = c.relam "
-                          "WHERE c.oid = 'fk_pp'::regclass AND a.amname = 'pgcolumnar'"), 0,
-               "so the parent did not become columnar")
+    expect.text(_ok(_err(conn, "CREATE TABLE fk_pp2 PARTITION OF fk_pp FOR VALUES FROM (100) TO (200) "
+                               "USING pgcolumnar")), "yes",
+                "a columnar partition of an FK-referenced parent can be created")
+    _err(conn, "INSERT INTO fk_pp VALUES (150)")
+    pok = "ok" if not _err(conn, "INSERT INTO fk_pc VALUES (150)") else "no"
+    bad = _err(conn, "INSERT INTO fk_pc VALUES (160)")
+    pbad = "23503" if "violates foreign key constraint" in bad else f"no ({bad})"
+    expect.text(f"{pok}|{pbad}", "ok|23503",
+                "a child row referring to a row in the columnar partition is accepted, "
+                "and one with no parent row fails with 23503")
+    major = int(_one(conn, "SHOW server_version_num")) // 10000
+    if major >= 17:
+        aok = _ok(_err(conn, "ALTER TABLE fk_pp SET ACCESS METHOD pgcolumnar"))
+        n = _one(conn, "SELECT count(*) FROM pg_class c JOIN pg_am a ON a.oid = c.relam "
+                       "WHERE c.oid = 'fk_pp'::regclass AND a.amname = 'pgcolumnar'")
+        expect.text(f"{aok}/{n}", "yes/1",
+                    "setting the access method of an FK-referenced partitioned parent to columnar is accepted")
     expect.num(0 if not _err(conn, "CREATE TABLE fk_pp3 PARTITION OF fk_pp FOR VALUES FROM (200) TO (300)") else 1,
                0, "and a partition can still be created the ordinary way")
 
     _run(conn, "CREATE TABLE fk_free (id int) PARTITION BY RANGE (id)")
-    major = int(_one(conn, "SHOW server_version_num")) // 10000
     if major >= 17:
         expect.num(0 if not _err(conn, "ALTER TABLE fk_free SET ACCESS METHOD pgcolumnar") else 1, 0,
                    "a partitioned table with no foreign key still converts")
@@ -365,6 +378,14 @@ def test_referential_actions_from_a_heap_parent_into_a_columnar_child(pgc_conn, 
     expect.text(_ri_both(conn, ["DELETE FROM @P@ WHERE pid = 8", f"{_RI_ROW} FROM @N@ WHERE id = 2"]),
                 "heap=2:null columnar=2:null",
                 "ON DELETE SET NULL from a heap parent nulls the columnar child's key, as heap")
+    # NO ACTION: the parent's check locks the child's rows FOR KEY SHARE (ri_restrict)
+    expect.text(_ri_both(conn, ["DELETE FROM @P@ WHERE pid = 1"]), "heap=23503 columnar=23503",
+                "a DELETE of a heap parent row a columnar child references fails with 23503 (NO ACTION), as heap")
+    expect.text(_ri_both(conn, ["UPDATE @P@ SET pid = 10 WHERE pid = 1"]), "heap=23503 columnar=23503",
+                "an UPDATE of the key of a heap parent row a columnar child references fails with 23503 (NO ACTION), as heap")
+    expect.text(_ri_both(conn, ["INSERT INTO @P@ VALUES (30)", "DELETE FROM @P@ WHERE pid = 30",
+                                "SELECT count(*) FROM @P@ WHERE pid = 30"]), "heap=0 columnar=0",
+                "a DELETE of a heap parent row no columnar child references succeeds, as heap")
 
 
 def test_a_columnar_partition_of_a_partitioned_referencing_table(pgc_conn, expect):

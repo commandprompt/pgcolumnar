@@ -389,6 +389,23 @@ def test_late_materialization(co, expect, lm):
                 "updates exactly the row last fetched")
 
 
+# ---- a cursor declared FOR UPDATE (#2095): execCurrentOf reads the row mark's TID
+@pytest.mark.parametrize("shape", ["custom", "index"])
+def test_for_update_cursor_heap_control(co, expect, shape):
+    sel = "SELECT id, v FROM @ WHERE id > 0" + (" ORDER BY id" if shape == "index" else "")
+    expect.text(_own_row(_pos(co["dsn"], "h", shape, sel + " FOR UPDATE", "FETCH 700 FROM x;", "update")),
+                "fetched=changed",
+                f"premise: on heap, a cursor declared FOR UPDATE, {shape}, after 700 rows, updates exactly the row last fetched")
+
+
+@pytest.mark.parametrize("shape", ["custom", "index"])
+def test_for_update_cursor(co, expect, shape):
+    sel = "SELECT id, v FROM @ WHERE id > 0" + (" ORDER BY id" if shape == "index" else "")
+    expect.text(_own_row(_pos(co["dsn"], "c", shape, sel + " FOR UPDATE", "FETCH 700 FROM x;", "update")),
+                "fetched=changed",
+                f"on columnar, a cursor declared FOR UPDATE, {shape}, after 700 rows, updates exactly the row last fetched")
+
+
 # ---- a cursor not on a row
 # ---- the other scan nodes execCurrentOf reads a TID from: a projection, TABLESAMPLE
 PSETS = ["SET LOCAL pgcolumnar.enable_custom_scan = on", "SET LOCAL pgcolumnar.enable_projection_scan = on"]
@@ -701,6 +718,20 @@ def test_small_rls_heap(co, small, expect):
 def test_small_rls_columnar(co, small, expect):
     expect.text(_small(co["peon"], "rc", "update"), _small(co["peon"], "rh", "update"),
                 "on columnar, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched, as heap does (#2464)")
+
+
+@pytest.mark.parametrize("op", ["update", "delete"])
+def test_small_for_update_heap(small, expect, op):
+    expect.text(_small(small, "sh", op, "FOR UPDATE"), f"fetched:4|changed:4|rows:{9 if op == 'delete' else 10}",
+                f"premise: on heap, a small table's cursor declared FOR UPDATE, then {op} ... WHERE CURRENT OF, "
+                "changes the row fetched")
+
+
+@pytest.mark.parametrize("op", ["update", "delete"])
+def test_small_for_update_columnar(small, expect, op):
+    expect.text(_small(small, "sc", op, "FOR UPDATE"), _small(small, "sh", op, "FOR UPDATE"),
+                f"on columnar, a small table's cursor declared FOR UPDATE, then {op} ... WHERE CURRENT OF, "
+                "changes the row fetched, as heap does (#2095)")
 
 
 def test_small_select_keeps_the_custom_scan(small, expect):

@@ -539,8 +539,8 @@ def test_premise_upsert_update_still_held(vr, expect):
     expect.text(vr["u2 still"], "yes", "premise: the writer of id 2 was still held while the upsert waited")
 
 
-def test_upsert_update_0a000(vr, expect):
-    expect.text(vr["u2 out"], "ERROR:  0A000", "the upsert DO UPDATE then fails with 0A000, as on main")
+def test_upsert_update_updates(vr, expect):
+    expect.text(vr["u2 out"], "INSERT 0 1", "the upsert DO UPDATE then updates the writer's row, as heap (#2094)")
 
 
 def test_premise_upsert_update_writer_committed(vr, expect):
@@ -548,4 +548,4 @@ def test_premise_upsert_update_writer_committed(vr, expect):
 
 
 def test_upsert_update_row(vr, expect):
-    expect.text(vr["u2 rows"], "2:a", "id 2 holds the writer's row")
+    expect.text(vr["u2 rows"], "2:c", "id 2 holds the writer's row with the upsert's update")

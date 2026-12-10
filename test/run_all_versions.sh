@@ -69,6 +69,7 @@ SUITES=(
 	avro_manifest
 	base_scan_io
 	batch_fold_explain
+	before_row_triggers
 	bench_guards
 	bitmap_scan
 	bloom_lazy
@@ -111,6 +112,7 @@ SUITES=(
 	estimate_deleted
 	export_sink
 	fdw_plan_privilege
+	fk_columnar_parent
 	fk_crosscheck
 	fk_referencing
 	fk_self_liveness
@@ -365,7 +367,12 @@ SUITES=(
 	rollup
 	rollup_partitioned
 	row_group_merge
+	row_lock_count
+	row_lock_pin
 	row_lock_table
+	row_locking
+	row_locking_apply
+	row_locking_conc
 	row_number_giveback
 	row_triggers
 	savepoint_flush

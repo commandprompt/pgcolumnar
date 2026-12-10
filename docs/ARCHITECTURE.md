@@ -131,7 +131,7 @@ buffer manager.
 ### columnar_metadata.c
 Access to the `pgcolumnar` catalog tables and the storage-id sequence: the
 `storage`, `row_group`, `column_chunk`, `zone_map`, `bloom`, `sketch`,
-`column_extent`, `delete_vector`, `retired_group`, `projection`,
+`column_extent`, `delete_vector`, `row_lock_record`, `row_forward`, `retired_group`, `projection`,
 `projection_declaration`, `free_space`, `options`, `load_fingerprint`, `rollup`,
 `rollup_group` and `rollup_leaf` tables. Metadata are ordinary heap tables keyed by storage id, read and
 written with direct catalog access (heap opens, index scans, and inserts) rather
@@ -252,6 +252,33 @@ all its Gathers and rescans, and the leader detaches it at the end of the query,
 after its workers have finished. The slots exist only under
 `shared_preload_libraries`; without them the leader refuses a parallel plan that
 would need the copy, with SQLSTATE 0A000.
+
+### columnar_row_mark.c
+The shared table of unflushed row marks (#2095). A writer's delete mark stays in
+its own memory until its statement ends, so another backend can't see it. A
+locker must see it, or it would lock a row that an open UPDATE or DELETE has
+already changed. So a writer publishes each mark here before it tests the row's
+lock tag. The key is the database, storage id and row number, and the entry
+holds the writing subtransaction's xid and the kind of deletion. A locker takes
+the tag, then reads this table, then the delete-vector catalog under a dirty
+snapshot. The flush writes the catalog row first and removes the entries after.
+Subtransaction abort and transaction end remove what is left, and a full table
+sweeps out entries whose xid is no longer running. The size is
+`pgcolumnar.row_lock_marks`, fixed at server start. A writer that finds the
+table full flushes its own marks of that storage instead. Without
+`shared_preload_libraries` there is no table, and row locking refuses with
+SQLSTATE 0A000.
+
+The same file keeps the holder count (#2095 step 4d), under the same LWLock.
+For each table it counts the transactions that hold or may take a row tag on
+it. A locker raises the count before its first tag on the table and lowers it
+only at top-level end. A writer reads it in the hold that publishes its mark.
+At 0, no tag exists and every later locker will read the mark. The writer then
+skips the tag test, the wait for carried holders, and the capture. It still
+writes its forward pointer. A prepared transaction keeps its count in a slot
+until its xid ends. After a restart, the first writer counts the recovered ones
+from the lock table. Past `pgcolumnar.row_lock_count_entries` tables, one
+overflow count sends every writer to the slow path.
 
 ### columnar_row_lock.c
 Serializes concurrent writers of the same row (issue #5). A columnar update is a

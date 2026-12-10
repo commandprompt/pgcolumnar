@@ -344,6 +344,13 @@ txn_of() {	# txn_of SQL -> "ok" or the SQLSTATE of its first error
 	echo "${got:-ok}"
 }
 rowk() { q "SELECT count(*) || ':' || min(v) FROM $1 WHERE id = $2"; }
+# sqlstate_of SQL -> ok, or the SQLSTATE the statement fails with
+sqlstate_of() {
+	local got
+	got="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
+		-v VERBOSITY=sqlstate -c "$1" 2>&1 | sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' | head -1)"
+	echo "${got:-ok}"
+}
 plain() {	# plain NAME: fresh's rows under a non-unique index
 	psql_run "DROP TABLE IF EXISTS $1; CREATE TABLE $1 (id int, v int) USING pgcolumnar; CREATE INDEX ON $1 (id);
 	          INSERT INTO $1 SELECT g, g FROM generate_series(1, 100) g; DELETE FROM $1 WHERE id > 60;"
@@ -482,13 +489,18 @@ for verb in compact recluster; do
 			"$(oprw "$iso" $verb ROLLBACK "${t}_r")" "ok|1:8"
 	done
 done
-# A genuine duplicate stays 23505. A concurrent INSERT cannot run while the rewrite is
-# open (it waits for the rewrite's storage-row lock), so the other key is committed
-# before the rewrite starts, and the UPDATE moves row 7 onto it while the rewrite is open.
+# A genuine duplicate while the rewrite is open. A concurrent INSERT cannot run then (it
+# waits for the rewrite's storage-row lock), so the other key is committed before the
+# rewrite starts, and the UPDATE moves row 7 onto it while the rewrite is open. Since
+# #2095 the UPDATE's mark finds the rewrite's flushed mark of row 7 and waits for the
+# rewrite first, as heap_update waits for a row's updater before any unique check, so
+# it gets 40001 once the rewrite commits. Main checks the key first: 23505. This is
+# not #2441's false 23505 coming back: the retry, once the rewrite has committed,
+# gets the genuine 23505, and the arm asserts it. NOFLUSHWAIT restores main's order.
 for iso in "READ COMMITTED" "REPEATABLE READ"; do
 	t="ord_${iso%% *}"; t="${t,,}"
-	check "$iso: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 while a concurrent compact_rewrite is open" \
-		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 200 WHERE id = 7" "INSERT INTO $t VALUES (200, 0)")|$(rowk "$t" 200)" "23505|1:7|1:0"
+	check "$iso: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 40001 while a concurrent compact_rewrite is open, and with 23505 on retry once the rewrite commits" \
+		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 200 WHERE id = 7" "INSERT INTO $t VALUES (200, 0)")|$(rowk "$t" 200)|retry:$(sqlstate_of "UPDATE $t SET id = 200 WHERE id = 7")" "40001|1:7|1:0|retry:23505"
 done
 
 # Deferrable unique constraints. The index insert only notes a possible conflict

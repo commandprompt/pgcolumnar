@@ -23,6 +23,7 @@
 
 #include "columnar_delete_vector.h"
 #include "columnar_cid_registry.h"
+#include "columnar_row_mark.h"
 #include "columnar_metadata.h"
 #include "access/relation.h"
 #include "access/xact.h"
@@ -44,6 +45,23 @@ typedef struct DeleteVectorChunkBuffer
 	uint64		rowCount;
 	char	   *mask;			/* maskLen bytes */
 	uint32		maskLen;
+
+	/*
+	 * Which deletes were an UPDATE's or a partition move's (#2095, section 7),
+	 * maskLen bytes each, NULL until a row of that kind is marked. A row set
+	 * in mask and in neither of these is a DELETE.
+	 */
+	char	   *updated;
+	char	   *moved;
+	char	   *key_updated;
+
+	/*
+	 * The forward pointers of this chunk's non-key UPDATEs (#2095, 4c): pairs
+	 * of (offset in the group, new row number), nForward of them.
+	 */
+	int64	   *forward;
+	uint32		nForward;
+	uint32		maxForward;
 } DeleteVectorChunkBuffer;
 
 /* pending delete marks for one storage id under one subtransaction */
@@ -197,7 +215,14 @@ delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 		rowNumber < buf->lastGroup->firstRowNumber + buf->lastGroup->rowCount)
 		return buf->lastGroup;
 
-	for (attempt = 0; attempt < 2; attempt++)
+	/*
+	 * Three tries: the cached list, the list at the active snapshot, then the
+	 * list at the latest snapshot. A row only the latest snapshot covers is one
+	 * a row lock returned in place of an older version: ON CONFLICT DO UPDATE
+	 * updates the conflicting row's newest version, which the statement's
+	 * snapshot can predate, as heap does (#2095 step 6 item 1).
+	 */
+	for (attempt = 0; attempt < 3; attempt++)
 	{
 		foreach(lc, buf->rowGroupCache)
 		{
@@ -211,15 +236,20 @@ delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 			}
 		}
 
-		if (attempt == 0)
+		if (attempt < 2)
 		{
 			MemoryContext oldContext =
 				MemoryContextSwitchTo(PgColumnarDeleteVectorContext);
-			Snapshot	snap = PgColumnarCatalogSnapshot(GetActiveSnapshot());
+			Snapshot	snap;
 
+			if (attempt == 1)
+				PushActiveSnapshot(GetLatestSnapshot());
+			snap = PgColumnarCatalogSnapshot(GetActiveSnapshot());
 			list_free_deep(buf->rowGroupCache);
 			buf->rowGroupCache = PgColumnarReadRowGroupList(buf->storageId, snap);
 			buf->lastGroup = NULL;	/* points into the list just replaced */
+			if (attempt == 1)
+				PopActiveSnapshot();
 			MemoryContextSwitchTo(oldContext);
 		}
 	}
@@ -272,6 +302,24 @@ delete_vector_get_chunk(DeleteVectorBuffer *buf, uint64 stripeId, int chunkId,
 }
 
 /*
+ * PgColumnarDeleteVectorGroupOf
+ *		The row group a mark of rowNumber goes to, as PgColumnarMarkRowDeleted
+ *		finds it: false when none covers the row.
+ */
+bool
+PgColumnarDeleteVectorGroupOf(Relation rel, uint64 storageId, uint64 rowNumber,
+							  uint64 *groupNumber)
+{
+	NativeRowGroupMetadata *rg =
+		delete_vector_find_row_group(delete_vector_get_buffer(rel, storageId), rowNumber);
+
+	if (rg == NULL)
+		return false;
+	*groupNumber = rg->groupNumber;
+	return true;
+}
+
+/*
  * PgColumnarMarkRowDeleted
  *		Record that the row with the given 1-based row number is deleted, by
  *		setting its bit in the in-memory delete buffer for its chunk group.
@@ -280,7 +328,8 @@ delete_vector_get_chunk(DeleteVectorBuffer *buf, uint64 stripeId, int chunkId,
  *		delete_vector_find_row_group using its firstRowNumber and rowCount.
  */
 void
-PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid)
+PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
+						 uint8 kind)
 {
 	uint64		storageId = PgColumnarStorageId(rel);
 	DeleteVectorBuffer *buf = delete_vector_get_buffer(rel, storageId);
@@ -332,12 +381,66 @@ PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid)
 	bitIndex = rowNumber - startRowNumber;
 	chunk->mask[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
 
+	/* the kind, for a locker that reaches the row after the flush (#2095) */
+	if (kind == PGCOLUMNAR_ROW_MARK_UPDATE || kind == PGCOLUMNAR_ROW_MARK_NOKEY ||
+		kind == PGCOLUMNAR_ROW_MARK_MOVE)
+	{
+		char	  **kmask = kind == PGCOLUMNAR_ROW_MARK_MOVE
+			? &chunk->moved : &chunk->updated;
+
+		if (*kmask == NULL)
+			*kmask = MemoryContextAllocZero(PgColumnarDeleteVectorContext,
+											chunk->maskLen);
+		(*kmask)[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
+	}
+	/* an UPDATE that changed a key column: a KeyShare locker waits for it (K2) */
+	if (kind == PGCOLUMNAR_ROW_MARK_UPDATE)
+	{
+		if (chunk->key_updated == NULL)
+			chunk->key_updated = MemoryContextAllocZero(PgColumnarDeleteVectorContext,
+														chunk->maskLen);
+		chunk->key_updated[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
+	}
+
 	/*
 	 * The deleted row makes its block not all-visible; clear any VM bit so an
 	 * index-only scan never skips the fetch for a block with a dead row (gap 28).
 	 * A no-op unless a prior vacuum had marked the block visible.
 	 */
 	PgColumnarVMClearForRow(rel, rowNumber);
+}
+
+/*
+ * PgColumnarMarkRowForward
+ *		Record that this transaction's non-key UPDATE of oldRow wrote its new
+ *		version as newRow (#2095, section 6). The mark of oldRow is in this
+ *		backend's buffer: tuple_update made it.
+ */
+void
+PgColumnarMarkRowForward(Relation rel, uint64 oldRow, uint64 newRow)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	DeleteVectorBuffer *buf = delete_vector_get_buffer(rel, storageId);
+	NativeRowGroupMetadata *rg = delete_vector_find_row_group(buf, oldRow);
+	DeleteVectorChunkBuffer *chunk;
+
+	if (rg == NULL)
+		elog(ERROR, "columnar: no row group covers row " UINT64_FORMAT, oldRow);
+	chunk = delete_vector_get_chunk(buf, rg->groupNumber, 0, rg->firstRowNumber,
+									rg->firstRowNumber + rg->rowCount - 1,
+									rg->rowCount);
+	if (chunk->nForward == chunk->maxForward)
+	{
+		uint32		n = chunk->maxForward == 0 ? 16 : chunk->maxForward * 2;
+
+		chunk->forward = chunk->forward == NULL
+			? MemoryContextAlloc(PgColumnarDeleteVectorContext, sizeof(int64) * 2 * n)
+			: repalloc(chunk->forward, sizeof(int64) * 2 * n);
+		chunk->maxForward = n;
+	}
+	chunk->forward[2 * chunk->nForward] = (int64) (oldRow - rg->firstRowNumber);
+	chunk->forward[2 * chunk->nForward + 1] = (int64) newRow;
+	chunk->nForward++;
 }
 
 /*
@@ -407,6 +510,40 @@ PgColumnarDeleteVectorBufferedDeleted(Relation rel, uint64 rowNumber, Snapshot s
 }
 
 /*
+ * PgColumnarDeleteVectorBufferedMarkCid
+ *		Is the row marked deleted in one of this transaction's unflushed
+ *		buffers, whatever the command? Then *cid is the command that marked it.
+ */
+bool
+PgColumnarDeleteVectorBufferedMarkCid(Relation rel, uint64 rowNumber, CommandId *cid)
+{
+	Oid			relid = RelationGetRelid(rel);
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+		ListCell   *cc;
+
+		if (buf->relid != relid)
+			continue;
+		foreach(cc, buf->chunks)
+		{
+			DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(cc);
+
+			if (rowNumber < chunk->startRowNumber || rowNumber > chunk->endRowNumber)
+				continue;
+			if (dv_row_deleted(chunk->mask, chunk->maskLen, rowNumber - chunk->startRowNumber))
+			{
+				*cid = delete_vector_mark_cid(buf, rowNumber);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/*
  * delete_vector_reset_buffer
  *		Empty a buffer whose marks are its owner's on disk.
  */
@@ -424,6 +561,8 @@ delete_vector_reset_buffer(DeleteVectorBuffer *buf)
 		DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(lc);
 
 		pfree(chunk->mask);
+		if (chunk->forward != NULL)
+			pfree(chunk->forward);
 		pfree(chunk);
 	}
 	list_free(buf->chunks);
@@ -621,6 +760,10 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		rm.deletedCount = deleted;
 		rm.bitmap = chunk->mask;
 		rm.bitmapLen = chunk->maskLen;
+		rm.updated = chunk->updated;
+		rm.moved = chunk->moved;
+		rm.key_updated = chunk->key_updated;
+		rm.dirtyXmin = InvalidTransactionId;
 
 		/*
 		 * The upsert merges the stored bits into rm.bitmap in place. A kept mask
@@ -631,6 +774,21 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		{
 			rm.bitmap = palloc(chunk->maskLen);
 			memcpy(rm.bitmap, chunk->mask, chunk->maskLen);
+			if (chunk->updated != NULL)
+			{
+				rm.updated = palloc(chunk->maskLen);
+				memcpy(rm.updated, chunk->updated, chunk->maskLen);
+			}
+			if (chunk->moved != NULL)
+			{
+				rm.moved = palloc(chunk->maskLen);
+				memcpy(rm.moved, chunk->moved, chunk->maskLen);
+			}
+			if (chunk->key_updated != NULL)
+			{
+				rm.key_updated = palloc(chunk->maskLen);
+				memcpy(rm.key_updated, chunk->key_updated, chunk->maskLen);
+			}
 		}
 
 		/*
@@ -640,7 +798,31 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		delete_vector_register_chunk(buf, chunk);
 
 		PgColumnarUpsertDeleteVector(buf->storageId, &rm);
+
+		/*
+		 * The forward pointers, before the shared entries go below. A kept
+		 * buffer writes them again with its next flush; a reader takes any
+		 * copy, and they agree.
+		 */
+		if (chunk->nForward > 0)
+		{
+			int64	   *pairs = palloc(sizeof(int64) * 2 * chunk->nForward);
+
+			memcpy(pairs, chunk->forward, sizeof(int64) * 2 * chunk->nForward);
+			PgColumnarRowForwardInsert(buf->storageId, chunk->stripeId, pairs,
+									   (int) chunk->nForward);
+			pfree(pairs);
+		}
 	}
+
+	/*
+	 * The catalog rows exist, so a dirty read finds these marks: remove them
+	 * from the shared table (#2095, section 5). A kept buffer's marks stay
+	 * published, because the subtransaction this flush ran under may abort and
+	 * take its catalog rows with it.
+	 */
+	if (!keep)
+		PgColumnarRowMarkFlushed(buf->storageId, buf->subid);
 
 	/*
 	 * Clear the VM bits again, now that the delete_vector rows exist (#2059).

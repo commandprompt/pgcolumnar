@@ -3071,6 +3071,57 @@ CREATE FUNCTION pgcolumnar.iceberg_refs(metadata_path text)
 COMMENT ON FUNCTION pgcolumnar.iceberg_refs(text)
 	IS 'list the branches and tags of an Apache Iceberg table; main is synthesized from current-snapshot-id when the metadata has no main ref (#2113)';
 
+-- The kind of each delete (#2095, section 7), aligned with bitmap: an UPDATE's
+-- in updated, a move to another partition's in moved, a DELETE's in neither. A
+-- row locker that reaches a row after its writer committed reads it here. An
+-- existing row reads as all DELETEs, which no locker can still be waiting on.
+-- Appended, as pgcolumnar--1.0-alpha5.sql lists them, so a fresh install and
+-- an upgraded one converge.
+ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS updated bytea;
+ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS moved bytea;
+-- The UPDATEs that changed a key column (#2095, K2). A KeyShare locker waits for
+-- those and not for the others. An existing row has none.
+ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS key_updated bytea;
+
+-- The carried record (#2095, section 6), as pgcolumnar--1.0-alpha5.sql has it.
+CREATE TABLE pgcolumnar.row_lock_record (
+	storage_id bigint NOT NULL,
+	row_number bigint NOT NULL,
+	holders xid8[] NOT NULL
+);
+CREATE UNIQUE INDEX row_lock_record_pkey
+	ON pgcolumnar.row_lock_record USING btree (storage_id, row_number);
+
+-- The forward pointer (#2095, section 6), as pgcolumnar--1.0-alpha5.sql has it.
+CREATE TABLE pgcolumnar.row_forward (
+	storage_id bigint NOT NULL,
+	group_number bigint NOT NULL,
+	offsets integer[] NOT NULL,
+	rows bigint[] NOT NULL
+);
+CREATE INDEX row_forward_idx
+	ON pgcolumnar.row_forward USING btree (storage_id, group_number);
+
+CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
+											   OUT overflow_flushes bigint)
+	RETURNS record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_mark_usage';
+
+COMMENT ON FUNCTION pgcolumnar.row_lock_mark_usage()
+	IS 'the shared table of unflushed row marks: entries in use now, and how many times a writer found it full and flushed its marks instead (#2095)';
+
+CREATE FUNCTION pgcolumnar.row_lock_holder_usage(OUT relations_counted bigint,
+												 OUT overflow bigint,
+												 OUT fast_writes bigint,
+												 OUT prepared_entries bigint)
+	RETURNS record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_holder_usage';
+
+COMMENT ON FUNCTION pgcolumnar.row_lock_holder_usage()
+	IS 'the shared holder count: relations with a row-lock holder now, holders past the table, rows written without the row-lock test since start, and prepared transactions it keeps (#2095)';
+
 -- free_space.freed_xid becomes a FULL 64-bit xid (#2445). 1.0-alpha4 stored the
 -- 32-bit xid of the freeing transaction, compared in circular order, and nothing
 -- froze it, so a range freed 2^31 transactions ago read as being in the future:

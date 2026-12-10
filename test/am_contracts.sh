@@ -22,8 +22,8 @@ state() {
 
 # ---- INSERT ... ON CONFLICT (docs/limitations.md:655-656) ----------------------
 #
-# The documented contract: DO NOTHING "works", and DO UPDATE "takes a row lock and
-# raises the same error" as other row locking. Both on a table whose unique index is
+# The documented contract: DO NOTHING and DO UPDATE both work, as on heap: DO UPDATE
+# takes a row lock, which columnar tables have since #2095. Both on a table whose unique index is
 # what ON CONFLICT arbitrates on -- the case anybody uses it for.
 psql_run "CREATE TABLE oc (id int PRIMARY KEY, v text) USING pgcolumnar;"
 psql_run "INSERT INTO oc SELECT g, 'v' || g FROM generate_series(1, 10) g;"
@@ -35,9 +35,9 @@ check "ON CONFLICT DO NOTHING skips the duplicate and inserts the new row" \
 check "and so does ON CONFLICT (id) DO NOTHING, naming its arbiter" \
 	"$(state "INSERT INTO oc VALUES (6, 'dup'), (12, 'new') ON CONFLICT (id) DO NOTHING;")|$(q "SELECT count(*) || '|' || (SELECT v FROM oc WHERE id = 6) FROM oc")" \
 	"ok|12|v6"
-check "ON CONFLICT DO UPDATE is refused as unsupported (0A000), and changes nothing" \
+check "ON CONFLICT DO UPDATE of an existing row updates it, as heap (#2094)" \
 	"$(state "INSERT INTO oc VALUES (7, 'upd') ON CONFLICT (id) DO UPDATE SET v = excluded.v;")|$(q "SELECT count(*) || '|' || (SELECT v FROM oc WHERE id = 7) FROM oc")" \
-	"0A000|12|v7"
+	"ok|12|upd"
 
 check "ON CONFLICT DO UPDATE with no conflicting row inserts it" \
 	"$(state "INSERT INTO oc VALUES (13, 'upd') ON CONFLICT (id) DO UPDATE SET v = excluded.v;")|$(q "SELECT count(*) || '|' || (SELECT v FROM oc WHERE id = 13) FROM oc")" \

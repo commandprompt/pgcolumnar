@@ -15,6 +15,7 @@
 #include "fmgr.h"
 #include "columnar_compat.h"
 #include "columnar_reader.h"
+#include "columnar_row_mark.h"	/* the kinds a delete records (#2095) */
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
@@ -181,9 +182,18 @@
 /* attribute numbers for columnar.delete_vector (spec 7.5) */
 #define Anum_delete_vector_storage_id 1
 #define Anum_delete_vector_group_number 2
+/* pgcolumnar.row_forward (#2095, step 4c): see PgColumnarRowForwardInsert */
+#define Natts_row_forward 4
+#define Anum_row_forward_storage_id 1
+#define Anum_row_forward_group_number 2
+#define Anum_row_forward_offsets 3
+#define Anum_row_forward_rows 4
 #define Anum_delete_vector_bitmap 3
 #define Anum_delete_vector_deleted_count 4
-#define Natts_delete_vector 4
+#define Anum_delete_vector_updated 5
+#define Anum_delete_vector_moved 6
+#define Anum_delete_vector_key_updated 7
+#define Natts_delete_vector 7
 
 static Oid	pgcolumnar_schema_oid(void);
 static Relation open_columnar_table(const char *name, LOCKMODE lockmode);
@@ -1198,6 +1208,9 @@ PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber)
 
 	delete_group_rows("delete_vector", "delete_vector_pkey", Anum_delete_vector_storage_id,
 					  Anum_delete_vector_group_number, storageId, groupNumber);
+	if (PgColumnarRowForwardPresent())
+		delete_group_rows("row_forward", "row_forward_idx", Anum_row_forward_storage_id,
+						  Anum_row_forward_group_number, storageId, groupNumber);
 	delete_group_rows("column_chunk", "column_chunk_pkey", Anum_column_chunk_storage_id,
 					  Anum_column_chunk_group_number, storageId, groupNumber);
 	delete_group_rows("zone_map", "zone_map_pkey", Anum_zone_map_storage_id,
@@ -2185,6 +2198,25 @@ chunk_group_lock_tag(LOCKTAG *tag, uint64 storageId, uint64 groupNumber)
 						 PGCOLUMNAR_LOCKCLASS_DELETE_VECTOR);
 }
 
+/*
+ * PgColumnarChunkGroupBusy
+ *		Does another transaction hold, or wait for, one chunk group's lock
+ *		(class 101)? Tested without waiting, and left as it was: taken here only
+ *		to be released at once, or already held by this transaction.
+ */
+bool
+PgColumnarChunkGroupBusy(uint64 storageId, uint64 groupNumber)
+{
+	LOCKTAG		tag;
+
+	chunk_group_lock_tag(&tag, storageId, groupNumber);
+	if (LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
+					true /* dontWait */ ) == LOCKACQUIRE_NOT_AVAIL)
+		return true;
+	LockRelease(&tag, ExclusiveLock, false);
+	return false;
+}
+
 /* the advisory tag of a storage's storage-row lock (class 102), as PgColumnarInsertNativeStorageRow sets it */
 static void
 storage_row_lock_tag(LOCKTAG *tag, uint64 storageId)
@@ -2266,6 +2298,138 @@ PgColumnarStorageRowShareHeldByMe(uint64 storageId)
 #else
 	return LockHeldByMe(&tag, ShareLock);
 #endif
+}
+
+/*
+ * A KIND MASK (#2095, section 7). delete_vector.updated and .moved are aligned
+ * with bitmap: a row set in bitmap is an UPDATE's when set in updated, a move
+ * to another partition's when set in moved, and a DELETE's when set in
+ * neither. key_updated marks the UPDATEs that changed a key column; an UPDATE
+ * not set there changed none, and a KeyShare locker need not wait for it (K2).
+ * A row written before the columns existed reads as a DELETE.
+ * dv_merge_kind ORs the stored mask into *mask, allocating it when needed, as
+ * the upsert merges the stored bitmap; dv_kind_datum writes NULL for no mask.
+ */
+static void
+dv_merge_kind(HeapTuple existing, AttrNumber attno, TupleDesc tupdesc,
+			  char **mask, uint32 len)
+{
+	bool		isnull;
+	Datum		d;
+	bytea	   *b;
+	uint32		elen;
+	uint32		i;
+
+	/*
+	 * A 1.0-alpha5 column, absent from a catalog the upgrade has not reached
+	 * yet: heap_getattr past natts crashes (see the note at the top), and a
+	 * missing column means no kind, which reads as a DELETE (#2095 review).
+	 */
+	if (attno > tupdesc->natts)
+		return;
+	d = heap_getattr(existing, attno, tupdesc, &isnull);
+	if (isnull)
+		return;
+	b = DatumGetByteaP(d);
+	elen = VARSIZE(b) >= VARHDRSZ ? (uint32) (VARSIZE(b) - VARHDRSZ) : 0;
+	if (*mask == NULL)
+		*mask = palloc0(len > 0 ? len : 1);
+	for (i = 0; i < len && i < elen; i++)
+		(*mask)[i] |= VARDATA(b)[i];
+}
+
+static Datum
+dv_kind_datum(const char *mask, uint32 len, bool *isnull)
+{
+	bytea	   *b;
+
+	*isnull = (mask == NULL);
+	if (mask == NULL)
+		return (Datum) 0;
+	b = (bytea *) palloc(VARHDRSZ + len);
+	SET_VARSIZE(b, VARHDRSZ + len);
+	memcpy(VARDATA(b), mask, len);
+	return PointerGetDatum(b);
+}
+
+/*
+ * PgColumnarDeleteVectorRowKind
+ *		The kind of the delete that marked bit bitIndex of the group, under
+ *		snapshot: PGCOLUMNAR_ROW_MARK_DELETE, _UPDATE (a key UPDATE), _NOKEY
+ *		(an UPDATE of non-key columns only) or _MOVE, or _UNKNOWN when
+ *		no delete_vector row marks it. For a row locker that reaches a row whose
+ *		writer committed and flushed (#2095, section 1).
+ */
+uint8
+PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
+							  uint64 bitIndex, Snapshot snapshot)
+{
+	Relation	rel = open_columnar_table("delete_vector", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+	Oid			dvIdx = pgcolumnar_index_oid("delete_vector_pkey");
+
+	ScanKeyInit(&key[0], Anum_delete_vector_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) groupNumber));
+	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
+
+	/*
+	 * An MVCC snapshot sees one version of the row. A dirty snapshot can see
+	 * the committed one and an open writer's newer one: take the version that
+	 * marks the row.
+	 */
+	while (kind == PGCOLUMNAR_ROW_MARK_UNKNOWN &&
+		   HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		static const AttrNumber attnos[4] = {Anum_delete_vector_bitmap,
+			Anum_delete_vector_updated, Anum_delete_vector_moved,
+			Anum_delete_vector_key_updated};
+		static const uint8 kinds[3] = {PGCOLUMNAR_ROW_MARK_DELETE,
+			PGCOLUMNAR_ROW_MARK_NOKEY, PGCOLUMNAR_ROW_MARK_MOVE};
+		int			i;
+
+		for (i = 0; i < 4; i++)
+		{
+			bool		isnull = true;
+			Datum		d = (Datum) 0;
+			bytea	   *b;
+			uint32		len;
+
+			/* a column the catalog does not have yet: no kind (#2095 review) */
+			if (attnos[i] <= tupdesc->natts)
+				d = heap_getattr(tuple, attnos[i], tupdesc, &isnull);
+			if (isnull)
+			{
+				if (i == 0)
+					break;		/* no bitmap: nothing is marked */
+				continue;
+			}
+			b = DatumGetByteaP(d);
+			len = VARSIZE(b) >= VARHDRSZ ? (uint32) (VARSIZE(b) - VARHDRSZ) : 0;
+			if (!dv_row_deleted(VARDATA(b), len, bitIndex))
+			{
+				if (i == 0)
+					break;		/* the bitmap does not mark the row */
+				continue;
+			}
+			if (i == 3)
+			{
+				/* an UPDATE's row whose key changed (K2) */
+				if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
+					kind = PGCOLUMNAR_ROW_MARK_UPDATE;
+			}
+			else
+				kind = kinds[i];
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return kind;
 }
 
 void
@@ -2373,6 +2537,14 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 						deletedCount++;
 		}
 
+		/* and the stored kinds, which the same rows keep (#2095, section 7) */
+		dv_merge_kind(existing, Anum_delete_vector_updated, tupdesc,
+					  &rm->updated, rm->bitmapLen);
+		dv_merge_kind(existing, Anum_delete_vector_moved, tupdesc,
+					  &rm->moved, rm->bitmapLen);
+		dv_merge_kind(existing, Anum_delete_vector_key_updated, tupdesc,
+					  &rm->key_updated, rm->bitmapLen);
+
 		replaceTid = existing->t_self;
 		haveReplace = true;
 
@@ -2398,6 +2570,13 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 	SET_VARSIZE(bitmapb, VARHDRSZ + rm->bitmapLen);
 	memcpy(VARDATA(bitmapb), rm->bitmap, rm->bitmapLen);
 	values[Anum_delete_vector_bitmap - 1] = PointerGetDatum(bitmapb);
+	values[Anum_delete_vector_updated - 1] = dv_kind_datum(rm->updated, rm->bitmapLen,
+														   &nulls[Anum_delete_vector_updated - 1]);
+	values[Anum_delete_vector_moved - 1] = dv_kind_datum(rm->moved, rm->bitmapLen,
+														 &nulls[Anum_delete_vector_moved - 1]);
+	values[Anum_delete_vector_key_updated - 1] =
+		dv_kind_datum(rm->key_updated, rm->bitmapLen,
+					  &nulls[Anum_delete_vector_key_updated - 1]);
 
 	tuple = heap_form_tuple(tupdesc, values, nulls);
 
@@ -2457,6 +2636,425 @@ delete_rows_by_storage_id(const char *tableName, AttrNumber storageAttno,
 	table_close(rel, RowExclusiveLock);
 }
 
+/* -------------------------------------------------------------------------
+ * pgcolumnar.row_forward: the forward pointer (#2095, section 6, step 4c)
+ *
+ * For each row a non-key UPDATE deleted, the new version's row number, so a
+ * KeyShare locker that skips the wait for that UPDATE can lock the new version
+ * too. One row per group per flush, with the flush's pointers sorted by offset.
+ * A flush only appends: rewriting one growing array per group would cost each
+ * single-row UPDATE statement in proportion to the earlier ones (P1). Rows go
+ * with their group when it is retired, and with the storage.
+ * ------------------------------------------------------------------------- */
+bool
+PgColumnarRowForwardPresent(void)
+{
+	return OidIsValid(get_relname_relid("row_forward", pgcolumnar_schema_oid()));
+}
+
+static int
+row_forward_cmp(const void *a, const void *b)
+{
+	const int64 *x = (const int64 *) a;
+	const int64 *y = (const int64 *) b;
+
+	return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0;
+}
+
+/*
+ * PgColumnarRowForwardInsert
+ *		Store n pointers of one group: pairs[2i] is the old row's offset in the
+ *		group, pairs[2i + 1] the new version's row number. Sorts pairs.
+ */
+void
+PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber,
+						   int64 *pairs, int n)
+{
+	Relation	rel;
+	Datum		values[Natts_row_forward];
+	bool		nulls[Natts_row_forward];
+	Datum	   *offs;
+	Datum	   *rows;
+	HeapTuple	tuple;
+	int			i;
+
+	if (n <= 0 || !PgColumnarRowForwardPresent())
+		return;
+	qsort(pairs, n, sizeof(int64) * 2, row_forward_cmp);
+	offs = palloc(sizeof(Datum) * n);
+	rows = palloc(sizeof(Datum) * n);
+	for (i = 0; i < n; i++)
+	{
+		offs[i] = Int32GetDatum((int32) pairs[2 * i]);
+		rows[i] = Int64GetDatum(pairs[2 * i + 1]);
+	}
+	rel = open_columnar_table("row_forward", RowExclusiveLock);
+	memset(nulls, false, sizeof(nulls));
+	values[Anum_row_forward_storage_id - 1] = Int64GetDatum((int64) storageId);
+	values[Anum_row_forward_group_number - 1] = Int64GetDatum((int64) groupNumber);
+	values[Anum_row_forward_offsets - 1] =
+		PointerGetDatum(construct_array_builtin(offs, n, INT4OID));
+	values[Anum_row_forward_rows - 1] =
+		PointerGetDatum(construct_array_builtin(rows, n, INT8OID));
+	tuple = heap_form_tuple(RelationGetDescr(rel), values, nulls);
+	CatalogTupleInsert(rel, tuple);
+	heap_freetuple(tuple);
+	table_close(rel, RowExclusiveLock);
+	pfree(offs);
+	pfree(rows);
+}
+
+/*
+ * PgColumnarRowForwardRead
+ *		The new version of the row at offset in a group, under snapshot, or 0.
+ */
+uint64
+PgColumnarRowForwardRead(uint64 storageId, uint64 groupNumber, uint32 offset,
+						 Snapshot snapshot)
+{
+	Relation	rel;
+	Oid			idx;
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	uint64		found = 0;
+
+	if (!PgColumnarRowForwardPresent())
+		return 0;
+	rel = open_columnar_table("row_forward", AccessShareLock);
+	idx = pgcolumnar_index_oid("row_forward_idx");
+	ScanKeyInit(&key[0], Anum_row_forward_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	ScanKeyInit(&key[1], Anum_row_forward_group_number, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) groupNumber));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 2, key);
+	while (found == 0 && HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		n1;
+		bool		n2;
+		Datum		od = heap_getattr(tuple, Anum_row_forward_offsets,
+									  RelationGetDescr(rel), &n1);
+		Datum		rd = heap_getattr(tuple, Anum_row_forward_rows,
+									  RelationGetDescr(rel), &n2);
+		ArrayType  *oa;
+		ArrayType  *ra;
+		int32	   *o;
+		int64	   *r;
+		int			n;
+		int			lo;
+		int			hi;
+
+		if (n1 || n2)
+			continue;
+		oa = DatumGetArrayTypeP(od);
+		ra = DatumGetArrayTypeP(rd);
+		n = ArrayGetNItems(ARR_NDIM(oa), ARR_DIMS(oa));
+		if (n != ArrayGetNItems(ARR_NDIM(ra), ARR_DIMS(ra)) ||
+			ARR_HASNULL(oa) || ARR_HASNULL(ra))
+			continue;
+		o = (int32 *) ARR_DATA_PTR(oa);
+		r = (int64 *) ARR_DATA_PTR(ra);
+		lo = 0;
+		hi = n - 1;
+		while (lo <= hi)
+		{
+			int			mid = lo + (hi - lo) / 2;
+
+			if ((uint32) o[mid] == offset)
+			{
+				found = (uint64) r[mid];
+				break;
+			}
+			if ((uint32) o[mid] < offset)
+				lo = mid + 1;
+			else
+				hi = mid - 1;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return found;
+}
+
+/* -------------------------------------------------------------------------
+ * pgcolumnar.row_lock_record: the carried record (#2095, section 6, K1)
+ *
+ * A columnar UPDATE writes the new version under a new row number, and row
+ * lock tags are keyed by row number, so a KeyShare lock on the old row does not
+ * cover the new one. Heap carries KeyShare lockers forward in the new version's
+ * xmax. Here a non-key UPDATE stores the old row's KeyShare holders as the new
+ * row's record, and a DELETE or key UPDATE of the new row waits for those still
+ * in progress. A row gets a record only when the UPDATE found a holder.
+ *
+ * Read and written under the caller's snapshot. A writer of the new row can see
+ * it only once the UPDATE that made it has committed, or is its own, and the
+ * record commits with that UPDATE. So the same snapshot that shows the row
+ * shows its record.
+ * ------------------------------------------------------------------------- */
+#define Natts_row_lock_record 3
+#define Anum_row_lock_record_storage_id 1
+#define Anum_row_lock_record_row_number 2
+#define Anum_row_lock_record_holders 3
+
+/* the table exists only once the SQL is at 1.0-alpha5 with #2095 */
+bool
+PgColumnarRowLockRecordPresent(void)
+{
+	return OidIsValid(get_relname_relid("row_lock_record", pgcolumnar_schema_oid()));
+}
+
+/*
+ * PgColumnarRowLockRecordWrite
+ *		Store xids, n of them, as the record of (storageId, rowNumber).
+ */
+void
+PgColumnarRowLockRecordWrite(uint64 storageId, uint64 rowNumber,
+							 const TransactionId *xids, int n)
+{
+	Relation	rel = open_columnar_table("row_lock_record", RowExclusiveLock);
+	Datum		values[Natts_row_lock_record];
+	bool		nulls[Natts_row_lock_record];
+	Datum	   *elems = palloc(sizeof(Datum) * Max(n, 1));
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	HeapTuple	tuple;
+	int			i;
+
+	for (i = 0; i < n; i++)
+		elems[i] = FullTransactionIdGetDatum(PgColumnarFullXid(xids[i]));
+	get_typlenbyvalalign(XID8OID, &typlen, &typbyval, &typalign);
+
+	memset(nulls, false, sizeof(nulls));
+	values[Anum_row_lock_record_storage_id - 1] = Int64GetDatum((int64) storageId);
+	values[Anum_row_lock_record_row_number - 1] = Int64GetDatum((int64) rowNumber);
+	values[Anum_row_lock_record_holders - 1] =
+		PointerGetDatum(construct_array(elems, n, XID8OID, typlen, typbyval, typalign));
+	tuple = heap_form_tuple(RelationGetDescr(rel), values, nulls);
+	CatalogTupleInsert(rel, tuple);
+	heap_freetuple(tuple);
+	table_close(rel, RowExclusiveLock);
+}
+
+/*
+ * PgColumnarRowLockRecordRead
+ *		The record of (storageId, rowNumber) under snapshot: how many xids, in
+ *		*xids (palloc'd). 0 when the row has none.
+ */
+int
+PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,
+							Snapshot snapshot, TransactionId **xids)
+{
+	Relation	rel = open_columnar_table("row_lock_record", AccessShareLock);
+	Oid			idx = pgcolumnar_index_oid("row_lock_record_pkey");
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	int			count = 0;
+
+	*xids = NULL;
+	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	ScanKeyInit(&key[1], Anum_row_lock_record_row_number, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) rowNumber));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 2, key);
+	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, Anum_row_lock_record_holders,
+									 RelationGetDescr(rel), &isnull);
+
+		if (!isnull)
+		{
+			Datum	   *elems;
+			int			n;
+			int16		typlen;
+			bool		typbyval;
+			char		typalign;
+			int			i;
+
+			get_typlenbyvalalign(XID8OID, &typlen, &typbyval, &typalign);
+			deconstruct_array(DatumGetArrayTypeP(d), XID8OID, typlen, typbyval,
+							  typalign, &elems, NULL, &n);
+			*xids = palloc(sizeof(TransactionId) * Max(n, 1));
+			for (i = 0; i < n; i++)
+				(*xids)[count++] = XidFromFullTransactionId(DatumGetFullTransactionId(elems[i]));
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return count;
+}
+
+/*
+ * PgColumnarRowLockRecordLiveRows
+ *		The rows of storageId whose record, under snapshot, names a holder
+ *		still in progress, in *rows (palloc'd, ascending). An online rewrite
+ *		must not move them (#2095 step 5, finding 10): the record is keyed by
+ *		the row number, and its holders hold the old version's pin, not this
+ *		row's. Records are rare, so the whole storage is read.
+ */
+int
+PgColumnarRowLockRecordLiveRows(uint64 storageId, Snapshot snapshot, uint64 **rows)
+{
+	Relation	rel;
+	Oid			idx;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	int			n = 0;
+	int			max = 0;
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+
+	*rows = NULL;
+	if (!PgColumnarRowLockRecordPresent())
+		return 0;
+	get_typlenbyvalalign(XID8OID, &typlen, &typbyval, &typalign);
+	rel = open_columnar_table("row_lock_record", AccessShareLock);
+	idx = pgcolumnar_index_oid("row_lock_record_pkey");
+	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, Anum_row_lock_record_holders,
+									 RelationGetDescr(rel), &isnull);
+		Datum	   *elems;
+		int			ne;
+		int			i;
+		bool		live = false;
+
+		if (isnull)
+			continue;
+		deconstruct_array(DatumGetArrayTypeP(d), XID8OID, typlen, typbyval,
+						  typalign, &elems, NULL, &ne);
+		for (i = 0; i < ne && !live; i++)
+		{
+			TransactionId x = XidFromFullTransactionId(DatumGetFullTransactionId(elems[i]));
+
+			live = TransactionIdIsCurrentTransactionId(x) || TransactionIdIsInProgress(x);
+		}
+		if (!live)
+			continue;
+		if (n == max)
+		{
+			max = Max(8, max * 2);
+			*rows = *rows == NULL ? palloc(sizeof(uint64) * max)
+				: repalloc(*rows, sizeof(uint64) * max);
+		}
+		(*rows)[n++] = (uint64) DatumGetInt64(heap_getattr(tuple, Anum_row_lock_record_row_number,
+														   RelationGetDescr(rel), &isnull));
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return n;
+}
+
+/*
+ * PgColumnarRowLockRecordAny
+ *		Does any row of storageId have a record, under snapshot?
+ */
+bool
+PgColumnarRowLockRecordAny(uint64 storageId, Snapshot snapshot)
+{
+	Relation	rel = open_columnar_table("row_lock_record", AccessShareLock);
+	Oid			idx = pgcolumnar_index_oid("row_lock_record_pkey");
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	bool		any;
+
+	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
+	any = HeapTupleIsValid(systable_getnext(scan));
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return any;
+}
+
+/*
+ * PgColumnarPruneRowLockCatalog
+ *		Lazy VACUUM (#2095 step 4 review, finding 5): delete the records of
+ *		storageId whose holders all precede oldestXmin, and its forward pointers
+ *		whose writer does. A record is read only for holders still in progress,
+ *		and a pointer only while its writer is (section 6), so neither can be
+ *		needed once no transaction that old runs. Returns how many rows went.
+ */
+int64
+PgColumnarPruneRowLockCatalog(uint64 storageId, TransactionId oldestXmin)
+{
+	FullTransactionId oldest;
+	Relation	rel;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	int64		pruned = 0;
+	Oid			idx;
+
+	if (!TransactionIdIsNormal(oldestXmin) ||
+		!PgColumnarRowLockRecordPresent() || !PgColumnarRowForwardPresent())
+		return 0;
+	oldest = PgColumnarFullXid(oldestXmin);
+
+	rel = open_columnar_table("row_lock_record", RowExclusiveLock);
+	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	idx = pgcolumnar_scan_index_oid(rel, "row_lock_record_pkey");
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, Anum_row_lock_record_holders,
+									 RelationGetDescr(rel), &isnull);
+		bool		ended = true;
+
+		if (!isnull)
+		{
+			Datum	   *elems;
+			bool	   *enulls;
+			int			n;
+			int			i;
+			int16		typlen;
+			bool		typbyval;
+			char		typalign;
+
+			get_typlenbyvalalign(XID8OID, &typlen, &typbyval, &typalign);
+			deconstruct_array(DatumGetArrayTypeP(d), XID8OID, typlen, typbyval,
+							  typalign, &elems, &enulls, &n);
+			for (i = 0; i < n && ended; i++)
+				ended = enulls[i] ||
+					FullTransactionIdPrecedes(DatumGetFullTransactionId(elems[i]), oldest);
+		}
+		if (ended)
+		{
+			CatalogTupleDelete(rel, &tuple->t_self);
+			pruned++;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, RowExclusiveLock);
+
+	rel = open_columnar_table("row_forward", RowExclusiveLock);
+	ScanKeyInit(&key[0], Anum_row_forward_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	idx = pgcolumnar_scan_index_oid(rel, "row_forward_idx");
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		if (TransactionIdPrecedes(HeapTupleHeaderGetXmin(tuple->t_data), oldestXmin))
+		{
+			CatalogTupleDelete(rel, &tuple->t_self);
+			pruned++;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, RowExclusiveLock);
+	return pruned;
+}
+
 void
 PgColumnarDeleteMetadata(uint64 storageId)
 {
@@ -2470,6 +3068,11 @@ PgColumnarDeleteMetadata(uint64 storageId)
 		delete_rows_by_storage_id("sketch", Anum_sketch_storage_id, storageId);
 	delete_rows_by_storage_id("free_space", Anum_free_space_storage_id, storageId);
 	delete_rows_by_storage_id("retired_group", Anum_retired_group_storage_id, storageId);
+	/* #2095, present only once the SQL has the carried record */
+	if (PgColumnarRowLockRecordPresent())
+		delete_rows_by_storage_id("row_lock_record", Anum_row_lock_record_storage_id, storageId);
+	if (PgColumnarRowForwardPresent())
+		delete_rows_by_storage_id("row_forward", Anum_row_forward_storage_id, storageId);
 	/*
 	 * #1304 option 5. Present only once the extension's SQL is at 1.0-alpha5; a
 	 * library ahead of its SQL must still be able to drop and truncate.

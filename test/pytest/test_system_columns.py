@@ -508,12 +508,19 @@ def test_merged_group_reports_the_newest_xmin(sc, expect):
                 "on columnar, after recluster merged three transactions' groups, every row reports the newest of their xmins")
 
 
-# ---- A4: tripwires, refused today; when one goes green this suite must be revisited
-def _state(dsn, sql):
+# ---- A4: xmax after a row lock (#2095, section 6a)
+def _lastrow(dsn, sql):
+    """The last row's first column of a script, as psql's last line, or the first SQLSTATE."""
     try:
         with psycopg.connect(dsn, autocommit=True) as c:
-            c.execute(sql)
-        return "ok"
+            last = ""
+            for st in [s for s in sql.split(";") if s.strip()]:
+                cur = c.execute(st)
+                if cur.description is not None:
+                    rows = cur.fetchall()
+                    if rows:
+                        last = "" if rows[-1][0] is None else str(rows[-1][0])
+            return last
     except psycopg.Error as e:
         return e.sqlstate
 
@@ -523,19 +530,39 @@ def su(sc):
     with psycopg.connect(sc["dsn"], autocommit=True) as c:
         c.execute("CREATE TABLE su (id int PRIMARY KEY, v int) USING pgcolumnar")
         c.execute("INSERT INTO su VALUES (1, 1)")
-    return sc["dsn"]
+        c.execute("CREATE TABLE suh (id int PRIMARY KEY, v int)")
+        c.execute("INSERT INTO suh VALUES (1, 1)")
+    return {}
 
 
-def test_tripwire_on_conflict_do_update(su, expect):
-    expect.text(_state(su, "INSERT INTO su VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING (xmax = 0) AS inserted"),
-                "0A000",
-                "tripwire (#2094): INSERT ... ON CONFLICT DO UPDATE on an existing key is refused (0A000); when it is not, "
-                "xmax must stop being 0 for the updated row, see RETURNING (xmax = 0) AS inserted")
+def _xmax_pair(sc, su, key, sql):
+    if key not in su:
+        su[key] = f"heap={_lastrow(sc['dsn'], sql.replace('%s', 'suh'))} columnar={_lastrow(sc['dsn'], sql.replace('%s', 'su'))}"
+    return su[key]
 
 
-def test_tripwire_for_update(su, expect):
-    expect.text(_state(su, "SELECT id FROM su WHERE id = 1 FOR UPDATE"), "0A000",
-                "tripwire (#2095): SELECT ... FOR UPDATE is refused (0A000); when it is not, a locked row's xmax must be the locker's xid")
+def test_xmax_upsert(sc, su, expect):
+    expect.text(_xmax_pair(sc, su, "ups", "WITH r AS (INSERT INTO %s VALUES (1, 2), (5, 5) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, (xmax = 0) AS ins) SELECT string_agg(id || ':' || ins, ',' ORDER BY id) FROM r"),
+                "heap=1:false,5:true columnar=1:false,5:true",
+                "on columnar, ON CONFLICT DO UPDATE RETURNING (xmax = 0) gives heap's answer: false for the updated row, true for the inserted row")
+
+
+def test_xmax_for_update_then_update(sc, su, expect):
+    expect.text(_xmax_pair(sc, su, "fup", "BEGIN; SELECT id FROM %s WHERE id = 1 FOR UPDATE; WITH r AS (UPDATE %s SET v = 7 WHERE id = 1 RETURNING xmax) SELECT (xmax = pg_current_xact_id()::xid)::text FROM r; COMMIT"),
+                "heap=true columnar=true",
+                "on columnar, FOR UPDATE then UPDATE of the row in one transaction returns this transaction's xid as the new version's xmax, as on heap")
+
+
+def test_xmax_plain_update(sc, su, expect):
+    expect.text(_xmax_pair(sc, su, "pln", "WITH r AS (UPDATE %s SET v = 8 WHERE id = 1 RETURNING xmax) SELECT xmax FROM r"),
+                "heap=0 columnar=0",
+                "on columnar, a plain UPDATE returns xmax 0 for the new version, as on heap")
+
+
+def test_xmax_scan_of_a_locked_row(sc, su, expect):
+    expect.text(_xmax_pair(sc, su, "scn", "BEGIN; SELECT id FROM %s WHERE id = 1 FOR UPDATE; SELECT (xmax = pg_current_xact_id()::xid)::text FROM %s WHERE id = 1; COMMIT"),
+                "heap=true columnar=false",
+                "documented: in the transaction that locked it FOR UPDATE, a columnar row reads xmax 0, where heap reads the locker's xid")
 
 
 # ---- a whole-table rewrite: xmin becomes the rewriter's (documented)

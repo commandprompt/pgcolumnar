@@ -34,11 +34,41 @@ CREATE TABLE pgcolumnar.delete_vector (
 	storage_id bigint NOT NULL,
 	group_number bigint NOT NULL,
 	bitmap bytea,
-	deleted_count integer NOT NULL
+	deleted_count integer NOT NULL,
+	-- aligned with bitmap: a row set here was deleted by an UPDATE, or moved
+	-- to another partition; set in neither, by a DELETE (#2095)
+	updated bytea,
+	moved bytea,
+	-- aligned with bitmap: the UPDATEs that changed a key column (#2095, K2)
+	key_updated bytea
 );
 
 CREATE UNIQUE INDEX delete_vector_pkey
 	ON pgcolumnar.delete_vector USING btree (storage_id, group_number);
+
+-- The carried record (#2095, section 6): the KeyShare holders of an old row
+-- that a non-key UPDATE carried to the new version, row_number. A DELETE or key
+-- UPDATE of that row waits for those still in progress. A row has a record only
+-- when the UPDATE found a holder.
+CREATE TABLE pgcolumnar.row_lock_record (
+	storage_id bigint NOT NULL,
+	row_number bigint NOT NULL,
+	holders xid8[] NOT NULL
+);
+CREATE UNIQUE INDEX row_lock_record_pkey
+	ON pgcolumnar.row_lock_record USING btree (storage_id, row_number);
+
+-- The forward pointer (#2095, section 6): for each row a non-key UPDATE deleted,
+-- its offset in the group and the new version's row number. One row per group
+-- per flush; a flush only appends.
+CREATE TABLE pgcolumnar.row_forward (
+	storage_id bigint NOT NULL,
+	group_number bigint NOT NULL,
+	offsets integer[] NOT NULL,
+	rows bigint[] NOT NULL
+);
+CREATE INDEX row_forward_idx
+	ON pgcolumnar.row_forward USING btree (storage_id, group_number);
 
 /* ---------------------------------------------------------------------------
  * pgcolumnar.options (spec 7.4)
@@ -4068,3 +4098,23 @@ CREATE FUNCTION pgcolumnar.merge_small_groups(tablename regclass, min_fill float
 
 COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
 	IS 'merge runs of small, all-visible, adjacent row groups into full ones online; returns the groups retired (#2254)';
+
+CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
+											   OUT overflow_flushes bigint)
+	RETURNS record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_mark_usage';
+
+COMMENT ON FUNCTION pgcolumnar.row_lock_mark_usage()
+	IS 'the shared table of unflushed row marks: entries in use now, and how many times a writer found it full and flushed its marks instead (#2095)';
+
+CREATE FUNCTION pgcolumnar.row_lock_holder_usage(OUT relations_counted bigint,
+												 OUT overflow bigint,
+												 OUT fast_writes bigint,
+												 OUT prepared_entries bigint)
+	RETURNS record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_holder_usage';
+
+COMMENT ON FUNCTION pgcolumnar.row_lock_holder_usage()
+	IS 'the shared holder count: relations with a row-lock holder now, holders past the table, rows written without the row-lock test since start, and prepared transactions it keeps (#2095)';

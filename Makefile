@@ -25,6 +25,7 @@ OBJS = \
 	src/columnar_unique.o \
 	src/columnar_reloptions.o \
 	src/columnar_row_lock.o \
+	src/columnar_row_mark.o \
 	src/columnar_arrow.o \
 	src/columnar_flatbuffers.o \
 	src/columnar_thrift.o \
