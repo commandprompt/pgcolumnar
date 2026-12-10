@@ -19416,6 +19416,27 @@ Removal proof for the twin pair on PG 18, shell suite / pytest file (pytest stop
 
 Ledger: 153 rows, 48 dated by the mutants above, 105 `never`. The `never` rows are the premises, the controls (`vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert` in the superuser test, which core's `index_build` switches), the `caller role unchanged after refusal` arms, and the savepoint arms: subtransaction abort, not the extension, puts back the user id, the security context and the GUC nest level, so no change to the extension can redden them.
 
+**The owner is judged after the lock everywhere (#2472).** `expire`, `compact` and `truncate`, `add_projection` and `drop_projection`, `vm_selftest` and `vm_is_visible`, and the debug hooks `debug_advance_reserved_offset` and `debug_set_metapage_version` checked ownership by Oid before `table_open` and never after. Measured on main: a former owner whose `expire` waited behind an `ALTER TABLE t OWNER TO` that committed deleted all 3000 of the new owner's rows, and the other eight went ahead. Each now calls `PgColumnarRequireTableOwnerAfterLock` (#2056's `require_table_owner_after_lock`, exported) straight after `table_open`. Three tests, one arm per entry point. `pgc_m2472` and `pgc_b2472` are ordinary roles, this section's own. `t` holds 3000 rows ten days old under a one-day retention a superuser declared, and projection `p`. The race arm makes the same lock interleaving as the race above, with the heir `pgc_b2472` in place of a superuser: the former owner must be refused with `42501`, and `expire` must keep the 3000 rows. The two controls run without a race: with `pgc_b2472` as the owner from the start, `pgc_m2472` is refused, and as the owner her own call succeeds (and `expire` removes the 3000 rows).
+
+Red on main (3dae71a2) with these tests, PG 18 release and 18 cassert: shell 10 of 48 new checks red (the nine race arms and `expire`'s rows, `got [0] want [3000]`), pytest 9 of 27 new tests red (the race test for each entry point). The 18 controls pass on main.
+
+Removal proof on PG 18, one mutant per recheck site (the call deleted) and one that over-applies the recheck, shell checks red / pytest tests red. Every other new check and test stayed green under each:
+
+| mutant | shell checks red | pytest tests red |
+| --- | --- | --- |
+| no recheck in `pgcolumnar_expire` | 2: `expire`'s race arm and its rows (`got [0] want [3000]`) | 1: the race test for `expire` |
+| no recheck in `pgcolumnar_compact` | 1: `compact`'s race arm | 1: the race test for `compact` |
+| no recheck in `pgcolumnar_truncate` | 1: `truncate`'s race arm | 1: the race test for `truncate` |
+| no recheck in `pgcolumnar_add_projection` | 1: `add_projection`'s race arm | 1: the race test for `add_projection` |
+| no recheck in `pgcolumnar_drop_projection` | 1: `drop_projection`'s race arm | 1: the race test for `drop_projection` |
+| no recheck in `pgcolumnar_debug_advance_reserved_offset` | 1: `debug_advance_reserved_offset`'s race arm | 1: the race test for `debug_advance_reserved_offset` |
+| no recheck in `pgcolumnar_debug_set_metapage_version` | 1: `debug_set_metapage_version`'s race arm | 1: the race test for `debug_set_metapage_version` |
+| no recheck in `pgcolumnar_vm_selftest` | 1: `vm_selftest`'s race arm | 1: the race test for `vm_selftest` |
+| no recheck in `pgcolumnar_vm_is_visible` | 1: `vm_is_visible`'s race arm | 1: the race test for `vm_is_visible` |
+| the recheck refuses every caller who is not a superuser (over-applying) | 10: the nine owner controls and `expire`'s rows removed | 9: the owner control for each entry point |
+
+Ledger: 48 new rows, 20 dated, 28 `never`. The 20 dated rows are the nine race arms and `expire`'s kept rows (main and the per-site mutants) and the nine owner controls and `expire`'s removed rows (the over-applying mutant). The 28 `never` rows are the premises and the non-owner controls, which the pre-lock check and the recheck both refuse, so removing either one leaves them green.
+
 ### Every test
 
 | test | what it holds |
@@ -19424,3 +19445,6 @@ Ledger: 153 rows, 48 dated by the mutants above, 105 `never`. The `never` rows a
 | `test_ownership_change_while_waiting_for_lock_is_refused` | one arm per row-rewriting verb: mallory passes the pre-lock check and blocks in `table_open` behind a superuser transaction running `ALTER TABLE m OWNER TO`; once the owner change commits, the verb fails with `42501`, evaluates zero index code, and leaves mallory's role unchanged |
 | `test_error_inside_switched_rewrite_restores_caller_on_savepoint_rollback` | one arm per online rewrite verb: when `seen()` raises `P0001` mid-rewrite inside a `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` restores `current_user`, `search_path`, and unrestricted `SET ROLE` in the outer transaction |
 | `test_noop_rewrite_restores_caller` | one arm per online rewrite verb: a second call with zero qualifying work (premise: returned 0 and evaluated zero index code) restores `current_user`, `search_path`, and unrestricted `SET ROLE` |
+| `test_a_former_owner_who_waited_for_the_lock_is_refused` | one arm per entry point rechecked since #2472: `pgc_m2472` passes the pre-lock check and waits for `t`'s lock behind a superuser's uncommitted `ALTER TABLE t OWNER TO pgc_b2472` (premises: queued, then finished); once it commits, the call fails with `42501`, and `expire` keeps the heir's 3000 rows |
+| `test_a_non_owner_is_refused_without_a_race` | one arm per entry point: `pgc_b2472` owns `t` from the start, and `pgc_m2472`'s call fails with `42501`; `expire` keeps the 3000 rows |
+| `test_the_owners_own_call_succeeds` | one arm per entry point: `pgc_m2472` owns `t` throughout, and her call succeeds; `expire` removes the 3000 expired rows |

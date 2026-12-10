@@ -1435,6 +1435,15 @@ true until the next version shipped.
   `vacuum`, `vacuum_sorted` and `cluster` rebuild indexes through PostgreSQL,
   which already switched. `test/maintenance_runs_as_owner.sh` and
   `test_maintenance_runs_as_owner.py`.
+- `pgcolumnar.expire`, `compact` and `truncate` check again that the caller
+  owns the table once they hold its lock (#2472). They checked only before
+  waiting for it. If an `ALTER TABLE ... OWNER TO` committed while the call
+  waited, the call went ahead on a table its caller no longer owned, and a
+  former owner's `expire` deleted the new owner's rows. `add_projection`,
+  `drop_projection`, `vm_selftest`, `vm_is_visible` and the two debug hooks the
+  test suites bind had the same gap and are rechecked too. Each refuses the
+  former owner with SQLSTATE 42501, as PostgreSQL's `VACUUM` and `CLUSTER` do.
+  `test/maintenance_runs_as_owner.sh` and `test_maintenance_runs_as_owner.py`.
 - A build can leave out zstd or lz4 on a server that has them (#2385). The
   sources tested PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which
   `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`,

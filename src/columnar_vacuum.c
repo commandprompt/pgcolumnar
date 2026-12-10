@@ -289,9 +289,15 @@ PgColumnarRequireTableOwnerByOid(Oid relid)
  * vacuum/cluster, core's reindex_relation does the same, so an unverified lock
  * wait would let a former owner run index code as the new owner. Close rel
  * with lockmode before raising.
+ *
+ * Every owner-only entry point that checks by Oid and then waits in table_open
+ * calls this straight after the open (#2472): without it a former owner's expire
+ * deleted the new owner's rows, and her drop_projection dropped the new owner's
+ * projection. Core makes the same check after its lock, for VACUUM in
+ * vacuum_is_permitted_for_relation and for CLUSTER.
  */
-static void
-require_table_owner_after_lock(Relation rel, LOCKMODE lockmode)
+void
+PgColumnarRequireTableOwnerAfterLock(Relation rel, LOCKMODE lockmode)
 {
 	if (!COLUMNAR_TABLE_OWNERCHECK(RelationGetRelid(rel)))
 	{
@@ -1437,7 +1443,7 @@ cluster_verb_validate(FunctionCallInfo fcinfo, const char *curve,
 	PgColumnarRequireTableOwnerByOid(relid);
 
 	rel = table_open(relid, lockmode);
-	require_table_owner_after_lock(rel, lockmode);
+	PgColumnarRequireTableOwnerAfterLock(rel, lockmode);
 
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
@@ -1638,7 +1644,7 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
 	PgColumnarRequireTableOwnerByOid(relid);
 
 	rel = table_open(relid, ShareUpdateExclusiveLock);
-	require_table_owner_after_lock(rel, ShareUpdateExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, ShareUpdateExclusiveLock);
 
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
@@ -1915,7 +1921,7 @@ pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
 
 	PgColumnarRequireTableOwnerByOid(relid);
 	rel = table_open(relid, ShareUpdateExclusiveLock);
-	require_table_owner_after_lock(rel, ShareUpdateExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, ShareUpdateExclusiveLock);
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
@@ -3194,7 +3200,7 @@ pgcolumnar_vacuum(PG_FUNCTION_ARGS)
 	PgColumnarRequireTableOwnerByOid(relid);
 
 	rel = table_open(relid, AccessExclusiveLock);
-	require_table_owner_after_lock(rel, AccessExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, AccessExclusiveLock);
 
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
@@ -3376,7 +3382,7 @@ pgcolumnar_vacuum_sorted(PG_FUNCTION_ARGS)
 	PgColumnarRequireTableOwnerByOid(relid);
 
 	rel = table_open(relid, AccessExclusiveLock);
-	require_table_owner_after_lock(rel, AccessExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, AccessExclusiveLock);
 
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
@@ -3659,6 +3665,7 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 
 	/* the lazy lock, as compact takes: readers and writers continue */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, ShareUpdateExclusiveLock);
 
 	/* dev/test: hold SUEL so the daemon's yield is observable in expire too (#1290) */
 	pgcolumnar_maintenance_hold();
@@ -3993,6 +4000,7 @@ pgcolumnar_compact(PG_FUNCTION_ARGS)
 
 	/* the lazy lock: concurrent reads and writes are allowed during compaction */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, ShareUpdateExclusiveLock);
 
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
@@ -4225,6 +4233,7 @@ pgcolumnar_truncate(PG_FUNCTION_ARGS)
 
 	/* serialize with other lazy maintenance (compact/recluster also take SUEL) */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, ShareUpdateExclusiveLock);
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
@@ -4272,6 +4281,7 @@ pgcolumnar_debug_advance_reserved_offset(PG_FUNCTION_ARGS)
 				 errmsg("npages must be non-negative")));
 
 	rel = table_open(relid, RowExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, RowExclusiveLock);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, RowExclusiveLock);
@@ -4306,6 +4316,7 @@ pgcolumnar_debug_set_metapage_version(PG_FUNCTION_ARGS)
 	PgColumnarRequireTableOwnerByOid(relid);
 
 	rel = table_open(relid, RowExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, RowExclusiveLock);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, RowExclusiveLock);

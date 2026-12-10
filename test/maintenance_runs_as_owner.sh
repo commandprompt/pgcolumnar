@@ -40,6 +40,13 @@
 # current user, the search_path, and a SET ROLE that is not refused. The abort case
 # is restored by core's subtransaction abort, the no-op case by the verb itself.
 #
+# The same race for every other owner-only entry point that checked by Oid and
+# then waited in table_open (#2472): expire, compact, truncate, add_projection,
+# drop_projection, the debug hooks debug_advance_reserved_offset and
+# debug_set_metapage_version, and vm_selftest and vm_is_visible. The heir is an
+# ordinary role. Each must refuse the former owner (42501), and expire must keep
+# the heir's rows. Without a race, a non-owner is refused and the owner succeeds.
+#
 # The pytest twin is test/pytest/test_maintenance_runs_as_owner.py, with the same
 # check names.
 #
@@ -281,6 +288,116 @@ COMMIT;"
 	where="after no-op"
 	check_text "$fn: SET ROLE succeeds unrestricted $where" "$(line switched "$f")" "$ROLE"
 	check_text "$fn: RESET role restores the caller $where" "$(line restored "$f")" "$(line caller "$f")"
+done
+
+# ---- the owner is judged after the lock in every owner-only entry point (#2472) ----
+# expire, compact, truncate, add_projection, drop_projection, the two debug hooks
+# and the two visibility-map helpers checked ownership before the lock wait only.
+# The same race as above, with a holder keeping ALTER TABLE t OWNER TO the heir
+# (an ordinary role, as in the issue) uncommitted until the owner's call is seen
+# waiting for t's lock. Each must refuse her with 42501, and expire must keep the
+# heir's rows. Two controls: without a race a non-owner is refused, and the owner's
+# own call succeeds.
+OWNER2472=pgc_m2472
+HEIR2472=pgc_b2472
+ROWS2472=3000
+RECHECK_VERBS=("pgcolumnar.expire('t')" "pgcolumnar.compact('t')" "pgcolumnar.truncate('t')"
+	"pgcolumnar.add_projection('t', 'p2', ARRAY['id'])" "pgcolumnar.drop_projection('t', 'p')"
+	"debug_advance_reserved_offset('t', 1)" "debug_set_metapage_version('t', 2, 2)"
+	"pgcolumnar.vm_selftest('t', 7)" "pgcolumnar.vm_is_visible('t', 7)")
+for role in "$OWNER2472" "$HEIR2472"; do
+	psql_run "DO \$\$ BEGIN CREATE ROLE $role NOSUPERUSER;
+	          EXCEPTION WHEN duplicate_object THEN NULL; END \$\$;"
+done
+psql_run "GRANT USAGE ON SCHEMA public TO $OWNER2472, $HEIR2472;"
+psql_run "GRANT USAGE ON SCHEMA pgcolumnar TO $OWNER2472;"
+psql_run "GRANT EXECUTE ON FUNCTION pgcolumnar.vm_selftest(regclass, int),
+          pgcolumnar.vm_is_visible(regclass, int) TO $OWNER2472;"
+# The debug hooks, bound as the native suites bind them. debug_set_metapage_version
+# writes back the version t already has (COLUMNAR_VERSION_MAJOR/MINOR, src/columnar.h).
+psql_run "CREATE OR REPLACE FUNCTION debug_advance_reserved_offset(regclass, int)
+  RETURNS void AS 'pgcolumnar', 'pgcolumnar_debug_advance_reserved_offset' LANGUAGE C;"
+psql_run "CREATE OR REPLACE FUNCTION debug_set_metapage_version(regclass, int, int)
+  RETURNS void AS 'pgcolumnar', 'pgcolumnar_debug_set_metapage_version' LANGUAGE C;"
+
+recheck_fixture() {	# recheck_fixture OWNER -- 3000 expired rows, retention, projection p
+	psql_run "DROP TABLE IF EXISTS t;"
+	psql_run "CREATE TABLE t (id int, ts timestamptz) USING pgcolumnar;"
+	psql_run "INSERT INTO t SELECT g, now() - interval '10 days' FROM generate_series(1, $ROWS2472) g;"
+	# a superuser declares the retention: its owner cannot write pgcolumnar.options
+	psql_run "SELECT pgcolumnar.set_options('t', ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+	psql_run "SELECT pgcolumnar.add_projection('t', 'p', ARRAY['id']);" >/dev/null
+	psql_run "ALTER TABLE t OWNER TO $1;"
+}
+call_as_owner() {	# call_as_owner CALL FILE -- the call as OWNER2472, output into FILE
+	psql_script "$2" "SET ROLE $OWNER2472;
+SELECT $1;"
+}
+verb_name() { local v="${1%%(*}"; echo "${v##*.}"; }
+
+for call in "${RECHECK_VERBS[@]}"; do
+	fn="$(verb_name "$call")"
+	recheck_fixture "$OWNER2472"
+	psql_run "TRUNCATE race_go;"
+	env PATH="$PGC_BINDIR:$PATH" PGAPPNAME=pgc2472_holder psql -X -At -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" >"$OUT/$fn.holder2472" 2>&1 <<<"BEGIN;
+ALTER TABLE t OWNER TO $HEIR2472;
+DO \$\$ BEGIN FOR i IN 1..3000 LOOP EXIT WHEN EXISTS (SELECT 1 FROM race_go);
+  PERFORM pg_sleep(0.1); END LOOP; END \$\$;
+COMMIT;" &
+	holder=$!
+	for _i in $(seq 1 300); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+		        WHERE a.application_name = 'pgc2472_holder' AND l.granted
+		          AND l.mode = 'AccessExclusiveLock' AND l.relation = 't'::regclass;")" = 1 ] && break
+		sleep 0.05
+	done
+	env PATH="$PGC_BINDIR:$PATH" PGAPPNAME=pgc2472_caller psql -X -At -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" -v VERBOSITY=verbose >"$OUT/$fn.race2472" 2>&1 <<<"SET ROLE $OWNER2472;
+SELECT $call;" &
+	worker=$!
+	queued=False
+	for _i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		        WHERE a.application_name = 'pgc2472_caller' AND l.locktype = 'relation'
+		          AND l.relation = 't'::regclass AND NOT l.granted AND a.wait_event_type = 'Lock';")" = 1 ] \
+			&& { queued=True; break; }
+		kill -0 "$worker" 2>/dev/null || break
+		sleep 0.05
+	done
+	psql_run "INSERT INTO race_go VALUES (1);"	# commit the ALTER whatever the poll saw
+	finished=False
+	for _i in $(seq 1 300); do
+		kill -0 "$worker" 2>/dev/null || { finished=True; break; }
+		sleep 0.05
+	done
+	[ "$finished" = True ] || kill "$worker" 2>/dev/null
+	wait "$worker"; wait "$holder"
+	check_text "premise: $fn passed the pre-lock check and queued on t's lock" "$queued" "True"
+	check_text "premise: $fn finished after the table passed to the heir" "$finished" "True"
+	[ "$fn" = expire ] && check_num "expire: the heir's $ROWS2472 rows are kept after the refused call" \
+		"$(q "SELECT count(*) FROM t;")" "$ROWS2472"
+	check_text "$fn: a former owner who waited for the lock is refused (42501)" \
+		"$(first_sqlstate "$OUT/$fn.race2472")" "42501"
+done
+
+for call in "${RECHECK_VERBS[@]}"; do	# the control: the heir owns t from the start
+	fn="$(verb_name "$call")"
+	recheck_fixture "$HEIR2472"
+	call_as_owner "$call" "$OUT/$fn.nonowner2472"
+	check_text "$fn: a non-owner is refused (42501) with no ownership change" \
+		"$(first_sqlstate "$OUT/$fn.nonowner2472")" "42501"
+	[ "$fn" = expire ] && check_num "expire: a non-owner's refused call keeps the $ROWS2472 rows" \
+		"$(q "SELECT count(*) FROM t;")" "$ROWS2472"
+done
+
+for call in "${RECHECK_VERBS[@]}"; do	# the other control: the owner owns t throughout
+	fn="$(verb_name "$call")"
+	recheck_fixture "$OWNER2472"
+	call_as_owner "$call" "$OUT/$fn.owner2472"
+	check_text "$fn: the owner's own call succeeds" "$(first_sqlstate "$OUT/$fn.owner2472")" "none"
+	[ "$fn" = expire ] && check_num "expire: the owner's own call removes the $ROWS2472 expired rows" \
+		"$(q "SELECT count(*) FROM t;")" "0"
 done
 
 pgc_summary
