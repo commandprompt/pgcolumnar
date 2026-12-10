@@ -3188,6 +3188,24 @@ PgColumnarSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 		return;
 
 	/*
+	 * #2464: WHERE CURRENT OF must reach core's Tid Scan. Core never evaluates
+	 * a CURRENT OF clause as a filter (ExecEvalCurrentOfExpr only raises
+	 * 0A000), so it makes the Tid Scan win: PG 18 returns from
+	 * set_plain_rel_pathlist after adding it, and PG 15 to 17 cost the clause
+	 * at disable_cost in every path that evaluates it. This hook runs after
+	 * either and added the custom scan anyway. On a small table it won on cost, kept
+	 * the clause as a filter, and the UPDATE or DELETE failed with 0A000.
+	 * So leave such a relation's paths as core built them.
+	 */
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
+
+		if (IsA(ri->clause, CurrentOfExpr))
+			return;
+	}
+
+	/*
 	 * #438: a capacity-truncated extended MCV can displace a functional
 	 * dependency and collapse the joint row estimate far below what the columns'
 	 * own marginals allow (measured: 1 against an actual 300). Core's precedence

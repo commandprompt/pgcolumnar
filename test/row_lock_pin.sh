@@ -942,6 +942,273 @@ rcvacuum() {
 check "a FOR KEY SHARE at READ COMMITTED carried onto a row's new version still makes a DELETE of it wait after VACUUM" \
 	"$(rcvacuum)" "groups:4->4|del:55P03"
 
+# ---- a writer passing the gate is not a row lock (#2095 gate review) -----------------
+# a holds FOR KEY SHARE on row 2000, so a writer of the table tests the row's tag and the
+# gate (step 4d). c deletes row 5 and pauses at the gate hold, holding the gate for an
+# instant made long. Row 1 is locked by nobody, so on heap a FOR UPDATE NOWAIT of it and a
+# FOR UPDATE SKIP LOCKED over rows 1 to 3 both get row 1. A NOWAIT or SKIP LOCKED locker
+# that reads a passing writer's gate as a lock gets 55P03, or skips every free row
+# (ONEGATE).
+# in_hold_gate SESSION -> yes once the session waits in a hold point holding the gate
+in_hold_gate() {
+	local i got
+	for i in $(seq 1 200); do
+		got="$(q "SELECT count(*) FROM pg_stat_activity a WHERE a.application_name = 'rp_$1' AND a.wait_event_type = 'Extension' AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.objsubid = 115 AND l.granted)")"
+		[ "${got:-0}" -gt 0 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+# gatepass AM -> "hold:<c paused holding the gate, or - on heap> nowait:<a> skip:<a> del:<c>"
+gatepass() {
+	local t="gp${1:0:1}" h=- nw sk d
+	fresh "$t" "$1"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 2000 FOR KEY SHARE;"
+	sess_sync a "gpa$t" >/dev/null
+	send c "\\echo <<gpc$t>>"
+	send c "SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'gate'; DELETE FROM $t WHERE id = 5;"
+	[ "$1" = pgcolumnar ] && h="$(in_hold_gate c)"
+	nw="$(qt "BEGIN; SELECT id FROM $t WHERE id = 1 FOR UPDATE NOWAIT; ROLLBACK;")"
+	sk="$(qt "BEGIN; SELECT id FROM $t WHERE id BETWEEN 1 AND 3 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED; ROLLBACK;")"
+	sess_sync c "gpc2$t" >/dev/null
+	d="$(since c "gpc$t")"
+	send c "RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync c "gpc3$t" >/dev/null
+	send a "ROLLBACK;"
+	sess_sync a "gpa2$t" >/dev/null
+	echo "hold:$h nowait:${nw:-none} skip:${sk:-none} del:$d"
+}
+check "heap control: a FOR UPDATE NOWAIT and a FOR UPDATE SKIP LOCKED of a free row both get it while another session deletes a different row" \
+	"$(gatepass heap)" "hold:- nowait:1 skip:1 del:ok"
+check "a FOR UPDATE NOWAIT and a FOR UPDATE SKIP LOCKED of a free row both get it while a writer of a different row holds the gate in its tag test" \
+	"$(gatepass pgcolumnar)" "hold:yes nowait:1 skip:1 del:ok"
+
+# ---- two escalators meet as heap's row-lock matrix says (#2095 gate review, B1) -----------
+# fresh4 NAME [AM]: fresh, with rows 3001 to 4000 added
+fresh4() { fresh "$1" "${2:-pgcolumnar}"; psql_run "INSERT INTO $1 SELECT g, 0 FROM generate_series(3001, 4000) g;" >/dev/null; }
+# budget SESSION -> "<row tags and group pins the session holds>,<gate locks it holds>"
+budget() { q "SELECT count(*) FILTER (WHERE l.objsubid IN (114, 116)) || ',' || count(*) FILTER (WHERE l.objsubid = 115) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_$1' AND l.locktype = 'advisory' AND l.granted"; }
+# Two transactions can both escalate only if each reaches the budget before either
+# escalates: a lock taken below the budget passes the gates, and meets an escalator
+# there. So a locks rows 1 to 1022 in mode M1 and b rows 2001 to 3022 in mode M2: 1022
+# tags and 2 group pins each, the 1024 the budget allows, and no gate held (the premise).
+# Then a locks rows 1023 to 1100, its first lock past the budget, and b rows 3023 to 3100
+# and row 1050, which a holds. Both lock past the budget at once. On heap b waits at row
+# 1050 exactly when M1 and M2 conflict, and here it must wait then and only then. An
+# escalator that held only its own mode's gate in a shared mode lets two conflicting
+# escalators both through (ESCSHAREONLY).
+# escpair AM M1 M2 I -> "pre:<a's budget>/<b's budget, or - on heap> b:<waits|none>"; I
+# numbers the pair, so each call's table and session markers are its own
+escpair() {
+	local t="ep${1:0:1}$4" o pre=-
+	fresh4 "$t" "$1"
+	send a "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id <= 1022 ORDER BY id $2) s;"
+	sess_sync a "epa$t" >/dev/null
+	send b "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 2001 AND 3022 ORDER BY id $3) s;"
+	sess_sync b "epb$t" >/dev/null
+	[ "$1" = pgcolumnar ] && pre="$(budget a)/$(budget b)"
+	send a "SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 1023 AND 1100 ORDER BY id $2) s;"
+	sess_sync a "epa2$t" >/dev/null
+	send b "SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 3023 AND 3100 OR id = 1050 ORDER BY id DESC $3) s;"
+	send b "\\echo <<epb2$t>>"
+	o="$(observe b "epb2$t")"
+	send a "ROLLBACK;"
+	sess_sync a "epa3$t" >/dev/null
+	sess_sync b "epb3$t" >/dev/null
+	send b "ROLLBACK;"
+	sess_sync b "epb4$t" >/dev/null
+	echo "pre:$pre b:$o"
+}
+check "heap control: past the budget, b's FOR UPDATE of a row a holds FOR UPDATE waits for a" \
+	"$(escpair heap "FOR UPDATE" "FOR UPDATE" 1)" "pre:- b:waits"
+check "two escalated lockers: b's FOR UPDATE of a row escalated a holds FOR UPDATE waits for a" \
+	"$(escpair pgcolumnar "FOR UPDATE" "FOR UPDATE" 1)" "pre:1024,0/1024,0 b:waits"
+check "heap control: past the budget, b's FOR NO KEY UPDATE of a row a holds FOR SHARE waits for a" \
+	"$(escpair heap "FOR SHARE" "FOR NO KEY UPDATE" 2)" "pre:- b:waits"
+check "two escalated lockers: b's FOR NO KEY UPDATE of a row escalated a holds FOR SHARE waits for a" \
+	"$(escpair pgcolumnar "FOR SHARE" "FOR NO KEY UPDATE" 2)" "pre:1024,0/1024,0 b:waits"
+check "heap control: past the budget, b's FOR SHARE of a row a holds FOR KEY SHARE does not wait for a" \
+	"$(escpair heap "FOR KEY SHARE" "FOR SHARE" 3)" "pre:- b:none"
+check "two escalated lockers: b's FOR SHARE of a row escalated a holds FOR KEY SHARE does not wait for a" \
+	"$(escpair pgcolumnar "FOR KEY SHARE" "FOR SHARE" 3)" "pre:1024,0/1024,0 b:none"
+check "heap control: past the budget, b's FOR SHARE of a row a holds FOR SHARE does not wait for a" \
+	"$(escpair heap "FOR SHARE" "FOR SHARE" 4)" "pre:- b:none"
+check "two escalated lockers: b's FOR SHARE of a row escalated a holds FOR SHARE does not wait for a" \
+	"$(escpair pgcolumnar "FOR SHARE" "FOR SHARE" 4)" "pre:1024,0/1024,0 b:none"
+
+# ---- a passer meets an escalator of another mode (#2095 gate review) ----------------------
+# a locks rows 1 to 1500 FOR KEY SHARE and escalates past row 1022: from there each row's
+# tag is taken and given back, and the escalator's gate alone stands for the row. A FOR
+# UPDATE NOWAIT of row 1400 conflicts with FOR KEY SHARE, so on heap it gets 55P03. A passer
+# that tested only its own mode's gate would miss the escalated FOR KEY SHARE and get the
+# row (NOCROSS).
+# crosspass AM -> "<the NOWAIT's row or SQLSTATE>"
+crosspass() {
+	local t="cp${1:0:1}" r
+	fresh4 "$t" "$1"
+	send a "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id <= 1500 ORDER BY id FOR KEY SHARE) s;"
+	sess_sync a "cpa$t" >/dev/null
+	r="$(qt "SELECT id FROM $t WHERE id = 1400 FOR UPDATE NOWAIT")"
+	send a "ROLLBACK;"
+	sess_sync a "cpa2$t" >/dev/null
+	echo "${r:-none}"
+}
+check "heap control: a FOR UPDATE NOWAIT of a row a 1500-row FOR KEY SHARE holds gets 55P03" "$(crosspass heap)" "55P03"
+check "a FOR UPDATE NOWAIT of a row an escalated FOR KEY SHARE holds past its budget gets 55P03" "$(crosspass pgcolumnar)" "55P03"
+
+# ---- an escalator does not queue behind a passing writer (#2095 gate review, B2) ---------
+# a holds FOR KEY SHARE on row 3900, so writers test the gate. c deletes row 3500 and
+# pauses holding the gate. b locks rows 1 to 1500 FOR UPDATE and escalates past row 1024: it must
+# wait for c's pass without entering the gate's queue. A FOR UPDATE NOWAIT of row 2000,
+# which nobody holds, then gets the row, as on heap. A queued escalator makes the lock
+# manager refuse that NOWAIT, which does not wait (QUEUEESC). Once c goes on, b escalates
+# and gets its 1500 rows.
+# gatequeue AM -> "hold:<c paused holding the gate, or - on heap> nowait:<row 2000> esc:<b> del:<c>"
+gatequeue() {
+	local t="gq${1:0:1}" h=- nw e d
+	fresh4 "$t" "$1"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 3900 FOR KEY SHARE;"
+	sess_sync a "gqa$t" >/dev/null
+	send c "\\echo <<gqc0$t>>"
+	send c "SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'gate'; DELETE FROM $t WHERE id = 3500;"
+	[ "$1" = pgcolumnar ] && h="$(in_hold_gate c)"
+	send b "\\echo <<gqb$t>>"
+	send b "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id <= 1500 ORDER BY id FOR UPDATE) s;"
+	sleep 1
+	nw="$(qt "SELECT id FROM $t WHERE id = 2000 FOR UPDATE NOWAIT")"
+	sess_sync c "gqc$t" >/dev/null
+	d="$(since c "gqc0$t")"
+	send c "RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync c "gqc2$t" >/dev/null
+	sess_sync b "gqb2$t" >/dev/null
+	e="$(since b "gqb$t")"
+	send b "ROLLBACK;"
+	sess_sync b "gqb3$t" >/dev/null
+	send a "ROLLBACK;"
+	sess_sync a "gqa2$t" >/dev/null
+	echo "hold:$h nowait:${nw:-none} esc:$e del:$d"
+}
+check "heap control: a FOR UPDATE NOWAIT of a free row gets it while a 1500-row FOR UPDATE runs beside a writer of a different row" \
+	"$(gatequeue heap)" "hold:- nowait:2000 esc:ok:1500 del:ok"
+check "a FOR UPDATE NOWAIT of a free row gets it while an escalating FOR UPDATE waits for a writer that holds the gate in its tag test" \
+	"$(gatequeue pgcolumnar)" "hold:yes nowait:2000 esc:ok:1500 del:ok"
+
+# ---- an escalator refused by the gate's queue alone waits in it (#2095 gate review) ------
+# a escalates FOR SHARE over rows 1 to 1500, so it holds the FOR SHARE gate. b locks rows
+# 2001 to 3022 FOR SHARE, the 1024 the budget allows. c locks row 3900 FOR UPDATE: a passer,
+# it waits at the FOR SHARE gate for a (the documented false wait past the budget). a then
+# updates row 2500, which b holds FOR SHARE, and waits for b. b locks rows 3023 to 3100 FOR
+# SHARE, past the budget: its ShareLock on the FOR SHARE gate goes with a's, and only c's
+# place in the queue refuses it. Waiting in the queue, b is seen by the deadlock detector,
+# which puts it ahead of c, and b gets its rows, as on heap. An escalator that kept trying
+# outside the queue would wait for c, which waits for a, which waits for b: until b's
+# statement timeout (SPINFOREVER). a's and c's timeouts are 120 s, so neither can end the
+# wait first.
+# queuecycle AM -> "pre:<b's budget, or - on heap> c:<waits|none> a:<waits|none> b:<b's rows>"
+queuecycle() {
+	local t="qc${1:0:1}" pre=- co ao bo
+	fresh4 "$t" "$1"
+	send a "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id <= 1500 ORDER BY id FOR SHARE) s;"
+	sess_sync a "qca$t" >/dev/null
+	send b "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 2001 AND 3022 ORDER BY id FOR SHARE) s;"
+	sess_sync b "qcb$t" >/dev/null
+	[ "$1" = pgcolumnar ] && pre="$(budget b)"
+	send c "SET statement_timeout = '120s'; BEGIN; SELECT id FROM $t WHERE id = 3900 FOR UPDATE;"
+	send c "\\echo <<qcc$t>>"
+	co="$(observe c "qcc$t")"
+	send a "SET statement_timeout = '120s'; UPDATE $t SET v = 7 WHERE id = 2500;"
+	send a "\\echo <<qca2$t>>"
+	ao="$(observe a "qca2$t")"
+	send b "\\echo <<qcb2$t>>"
+	send b "SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 3023 AND 3100 ORDER BY id FOR SHARE) s;"
+	sess_sync b "qcb3$t" >/dev/null
+	bo="$(since b "qcb2$t")"
+	send b "ROLLBACK;"
+	sess_sync b "qcb4$t" >/dev/null
+	send a "ROLLBACK; SET statement_timeout = '30s';"
+	sess_sync a "qca3$t" >/dev/null
+	send c "ROLLBACK; SET statement_timeout = '30s';"
+	sess_sync c "qcc2$t" >/dev/null
+	echo "pre:$pre c:$co a:$ao b:$bo"
+}
+check "heap control: a 78-row FOR SHARE goes on beside a FOR SHARE holder that waits for it and a FOR UPDATE of another row" \
+	"$(queuecycle heap)" "pre:- c:none a:waits b:ok:78"
+check "an escalating FOR SHARE refused only by a passer queued at its gate waits in the queue, and the deadlock detector lets it on" \
+	"$(queuecycle pgcolumnar)" "pre:1024,0 c:waits a:waits b:ok:78"
+
+# ---- a passer waiting at one gate holds no other (#2095 gate review) ---------------------
+# a escalates FOR SHARE over rows 1 to 1500. c locks row 3900 FOR UPDATE: a passer, it needs
+# the FOR KEY SHARE gate and the FOR SHARE gate, and waits at the FOR SHARE gate for a. b
+# locks rows 2001 to 3022 FOR KEY SHARE, the 1024 the budget allows, then rows 3023 to 3100,
+# past the budget: it needs the FOR KEY SHARE gate in ShareLock. Nothing b locks conflicts
+# with a's or c's rows, so on heap b gets them at once. A passer that kept the FOR KEY SHARE
+# gate while it waited at the FOR SHARE gate would hold b until a ends: here until b's 30 s
+# statement timeout (PASSWAITHOLD). c's timeout is 120 s, so it cannot end the wait first.
+# waitholds AM -> "pre:<b's budget, or - on heap> c:<waits|none> b:<b's rows>"
+waitholds() {
+	local t="wh${1:0:1}" pre=- co bo
+	fresh4 "$t" "$1"
+	send a "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id <= 1500 ORDER BY id FOR SHARE) s;"
+	sess_sync a "wha$t" >/dev/null
+	send b "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 2001 AND 3022 ORDER BY id FOR KEY SHARE) s;"
+	sess_sync b "whb$t" >/dev/null
+	[ "$1" = pgcolumnar ] && pre="$(budget b)"
+	send c "SET statement_timeout = '120s'; BEGIN; SELECT id FROM $t WHERE id = 3900 FOR UPDATE;"
+	send c "\\echo <<whc$t>>"
+	co="$(observe c "whc$t")"
+	send b "\\echo <<whb2$t>>"
+	send b "SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 3023 AND 3100 ORDER BY id FOR KEY SHARE) s;"
+	sess_sync b "whb3$t" >/dev/null
+	bo="$(since b "whb2$t")"
+	send b "ROLLBACK;"
+	sess_sync b "whb4$t" >/dev/null
+	send a "ROLLBACK;"
+	sess_sync a "wha2$t" >/dev/null
+	send c "ROLLBACK; SET statement_timeout = '30s';"
+	sess_sync c "whc2$t" >/dev/null
+	echo "pre:$pre c:$co b:$bo"
+}
+check "heap control: a 78-row FOR KEY SHARE goes on beside a 1500-row FOR SHARE and a FOR UPDATE of another row" \
+	"$(waitholds heap)" "pre:- c:none b:ok:78"
+check "an escalating FOR KEY SHARE goes on while a FOR UPDATE passer waits at another mode's gate: the waiting passer holds no gate" \
+	"$(waitholds pgcolumnar)" "pre:1024,0 c:waits b:ok:78"
+
+# ---- a cycle through an escalator's gate is a deadlock, not a hang (#2095 gate review) ------
+# b locks row 9 and rows 2001 to 3020 FOR UPDATE: 1021 tags and 3 group pins, the 1024 the
+# budget allows, and no gate (the premise). a locks rows 100 to 1200 FOR UPDATE and
+# escalates, then locks row 9 and waits for b. b locks rows 3021 to 3100 and row 150, which
+# a holds. Its first lock is past the budget, so it asks for the escalators' gate, which a
+# holds: on heap b waits at row 150 instead, and the cycle is the same. Waiting in the lock
+# manager, b is seen by the deadlock detector, and one of the two gets 40P01. An escalator
+# that waited for that gate outside the lock manager would hide the cycle, and a would wait
+# until its 30 s statement timeout (ESCSPINH).
+# esccycle AM -> "pre:<b's budget, or - on heap> dl:<how many of a and b got 40P01>"
+esccycle() {
+	local t="ec${1:0:1}" ao bo pre=-
+	fresh4 "$t" "$1"
+	send b "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id = 9 OR id BETWEEN 2001 AND 3020 ORDER BY id FOR UPDATE) s;"
+	sess_sync b "ecb$t" >/dev/null
+	[ "$1" = pgcolumnar ] && pre="$(budget b)"
+	send a "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 100 AND 1200 ORDER BY id FOR UPDATE) s;"
+	sess_sync a "eca$t" >/dev/null
+	send a "\\echo <<eca2$t>>"
+	send a "SELECT id FROM $t WHERE id = 9 FOR UPDATE;"
+	observe a "eca9$t" >/dev/null	# no such marker: this waits until a waits for b
+	send b "\\echo <<ecb2$t>>"
+	send b "SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 3021 AND 3100 OR id = 150 ORDER BY id DESC FOR UPDATE) s;"
+	sess_sync a "eca3$t" >/dev/null
+	sess_sync b "ecb3$t" >/dev/null
+	ao="$(since a "eca2$t")"
+	bo="$(since b "ecb2$t")"
+	send a "ROLLBACK;"
+	send b "ROLLBACK;"
+	sess_sync a "eca4$t" >/dev/null
+	sess_sync b "ecb4$t" >/dev/null
+	echo "pre:$pre dl:$(( $([ "$ao" = 40P01 ] && echo 1 || echo 0) + $([ "$bo" = 40P01 ] && echo 1 || echo 0) ))"
+}
+check "heap control: two lockers that each wait for a row the other holds deadlock: one gets 40P01" "$(esccycle heap)" "pre:- dl:1"
+check "an escalator waiting at its gate for a locker that waits on it is a deadlock: one gets 40P01, and neither hangs" "$(esccycle pgcolumnar)" "pre:1024,0 dl:1"
+
 check "no backend was terminated by a signal" "$(( $(crashes) - CRASHES_BEFORE ))" "0"
 
 pgc_summary

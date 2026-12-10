@@ -77,14 +77,27 @@ END \$\$;" >/dev/null
 # trigger that moves the key by 10000 when v becomes 42; afterins (afterscan) an AFTER INSERT
 # trigger whose ON CONFLICT DO UPDATE hits a row of the outer statement (after a scan
 # of the table, for afterscan); part a
-# table partitioned by id at 2000, with the child table.
+# table partitioned by id at 2000, with the child table; mixpart the same with a heap first
+# partition; lowerk and partk a table with a text column k (#2094).
 fresh() {
 	local t="$1" am="$2" kind="${3:-}" opt=""
 	psql_run "DROP TABLE IF EXISTS ${t}_c; DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
-	if [ "$kind" = part ]; then
+	if [ "$kind" = part ] || [ "$kind" = mixpart ]; then
+		# mixpart: the first partition is always heap (#2094)
 		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
-		          CREATE TABLE ${t}_1 PARTITION OF $t FOR VALUES FROM (0) TO (2000) USING $am;
+		          CREATE TABLE ${t}_1 PARTITION OF $t FOR VALUES FROM (0) TO (2000) USING $([ "$kind" = mixpart ] && echo heap || echo "$am");
 		          CREATE TABLE ${t}_2 PARTITION OF $t FOR VALUES FROM (2000) TO (20000) USING $am;" >/dev/null
+	elif [ "$kind" = lowerk ] || [ "$kind" = partk ]; then
+		# a text column k = 'K' || id, with a unique index on lower(k), or a partial one on k (#2094)
+		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int, k text) USING $am;" >/dev/null
+		[ "$am" = pgcolumnar ] && psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);" >/dev/null
+		psql_run "INSERT INTO $t SELECT g, 0, 'K' || g FROM generate_series(1, 3000) g;" >/dev/null
+		if [ "$kind" = lowerk ]; then
+			psql_run "CREATE UNIQUE INDEX ${t}_lk ON $t ((lower(k)));" >/dev/null
+		else
+			psql_run "CREATE UNIQUE INDEX ${t}_pk ON $t (k) WHERE v >= 0;" >/dev/null
+		fi
+		return 0
 	else
 		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;" >/dev/null
 		[ "$am" = pgcolumnar ] && opt="SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);"
@@ -646,6 +659,148 @@ both "documented: FOR UPDATE waiting for an open rewrite that moved the row gets
 both "documented: at REPEATABLE READ, a child INSERT after a committed rewrite moved its parent row gets 40001, where heap's control, a committed non-key UPDATE, gives ok" \
 	"none|ok|1:0" "none|40001|1:0" fk "SELECT 1;" COMMIT "INSERT INTO %s_c VALUES (1);" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;" "$ROW1" \
 	"DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');"
+
+# ---- #2094: INSERT ... ON CONFLICT DO UPDATE, the acceptance arms -------------------------
+# The upsert arms above cover the plain conflict, the same key twice, the waits, and
+# REPEATABLE READ. These add partitions, DO UPDATE ... WHERE, the other arbiter forms, a
+# conflicting row an online rewrite moved, the row's flush state, MERGE beside an upsert
+# in one transaction, and a non-key upsert beside a FOR KEY SHARE. Each runs on heap as
+# the control, with the same SQL. A count from RETURNING stands for the command tag:
+# 1 for INSERT 0 1, 0 for INSERT 0 0.
+#
+# rl_merge(t): on pgcolumnar, merge_small_groups; on heap, an UPDATE that moves the same
+# rows to new versions. rl_agree(t, k): whether the row with key k has two ctids in
+# t_ct (saved before and after the rewrite), then its count and v read by an index scan
+# and by a sequential scan, each named by its plan.
+psql_run "CREATE OR REPLACE FUNCTION rl_merge(t regclass) RETURNS bigint LANGUAGE plpgsql AS \$\$
+BEGIN
+	IF (SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = t) = 'heap' THEN
+		EXECUTE format('UPDATE %s SET v = v WHERE id >= 5000', t);
+		RETURN 0;
+	END IF;
+	RETURN pgcolumnar.merge_small_groups(t);
+END \$\$;
+CREATE OR REPLACE FUNCTION rl_by_index(t regclass, k int) RETURNS text LANGUAGE plpgsql
+	SET enable_seqscan = off SET enable_bitmapscan = off SET pgcolumnar.enable_custom_scan = off AS \$\$
+DECLARE p text := ''; l text; r text;
+BEGIN
+	FOR l IN EXECUTE format('EXPLAIN (COSTS OFF) SELECT count(*), min(v) FROM %s WHERE id = %s', t, k) LOOP p := p || l || ' '; END LOOP;
+	EXECUTE format('SELECT count(*) || '':'' || coalesce(min(v), -1) FROM %s WHERE id = %s', t, k) INTO r;
+	RETURN CASE WHEN p LIKE '%Index Scan%' THEN 'index' ELSE 'not an index scan' END || ':' || r;
+END \$\$;
+CREATE OR REPLACE FUNCTION rl_by_seq(t regclass, k int) RETURNS text LANGUAGE plpgsql
+	SET enable_indexscan = off SET enable_indexonlyscan = off SET enable_bitmapscan = off AS \$\$
+DECLARE p text := ''; l text; r text;
+BEGIN
+	FOR l IN EXECUTE format('EXPLAIN (COSTS OFF) SELECT count(*), min(v) FROM %s WHERE id = %s', t, k) LOOP p := p || l || ' '; END LOOP;
+	EXECUTE format('SELECT count(*) || '':'' || coalesce(min(v), -1) FROM %s WHERE id = %s', t, k) INTO r;
+	RETURN CASE WHEN p NOT LIKE '%Index%' THEN 'seq' ELSE 'not a seq scan' END || ':' || r;
+END \$\$;
+CREATE OR REPLACE FUNCTION rl_agree(t regclass, k int) RETURNS text LANGUAGE plpgsql AS \$\$
+DECLARE m text;
+BEGIN
+	EXECUTE format('SELECT CASE count(DISTINCT c) WHEN 2 THEN ''moved'' ELSE ''not moved'' END FROM %s', t::text || '_ct') INTO m;
+	RETURN m || '|' || rl_by_index(t, k) || '|' || rl_by_seq(t, k);
+END \$\$;" >/dev/null
+
+# An INSERT writes its row group when its statement ends, even inside an open
+# transaction, so an upsert in a later statement of the same transaction meets a
+# flushed row. A row is still buffered only inside its own statement: the writable CTE
+# arm below, and the AFTER ROW trigger arms above.
+fresh fl pgcolumnar
+check "premise: #2094: on pgcolumnar, an INSERT in an open transaction writes its row group when the statement ends, before any read" \
+	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX \
+		-c "BEGIN" -c "INSERT INTO fl VALUES (5000, 1)" \
+		-c "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('fl')" \
+		-c "ROLLBACK" 2>&1)" "4"
+
+PART2="SELECT string_agg(id || ':' || v, ',' ORDER BY id) FILTER (WHERE id IN (1, 2500)) || '|' || count(*) FROM %s"
+PART0="SELECT string_agg(id || ':' || v, ',' ORDER BY id) FILTER (WHERE id IN (0, 5000)) || '|' || count(*) FROM %s"
+ROW5000="SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 5000"
+UPSR="WITH r AS (INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;"
+UPS5000="WITH r AS (INSERT INTO %s AS x VALUES (5000, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;"
+MRG="MERGE INTO %s x USING (VALUES (1, 5)) s(id, v) ON x.id = s.id WHEN MATCHED THEN UPDATE SET v = x.v + s.v"
+# 1. partitions
+both "#2094: ON CONFLICT DO UPDATE through a partitioned table updates the conflicting row in each columnar partition" \
+	"none|ok:1:10,2500:25|1:10,2500:25|3000" "none|ok:1:10,2500:25|1:10,2500:25|3000" part "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s VALUES (1, 10), (2500, 25) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM r;" "" "" "$PART2"
+both "#2094: ON CONFLICT DO UPDATE through a partitioned table inserts the rows that conflict with nothing, in each columnar partition" \
+	"none|ok:0:5,5000:50|0:5,5000:50|3002" "none|ok:0:5,5000:50|0:5,5000:50|3002" part "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s VALUES (0, 5), (5000, 50) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM r;" "" "" "$PART0"
+both "#2094: ON CONFLICT DO UPDATE through a table with a heap and a columnar partition updates the conflicting row in each" \
+	"none|ok:1:10,2500:25|1:10,2500:25|3000" "none|ok:1:10,2500:25|1:10,2500:25|3000" mixpart "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s VALUES (1, 10), (2500, 25) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM r;" "" "" "$PART2"
+both "#2094: ON CONFLICT DO UPDATE through a table with a heap and a columnar partition inserts the rows that conflict with nothing, in each" \
+	"none|ok:0:5,5000:50|0:5,5000:50|3002" "none|ok:0:5,5000:50|0:5,5000:50|3002" mixpart "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s VALUES (0, 5), (5000, 50) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM r;" "" "" "$PART0"
+# 2. DO UPDATE ... WHERE
+both "#2094: ON CONFLICT DO UPDATE ... WHERE, true for the conflicting row, updates it from EXCLUDED and the row's own columns" \
+	"none|ok:1:11|1:11" "none|ok:1:11|1:11" "" "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v + x.v + 1 WHERE EXCLUDED.v > x.v AND x.id = 1 RETURNING v) SELECT count(*) || ':' || coalesce(min(v), -1) FROM r;"
+both "#2094: ON CONFLICT DO UPDATE ... WHERE, false for the conflicting row, inserts nothing and leaves the row unchanged" \
+	"none|ok:0:-1|1:0" "none|ok:0:-1|1:0" "" "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE x.v > EXCLUDED.v AND x.id = 1 RETURNING v) SELECT count(*) || ':' || coalesce(min(v), -1) FROM r;"
+# 3. the arbiter named by its constraint, by an expression index, by a partial index
+both "#2094: ON CONFLICT ON CONSTRAINT the primary key DO UPDATE updates the conflicting row" \
+	"none|ok:1:10|1:10" "none|ok:1:10|1:10" "" "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s VALUES (1, 10) ON CONFLICT ON CONSTRAINT %s_pkey DO UPDATE SET v = EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;"
+both "#2094: ON CONFLICT ((lower(k))) DO UPDATE on a unique expression index updates the row whose key differs only in case" \
+	"none|ok:1:1:10|1:1:10:k1" "none|ok:1:1:10|1:1:10:k1" lowerk "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s VALUES (9001, 10, 'k1') ON CONFLICT ((lower(k))) DO UPDATE SET v = EXCLUDED.v, k = EXCLUDED.k RETURNING id, v) SELECT count(*) || ':' || min(id) || ':' || min(v) FROM r;" "" "" \
+	"SELECT count(*) || ':' || min(id) || ':' || min(v) || ':' || min(k) FROM %s WHERE lower(k) = 'k1'"
+both "#2094: ON CONFLICT (k) WHERE <the partial unique index's predicate> DO UPDATE updates the conflicting row" \
+	"none|ok:1:1:10|1:1:10" "none|ok:1:1:10|1:1:10" partk "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s VALUES (9001, 10, 'K1') ON CONFLICT (k) WHERE v >= 0 DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT count(*) || ':' || min(id) || ':' || min(v) FROM r;" "" "" \
+	"SELECT count(*) || ':' || min(id) || ':' || min(v) FROM %s WHERE k = 'K1'"
+both "#2094: ON CONFLICT (k) WHERE <the partial unique index's predicate> inserts a row outside the predicate beside the row with its key" \
+	"none|ok:1:9002:-1|2:2:-1" "none|ok:1:9002:-1|2:2:-1" partk "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s VALUES (9002, -1, 'K2') ON CONFLICT (k) WHERE v >= 0 DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT count(*) || ':' || min(id) || ':' || min(v) FROM r;" "" "" \
+	"SELECT count(*) || ':' || min(id) || ':' || min(v) FROM %s WHERE k = 'K2'"
+# 4. a conflicting row a committed online rewrite moved (c rewrites and commits before a)
+both "#2094: ON CONFLICT DO UPDATE of a row a committed compact_rewrite moved updates it once, and an index scan and a sequential scan agree" \
+	"none|ok:1:10|moved|index:1:10|seq:1:10" "none|ok:1:10|moved|index:1:10|seq:1:10" "" "SELECT 1;" COMMIT "$UPSR" "" "" \
+	"SELECT rl_agree('%s', 1)" \
+	"CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 1; DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s'); INSERT INTO %s_ct SELECT ctid FROM %s WHERE id = 1;"
+both "#2094: ON CONFLICT DO UPDATE of a row a committed merge_small_groups moved updates it once, and an index scan and a sequential scan agree" \
+	"none|ok:1:10|moved|index:1:10|seq:1:10" "none|ok:1:10|moved|index:1:10|seq:1:10" "" "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s VALUES (5000, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;" "" "" \
+	"SELECT rl_agree('%s', 5000)" \
+	"INSERT INTO %s SELECT g, 0 FROM generate_series(5000, 5299) g; INSERT INTO %s SELECT g, 0 FROM generate_series(5300, 5599) g; INSERT INTO %s SELECT g, 0 FROM generate_series(5600, 5899) g; CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 5000; VACUUM %s; SELECT rl_merge('%s'); INSERT INTO %s_ct SELECT ctid FROM %s WHERE id = 5000;"
+# 5. the conflicting row buffered, or flushed
+both "#2094: ON CONFLICT DO UPDATE meeting the row a writable CTE of the same statement inserted, still buffered, fails with 21000" \
+	"none|21000|0:-1" "none|21000|0:-1" "" "SELECT 1;" COMMIT \
+	"WITH i AS (INSERT INTO %s VALUES (5000, 1) RETURNING id) INSERT INTO %s AS x SELECT id, 10 FROM i ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v;" "" "" "$ROW5000"
+both "#2094: ON CONFLICT DO UPDATE of the row an earlier statement of the same transaction inserted updates it" \
+	"none|ok:1:11|1:11" "none|ok:1:11|1:11" "" "SELECT 1;" COMMIT "$UPS5000" \
+	"BEGIN; INSERT INTO %s VALUES (5000, 1);" "COMMIT;" "$ROW5000"
+both "#2094: ON CONFLICT DO UPDATE of the transaction's own row after a read of the table updates it" \
+	"none|ok:1:11|1:11" "none|ok:1:11|1:11" "" "SELECT 1;" COMMIT "$UPS5000" \
+	"BEGIN; INSERT INTO %s VALUES (5000, 1); SELECT count(*) FROM %s;" "COMMIT;" "$ROW5000"
+both "#2094: ON CONFLICT DO UPDATE of a row another transaction inserted and committed updates it" \
+	"none|ok:1:11|1:11" "none|ok:1:11|1:11" "" "SELECT 1;" COMMIT "$UPS5000" "" "" "$ROW5000" \
+	"INSERT INTO %s VALUES (5000, 1);"
+# 6. MERGE and an upsert on the same row in one transaction
+both "#2094: MERGE ... WHEN MATCHED UPDATE, then ON CONFLICT DO UPDATE of the same row in the same transaction, applies both" \
+	"none|ok:1:15|1:15" "none|ok:1:15|1:15" "" "SELECT 1;" COMMIT \
+	"WITH r AS (INSERT INTO %s AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;" \
+	"BEGIN; $MRG;" "COMMIT;"
+both "#2094: ON CONFLICT DO UPDATE, then MERGE ... WHEN MATCHED UPDATE of the same row in the same transaction, applies both" \
+	"none|ok|1:15" "none|ok|1:15" "" "SELECT 1;" COMMIT "$MRG WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v);" \
+	"BEGIN; INSERT INTO %s AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v;" "COMMIT;"
+# 7. a non-key upsert beside a FOR KEY SHARE. a also sets lock_timeout = 3 s, so an
+# upsert that blocked fails within 3 s with 55P03, besides showing as "waits".
+both "#2094: ON CONFLICT DO UPDATE of a non-key column does not wait for an open FOR KEY SHARE of the row" \
+	"none|ok|1:10" "none|ok|1:10" "" "$LK FOR KEY SHARE;" ROLLBACK \
+	"INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;" \
+	"BEGIN; SET LOCAL lock_timeout = '3s';" "COMMIT;"
+both "#2094: ON CONFLICT DO UPDATE of a non-key column does not wait for an open child insert's foreign-key check" \
+	"none|ok|1:10" "none|ok|1:10" fk "INSERT INTO %s_c VALUES (1);" COMMIT \
+	"INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;" \
+	"BEGIN; SET LOCAL lock_timeout = '3s';" "COMMIT;"
+both "#2094: ON CONFLICT DO UPDATE of the key waits for an open FOR KEY SHARE of the row, and moves the row once it rolls back" \
+	"waits|ok|0:-1" "waits|ok|0:-1" "" "$LK FOR KEY SHARE;" ROLLBACK \
+	"INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id + 9000;" \
+	"BEGIN; SET LOCAL lock_timeout = '3s';" "COMMIT;"
 
 # ---- a queue drained by eight workers with SKIP LOCKED ----------------------------------
 # Each worker takes the first job it can lock, deletes it and logs it, one job per

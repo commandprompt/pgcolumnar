@@ -694,6 +694,7 @@ pgcolumnar_vm_selftest(PG_FUNCTION_ARGS)
 						get_rel_name(relid))));
 
 	rel = table_open(relid, RowExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, RowExclusiveLock);
 
 	before = PgColumnarVMIsVisible(rel, blk);
 	PgColumnarVMSetVisible(rel, blk);
@@ -728,6 +729,7 @@ pgcolumnar_vm_is_visible(PG_FUNCTION_ARGS)
 						get_rel_name(relid))));
 
 	rel = table_open(relid, AccessShareLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, AccessShareLock);
 	vis = PgColumnarVMIsVisible(rel, blk);
 
 	table_close(rel, AccessShareLock);

@@ -1195,6 +1195,15 @@ true until the next version shipped.
   retires it. Before, expire retired the group and the row was gone while the
   lock still stood. `compact_rewrite`, `recluster` and `merge_small_groups` skip
   such a group the same way.
+- `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a small
+  columnar table on PG 18 and 19 (#2464). They failed with 0A000 "WHERE CURRENT OF
+  is not supported for this table type", where heap changed the row. Core runs a
+  positioned change only through a Tid Scan, and PG 18 builds no other path for
+  it. pgColumnar's planner hook then added its custom scan anyway. On a small
+  table that won on cost, and kept `CURRENT OF` as a filter core never
+  evaluates. The hook now leaves such a relation's paths as core built them. PG
+  15 to 17 already chose the Tid Scan, because they cost the clause at
+  `disable_cost` everywhere else.
 - `ALTER TYPE ... ALTER ATTRIBUTE ... CASCADE` that changes a column in place,
   such as `int4` to `oid` or a collation-only change, no longer leaves a columnar
   typed table (`CREATE TABLE ... OF type USING pgcolumnar`) answering from the
@@ -1435,6 +1444,31 @@ true until the next version shipped.
   two locks for the tests. docs/limitations.md measured the threshold instead of
   bounding it. `test/unique_lock_table.sh` and `test_unique_lock_table.py`.
 
+- `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert` and
+  `merge_small_groups` now run a
+  table's index expressions and partial-index predicates as the table's owner,
+  in a security-restricted operation (#2053). An online rewrite puts each moved
+  row back into every index itself, and it evaluated those functions as the
+  caller. The maintenance daemon calls the first three as the bootstrap
+  superuser, and a superuser may call any of them on any table. So a table owner with no other
+  privilege could put a function in an index and have it run as a superuser.
+  Each verb now switches to the owner after its ownership check, as PostgreSQL's
+  `CLUSTER` and index builds do. From PostgreSQL 17 it also restricts
+  `search_path`. The caller's identity and settings come back when it returns.
+  `merge_small_groups` (#2254) re-inserts the rows it merges by the same route
+  and had the same hole; it switches too.
+  `vacuum`, `vacuum_sorted` and `cluster` rebuild indexes through PostgreSQL,
+  which already switched. `test/maintenance_runs_as_owner.sh` and
+  `test_maintenance_runs_as_owner.py`.
+- `pgcolumnar.expire`, `compact` and `truncate` check again that the caller
+  owns the table once they hold its lock (#2472). They checked only before
+  waiting for it. If an `ALTER TABLE ... OWNER TO` committed while the call
+  waited, the call went ahead on a table its caller no longer owned, and a
+  former owner's `expire` deleted the new owner's rows. `add_projection`,
+  `drop_projection`, `vm_selftest`, `vm_is_visible` and the two debug hooks the
+  test suites bind had the same gap and are rechecked too. Each refuses the
+  former owner with SQLSTATE 42501, as PostgreSQL's `VACUUM` and `CLUSTER` do.
+  `test/maintenance_runs_as_owner.sh` and `test_maintenance_runs_as_owner.py`.
 - A build can leave out zstd or lz4 on a server that has them (#2385). The
   sources tested PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which
   `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`,

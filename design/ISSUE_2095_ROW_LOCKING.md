@@ -42,7 +42,7 @@ Four new advisory classes, beside 101 to 113 in `src/columnar.h`:
 | class | name | key | held |
 |---|---|---|---|
 | 114 | `ROW_TAG` | (storage id, row number), each as `uint32` | to transaction end |
-| 115 | `ROW_GATE` | (storage id, 0) | see section 3 |
+| 115 | `ROW_GATE` | (storage id, 0): the escalators' gate; (storage id, 1 + m): mode m's gate | see section 3 |
 | 116 | `GROUP_PIN` | (storage id, group number) | to transaction end |
 | 117 | `STORAGE_PIN` | (storage id, 0) | to transaction end |
 
@@ -67,15 +67,53 @@ Each transaction has one budget, shared by row tags and group pins (R3), the
 same budget as the #2371 row-identity buckets (`row_lock_buckets`, default
 1024).
 
+**The gates (gate review, 2026-12-10).** A storage has five gate locks:
+
+- **The escalators' gate.** Only a transaction past the budget takes it, in
+  its row-lock mode's heap mapping, to commit. Those four modes are heap's
+  matrix, so two escalators meet exactly as heap's row locks do (review B1).
+- **One mode gate per row-lock mode m.** An escalator in mode m holds mode
+  gate m in ShareLock to commit. A **passer** is a locker below the budget, or
+  a writer testing its row (section 4). It takes RowExclusiveLock on mode gate
+  m' for each m' that conflicts with its mode, in mode order, and releases it. RowExclusiveLock conflicts with ShareLock and not with itself.
+  So passers never meet each other, and a passer meets each escalator heap's
+  matrix says it conflicts with. All 48 pairs were checked against the lock
+  manager's conflict table.
+
+Until 2026-12-10 there was one gate, taken by passers and escalators alike in
+the row's mode. A passer for `FOR UPDATE` or a DELETE took it in
+AccessExclusive, which conflicts with itself. So a `NOWAIT` or `SKIP LOCKED`
+locker read another passer's pass as a row lock. It raised 55P03, or skipped a
+free row. CI showed it as a queue drain whose worker found
+no job while 392 were free. One gate cannot be fixed by choosing modes: a
+`FOR UPDATE` passer must meet an escalated `FOR KEY SHARE`, which holds
+AccessShare, and only AccessExclusive conflicts with that.
+
+Two rules keep every wait where the deadlock detector sees it:
+
+- **A passer never waits holding a mode gate.** Refused at one, it releases the
+  ones it took and waits at that one holding none.
+- **An escalator retries only behind passers.** An escalator holds only
+  ShareLock on a mode gate. So a granted RowExclusiveLock there is always a
+  passer between two of its own steps, which ends without waiting. Refused
+  by such holders (`GetLockConflicts`), an escalator sleeps 1 ms and tries
+  again, out of the queue. In the queue, its ShareLock would make the lock
+  manager refuse every later `NOWAIT` or `SKIP LOCKED` passer. `LockAcquire`
+  tests the queue's mask too (review B2). Refused by the queue
+  alone, it waits in the queue, and the detector reorders it if a cycle needs
+  that.
+
 **Below the budget,** for each row (G, fix (a), and F):
 
-1. Take the storage's gate in the row's mode.
+1. Pass the mode gates that conflict with the row's mode, **conditionally**.
+   Refused: under `NOWAIT` or `SKIP LOCKED`, the row is busy. Otherwise wait at
+   the refusing gate holding nothing, and start again.
 2. Take the row's tag **conditionally**.
-   - Granted: release the gate. Done.
-   - Busy: release the gate, take the row's tag **waiting**, then keep it, and
-     take the gate **conditionally**.
-     - Gate free: release the gate. Done. The waiter kept its FIFO place (F).
-     - Gate busy, so an escalator holds it: release the row's tag, wait at the
+   - Granted: release the mode gates. Done.
+   - Busy: release the mode gates, take the row's tag **waiting**, then keep
+     it, and pass the mode gates **conditionally**.
+     - Passed: release them. Done. The waiter kept its FIFO place (F).
+     - Refused, so an escalator holds one: release the row's tag, wait at that
        gate holding nothing, and start again at step 1.
 3. Take the row's group pin in AccessShare (B1). It counts once per distinct
    group per transaction, through the lock manager's local count, not once per
@@ -85,17 +123,18 @@ same budget as the #2371 row-identity buckets (`row_lock_buckets`, default
    as retired. One that has not yet committed holds the pin, so the locker
    waits for it.
 
-The gate is held only across a grant that does not wait. So one busy row never
-stalls the storage (G1), and never closes a cycle (G2). The race the gate exists
-for stays closed: a newcomer confirms the gate is free while it holds the tag.
+A mode gate is held only across a grant that does not wait. So one busy row
+never stalls the storage (G1), and never closes a cycle (G2). The race the gates
+exist for stays closed: a newcomer confirms no conflicting escalator is there
+while it holds the tag.
 
-**Past the budget,** the transaction takes the gate in its mode and holds it to
-commit. For each further row, it takes the row's tag and releases it at once.
+**Past the budget,** the transaction takes the escalators' gate in its mode and
+its mode's gate in ShareLock, and holds both to commit. For each further row, it takes the row's tag and releases it at once.
 That waits for the row's current holders, and newcomers stop at the gate. It
 takes the storage pin instead of more group pins.
 
-- An escalated KeyShare holds the gate in AccessShare, which a non-key UPDATE's
-  Exclusive passes (R1).
+- An escalated KeyShare holds the KeyShare mode gate, which a non-key UPDATE
+  does not pass: NoKeyExclusive does not conflict with KeyShare (R1).
 - An escalation is never an upgrade, because below the budget nothing on the
   storage is held. Two escalators over disjoint rows serialize, with no
   deadlock (R2).
@@ -152,19 +191,21 @@ takes the storage pin instead of more group pins.
 **Wait policies.** Block waits as above. `SKIP LOCKED` takes the tag
 conditionally and returns `TM_WouldBlock` when it is busy. `NOWAIT` raises
 55P03 with heap's text, "could not obtain lock on row in relation …". Neither
-waits at the gate behind a busy row.
+waits at a gate behind a busy row, and neither is refused by another passer.
 
 ## 4. Writers test the gate and the row tag, and hold neither
 
 `tuple_update` and `tuple_delete` do this for each row (D1):
 
 1. Mark the row, and publish the mark (section 5).
-2. Take the storage's gate in the write's mode, and release it at once.
+2. Pass each mode gate that conflicts with the write's mode, one at a time:
+   take it in RowExclusiveLock, waiting, and release it at once. So a writer
+   holds no gate while it waits for one.
 3. Take the row's tag in the write's mode, and release it at once.
 
 So writes never count against the budget, and one large UPDATE never
-escalates. The gate comes first because a row locked past the budget is guarded
-only by the gate. Its escalator took the row's tag and released it at once. A
+escalates. The gates come first because a row locked past the budget is guarded
+only by its escalator's gates. Its escalator took the row's tag and released it at once. A
 writer that tested only the tag would pass an escalated `FOR UPDATE`. Three
 arms pin it. Batch 2's escalated KeyShare against a DELETE and B7 go through
 foreign keys, which work only from step 6. So step 1 added a third: an UPDATE

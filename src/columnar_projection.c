@@ -341,6 +341,7 @@ pgcolumnar_add_projection(PG_FUNCTION_ARGS)
 	 * unaffected. (A CONCURRENTLY variant is future work.)
 	 */
 	rel = table_open(relid, ShareLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, ShareLock);
 
 	materialize_projection(rel, projname, colsArr, sortArr);
 
@@ -745,6 +746,7 @@ pgcolumnar_drop_projection(PG_FUNCTION_ARGS)
 	 * catalog row. Readers are not blocked.
 	 */
 	rel = table_open(relid, ShareRowExclusiveLock);
+	PgColumnarRequireTableOwnerAfterLock(rel, ShareRowExclusiveLock);
 	/* a table a crash reset records its projections only once it moves (#2105) */
 	(void) PgColumnarPrepareUnloggedWrite(rel);
 	storageId = PgColumnarStorageId(rel);
