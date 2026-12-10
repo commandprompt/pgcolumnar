@@ -625,6 +625,109 @@ def test_currtid2_columnar_after_update(co, expect):
                 "on columnar, currtid2 of an updated row's old ctid returns that old ctid")
 
 
+# ---- a small table (#2464): the UPDATE's scan must be the Tid Scan, as on heap
+@pytest.fixture(scope="module")
+def small(co):
+    with psycopg.connect(co["dsn"], autocommit=True) as c:
+        c.execute("CREATE TABLE sh (id int, v int) USING heap WITH (autovacuum_enabled = off)")
+        c.execute("CREATE TABLE sc (id int, v int) USING pgcolumnar")
+        c.execute("CREATE TABLE ph (id int, v int) PARTITION BY RANGE (id)")
+        c.execute("CREATE TABLE ph1 PARTITION OF ph FOR VALUES FROM (1) TO (6) WITH (autovacuum_enabled = off)")
+        c.execute("CREATE TABLE ph2 PARTITION OF ph FOR VALUES FROM (6) TO (11) WITH (autovacuum_enabled = off)")
+        c.execute("CREATE TABLE pc (id int, v int) PARTITION BY RANGE (id)")
+        c.execute("CREATE TABLE pc1 PARTITION OF pc FOR VALUES FROM (1) TO (6) USING pgcolumnar")
+        c.execute("CREATE TABLE pc2 PARTITION OF pc FOR VALUES FROM (6) TO (11) USING pgcolumnar")
+        for t in ("sh", "sc", "ph", "pc"):
+            c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 10) g")
+            c.execute(f"ANALYZE {t}")
+        c.execute("CREATE TABLE rh (id int, v int) USING heap WITH (autovacuum_enabled = off)")
+        c.execute("CREATE TABLE rc (id int, v int) USING pgcolumnar")
+        for t in ("rh", "rc"):
+            c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 10) g")
+            c.execute(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")
+            c.execute(f"CREATE POLICY not2 ON {t} USING (id <> 2)")
+            c.execute(f"GRANT SELECT, UPDATE ON {t} TO {PEON}")
+            c.execute(f"ANALYZE {t}")
+    return co["dsn"]
+
+
+def _small(dsn, t, op, suffix=""):
+    """fetched:<id>|changed:<ids>|rows:<count>, or error:<SQLSTATE>, as the shell's small()."""
+    stmt = (f"UPDATE {t} SET v = 9 WHERE CURRENT OF k RETURNING id" if op == "update"
+            else f"DELETE FROM {t} WHERE CURRENT OF k RETURNING id")
+    try:
+        with psycopg.connect(dsn) as c:
+            c.execute(f"DECLARE k CURSOR FOR SELECT id FROM {t} WHERE id > 3 {suffix}")
+            fetched = c.execute("FETCH 1 FROM k").fetchone()[0]
+            changed = ",".join(str(r[0]) for r in c.execute(stmt).fetchall())
+            rows = c.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+            c.rollback()
+        return f"fetched:{fetched}|changed:{changed}|rows:{rows}"
+    except psycopg.Error as exc:
+        return f"error:{exc.sqlstate}"
+
+
+def _small_plan(dsn, t):
+    with psycopg.connect(dsn) as c:
+        c.execute(f"DECLARE k CURSOR FOR SELECT id FROM {t} WHERE id > 3")
+        c.execute("FETCH 1 FROM k")
+        plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN (COSTS OFF) UPDATE {t} SET v = 9 WHERE CURRENT OF k"))
+        c.rollback()
+    m = re.search(r"(Custom Scan \(PgColumnarScan\)|Tid Scan|Seq Scan) on [a-z0-9_]+", plan)
+    return m.group(1) if m else ""
+
+
+def test_small_plan_heap(small, expect):
+    expect.text(_small_plan(small, "sh"), "Tid Scan", "premise: on heap, a small table's positioned UPDATE uses a Tid Scan")
+
+
+def test_small_plan_columnar(small, expect):
+    expect.text(_small_plan(small, "sc"), "Tid Scan",
+                "on columnar, a small table's positioned UPDATE uses a Tid Scan, as heap does (#2464)")
+
+
+@pytest.mark.parametrize("op", ["update", "delete"])
+def test_small_heap(small, expect, op):
+    expect.text(_small(small, "sh", op), f"fetched:4|changed:4|rows:{9 if op == 'delete' else 10}",
+                f"premise: on heap, a small table's {op} ... WHERE CURRENT OF changes the row fetched")
+
+
+@pytest.mark.parametrize("op", ["update", "delete"])
+def test_small_columnar(small, expect, op):
+    expect.text(_small(small, "sc", op), _small(small, "sh", op),
+                f"on columnar, a small table's {op} ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)")
+
+
+def test_small_partitioned_heap(small, expect):
+    expect.text(_small(small, "ph", "update"), "fetched:4|changed:4|rows:10",
+                "premise: on heap, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched")
+
+
+def test_small_partitioned_columnar(small, expect):
+    expect.text(_small(small, "pc", "update"), _small(small, "ph", "update"),
+                "on columnar, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)")
+
+
+# Row-level security adds its policy's clause to the UPDATE's restriction list, ahead of
+# the CURRENT OF clause, so the hook must look past the first clause.
+def test_small_rls_heap(co, small, expect):
+    expect.text(_small(co["peon"], "rh", "update"), "fetched:4|changed:4|rows:9",
+                "premise: on heap, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched")
+
+
+def test_small_rls_columnar(co, small, expect):
+    expect.text(_small(co["peon"], "rc", "update"), _small(co["peon"], "rh", "update"),
+                "on columnar, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched, as heap does (#2464)")
+
+
+def test_small_select_keeps_the_custom_scan(small, expect):
+    with psycopg.connect(small, autocommit=True) as c:
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) SELECT id FROM sc WHERE id > 3"))
+    expect.text("Custom Scan (PgColumnarScan)" if "Custom Scan (PgColumnarScan)" in plan else plan,
+                "Custom Scan (PgColumnarScan)",
+                "on columnar, the small table's plain SELECT still uses the custom scan (#2464)")
+
+
 def test_no_backend_crashed_during_the_cursors(co, expect):
     log = (co["cluster"].datadir / "server.log").read_text(errors="replace")
     expect.num(log.count("terminated by signal"), 0, "no backend was terminated by a signal during the cursors")

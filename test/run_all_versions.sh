@@ -175,6 +175,7 @@ SUITES=(
 	maintenance_crash
 	maintenance_due
 	maintenance_rollback
+	maintenance_runs_as_owner
 	moved_row_conflict
 	native_agg
 	native_agg_addcolumn

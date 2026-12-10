@@ -1759,6 +1759,11 @@ current_of	current_of	on columnar, a plain Seq Scan, after 'FETCH 10 FROM x; FET
 current_of	current_of	on columnar, a plain Seq Scan, after 'FETCH LAST FROM x;', refuses the backward fetch (0A000)	15;16;17;18;19	never	-
 current_of	current_of	on columnar, a positioned DELETE after a positioned UPDATE at one position deletes nothing, without an error	15;16;17;18;19	2026-12-04	main's source: tuple_get_latest_tid is unimplemented and raises 0A000;tuple_get_latest_tid moves the TID to the next row number
 current_of	current_of	on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes nothing, without an error	15;16;17;18;19	2026-12-04	main's source: tuple_get_latest_tid is unimplemented and raises 0A000;tuple_get_latest_tid moves the TID to the next row number
+current_of	current_of	on columnar, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)	15;16;17;18;19	2026-12-09	columnar_customscan.c: PgColumnarSetRelPathlist adds the custom scan whatever the clauses (NOSKIP, main's code), so on PG 18 and 19 it wins on cost and CURRENT OF stays a filter core never evaluates (0A000). PG 15 to 17 cost the clause at disable_cost, so there it is green
+current_of	current_of	on columnar, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched, as heap does (#2464)	15;16;17;18;19	2026-12-09	columnar_customscan.c: PgColumnarSetRelPathlist adds the custom scan whatever the clauses (NOSKIP, main's code), so on PG 18 and 19 it wins on cost and CURRENT OF stays a filter core never evaluates (0A000). PG 15 to 17 cost the clause at disable_cost, so there it is green / FIRSTONLY: the hook looks only at the first restriction clause, and the policy's clause comes first
+current_of	current_of	on columnar, a small table's delete ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)	15;16;17;18;19	2026-12-09	columnar_customscan.c: PgColumnarSetRelPathlist adds the custom scan whatever the clauses (NOSKIP, main's code), so on PG 18 and 19 it wins on cost and CURRENT OF stays a filter core never evaluates (0A000). PG 15 to 17 cost the clause at disable_cost, so there it is green
+current_of	current_of	on columnar, a small table's positioned UPDATE uses a Tid Scan, as heap does (#2464)	15;16;17;18;19	2026-12-09	columnar_customscan.c: PgColumnarSetRelPathlist adds the custom scan whatever the clauses (NOSKIP, main's code), so on PG 18 and 19 it wins on cost and CURRENT OF stays a filter core never evaluates (0A000). PG 15 to 17 cost the clause at disable_cost, so there it is green
+current_of	current_of	on columnar, a small table's update ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)	15;16;17;18;19	2026-12-09	columnar_customscan.c: PgColumnarSetRelPathlist adds the custom scan whatever the clauses (NOSKIP, main's code), so on PG 18 and 19 it wins on cost and CURRENT OF stays a filter core never evaluates (0A000). PG 15 to 17 cost the clause at disable_cost, so there it is green
 current_of	current_of	on columnar, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes nothing, and the other session's value stays	15;16;17;18;19	2026-12-04	main's source: tuple_get_latest_tid is unimplemented and raises 0A000;tuple_get_latest_tid moves the TID to the next row number
 current_of	current_of	on columnar, at READ COMMITTED, after another session's pgcolumnar.compact_rewrite commits, UPDATE ... WHERE CURRENT OF changes nothing, without an error, and the row keeps its value	15;16;17;18;19	2026-12-04	main's source: tuple_get_latest_tid is unimplemented and raises 0A000
 current_of	current_of	on columnar, at READ COMMITTED, after another session's pgcolumnar.recluster commits, UPDATE ... WHERE CURRENT OF changes nothing, without an error, and the row keeps its value	15;16;17;18;19	2026-12-04	main's source: tuple_get_latest_tid is unimplemented and raises 0A000
@@ -1796,6 +1801,7 @@ current_of	current_of	on columnar, seq, after 'FETCH 1500 FROM x;', UPDATE ... W
 current_of	current_of	on columnar, seq, after 'FETCH ABSOLUTE 2345 FROM x;', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched	15;16;17;18;19	2026-12-04	main's source: tuple_get_latest_tid is unimplemented and raises 0A000;tuple_get_latest_tid moves the TID to the next row number
 current_of	current_of	on columnar, the custom scan under SCROLL, after 'FETCH 10 FROM x; FETCH BACKWARD 3 FROM x;', the cursor is not updatable (24000)	15;16;17;18;19	never	-
 current_of	current_of	on columnar, the custom scan under SCROLL, after 'FETCH LAST FROM x;', the cursor is not updatable (24000)	15;16;17;18;19	never	-
+current_of	current_of	on columnar, the small table's plain SELECT still uses the custom scan (#2464)	15;16;17;18;19	2026-12-09	SKIPALL: the hook never adds the custom scan
 current_of	current_of	on columnar, with late materialization off, a cursor filtering on v, after 500 rows, updates exactly the row last fetched	15;16;17;18;19	2026-12-04	main's source: tuple_get_latest_tid is unimplemented and raises 0A000;tuple_get_latest_tid moves the TID to the next row number
 current_of	current_of	on columnar, with late materialization on, a cursor filtering on v, after 500 rows, updates exactly the row last fetched	15;16;17;18;19	2026-12-04	main's source: tuple_get_latest_tid is unimplemented and raises 0A000;tuple_get_latest_tid moves the TID to the next row number
 current_of	current_of	on h, UPDATE ... WHERE CURRENT OF after the last row is refused (24000)	15;16;17;18;19	never	-
@@ -1813,6 +1819,11 @@ current_of	current_of	premise: on heap, a cursor declared FOR UPDATE, index, aft
 current_of	current_of	premise: on heap, a cursor over a TID range, after 3 rows, updates exactly the row last fetched	15;16;17;18;19	never	-
 current_of	current_of	premise: on heap, a positioned DELETE after a positioned UPDATE at one position deletes the new version	15;16;17;18;19	never	-
 current_of	current_of	premise: on heap, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again	15;16;17;18;19	never	-
+current_of	current_of	premise: on heap, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched	15;16;17;18;19	never	-
+current_of	current_of	premise: on heap, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched	15;16;17;18;19	never	-
+current_of	current_of	premise: on heap, a small table's delete ... WHERE CURRENT OF changes the row fetched	15;16;17;18;19	never	-
+current_of	current_of	premise: on heap, a small table's positioned UPDATE uses a Tid Scan	15;16;17;18;19	never	-
+current_of	current_of	premise: on heap, a small table's update ... WHERE CURRENT OF changes the row fetched	15;16;17;18;19	never	-
 current_of	current_of	premise: on heap, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes its new version	15;16;17;18;19	never	-
 current_of	current_of	premise: on heap, another session's VACUUM FULL waits for the open cursor and times out (55P03), and UPDATE ... WHERE CURRENT OF changes the fetched row	15;16;17;18;19	never	-
 current_of	current_of	premise: on heap, bitmap, after 'FETCH 1 FROM x;', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched	15;16;17;18;19	never	-
@@ -6205,6 +6216,207 @@ maintenance_rollback	maintenance_rollback	premise: the table holds the rows it w
 maintenance_rollback	maintenance_rollback	recluster changed the row groups inside its transaction	15;16;17;18;19	never	-
 maintenance_rollback	maintenance_rollback	vacuum changed the row groups inside its transaction	15;16;17;18;19	never	-
 maintenance_rollback	maintenance_rollback	vacuum_sorted changed the row groups inside its transaction	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	add_projection: a former owner who waited for the lock is refused (42501)	15;16;17;18;19	2026-12-10	columnar_projection.c: pgcolumnar_add_projection does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	add_projection: a non-owner is refused (42501) with no ownership change	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	add_projection: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: caller role unchanged after refusal	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: every evaluation ran as the owner, security-restricted	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: the caller is the current user again once it returns	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: the caller's search_path is back once it returns	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: caller role unchanged after refusal	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: every evaluation ran as the owner, security-restricted	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: the caller is the current user again once it returns	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: the caller's search_path is back once it returns	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact: a former owner who waited for the lock is refused (42501)	15;16;17;18;19	2026-12-10	columnar_vacuum.c: pgcolumnar_compact does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact: a non-owner is refused (42501) with no ownership change	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: RESET role restores the caller after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: RESET role restores the caller after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: SET ROLE succeeds unrestricted after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: SET ROLE succeeds unrestricted after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: caller role unchanged after refusal	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: current_user is the caller again after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: current_user is the caller again after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: every evaluation ran as the owner, security-restricted	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner switches to the caller instead of relowner;columnar_vacuum.c: switch_to_owner without SECURITY_RESTRICTED_OPERATION;columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner without RestrictSearchPath (PG 17 and later);columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: search_path is back after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: search_path is back after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: the caller is the current user again once it returns	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored)
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: the caller's search_path is back once it returns	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted)
+maintenance_runs_as_owner	maintenance_runs_as_owner	debug_advance_reserved_offset: a former owner who waited for the lock is refused (42501)	15;16;17;18;19	2026-12-10	columnar_vacuum.c: pgcolumnar_debug_advance_reserved_offset does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	debug_advance_reserved_offset: a non-owner is refused (42501) with no ownership change	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	debug_advance_reserved_offset: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
+maintenance_runs_as_owner	maintenance_runs_as_owner	debug_set_metapage_version: a former owner who waited for the lock is refused (42501)	15;16;17;18;19	2026-12-10	columnar_vacuum.c: pgcolumnar_debug_set_metapage_version does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	debug_set_metapage_version: a non-owner is refused (42501) with no ownership change	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	debug_set_metapage_version: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
+maintenance_runs_as_owner	maintenance_runs_as_owner	drop_projection: a former owner who waited for the lock is refused (42501)	15;16;17;18;19	2026-12-10	columnar_projection.c: pgcolumnar_drop_projection does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	drop_projection: a non-owner is refused (42501) with no ownership change	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	drop_projection: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
+maintenance_runs_as_owner	maintenance_runs_as_owner	expire: a former owner who waited for the lock is refused (42501)	15;16;17;18;19	2026-12-10	columnar_vacuum.c: pgcolumnar_expire does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	expire: a non-owner is refused (42501) with no ownership change	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	expire: a non-owner's refused call keeps the 3000 rows	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	expire: the heir's 3000 rows are kept after the refused call	15;16;17;18;19	2026-12-10	columnar_vacuum.c: pgcolumnar_expire does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	expire: the owner's own call removes the 3000 expired rows	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
+maintenance_runs_as_owner	maintenance_runs_as_owner	expire: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: RESET role restores the caller after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: RESET role restores the caller after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: SET ROLE succeeds unrestricted after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: SET ROLE succeeds unrestricted after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: caller role unchanged after refusal	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: current_user is the caller again after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: current_user is the caller again after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: every evaluation ran as the owner, security-restricted	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner switches to the caller instead of relowner;columnar_vacuum.c: switch_to_owner without SECURITY_RESTRICTED_OPERATION;columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner without RestrictSearchPath (PG 17 and later);columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: search_path is back after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: search_path is back after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: the caller is the current user again once it returns	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored)
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: the caller's search_path is back once it returns	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted)
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: add_projection finished after the table passed to the heir	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: add_projection passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: cluster evaluated mallory's index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: cluster finished after the ownership change committed	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: cluster passed the pre-lock check and queued on m's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: cluster_hilbert evaluated mallory's index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: cluster_hilbert finished after the ownership change committed	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: cluster_hilbert passed the pre-lock check and queued on m's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: compact finished after the table passed to the heir	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: compact passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: compact_rewrite evaluated mallory's index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: compact_rewrite evaluated seen() and hit the planted error	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: compact_rewrite finished after the ownership change committed	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: compact_rewrite no-op evaluated no index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: compact_rewrite passed the pre-lock check and queued on m's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: compact_rewrite rewrote at least one group before the no-op pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: compact_rewrite was a no-op on the second pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: debug_advance_reserved_offset finished after the table passed to the heir	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: debug_advance_reserved_offset passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: debug_set_metapage_version finished after the table passed to the heir	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: debug_set_metapage_version passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: drop_projection finished after the table passed to the heir	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: drop_projection passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: expire finished after the table passed to the heir	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: expire passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: merge_small_groups evaluated mallory's index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: merge_small_groups evaluated seen() and hit the planted error	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: merge_small_groups finished after the ownership change committed	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: merge_small_groups no-op evaluated no index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: merge_small_groups passed the pre-lock check and queued on m's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: merge_small_groups retired at least one group	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: merge_small_groups rewrote at least one group before the no-op pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: merge_small_groups was a no-op on the second pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: pgc_mallory lacks USAGE on schema pgcolumnar before cluster	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: pgc_mallory lacks USAGE on schema pgcolumnar before cluster_hilbert	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: pgc_mallory lacks USAGE on schema pgcolumnar before compact_rewrite	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: pgc_mallory lacks USAGE on schema pgcolumnar before merge_small_groups	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: pgc_mallory lacks USAGE on schema pgcolumnar before recluster	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: pgc_mallory lacks USAGE on schema pgcolumnar before recluster_hilbert	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: pgc_mallory lacks USAGE on schema pgcolumnar before vacuum	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: pgc_mallory lacks USAGE on schema pgcolumnar before vacuum_sorted	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster evaluated mallory's index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster evaluated seen() and hit the planted error	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster finished after the ownership change committed	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster no-op evaluated no index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster passed the pre-lock check and queued on m's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster rewrote at least one group before the no-op pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster was a no-op on the second pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster_hilbert evaluated mallory's index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster_hilbert evaluated seen() and hit the planted error	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster_hilbert finished after the ownership change committed	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster_hilbert no-op evaluated no index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster_hilbert passed the pre-lock check and queued on m's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster_hilbert rewrote at least one group before the no-op pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: recluster_hilbert was a no-op on the second pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of cluster is a superuser	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of cluster_hilbert is a superuser	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of compact_rewrite is a superuser	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of compact_rewrite is a superuser before the no-op pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of compact_rewrite is a superuser before the savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of merge_small_groups is a superuser	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of merge_small_groups is a superuser before the no-op pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of merge_small_groups is a superuser before the savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of recluster is a superuser	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of recluster is a superuser before the no-op pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of recluster is a superuser before the savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of recluster_hilbert is a superuser	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of recluster_hilbert is a superuser before the no-op pass	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of recluster_hilbert is a superuser before the savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of vacuum is a superuser	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of vacuum_sorted is a superuser	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: truncate finished after the table passed to the heir	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: truncate passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vacuum evaluated mallory's index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vacuum finished after the ownership change committed	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vacuum passed the pre-lock check and queued on m's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vacuum_sorted evaluated mallory's index code	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vacuum_sorted finished after the ownership change committed	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vacuum_sorted passed the pre-lock check and queued on m's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vm_is_visible finished after the table passed to the heir	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vm_is_visible passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vm_selftest finished after the table passed to the heir	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vm_selftest passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: RESET role restores the caller after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: RESET role restores the caller after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: SET ROLE succeeds unrestricted after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: SET ROLE succeeds unrestricted after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: caller role unchanged after refusal	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: current_user is the caller again after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: current_user is the caller again after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: every evaluation ran as the owner, security-restricted	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner switches to the caller instead of relowner;columnar_vacuum.c: switch_to_owner without SECURITY_RESTRICTED_OPERATION;columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner without RestrictSearchPath (PG 17 and later);columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: search_path is back after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: search_path is back after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: the caller is the current user again once it returns	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: the caller's search_path is back once it returns	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: RESET role restores the caller after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: RESET role restores the caller after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: SET ROLE succeeds unrestricted after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: SET ROLE succeeds unrestricted after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: caller role unchanged after refusal	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: current_user is the caller again after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: current_user is the caller again after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: every evaluation ran as the owner, security-restricted	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner switches to the caller instead of relowner;columnar_vacuum.c: switch_to_owner without SECURITY_RESTRICTED_OPERATION;columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner without RestrictSearchPath (PG 17 and later);columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: search_path is back after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: search_path is back after savepoint rollback	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: the caller is the current user again once it returns	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: the caller's search_path is back once it returns	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted)
+maintenance_runs_as_owner	maintenance_runs_as_owner	truncate: a former owner who waited for the lock is refused (42501)	15;16;17;18;19	2026-12-10	columnar_vacuum.c: pgcolumnar_truncate does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	truncate: a non-owner is refused (42501) with no ownership change	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	truncate: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: caller role unchanged after refusal	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: every evaluation ran as the owner, security-restricted	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: the caller is the current user again once it returns	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: the caller's search_path is back once it returns	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: caller role unchanged after refusal	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: every evaluation ran as the owner, security-restricted	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: the caller is the current user again once it returns	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: the caller's search_path is back once it returns	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vm_is_visible: a former owner who waited for the lock is refused (42501)	15;16;17;18;19	2026-12-10	columnar_visibilitymap.c: pgcolumnar_vm_is_visible does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	vm_is_visible: a non-owner is refused (42501) with no ownership change	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vm_is_visible: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
+maintenance_runs_as_owner	maintenance_runs_as_owner	vm_selftest: a former owner who waited for the lock is refused (42501)	15;16;17;18;19	2026-12-10	columnar_visibilitymap.c: pgcolumnar_vm_selftest does not call PgColumnarRequireTableOwnerAfterLock after table_open;main before #2472: no ownership recheck after table_open in the nine entry points
+maintenance_runs_as_owner	maintenance_runs_as_owner	vm_selftest: a non-owner is refused (42501) with no ownership change	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vm_selftest: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
 moved_row_conflict	moved_row_conflict	DO NOTHING on a moved row whose sources are frozen skips	15;16;17;18;19	2026-12-02	-
 moved_row_conflict	moved_row_conflict	DO NOTHING on a row a concurrent merge_small_groups moved skips, as heap does	15;16;17;18;19	2026-12-02	M9 columnar_vacuum.c merge_run writes its groups without the rewrite stamp
 moved_row_conflict	moved_row_conflict	DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3)	15;16;17;18;19	2026-12-02	M8 columnar_tableam.c tuple_satisfies_snapshot reads row_group before its first early return, on every call
