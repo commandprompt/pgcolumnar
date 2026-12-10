@@ -816,6 +816,250 @@ def _rc_vacuum(dsn):
     return f"groups:{g0}->{g1}|del:{d}"
 
 
+def _in_hold_gate(dsn, pid):
+    """yes once the backend pid holds the gate (class 115) and is paused at a hold point"""
+    deadline = time.monotonic() + 10
+    with psycopg.connect(dsn, autocommit=True) as w:
+        while time.monotonic() < deadline:
+            if w.execute("SELECT count(*) FROM pg_stat_activity a WHERE a.pid = %s "
+                         "AND a.wait_event_type = 'Extension' AND EXISTS (SELECT 1 FROM pg_locks l "
+                         "WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.objsubid = 115 "
+                         "AND l.granted)", (pid,)).fetchone()[0] > 0:
+                return "yes"
+            time.sleep(0.05)
+    return "timeout"
+
+
+def _gate_pass(dsn, am):
+    """a holds FOR KEY SHARE on row 2000, c deletes row 5 and pauses holding the gate in its
+    tag test, then a FOR UPDATE NOWAIT of row 1 and a FOR UPDATE SKIP LOCKED over rows 1 to
+    3 (#2095 gate review) -> as the shell's gatepass()"""
+    t = "gp" + am[0]
+    _fresh(dsn, t, am)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    c = psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=30s")
+    got = {}
+    h = "-"
+    try:
+        a.execute(f"SELECT v FROM {t} WHERE id = 2000 FOR KEY SHARE").fetchall()
+        c.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+        c.execute("SET pgcolumnar.row_lock_count_hold = 'gate'")
+        ct = _run_into(c, f"DELETE FROM {t} WHERE id = 5", got, "D")
+        if am == "pgcolumnar":
+            h = _in_hold_gate(dsn, c.info.backend_pid)
+        nw = _q(dsn, f"SELECT id FROM {t} WHERE id = 1 FOR UPDATE NOWAIT") or "none"
+        sk = _q(dsn, f"SELECT id FROM {t} WHERE id BETWEEN 1 AND 3 ORDER BY id LIMIT 1 "
+                     "FOR UPDATE SKIP LOCKED") or "none"
+        ct.join(60)
+        a.rollback()
+    finally:
+        a.close()
+        c.close()
+    return f"hold:{h} nowait:{nw} skip:{sk} del:{got.get('D', 'no outcome')}"
+
+
+def _fresh4(dsn, t, am="pgcolumnar"):
+    """_fresh, with rows 3001 to 4000 added -> as the shell's fresh4()"""
+    _fresh(dsn, t, am)
+    rl1._one(dsn, f"INSERT INTO {t} SELECT g, 0 FROM generate_series(3001, 4000) g")
+
+
+def _budget(dsn, pid):
+    """the row tags and group pins pid holds, and its gate locks -> as the shell's budget()"""
+    with psycopg.connect(dsn, autocommit=True) as w:
+        return w.execute("SELECT count(*) FILTER (WHERE objsubid IN (114, 116)) || ',' || "
+                         "count(*) FILTER (WHERE objsubid = 115) FROM pg_locks "
+                         "WHERE pid = %s AND locktype = 'advisory' AND granted", (pid,)).fetchone()[0]
+
+
+def _esc_pair(dsn, am, m1, m2, i):
+    """a locks rows 1 to 1022 in m1 and b rows 2001 to 3022 in m2, the 1024 the budget
+    allows each, then a locks rows 1023 to 1100 and b rows 3023 to 3100 and row 1050,
+    both past the budget (#2095 gate review, B1) -> as the shell's escpair()"""
+    t = f"ep{am[0]}{i}"
+    _fresh4(dsn, t, am)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    got = {}
+    pre = "-"
+    try:
+        a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1022 ORDER BY id {m1}) s").fetchall()
+        b.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 2001 AND 3022 "
+                  f"ORDER BY id {m2}) s").fetchall()
+        if am == "pgcolumnar":
+            pre = f"{_budget(dsn, a.info.backend_pid)}/{_budget(dsn, b.info.backend_pid)}"
+        a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 1023 AND 1100 "
+                  f"ORDER BY id {m1}) s").fetchall()
+        bt = _run_into(b, f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 3023 AND 3100 "
+                          f"OR id = 1050 ORDER BY id DESC {m2}) s", got, "b")
+        with psycopg.connect(dsn, autocommit=True) as w:
+            o = rl1._watch(w, b.info.backend_pid, bt)
+        a.rollback()
+        bt.join(60)
+        b.rollback()
+    finally:
+        a.close()
+        b.close()
+    return f"pre:{pre} b:{o}"
+
+
+def _cross_pass(dsn, am):
+    """a locks rows 1 to 1500 FOR KEY SHARE and escalates, then a FOR UPDATE NOWAIT of row
+    1400 (#2095 gate review) -> as the shell's crosspass()"""
+    t = "cp" + am[0]
+    _fresh4(dsn, t, am)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    try:
+        a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1500 ORDER BY id "
+                  "FOR KEY SHARE) s").fetchall()
+        r = _q(dsn, f"SELECT id FROM {t} WHERE id = 1400 FOR UPDATE NOWAIT") or "none"
+        a.rollback()
+    finally:
+        a.close()
+    return r
+
+
+def _gate_queue(dsn, am):
+    """a holds FOR KEY SHARE on row 3900, c deletes row 3500 and pauses holding the gate,
+    b escalates over rows 1 to 1500 FOR UPDATE, then a FOR UPDATE NOWAIT of row 2000
+    (#2095 gate review, B2) -> as the shell's gatequeue()"""
+    t = "gq" + am[0]
+    _fresh4(dsn, t, am)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    c = psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=30s")
+    got = {}
+    h = "-"
+    try:
+        a.execute(f"SELECT v FROM {t} WHERE id = 3900 FOR KEY SHARE").fetchall()
+        c.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+        c.execute("SET pgcolumnar.row_lock_count_hold = 'gate'")
+        ct = _run_into(c, f"DELETE FROM {t} WHERE id = 3500", got, "D")
+        if am == "pgcolumnar":
+            h = _in_hold_gate(dsn, c.info.backend_pid)
+        bt = _run_into(b, f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1500 "
+                          "ORDER BY id FOR UPDATE) s", got, "E")
+        time.sleep(1)
+        nw = _q(dsn, f"SELECT id FROM {t} WHERE id = 2000 FOR UPDATE NOWAIT") or "none"
+        ct.join(60)
+        bt.join(60)
+        b.rollback()
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+        c.close()
+    return f"hold:{h} nowait:{nw} esc:{got.get('E', 'no outcome')} del:{got.get('D', 'no outcome')}"
+
+
+def _queue_cycle(dsn, am):
+    """a escalates FOR SHARE over rows 1 to 1500, b reaches the budget with FOR SHARE, c's
+    FOR UPDATE of row 3900 queues at the FOR SHARE gate, a updates row 2500 and waits for
+    b, then b's FOR SHARE goes past the budget (#2095 gate review) -> as the shell's
+    queuecycle()"""
+    t = "qc" + am[0]
+    _fresh4(dsn, t, am)
+    a = psycopg.connect(dsn, options="-c statement_timeout=120s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    c = psycopg.connect(dsn, options="-c statement_timeout=120s")
+    got = {}
+    pre = "-"
+    try:
+        a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1500 ORDER BY id FOR SHARE) s").fetchall()
+        b.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 2001 AND 3022 "
+                  "ORDER BY id FOR SHARE) s").fetchall()
+        if am == "pgcolumnar":
+            pre = _budget(dsn, b.info.backend_pid)
+        with psycopg.connect(dsn, autocommit=True) as w:
+            ct = _run_into(c, f"SELECT id FROM {t} WHERE id = 3900 FOR UPDATE", got, "c")
+            co = rl1._watch(w, c.info.backend_pid, ct)
+            at = _run_into(a, f"UPDATE {t} SET v = 7 WHERE id = 2500", got, "a")
+            ao = rl1._watch(w, a.info.backend_pid, at)
+        try:
+            bo = rl1._outcome(b.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN "
+                                        "3023 AND 3100 ORDER BY id FOR SHARE) s"))
+        except psycopg.Error as exc:
+            bo = rl1._err(exc)
+        b.rollback()
+        at.join(60)
+        a.rollback()
+        ct.join(60)
+        c.rollback()
+    finally:
+        a.close()
+        b.close()
+        c.close()
+    return f"pre:{pre} c:{co} a:{ao} b:{bo}"
+
+
+def _wait_holds(dsn, am):
+    """a escalates FOR SHARE over rows 1 to 1500, b reaches the budget with FOR KEY SHARE,
+    c's FOR UPDATE of row 3900 waits at the FOR SHARE gate, then b's FOR KEY SHARE goes
+    past the budget (#2095 gate review) -> as the shell's waitholds()"""
+    t = "wh" + am[0]
+    _fresh4(dsn, t, am)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    c = psycopg.connect(dsn, options="-c statement_timeout=120s")
+    got = {}
+    pre = "-"
+    try:
+        a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1500 ORDER BY id FOR SHARE) s").fetchall()
+        b.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 2001 AND 3022 "
+                  "ORDER BY id FOR KEY SHARE) s").fetchall()
+        if am == "pgcolumnar":
+            pre = _budget(dsn, b.info.backend_pid)
+        with psycopg.connect(dsn, autocommit=True) as w:
+            ct = _run_into(c, f"SELECT id FROM {t} WHERE id = 3900 FOR UPDATE", got, "c")
+            co = rl1._watch(w, c.info.backend_pid, ct)
+        try:
+            bo = rl1._outcome(b.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN "
+                                        "3023 AND 3100 ORDER BY id FOR KEY SHARE) s"))
+        except psycopg.Error as exc:
+            bo = rl1._err(exc)
+        b.rollback()
+        a.rollback()
+        ct.join(60)
+        c.rollback()
+    finally:
+        a.close()
+        b.close()
+        c.close()
+    return f"pre:{pre} c:{co} b:{bo}"
+
+
+def _esc_cycle(dsn, am):
+    """b holds row 9 and rows 2001 to 3020 FOR UPDATE, the 1024 the budget allows, a
+    escalates over rows 100 to 1200 and waits for row 9, then b locks rows 3021 to 3100
+    and row 150, past the budget (#2095 gate review) -> as the shell's esccycle()"""
+    t = "ec" + am[0]
+    _fresh4(dsn, t, am)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    got = {}
+    pre = "-"
+    try:
+        b.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id = 9 OR id BETWEEN 2001 AND 3020 "
+                  "ORDER BY id FOR UPDATE) s").fetchall()
+        if am == "pgcolumnar":
+            pre = _budget(dsn, b.info.backend_pid)
+        a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 100 AND 1200 "
+                  "ORDER BY id FOR UPDATE) s").fetchall()
+        at = _run_into(a, f"SELECT id FROM {t} WHERE id = 9 FOR UPDATE", got, "a")
+        with psycopg.connect(dsn, autocommit=True) as w:
+            rl1._watch(w, a.info.backend_pid, at)
+        bt = _run_into(b, f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 3021 AND 3100 "
+                          "OR id = 150 ORDER BY id DESC FOR UPDATE) s", got, "b")
+        at.join(60)
+        bt.join(60)
+        a.rollback()
+        b.rollback()
+    finally:
+        a.close()
+        b.close()
+    return f"pre:{pre} dl:{sum(1 for k in ('a', 'b') if got.get(k) == '40P01')}"
+
+
 @pytest.fixture(scope="module")
 def rp(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -865,6 +1109,22 @@ def rp(pgc_cluster):
         r["followheld"] = _follow_held(dsn)
         r["fkpin"] = _fk_pin(dsn)
         r["rcvacuum"] = _rc_vacuum(dsn)
+        r["gatepassheap"] = _gate_pass(dsn, "heap")
+        r["gatepass"] = _gate_pass(dsn, "pgcolumnar")
+        for i, m1, m2 in ((1, "FOR UPDATE", "FOR UPDATE"), (2, "FOR SHARE", "FOR NO KEY UPDATE"),
+                          (3, "FOR KEY SHARE", "FOR SHARE"), (4, "FOR SHARE", "FOR SHARE")):
+            r[f"escpairheap{i}"] = _esc_pair(dsn, "heap", m1, m2, i)
+            r[f"escpair{i}"] = _esc_pair(dsn, "pgcolumnar", m1, m2, i)
+        r["crosspassheap"] = _cross_pass(dsn, "heap")
+        r["crosspass"] = _cross_pass(dsn, "pgcolumnar")
+        r["gatequeueheap"] = _gate_queue(dsn, "heap")
+        r["gatequeue"] = _gate_queue(dsn, "pgcolumnar")
+        r["queuecycleheap"] = _queue_cycle(dsn, "heap")
+        r["queuecycle"] = _queue_cycle(dsn, "pgcolumnar")
+        r["waitholdsheap"] = _wait_holds(dsn, "heap")
+        r["waitholds"] = _wait_holds(dsn, "pgcolumnar")
+        r["esccycleheap"] = _esc_cycle(dsn, "heap")
+        r["esccycle"] = _esc_cycle(dsn, "pgcolumnar")
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
     finally:
@@ -1050,6 +1310,106 @@ def test_fk_pin(rp, expect):
 def test_rc_vacuum(rp, expect):
     expect.text(rp["rcvacuum"], "groups:4->4|del:55P03",
                 "a FOR KEY SHARE at READ COMMITTED carried onto a row's new version still makes a DELETE of it wait after VACUUM")
+
+
+def test_gate_pass_heap(rp, expect):
+    expect.text(rp["gatepassheap"], "hold:- nowait:1 skip:1 del:ok",
+                "heap control: a FOR UPDATE NOWAIT and a FOR UPDATE SKIP LOCKED of a free row both get it while another session deletes a different row")
+
+
+def test_gate_pass(rp, expect):
+    expect.text(rp["gatepass"], "hold:yes nowait:1 skip:1 del:ok",
+                "a FOR UPDATE NOWAIT and a FOR UPDATE SKIP LOCKED of a free row both get it while a writer of a different row holds the gate in its tag test")
+
+
+def test_esc_pair_heap_1(rp, expect):
+    expect.text(rp["escpairheap1"], "pre:- b:waits",
+                "heap control: past the budget, b's FOR UPDATE of a row a holds FOR UPDATE waits for a")
+
+
+def test_esc_pair_1(rp, expect):
+    expect.text(rp["escpair1"], "pre:1024,0/1024,0 b:waits",
+                "two escalated lockers: b's FOR UPDATE of a row escalated a holds FOR UPDATE waits for a")
+
+
+def test_esc_pair_heap_2(rp, expect):
+    expect.text(rp["escpairheap2"], "pre:- b:waits",
+                "heap control: past the budget, b's FOR NO KEY UPDATE of a row a holds FOR SHARE waits for a")
+
+
+def test_esc_pair_2(rp, expect):
+    expect.text(rp["escpair2"], "pre:1024,0/1024,0 b:waits",
+                "two escalated lockers: b's FOR NO KEY UPDATE of a row escalated a holds FOR SHARE waits for a")
+
+
+def test_esc_pair_heap_3(rp, expect):
+    expect.text(rp["escpairheap3"], "pre:- b:none",
+                "heap control: past the budget, b's FOR SHARE of a row a holds FOR KEY SHARE does not wait for a")
+
+
+def test_esc_pair_3(rp, expect):
+    expect.text(rp["escpair3"], "pre:1024,0/1024,0 b:none",
+                "two escalated lockers: b's FOR SHARE of a row escalated a holds FOR KEY SHARE does not wait for a")
+
+
+def test_esc_pair_heap_4(rp, expect):
+    expect.text(rp["escpairheap4"], "pre:- b:none",
+                "heap control: past the budget, b's FOR SHARE of a row a holds FOR SHARE does not wait for a")
+
+
+def test_esc_pair_4(rp, expect):
+    expect.text(rp["escpair4"], "pre:1024,0/1024,0 b:none",
+                "two escalated lockers: b's FOR SHARE of a row escalated a holds FOR SHARE does not wait for a")
+
+
+def test_cross_pass_heap(rp, expect):
+    expect.text(rp["crosspassheap"], "55P03",
+                "heap control: a FOR UPDATE NOWAIT of a row a 1500-row FOR KEY SHARE holds gets 55P03")
+
+
+def test_cross_pass(rp, expect):
+    expect.text(rp["crosspass"], "55P03",
+                "a FOR UPDATE NOWAIT of a row an escalated FOR KEY SHARE holds past its budget gets 55P03")
+
+
+def test_gate_queue_heap(rp, expect):
+    expect.text(rp["gatequeueheap"], "hold:- nowait:2000 esc:ok:1500 del:ok",
+                "heap control: a FOR UPDATE NOWAIT of a free row gets it while a 1500-row FOR UPDATE runs beside a writer of a different row")
+
+
+def test_gate_queue(rp, expect):
+    expect.text(rp["gatequeue"], "hold:yes nowait:2000 esc:ok:1500 del:ok",
+                "a FOR UPDATE NOWAIT of a free row gets it while an escalating FOR UPDATE waits for a writer that holds the gate in its tag test")
+
+
+def test_queue_cycle_heap(rp, expect):
+    expect.text(rp["queuecycleheap"], "pre:- c:none a:waits b:ok:78",
+                "heap control: a 78-row FOR SHARE goes on beside a FOR SHARE holder that waits for it and a FOR UPDATE of another row")
+
+
+def test_queue_cycle(rp, expect):
+    expect.text(rp["queuecycle"], "pre:1024,0 c:waits a:waits b:ok:78",
+                "an escalating FOR SHARE refused only by a passer queued at its gate waits in the queue, and the deadlock detector lets it on")
+
+
+def test_wait_holds_heap(rp, expect):
+    expect.text(rp["waitholdsheap"], "pre:- c:none b:ok:78",
+                "heap control: a 78-row FOR KEY SHARE goes on beside a 1500-row FOR SHARE and a FOR UPDATE of another row")
+
+
+def test_wait_holds(rp, expect):
+    expect.text(rp["waitholds"], "pre:1024,0 c:waits b:ok:78",
+                "an escalating FOR KEY SHARE goes on while a FOR UPDATE passer waits at another mode's gate: the waiting passer holds no gate")
+
+
+def test_esc_cycle_heap(rp, expect):
+    expect.text(rp["esccycleheap"], "pre:- dl:1",
+                "heap control: two lockers that each wait for a row the other holds deadlock: one gets 40P01")
+
+
+def test_esc_cycle(rp, expect):
+    expect.text(rp["esccycle"], "pre:1024,0 dl:1",
+                "an escalator waiting at its gate for a locker that waits on it is a deadlock: one gets 40P01, and neither hangs")
 
 
 def test_pin_no_crash(rp, expect):
