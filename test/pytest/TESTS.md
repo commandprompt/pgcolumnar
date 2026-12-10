@@ -488,6 +488,7 @@ behaviour, the source of that number is named.
 - [440. test_native_reclaim_wraparound.py: a range freed 2^31 transactions ago is reused and truncated](#440-test_native_reclaim_wraparoundpy-a-range-freed-231-transactions-ago-is-reused-and-truncated)
 - [441. test_unique_check_catalog_lock.py: no unique index insert waits on a catalog lock under the btree leaf lock](#441-test_unique_check_catalog_lockpy-no-unique-index-insert-waits-on-a-catalog-lock-under-the-btree-leaf-lock)
 - [442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw](#442-test_fk_crosscheckpy-a-foreign-key-action-at-repeatable-read-or-serializable-does-not-change-a-columnar-row-the-transaction-never-saw)
+- [443. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner](#443-test_maintenance_runs_as_ownerpy-a-maintenance-verb-runs-the-owners-index-code-as-the-owner)
 
 ## 1. How to read a test in here
 
@@ -19372,3 +19373,54 @@ Red on main on PG 18, in both harnesses: the ten arms fail and the other nine ch
 | `test_refused_cascade_update_leaves_nothing` | the same after a refused ON UPDATE CASCADE |
 | `test_premise_rewrite_moved_the_rows` | premise: a concurrent `compact_rewrite` rewrote one group and moved T's ten rows to new row numbers; VACUUM moved none of heap's |
 | `test_cascade_deletes_rows_a_rewrite_moved` | at REPEATABLE READ, ON DELETE CASCADE deletes the rows T saw that the rewrite moved, as heap: they are judged by their source xmin, not their group's. The value carries the move count |
+
+## 443. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner
+
+A privilege fix, test-first (#2053). An online rewrite puts each moved row back into every index itself (`PgColumnarIndexInsertRow`), so it evaluates the owner's index expressions and partial-index predicates. They ran as the caller. The maintenance daemon calls `compact_rewrite` and `recluster` as the bootstrap superuser, so an unprivileged owner's function ran as a superuser. Core's `cluster_rel` and `index_build` switch to the owner with `SECURITY_RESTRICTED_OPERATION` on every supported major (CVE-2022-1552), and the verbs now do the same. `merge_small_groups` (#2254, which landed after this fix was written) re-inserts the rows of every run it merges by the same route, so it had the same hole and switches too.
+
+`pgc_mallory` owns the table and is nothing else, and lacks `USAGE ON SCHEMA pgcolumnar`. Her function `seen()` is one index's expression and another's predicate. It raises a NOTICE naming `current_user`, whether setting `role` is refused (which is how a security-restricted operation shows from SQL), and the `search_path` it runs under. The setting is always rolled back. A superuser runs each verb in one transaction. Every notice must read `user=pgc_mallory restricted=yes`. Its `search_path` must be `pg_catalog, pg_temp` from PostgreSQL 17, where the switch calls `RestrictSearchPath()` as core's `index_build` does, and the caller's own path on 15 and 16, which have no such call. Afterwards `current_user` and `search_path` must be the caller's again. A premise per verb: the function ran at least once, and `pgc_mallory` lacks `USAGE` on schema `pgcolumnar`.
+
+`merge_small_groups` merges only runs of small, all-visible groups, so its arm has its own fixture: 600 separately committed single-row INSERTs at `stripe_row_limit` 1000, settled (no older snapshot in the database) and vacuumed, as `test_row_group_merge.py` builds them, with the same two indexes. A second premise holds that it retired at least one group, so a merge that did nothing cannot pass.
+
+To close the TOCTOU ownership window (#2053 review), every verb rechecks ownership after `table_open` (`require_table_owner_after_lock`) before `switch_to_owner` or `reindex_relation`. If `ALTER TABLE ... OWNER TO` commits while a former owner is queued inside `table_open`, the recheck closes the relation and refuses with `42501` without running index code as the new owner. Subtransaction abort (`SAVEPOINT` / `ROLLBACK TO SAVEPOINT`) and early-return no-op paths also restore `current_user`, `search_path`, and unrestricted `SET ROLE`.
+
+On main, `compact_rewrite`, `recluster` and `recluster_hilbert` failed with `user=postgres restricted=no`. So did `merge_small_groups` on this branch with main merged in, before it switched, with both premises holding. `vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` passed, because they rebuild through `index_build`; they stay as controls. `compact` and `expire` evaluate no index code (zero notices), so they are not arms.
+
+Removal proof on PG 18: each mutant fails at least one test.
+
+| mutant | fails |
+| --- | --- |
+| no switch in `compact_rewrite` | `compact_rewrite` |
+| no switch in `recluster_verb` | `recluster`, `recluster_hilbert` |
+| no switch in `merge_small_groups` | `merge_small_groups` |
+| switch without `SECURITY_RESTRICTED_OPERATION` | the four rewrite verbs |
+| switch to the caller instead of the owner | the four rewrite verbs |
+| caller's user id not restored | the four rewrite verbs |
+| GUC nest level not restored (`search_path` stays restricted) | the four rewrite verbs |
+| no `RestrictSearchPath()` (PG 17 and 18) | the four rewrite verbs |
+
+**The shell twin** is `test/maintenance_runs_as_owner.sh` (#2056 review): the same 153 checks under the same names (`compare_to_bash.py`: 0 missing). Its race arm is the same lock interleaving: the holder session keeps `ALTER TABLE m OWNER TO` the superuser uncommitted until the poll has seen mallory's `SET ROLE` session waiting for `m`'s relation lock. Every name is unique, because the ledger gate refuses a key that covers two checks: the USAGE premise names its verb (`premise: pgc_mallory lacks USAGE on schema pgcolumnar before <verb>`), and the superuser premise of the savepoint and no-op tests says which (`... is a superuser before the savepoint rollback`, `... before the no-op pass`). These were renamed in this file to match.
+
+Removal proof for the twin pair on PG 18, shell suite / pytest file (pytest stops a test at its first failure, and the race test raises an unnamed AssertionError when the verb succeeds, so its counts are by test):
+
+| mutant | shell checks red | pytest tests red |
+| --- | --- | --- |
+| `require_table_owner_after_lock` never refuses | 16: the eight race arms (`refused with 42501`) and the eight `index code never ran` | 8: the race test for all eight verbs |
+| no switch in the four online rewrites | 8: owner and restricted-path arms | 4 |
+| switch without `SECURITY_RESTRICTED_OPERATION` | 4: owner arms | 4 |
+| switch to the caller instead of the owner | 4: owner arms | 4 |
+| caller's user id not restored | 16: four `current user again`, and four no-op arms each for `current_user`, `SET ROLE`, `RESET role` | 8 (plus 8 teardown errors) |
+| GUC nest level not restored | 8: four `search_path is back` and four `search_path is back after no-op` | 8 |
+| no `RestrictSearchPath()` | 4: restricted-path arms | 4 |
+| `restore_caller` only when the verb rewrote or retired a group | 16: the four no-op arms of each online rewrite | 4 |
+
+Ledger: 153 rows, 48 dated by the mutants above, 105 `never`. The `never` rows are the premises, the controls (`vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert` in the superuser test, which core's `index_build` switches), the `caller role unchanged after refusal` arms, and the savepoint arms: subtransaction abort, not the extension, puts back the user id, the security context and the GUC nest level, so no change to the extension can redden them.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_a_superuser_runs_the_owners_index_code_as_the_owner` | one arm per row-rewriting verb, run by a superuser on mallory's table while `pgc_mallory` lacks `USAGE` on `pgcolumnar`: the caller is a superuser, mallory lacks `pgcolumnar` usage, and mallory's code ran (premises), and `merge_small_groups` retired at least one group (premise); every evaluation reported `user=pgc_mallory restricted=yes`, under `search_path` `pg_catalog, pg_temp` from 17 and the caller's path on 15/16; `current_user` and `search_path` are the caller's once the verb returns |
+| `test_ownership_change_while_waiting_for_lock_is_refused` | one arm per row-rewriting verb: mallory passes the pre-lock check and blocks in `table_open` behind a superuser transaction running `ALTER TABLE m OWNER TO`; once the owner change commits, the verb fails with `42501`, evaluates zero index code, and leaves mallory's role unchanged |
+| `test_error_inside_switched_rewrite_restores_caller_on_savepoint_rollback` | one arm per online rewrite verb: when `seen()` raises `P0001` mid-rewrite inside a `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` restores `current_user`, `search_path`, and unrestricted `SET ROLE` in the outer transaction |
+| `test_noop_rewrite_restores_caller` | one arm per online rewrite verb: a second call with zero qualifying work (premise: returned 0 and evaluated zero index code) restores `current_user`, `search_path`, and unrestricted `SET ROLE` |
