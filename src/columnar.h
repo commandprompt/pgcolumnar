@@ -1417,6 +1417,7 @@ extern void PgColumnarRowLockHold(void);
 #define PGCOLUMNAR_COUNT_HOLD_LOCKER	3	/* a locker, after its tag, before the marks */
 #define PGCOLUMNAR_COUNT_HOLD_PIN		4	/* a locker, after its tag, before its pin (step 5) */
 #define PGCOLUMNAR_COUNT_HOLD_TEST		5	/* a writer, between publish and tag test (#2461) */
+#define PGCOLUMNAR_COUNT_HOLD_GATE		6	/* a writer, holding its own mode's gate in its tag test */
 extern int	pgcolumnar_row_lock_count_hold;
 extern void PgColumnarRowCountHold(int point);
 extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,

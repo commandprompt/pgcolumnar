@@ -138,6 +138,7 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"locker", PGCOLUMNAR_COUNT_HOLD_LOCKER, false},
 	{"pin", PGCOLUMNAR_COUNT_HOLD_PIN, false},
 	{"test", PGCOLUMNAR_COUNT_HOLD_TEST, false},
+	{"gate", PGCOLUMNAR_COUNT_HOLD_GATE, false},
 	{NULL, 0, false}
 };
 
@@ -8940,8 +8941,8 @@ _PG_init(void)
 							NULL, NULL, NULL);
 
 	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
-							 "Dev/test: the step 4d, step 5 or #2461 point that pauses for row_lock_hold_ms.",
-							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag.",
+							 "Dev/test: the step 4d, step 5, #2461 or gate point that pauses for row_lock_hold_ms.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test.",
 							 &pgcolumnar_row_lock_count_hold,
 							 PGCOLUMNAR_COUNT_HOLD_NONE,
 							 pgcolumnar_count_hold_options,
