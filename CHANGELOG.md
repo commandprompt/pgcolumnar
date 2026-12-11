@@ -1170,6 +1170,26 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A scan now costs what the query's projection is rather than what the
+  relation's column count is, so adding columns to a table no longer slows down
+  queries that never name them (#2478). The row producer decoded exactly the
+  projected columns, as #338 intended, and then walked every other column of the
+  relation once per row to write an explicit NULL into it: ~1.4 ns per column
+  per row, on a Datum array nothing above the scan reads. Measured on one
+  projected column of 1,000,000 rows, a 1,600-column table scanned in 2,268 ms
+  against the same data in a heap at 73 ms; it is now 89 ms, and the cost is
+  flat in width as the heap's is. Filling those NULLs had cost more than four
+  times what decoding every one of the columns would have. The producer is now
+  bounded by the projection on all five of its per-row loops (single pass, the
+  deleted-row skip, both late-materialization passes, and the per-vector qual
+  walk), with the unprojected columns given the same zero Datum and explicit
+  NULL in one pass instead of one per column, so what a caller sees is
+  unchanged. A relation whose columns are all projected -- the narrow common
+  case, a whole-row reference, a system column, `count(*)` -- keeps its previous
+  loop exactly. Nothing covered this before, which is how it survived: it costs
+  no extra buffer, allocates nothing, and no EXPLAIN counter reports it. The new
+  `test/wide_table_projection.sh` asserts the cost does not scale with width,
+  and `bench/run_bench_width.sh` walks the ladder against a heap control.
 - `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a small
   columnar table on PG 18 and 19 (#2464). They failed with 0A000 "WHERE CURRENT OF
   is not supported for this table type", where heap changed the row. Core runs a
