@@ -68,6 +68,7 @@
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
+#include "storage/lmgr.h"
 
 #define PEXPORT_MAGIC		0x50455850	/* 'PEXP' */
 #define PEXPORT_KEY_HEADER	0
@@ -1094,6 +1095,14 @@ pgcolumnar_parallel_export_parquet(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("must be superuser or a member of the pg_write_server_files role to export to server files")));
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
+
 	{
 		AclResult	ac = pg_class_aclcheck(relid, GetUserId(), ACL_SELECT);
 

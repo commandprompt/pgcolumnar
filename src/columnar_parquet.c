@@ -66,6 +66,7 @@
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
 #include "utils/uuid.h"
+#include "storage/lmgr.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_export_parquet);
 
@@ -2199,6 +2200,13 @@ pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
 		cfgp = &cfg;
 		PgColumnarObjStoreConfigForServer(server->serverid, cfgp);
 	}
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
 
 	/*
 	 * SELECT on the source, before the file is opened (#559). The server-file
