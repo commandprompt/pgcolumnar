@@ -10964,7 +10964,7 @@ The pytest twin of `test/recluster_extent.sh` (ported for #1341), every check by
 
 ### Every test
 
-Whether the insert ran during the rewrite is asked of the server before the insert begins. The run must claim at least one row and no more than the base. The projection arm first reads its projection back from the catalog, so a failed `add_projection` cannot turn it into a second arm without one.
+Whether the insert ran during the rewrite is asked of the server before the insert begins. The run must claim at least one row and no more than the base. The held-writer arm first checks that the writer's 5000 rows committed and that its recluster reported groups reclustered. Before #2475 it threw both away, so a failed recluster read as a wrong count. The projection arm first reads its projection back from the catalog, so a failed `add_projection` cannot turn it into a second arm without one.
 
 | test | what it holds |
 | --- | --- |
@@ -10978,6 +10978,8 @@ Whether the insert ran during the rewrite is asked of the server before the inse
 | `test_the_run_does_not_claim_rows_written_during_the_rewrite` | the run does not claim rows written during the rewrite |
 | `test_the_counts_still_cover_every_stored_row` | the counts still cover every stored row |
 | `test_the_concurrent_rows_are_reported_as_appended` | the concurrent rows are reported as appended |
+| `test_the_held_writer_rows_committed` | premise: the held writer's 5000 rows committed |
+| `test_the_recluster_beside_the_held_writer_reported_groups` | premise: the recluster beside the held writer reported groups reclustered |
 | `test_a_group_numbered_below_the_run_is_not_ordered` | a group numbered below the run is not counted as ordered |
 | `test_the_rows_below_the_run_are_appended` | the rows written below the run are reported as appended |
 | `test_the_id_drawn_below_counts_cover_every_row` | the id-drawn-below counts still cover every stored row |
