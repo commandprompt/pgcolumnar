@@ -418,6 +418,7 @@ SUITES=(
 	vm_clear_on_renumber
 	vm_privilege
 	wal_envelope
+	wide_table_projection
 	write_fsst_compressed
 	write_minmax_fastpath
 	zlib_optional

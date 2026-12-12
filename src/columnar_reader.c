@@ -137,6 +137,20 @@ struct PgColumnarReadState
 	bool	   *colWanted;			/* [natts] */
 	bool		allColumnsWanted;	/* true when colWanted is all true */
 
+	/*
+	 * The same projection as a list of indices, so the per-row producer can be
+	 * bounded by what the query reads instead of by the relation's width. Guard
+	 * in the loop body, which is what colWanted alone allows, still walks every
+	 * column of the relation once per row: at 1,600 columns that was ~1.4 ns per
+	 * column per row paid on columns nothing above the scan ever looks at, and a
+	 * scan of a wide table cost ~30x a heap scan of the same data for it. Only
+	 * valid when allColumnsWanted is false; the all-wanted case keeps its
+	 * straight 0..natts loop, where this would be the same walk with one more
+	 * indirection.
+	 */
+	int		   *wantedCols;			/* [nWanted], ascending; NULL if all wanted */
+	int			nWanted;
+
 	SkipPredicate *predicates;		/* [numPredicates], in readContext */
 	int		   *predOrder;		/* [numPredicates]: indices, most selective first */
 	int			numPredicates;
@@ -619,6 +633,72 @@ pgcolumnar_row_skip_column(PgColumnarReadState *rs, int c, Datum *values, bool *
 		pgcolumnar_skip_value(att, &rs->nativeValueCursor[c], rs->nativeValueEnd[c]);
 }
 
+/*
+ * pgcolumnar_set_wanted_cols
+ *		Flatten colWanted into the ascending list of indices the per-row loops
+ *		iterate, so they are bounded by the projection rather than by the width
+ *		of the relation.
+ *
+ * Built once per reader, beside colWanted and from colWanted, so the two cannot
+ * disagree: every site that changes the projection calls this immediately after.
+ * Left NULL when every column is wanted, which is both the common case and the
+ * one where the list would buy nothing.
+ */
+static void
+pgcolumnar_set_wanted_cols(PgColumnarReadState *readState)
+{
+	int			pc;
+
+	/*
+	 * PgColumnarReadSetProjection may call this over an earlier projection, and
+	 * frees what it replaces for the same reason it bms_frees the old bitmap.
+	 * The field is palloc0'd with the read state, so the first call frees
+	 * nothing.
+	 */
+	if (readState->wantedCols != NULL)
+		pfree(readState->wantedCols);
+	readState->wantedCols = NULL;
+	readState->nWanted = 0;
+
+	if (readState->allColumnsWanted)
+		return;
+
+	readState->wantedCols = palloc(sizeof(int) * readState->natts);
+	for (pc = 0; pc < readState->natts; pc++)
+	{
+		if (readState->colWanted[pc])
+			readState->wantedCols[readState->nWanted++] = pc;
+	}
+}
+
+/*
+ * pgcolumnar_row_fill_unwanted
+ *		Give every column of the row the answer an unprojected column gets, in
+ *		one pass, so the caller can then write over just the wanted ones.
+ *
+ * This is exactly what the per-column `else` branches of
+ * pgcolumnar_row_read_column and pgcolumnar_row_skip_column write -- a zero
+ * Datum and an explicit NULL -- so a producer that memsets and then visits only
+ * wantedCols leaves values[] and nulls[] byte for byte what the full walk left.
+ * The point is the bound, not the semantics: the walk it replaces costs ~1.4 ns
+ * per column per row, where two memsets over the same arrays are a few hundred
+ * sequential stores.
+ *
+ * values is cleared as well as nulls. With nulls[c] true nothing may read
+ * values[c], so leaving it alone would be defensible -- but the per-row context
+ * is reset under this, which would make a surviving Datum a dangling pointer
+ * rather than merely stale, and `ExecStoreVirtualTuple` advertises every
+ * attribute as valid. The clear is what the old loop did; it costs ~2% of what
+ * that loop cost (measured), and it buys the property that nothing downstream
+ * can tell the difference.
+ */
+static inline void
+pgcolumnar_row_fill_unwanted(PgColumnarReadState *rs, Datum *values, bool *nulls)
+{
+	memset(values, 0, sizeof(Datum) * rs->natts);
+	memset(nulls, true, sizeof(bool) * rs->natts);
+}
+
 /* -------------------------------------------------------------------------
  * sequential scan
  * ------------------------------------------------------------------------- */
@@ -706,6 +786,7 @@ PgColumnarBeginReadWithStorage(Relation rel, Snapshot snapshot,
 			readState->colWanted[pc] = readState->allColumnsWanted ||
 				bms_is_member(pc, projectedColumns);
 	}
+	pgcolumnar_set_wanted_cols(readState);
 
 	readState->started = false;
 	readState->exhausted = false;
@@ -2802,17 +2883,40 @@ pgcolumnar_native_qual_skipvec(PgColumnarReadState *rs, int vecCount)
 			MemoryContextReset(rs->rowContext);
 			oldContext = MemoryContextSwitchTo(rs->rowContext);
 
-			for (c = 0; c < rs->natts; c++)
+			/*
+			 * The payload is not decoded yet (pass 1); the qual never reads it,
+			 * so a NULL placeholder completes the tuple harmlessly. Written in
+			 * bulk when there is a projection, with the qual columns built over
+			 * it; see the matching loop in the producer for why wantedCols
+			 * reaches every column this needs.
+			 */
+			if (rs->allColumnsWanted)
 			{
-				if (native_is_qual_column(rs, c))
-					pgcolumnar_row_read_column(rs, c, rs->nativeQualValues,
-											 rs->nativeQualNulls);
-				else
+				for (c = 0; c < rs->natts; c++)
 				{
-					/* payload is not decoded yet (pass 1); the qual never reads
-					 * it, so a NULL placeholder completes the tuple harmlessly. */
-					rs->nativeQualValues[c] = (Datum) 0;
-					rs->nativeQualNulls[c] = true;
+					if (native_is_qual_column(rs, c))
+						pgcolumnar_row_read_column(rs, c, rs->nativeQualValues,
+												 rs->nativeQualNulls);
+					else
+					{
+						rs->nativeQualValues[c] = (Datum) 0;
+						rs->nativeQualNulls[c] = true;
+					}
+				}
+			}
+			else
+			{
+				int			w;
+
+				pgcolumnar_row_fill_unwanted(rs, rs->nativeQualValues,
+											 rs->nativeQualNulls);
+				for (w = 0; w < rs->nWanted; w++)
+				{
+					int			wc = rs->wantedCols[w];
+
+					if (native_is_qual_column(rs, wc))
+						pgcolumnar_row_read_column(rs, wc, rs->nativeQualValues,
+												 rs->nativeQualNulls);
 				}
 			}
 
@@ -3569,20 +3673,64 @@ pgcolumnar_native_next_row(PgColumnarReadState *rs, Datum *values, bool *nulls,
 			 */
 			if (deleted)
 			{
-				for (c = 0; c < rs->natts; c++)
-					pgcolumnar_row_skip_column(rs, c, values, nulls);
+				if (rs->allColumnsWanted)
+				{
+					for (c = 0; c < rs->natts; c++)
+						pgcolumnar_row_skip_column(rs, c, values, nulls);
+				}
+				else
+				{
+					/*
+					 * Only a wanted column has a cursor to advance --
+					 * pgcolumnar_row_skip_column no-ops on the rest -- and the
+					 * NULLs it would write for them are what the fill wrote.
+					 */
+					int			w;
+
+					pgcolumnar_row_fill_unwanted(rs, values, nulls);
+					for (w = 0; w < rs->nWanted; w++)
+						pgcolumnar_row_skip_column(rs, rs->wantedCols[w], values, nulls);
+				}
 			}
 			else
 			{
-				/* Pass one: only what the qual reads. */
-				for (c = 0; c < rs->natts; c++)
+				/*
+				 * Pass one: only what the qual reads, and the fill supplies the
+				 * explicit NULLs this pass used to write column by column.
+				 *
+				 * Iterating wantedCols reaches every qual column, because
+				 * pgcolumnar_projected_columns pulls Vars from the qual as well
+				 * as the targetlist, so the projection contains them by
+				 * construction. Nothing rests on that invariant, though: an
+				 * unwanted qual column would read as NULL through
+				 * pgcolumnar_row_read_column's first test anyway, which is the
+				 * same NULL the fill leaves. Skipping it is what the old loop
+				 * already did, one branch later.
+				 */
+				if (rs->allColumnsWanted)
 				{
-					if (qualCols[c])
-						pgcolumnar_row_read_column(rs, c, values, nulls);
-					else
+					for (c = 0; c < rs->natts; c++)
 					{
-						values[c] = (Datum) 0;
-						nulls[c] = true;
+						if (qualCols[c])
+							pgcolumnar_row_read_column(rs, c, values, nulls);
+						else
+						{
+							values[c] = (Datum) 0;
+							nulls[c] = true;
+						}
+					}
+				}
+				else
+				{
+					int			w;
+
+					pgcolumnar_row_fill_unwanted(rs, values, nulls);
+					for (w = 0; w < rs->nWanted; w++)
+					{
+						int			wc = rs->wantedCols[w];
+
+						if (qualCols[wc])
+							pgcolumnar_row_read_column(rs, wc, values, nulls);
 					}
 				}
 
@@ -3606,15 +3754,38 @@ pgcolumnar_native_next_row(PgColumnarReadState *rs, Datum *values, bool *nulls,
 					keep = filter(filterArg);
 				MemoryContextSwitchTo(rs->rowContext);
 
-				/* Pass two: the rest, built only if the row survived. */
-				for (c = 0; c < rs->natts; c++)
+				/*
+				 * Pass two: the rest, built only if the row survived. An
+				 * unwanted column has nothing to build and no cursor to
+				 * advance, and pass one's fill already gave it its NULL.
+				 */
+				if (rs->allColumnsWanted)
 				{
-					if (qualCols[c])
-						continue;
-					if (keep)
-						pgcolumnar_row_read_column(rs, c, values, nulls);
-					else
-						pgcolumnar_row_skip_column(rs, c, values, nulls);
+					for (c = 0; c < rs->natts; c++)
+					{
+						if (qualCols[c])
+							continue;
+						if (keep)
+							pgcolumnar_row_read_column(rs, c, values, nulls);
+						else
+							pgcolumnar_row_skip_column(rs, c, values, nulls);
+					}
+				}
+				else
+				{
+					int			w;
+
+					for (w = 0; w < rs->nWanted; w++)
+					{
+						int			wc = rs->wantedCols[w];
+
+						if (qualCols[wc])
+							continue;
+						if (keep)
+							pgcolumnar_row_read_column(rs, wc, values, nulls);
+						else
+							pgcolumnar_row_skip_column(rs, wc, values, nulls);
+					}
 				}
 			}
 
@@ -3636,9 +3807,24 @@ pgcolumnar_native_next_row(PgColumnarReadState *rs, Datum *values, bool *nulls,
 		/*
 		 * The single-pass path every other caller takes: build every projected
 		 * column, including for a deleted row so the cursors stay aligned.
+		 *
+		 * Bounded by the projection, not by the relation (#2478). The all-wanted
+		 * case keeps the straight loop: it is the common narrow-table path, and
+		 * every column is visited either way.
 		 */
-		for (c = 0; c < rs->natts; c++)
-			pgcolumnar_row_read_column(rs, c, values, nulls);
+		if (rs->allColumnsWanted)
+		{
+			for (c = 0; c < rs->natts; c++)
+				pgcolumnar_row_read_column(rs, c, values, nulls);
+		}
+		else
+		{
+			int			w;
+
+			pgcolumnar_row_fill_unwanted(rs, values, nulls);
+			for (w = 0; w < rs->nWanted; w++)
+				pgcolumnar_row_read_column(rs, rs->wantedCols[w], values, nulls);
+		}
 
 		MemoryContextSwitchTo(oldContext);
 
@@ -4069,6 +4255,17 @@ PgColumnarReadSetProjection(PgColumnarReadState *readState,
 	for (pc = 0; pc < readState->natts; pc++)
 		readState->colWanted[pc] = readState->allColumnsWanted ||
 			bms_is_member(pc, projectedColumns);
+
+	/*
+	 * Its own switch, for the same reason the bms_copy above has one: this
+	 * allocates, and the list must be owned by the read state's context beside
+	 * colWanted rather than by whatever context the setter was called from. The
+	 * colWanted loop between them needs no switch because it only writes into an
+	 * array that already exists.
+	 */
+	old = MemoryContextSwitchTo(readState->readContext);
+	pgcolumnar_set_wanted_cols(readState);
+	MemoryContextSwitchTo(old);
 }
 
 /*
