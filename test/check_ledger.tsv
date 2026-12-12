@@ -12446,6 +12446,8 @@ recluster_extent	recluster_extent	no row was rewritten and also kept	15;16;17;18
 recluster_extent	recluster_extent	noproj: a full recluster claims every row	15;16;17;18;19	2026-10-20	the online recluster records no extent at all
 recluster_extent	recluster_extent	noproj: a full recluster leaves nothing appended	15;16;17;18;19	2026-10-20	the online recluster records no extent at all
 recluster_extent	recluster_extent	premise: the concurrent insert was not in the rewrite's work set	15;16;17;18;19	never	-
+recluster_extent	recluster_extent	premise: the held writer's 5000 rows committed	15;16;17;18;19	never	-
+recluster_extent	recluster_extent	premise: the recluster beside the held writer reported groups reclustered	15;16;17;18;19	never	-
 recluster_extent	recluster_extent	the concurrent rows are reported as appended	15;16;17;18;19	2026-10-20	the run claims every group, below and above the rewrite (#342)
 recluster_extent	recluster_extent	the counts still cover every stored row	15;16;17;18;19	never	-
 recluster_extent	recluster_extent	the id-drawn-below counts still cover every stored row	15;16;17;18;19	never	-

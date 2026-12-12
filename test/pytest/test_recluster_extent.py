@@ -142,8 +142,9 @@ def re_(pgc_cluster):
             "SELECT pg_sleep(12); COMMIT;",))
         hold.start()
         time.sleep(3)
-        d.run("SELECT pgcolumnar.recluster('d', 'id', 'k')")
+        r["d recluster"] = d.n("SELECT pgcolumnar.recluster('d', 'id', 'k')")
         hold.join()
+        r["d late"] = d.n("SELECT count(*) FROM d WHERE v LIKE 'late%'")
         r["d sorted"], r["d appended"] = d.ss("sorted_rows", "d"), d.ss("appended_rows", "d")
         r["d cover"] = d.q("SELECT (sorted_rows + appended_rows = (SELECT sum(rowcount) FROM pgcolumnar.stats('d')))::text "
                            "FROM pgcolumnar.sort_status('d')")
@@ -210,6 +211,16 @@ def test_the_concurrent_rows_are_reported_as_appended(re_, expect):
     a = re_["appended"]
     expect.text(("yes" if a > 0 else "no") if isinstance(a, int) else f"no ({a})", "yes",
                 "the concurrent rows are reported as appended")
+
+
+def test_the_held_writer_rows_committed(re_, expect):
+    expect.num(re_["d late"], 5000, "premise: the held writer's 5000 rows committed")
+
+
+def test_the_recluster_beside_the_held_writer_reported_groups(re_, expect):
+    n = re_["d recluster"]
+    expect.text(("yes" if n > 0 else f"no ({n})") if isinstance(n, int) else f"no ({n})", "yes",
+                "premise: the recluster beside the held writer reported groups reclustered")
 
 
 def test_a_group_numbered_below_the_run_is_not_ordered(re_, expect):

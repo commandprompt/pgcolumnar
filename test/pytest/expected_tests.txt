@@ -3263,4 +3263,5 @@ guard_tests 961
 # restated after merging origin/main (7803c04a) into fix/2053-index-rebuild-owner:
 # 10213 + 24 (the 24 tests of test_maintenance_runs_as_owner.py, #2053 + #2053 review) = 10237.
 # #2472 (OffgridwithJD): 10237 + 27 (test_maintenance_runs_as_owner.py: the race test, the non-owner control and the owner control, nine entry points each) = 10264.
-cluster_tests 10264
+# #2475 follow-up (jdatcmd): 10264 + 2 (test_recluster_extent.py, the held-writer arm's two premises) = 10266.
+cluster_tests 10266
