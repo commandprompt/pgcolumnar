@@ -214,6 +214,21 @@ psql_run "DELETE FROM h WHERE id % 7 = 0;"
 run_case "after deleting every seventh row, the survivors still decode" \
 	"SELECT md5(string_agg(c0002, ',' ORDER BY id)), count(*) FROM @T@"
 
+# AND THE SAME THING ON THE FILTERED PATH, which is a DIFFERENT cursor walk from
+# the one above and was covered by no arm of this suite (@jdatcmd, reviewing
+# #2479). The arm above runs without a qual, so it takes the single-pass
+# producer; a deleted row on the late-materialization path advances its cursors
+# in the filtered loop instead. Measured: a mutant that removes the filtered
+# path's skip for a deleted row passes every other check here and is caught only
+# by column_projection.sh, which is the suite this one exists not to lean on.
+#
+# The qual is on c0003, which the target list never selects, so the row is
+# decoded in two passes with the delete sitting between them; the answer is a
+# hash of every surviving value rather than a count, because a count survives a
+# decode that has slipped by one row.
+run_case "after the delete, a qual on a column the target list never selects" \
+	"SELECT md5(string_agg(c0002, ',' ORDER BY id)), count(*) FROM @T@ WHERE c0003 = 'b7'"
+
 # ADD COLUMN with a constant default is served from the attribute's missing value
 # rather than from the group, because the groups already on disk have no chunk for
 # it. A bulk NULL fill written over the top of that would turn the default into a

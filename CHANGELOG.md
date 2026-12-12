@@ -1189,7 +1189,12 @@ true until the next version shipped.
   loop exactly. Nothing covered this before, which is how it survived: it costs
   no extra buffer, allocates nothing, and no EXPLAIN counter reports it. The new
   `test/wide_table_projection.sh` asserts the cost does not scale with width,
-  and `bench/run_bench_width.sh` walks the ladder against a heap control.
+  with `test/pytest/test_wide_table_projection.py` as its twin, and
+  `bench/run_bench_width.sh` walks the ladder against a heap control. Both
+  harnesses also cover the deleted-row cursor walk on the FILTERED path -- a
+  delete followed by a qual on a column the target list never selects -- which
+  is a different walk from the unfiltered one and which no arm of this suite
+  reached before (@jdatcmd, reviewing #2479).
 - `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a small
   columnar table on PG 18 and 19 (#2464). They failed with 0A000 "WHERE CURRENT OF
   is not supported for this table type", where heap changed the row. Core runs a
