@@ -1060,6 +1060,161 @@ def _esc_cycle(dsn, am):
     return f"pre:{pre} dl:{sum(1 for k in ('a', 'b') if got.get(k) == '40P01')}"
 
 
+def _upsert_carried_key(dsn, am):
+    """#2474 review: a key-changing ON CONFLICT DO UPDATE whose statement snapshot
+    predates a concurrent non-key UPDATE must still wait for an open child INSERT's
+    carried FOR KEY SHARE and leave no orphan -> as the shell's upsert_carried_key()"""
+    tp = "uck" + am[0]
+    tc = tp + "_c"
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {tc}, {tp} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {tp} (id int PRIMARY KEY, v int) USING {am}")
+    rl1._one(dsn, f"CREATE TABLE {tc} (pid int REFERENCES {tp}(id))")
+    rl1._one(dsn, f"INSERT INTO {tp} VALUES (1, 1)")
+    a = _held(dsn, f"INSERT INTO {tc} VALUES (1)")
+    b = _held(dsn, f"UPDATE {tp} SET v = 2 WHERE id = 1")
+    c = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    got = {}
+    try:
+        ct = _run_into(c, f"INSERT INTO {tp} VALUES (1, 99) "
+                          "ON CONFLICT (id) DO UPDATE SET id = 2, v = 99", got, "u2")
+        with psycopg.connect(dsn, autocommit=True) as w:
+            rl1._watch(w, c.info.backend_pid, ct)
+        b.commit()
+        with psycopg.connect(dsn, autocommit=True) as w:
+            w2 = rl1._watch(w, c.info.backend_pid, ct)
+        a.commit()
+        ct.join(60)
+        if got.get("u2", "").startswith("ok"):
+            c.commit()
+        else:
+            c.rollback()
+    finally:
+        a.close()
+        b.close()
+        c.close()
+    orphans = rl1._read(dsn, f"SELECT count(*) FROM {tc} WHERE NOT EXISTS "
+                             f"(SELECT 1 FROM {tp} WHERE {tp}.id = {tc}.pid)")
+    return f"w:{w2} u2:{got.get('u2', 'no outcome')} orphans:{orphans}"
+
+
+def _upsert_carried_nokey(dsn, am):
+    """#2474 review: a non-key ON CONFLICT DO UPDATE whose statement snapshot predates
+    a concurrent non-key UPDATE must still carry an open child INSERT's FOR KEY SHARE
+    forward so a DELETE waits -> as the shell's upsert_carried_nokey()"""
+    tp = "ucn" + am[0]
+    tc = tp + "_c"
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {tc}, {tp} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {tp} (id int PRIMARY KEY, v int) USING {am}")
+    rl1._one(dsn, f"CREATE TABLE {tc} (pid int REFERENCES {tp}(id))")
+    rl1._one(dsn, f"INSERT INTO {tp} VALUES (1, 1)")
+    a = _held(dsn, f"INSERT INTO {tc} VALUES (1)")
+    b = _held(dsn, f"UPDATE {tp} SET v = 2 WHERE id = 1")
+    c = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    got = {}
+    try:
+        ct = _run_into(c, f"INSERT INTO {tp} VALUES (1, 99) "
+                          "ON CONFLICT (id) DO UPDATE SET v = 99", got, "u2")
+        with psycopg.connect(dsn, autocommit=True) as w:
+            rl1._watch(w, c.info.backend_pid, ct)
+        b.commit()
+        ct.join(60)
+        if got.get("u2", "").startswith("ok"):
+            c.commit()
+        else:
+            c.rollback()
+        d = _state(dsn, f"DELETE FROM {tp} WHERE id = 1")
+        a.commit()
+    finally:
+        a.close()
+        b.close()
+        c.close()
+    orphans = rl1._read(dsn, f"SELECT count(*) FROM {tc} WHERE NOT EXISTS "
+                             f"(SELECT 1 FROM {tp} WHERE {tp}.id = {tc}.pid)")
+    return f"u2:{got.get('u2', 'no outcome')} del:{d} orphans:{orphans}"
+
+
+def _expire_carried(dsn):
+    """#2474 review: expire skips a group holding a moved row whose carried record
+    names an open child INSERT's FOR KEY SHARE, and retires it once the holder ends
+    -> as the shell's expire_carried()"""
+    tp, tc = "ecp", "ecc"
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {tc}, {tp} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {tp} (id int PRIMARY KEY, ts timestamptz NOT NULL, v int) USING pgcolumnar")
+    rl1._one(dsn, f"SELECT pgcolumnar.set_options('{tp}', ttl_column => 'ts', ttl_interval => '1 day')")
+    rl1._one(dsn, f"CREATE TABLE {tc} (pid int REFERENCES {tp}(id))")
+    rl1._one(dsn, f"INSERT INTO {tp} VALUES (1, now() - interval '10 days', 1)")
+    a = _held(dsn, f"INSERT INTO {tc} VALUES (1)")
+    try:
+        rl1._one(dsn, f"UPDATE {tp} SET v = 2 WHERE id = 1")
+        live = _q(dsn, f"SELECT pgcolumnar.expire('{tp}')")
+        a.commit()
+    finally:
+        a.close()
+    orphans = rl1._read(dsn, f"SELECT count(*) FROM {tc} WHERE NOT EXISTS "
+                             f"(SELECT 1 FROM {tp} WHERE {tp}.id = {tc}.pid)")
+    rl1._one(dsn, f"DELETE FROM {tc}")
+    ended = _q(dsn, f"SELECT pgcolumnar.expire('{tp}')")
+    return f"live:{live}|orphans:{orphans} ended:{ended}"
+
+
+def _esc_skip_no_leak(dsn, am):
+    """#2474 review: past the budget on table A, a SKIP LOCKED on table B that skips
+    a busy row (tag-busy or writer-marked) must not leak storage gates on table B
+    -> as the shell's esc_skip_no_leak()"""
+    ta, tb = "esa" + am[0], "esb" + am[0]
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {ta}, {tb} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {ta} (id int PRIMARY KEY, v int) USING {am}")
+    rl1._one(dsn, f"CREATE TABLE {tb} (id int PRIMARY KEY, v int) USING {am}")
+    if am == "pgcolumnar":
+        rl1._one(dsn, f"SELECT pgcolumnar.set_options('{ta}', stripe_row_limit => 1000)")
+    rl1._one(dsn, f"INSERT INTO {ta} SELECT g, 0 FROM generate_series(1, 1022) g")
+    rl1._one(dsn, f"INSERT INTO {tb} VALUES (1, 0), (2, 0), (3, 0)")
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    pre = "-"
+    try:
+        a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {ta} ORDER BY id FOR KEY SHARE) s").fetchall()
+        if am == "pgcolumnar":
+            pre = _budget(dsn, a.info.backend_pid)
+        b.execute(f"SELECT id FROM {tb} WHERE id = 1 FOR UPDATE").fetchall()
+        skip1 = a.execute(f"SELECT count(*) FROM (SELECT id FROM {tb} WHERE id = 1 "
+                          "FOR UPDATE SKIP LOCKED) s").fetchone()[0]
+        free1 = _q(dsn, f"SELECT 'ok:' || id FROM {tb} WHERE id = 3 FOR UPDATE NOWAIT")
+        b.rollback()
+        b.execute(f"DELETE FROM {tb} WHERE id = 2")
+        skip2 = a.execute(f"SELECT count(*) FROM (SELECT id FROM {tb} WHERE id = 2 "
+                          "FOR UPDATE SKIP LOCKED) s").fetchone()[0]
+        free2 = _q(dsn, f"SELECT 'ok:' || id FROM {tb} WHERE id = 3 FOR UPDATE NOWAIT")
+        b.rollback()
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+    return f"pre:{pre} skip1:{skip1} free1:{free1} skip2:{skip2} free2:{free2}"
+
+
+def _relock_weaker_vs_esc(dsn, am):
+    """#2474 review: a session already holding FOR UPDATE on row 1 can re-lock row 1
+    FOR KEY SHARE NOWAIT beside an escalator holding FOR UPDATE on other rows
+    -> as the shell's relock_weaker_vs_esc()"""
+    t = "rwv" + am[0]
+    _fresh4(dsn, t, am)
+    a = _held(dsn, f"SELECT id FROM {t} WHERE id = 1 FOR UPDATE")
+    b = _held(dsn, f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 2 AND 1501 "
+                   "ORDER BY id FOR UPDATE) s")
+    try:
+        try:
+            ao = rl1._outcome(a.execute(f"SELECT id FROM {t} WHERE id = 1 FOR KEY SHARE NOWAIT"))
+        except psycopg.Error as exc:
+            ao = rl1._err(exc)
+        a.rollback()
+        b.rollback()
+    finally:
+        a.close()
+        b.close()
+    return ao
+
+
 @pytest.fixture(scope="module")
 def rp(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -1125,6 +1280,15 @@ def rp(pgc_cluster):
         r["waitholds"] = _wait_holds(dsn, "pgcolumnar")
         r["esccycleheap"] = _esc_cycle(dsn, "heap")
         r["esccycle"] = _esc_cycle(dsn, "pgcolumnar")
+        r["upskeyheap"] = _upsert_carried_key(dsn, "heap")
+        r["upskey"] = _upsert_carried_key(dsn, "pgcolumnar")
+        r["upsnokeyheap"] = _upsert_carried_nokey(dsn, "heap")
+        r["upsnokey"] = _upsert_carried_nokey(dsn, "pgcolumnar")
+        r["expcarried"] = _expire_carried(dsn)
+        r["escskipheap"] = _esc_skip_no_leak(dsn, "heap")
+        r["escskip"] = _esc_skip_no_leak(dsn, "pgcolumnar")
+        r["relockheap"] = _relock_weaker_vs_esc(dsn, "heap")
+        r["relock"] = _relock_weaker_vs_esc(dsn, "pgcolumnar")
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
     finally:
@@ -1410,6 +1574,51 @@ def test_esc_cycle_heap(rp, expect):
 def test_esc_cycle(rp, expect):
     expect.text(rp["esccycle"], "pre:1024,0 dl:1",
                 "an escalator waiting at its gate for a locker that waits on it is a deadlock: one gets 40P01, and neither hangs")
+
+
+def test_upsert_carried_key_heap(rp, expect):
+    expect.text(rp["upskeyheap"], "w:waits u2:23503 orphans:0",
+                "heap control: a key-changing ON CONFLICT DO UPDATE that waited for a non-key UPDATE still waits for an open child INSERT's FOR KEY SHARE and leaves no orphan")
+
+
+def test_upsert_carried_key(rp, expect):
+    expect.text(rp["upskey"], "w:waits u2:23503 orphans:0",
+                "a key-changing ON CONFLICT DO UPDATE that waited for a non-key UPDATE still waits for an open child INSERT's carried FOR KEY SHARE and leaves no orphan")
+
+
+def test_upsert_carried_nokey_heap(rp, expect):
+    expect.text(rp["upsnokeyheap"], "u2:ok del:55P03 orphans:0",
+                "heap control: a non-key ON CONFLICT DO UPDATE that waited for a non-key UPDATE keeps an open child INSERT's FOR KEY SHARE so a DELETE waits and leaves no orphan")
+
+
+def test_upsert_carried_nokey(rp, expect):
+    expect.text(rp["upsnokey"], "u2:ok del:55P03 orphans:0",
+                "a non-key ON CONFLICT DO UPDATE that waited for a non-key UPDATE carries an open child INSERT's FOR KEY SHARE forward so a DELETE waits and leaves no orphan")
+
+
+def test_expire_skips_a_live_record(rp, expect):
+    expect.text(rp["expcarried"], "live:0|orphans:0 ended:2",
+                "expire keeps the row group of a moved row whose carried record names an open child INSERT's FOR KEY SHARE, and retires it once the holder commits")
+
+
+def test_esc_skip_no_leak_heap(rp, expect):
+    expect.text(rp["escskipheap"], "pre:- skip1:0 free1:ok:3 skip2:0 free2:ok:3",
+                "heap control: a SKIP LOCKED that skips a busy row after 1022 locks on another table leaves a free row on that table lockable NOWAIT")
+
+
+def test_esc_skip_no_leak(rp, expect):
+    expect.text(rp["escskip"], "pre:1024,0 skip1:0 free1:ok:3 skip2:0 free2:ok:3",
+                "an escalated SKIP LOCKED that skips a busy row on another table releases its newly taken gates so a free row on that table stays lockable NOWAIT")
+
+
+def test_relock_weaker_vs_esc_heap(rp, expect):
+    expect.text(rp["relockheap"], "ok:1",
+                "heap control: a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while another session locks 1500 other rows FOR UPDATE")
+
+
+def test_relock_weaker_vs_esc(rp, expect):
+    expect.text(rp["relock"], "ok:1",
+                "a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table")
 
 
 def test_pin_no_crash(rp, expect):

@@ -1425,15 +1425,20 @@ extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,
 									TransactionId **xids);
 extern void PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber,
 									  LockTupleMode mode);
+/* flags for *fresh returned by PgColumnarRowTagLock (#2095, #2474 review) */
+#define PGCOLUMNAR_ROW_FRESH_TAG		0x01	/* below-budget row tag newly taken */
+#define PGCOLUMNAR_ROW_FRESH_ESC_GATE	0x02	/* escalators' gate newly taken */
+#define PGCOLUMNAR_ROW_FRESH_MODE_GATE	0x04	/* mode gate newly taken */
+
 extern TM_Result PgColumnarRowTagLock(Relation rel, uint64 rowNumber,
 									  LockTupleMode mode,
-									  LockWaitPolicy waitPolicy, bool *fresh);
+									  LockWaitPolicy waitPolicy, uint8 *fresh);
 extern bool PgColumnarRowLockHeldByMe(Relation rel, uint64 rowNumber);
 extern void PgColumnarRowTagRelease(Relation rel, uint64 rowNumber,
-									LockTupleMode mode);
+									LockTupleMode mode, uint8 fresh);
 extern TM_Result PgColumnarRowGroupPin(Relation rel, uint64 rowNumber,
 									   LockTupleMode mode,
-									   LockWaitPolicy waitPolicy, bool *fresh);
+									   LockWaitPolicy waitPolicy, uint8 *fresh);
 extern bool PgColumnarRewriteTryStoragePin(uint64 storageId);
 extern bool PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber);

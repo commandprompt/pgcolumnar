@@ -831,6 +831,8 @@ pin_rewrite_groups(uint64 storageId, uint64 *groups, int nGroups)
 		}
 		groups[kept++] = g;
 	}
+	if (live != NULL)
+		pfree(live);
 	return kept;
 }
 
@@ -3803,6 +3805,8 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	int64		retired = 0;
 	bool		storagePinTried = false;
 	bool		storagePinned = false;
+	uint64	   *liveRecords = NULL;
+	int			nLiveRecords = 0;
 	int			i;
 
 	PgColumnarRequireTableOwnerByOid(relid);
@@ -4085,18 +4089,48 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 			ListCell   *dc;
 
 			/*
-			 * #2095 step 5: a group a row lock pins keeps its rows past
-			 * retention this cycle. The pins are tried, never waited for, and
-			 * held to commit; expire takes no group lock to wait under. A busy
-			 * storage pin means an escalated row lock, so nothing is retired.
+			 * #2095 step 5 / #2474 review: a group a row lock pins, or that
+			 * holds a row with a live carried record (whose holder pins only
+			 * the older version's group), keeps its rows past retention this
+			 * cycle. The pins are tried, never waited for, and held to commit;
+			 * expire takes no group lock to wait under. A busy storage pin
+			 * means an escalated row lock, so nothing is retired.
 			 */
 			if (!storagePinTried)
 			{
 				storagePinTried = true;
 				storagePinned = PgColumnarRewriteTryStoragePin(storageId);
+				if (storagePinned)
+				{
+					Snapshot	snap = RegisterSnapshot(GetLatestSnapshot());
+
+					nLiveRecords = PgColumnarRowLockRecordLiveRows(storageId, snap,
+																   &liveRecords);
+					UnregisterSnapshot(snap);
+				}
 			}
 			if (!storagePinned || !PgColumnarRewriteTryGroupPin(storageId, rg->groupNumber))
 				continue;
+			if (nLiveRecords > 0)
+			{
+				bool		hasLiveRecord = false;
+				int			j;
+
+				for (j = 0; j < nLiveRecords; j++)
+				{
+					if (liveRecords[j] >= rg->firstRowNumber &&
+						liveRecords[j] < rg->firstRowNumber + rg->rowCount)
+					{
+						hasLiveRecord = true;
+						break;
+					}
+				}
+				if (hasLiveRecord)
+				{
+					PgColumnarRewriteUnpinGroup(storageId, rg->groupNumber);
+					continue;
+				}
+			}
 
 			foreach(dc, PgColumnarReadDeleteVectorList(storageId, rg->groupNumber,
 													  GetActiveSnapshot()))
@@ -4108,6 +4142,9 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 			retired++;
 		}
 	}
+
+	if (liveRecords != NULL)
+		pfree(liveRecords);
 
 	/* keep the lock until end of transaction, as compact does */
 	table_close(rel, NoLock);

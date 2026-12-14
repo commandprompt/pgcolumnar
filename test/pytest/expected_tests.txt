@@ -3271,4 +3271,5 @@ guard_tests 967
 # test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
 # suite states, thirteen of them) = 10281.
 # restated by jdatcmd onto e13369d1: 10281 + 489 (this branch's tests) = 10770.
-cluster_tests 10770
+# #2474 review: 10770 + 9 (test_row_lock_pin.py: upsert carried key/nokey, expire carried, escalated skip no leak, relock weaker vs escalator, 57 -> 66) = 10779.
+cluster_tests 10779

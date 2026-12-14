@@ -697,6 +697,13 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		PgColumnarLockChunkGroup(buf->storageId, chunk->stripeId);
 	}
 
+	/*
+	 * Invalidate pgcolumnar_wait_flushed_mark's free-group cache once every
+	 * group lock is held and before any delete_vector row is written (#2474
+	 * review), covering marks that overflowed RowMarkTable.
+	 */
+	PgColumnarRowMarkNoteFlush();
+
 	/* the group locks are held and no delete_vector row is written yet */
 	delete_flush_hold();
 

@@ -811,39 +811,78 @@ row_pass_wait_one(uint64 storageId, int m)
 }
 
 /*
+ * row_esc_release
+ *		Release whichever escalation gates this call newly acquired (#2474 review).
+ */
+static void
+row_esc_release(uint64 storageId, LockTupleMode mode, uint8 fresh)
+{
+	LOCKTAG		tag;
+
+	if ((fresh & PGCOLUMNAR_ROW_FRESH_MODE_GATE) != 0)
+	{
+		row_mode_gate_tag(&tag, storageId, mode);
+		LockRelease(&tag, ShareLock, false);
+	}
+	if ((fresh & PGCOLUMNAR_ROW_FRESH_ESC_GATE) != 0)
+	{
+		row_gate_tag(&tag, storageId, ROW_GATE_ESCALATORS);
+		LockRelease(&tag, row_tag_mode(mode), false);
+	}
+}
+
+/*
  * row_esc_take
  *		Past the budget: hold the escalators' gate in row_tag_mode(mode) and
  *		mode's gate in ShareLock, to commit. Returns false when the caller may
  *		not wait and a conflicting holder is there, or the queue alone refuses.
+ *		Records newly acquired gates in *escFresh so a SKIP LOCKED caller that
+ *		later skips the row releases what this call took (#2474 review).
  */
 static bool
-row_esc_take(uint64 storageId, LockTupleMode mode, bool mayWait)
+row_esc_take(uint64 storageId, LockTupleMode mode, bool mayWait, uint8 *escFresh)
 {
 	LOCKMODE	lockmode = row_tag_mode(mode);
-	LOCKTAG		tag;
+	LOCKTAG		escTag;
+	LOCKTAG		modeTag;
+	LockAcquireResult r;
 
-	row_gate_tag(&tag, storageId, ROW_GATE_ESCALATORS);
-	if (mayWait)
-		(void) LockAcquire(&tag, lockmode, false, false);
-	else if (LockAcquire(&tag, lockmode, false, true) == LOCKACQUIRE_NOT_AVAIL)
+	*escFresh = 0;
+
+	row_gate_tag(&escTag, storageId, ROW_GATE_ESCALATORS);
+	r = LockAcquire(&escTag, lockmode, false, !mayWait);
+	if (r == LOCKACQUIRE_NOT_AVAIL)
 		return false;
+	if (r == LOCKACQUIRE_OK)
+		*escFresh |= PGCOLUMNAR_ROW_FRESH_ESC_GATE;
 
-	row_mode_gate_tag(&tag, storageId, mode);
+	row_mode_gate_tag(&modeTag, storageId, mode);
 	for (;;)
 	{
 		int			n = 0;
 		VirtualTransactionId *holders;
 
-		if (LockAcquire(&tag, ShareLock, false, true) != LOCKACQUIRE_NOT_AVAIL)
+		r = LockAcquire(&modeTag, ShareLock, false, true);
+		if (r != LOCKACQUIRE_NOT_AVAIL)
+		{
+			if (r == LOCKACQUIRE_OK)
+				*escFresh |= PGCOLUMNAR_ROW_FRESH_MODE_GATE;
 			return true;
-		holders = GetLockConflicts(&tag, ShareLock, &n);
+		}
+		holders = GetLockConflicts(&modeTag, ShareLock, &n);
 		pfree(holders);
 		if (n == 0)
 		{
 			/* refused by the queue alone: wait in it, where the detector sees */
 			if (!mayWait)
+			{
+				row_esc_release(storageId, mode, *escFresh);
+				*escFresh = 0;
 				return false;
-			(void) LockAcquire(&tag, ShareLock, false, false);
+			}
+			r = LockAcquire(&modeTag, ShareLock, false, false);
+			if (r == LOCKACQUIRE_OK)
+				*escFresh |= PGCOLUMNAR_ROW_FRESH_MODE_GATE;
 			return true;
 		}
 		/* passers between their steps: they end without waiting */
@@ -944,9 +983,33 @@ row_tag_try(const LOCKTAG *tag, LOCKMODE lockmode, bool count)
  *		and for each further row takes the tag and releases it at once. That
  *		waits for the row's current holders, and newcomers stop at the gate.
  */
+/*
+ * row_tag_held_at_least
+ *		Does this transaction already hold rowTag in mode or any strictly
+ *		stronger row-lock mode (#2474 review)? The four conflict sets are
+ *		strictly nested (KeyShare < Share < NoKeyExclusive < Exclusive), so a
+ *		stronger tag already blocks every mode that conflicts with mode.
+ */
+static bool
+row_tag_held_at_least(const LOCKTAG *rowTag, LockTupleMode mode)
+{
+	int			m;
+
+	for (m = (int) mode; m <= (int) LockTupleExclusive; m++)
+	{
+#if PG_VERSION_NUM >= 170000
+		if (LockHeldByMe(rowTag, row_tag_mode((LockTupleMode) m), false))
+#else
+		if (LockHeldByMe(rowTag, row_tag_mode((LockTupleMode) m)))
+#endif
+			return true;
+	}
+	return false;
+}
+
 TM_Result
 PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
-					 LockWaitPolicy waitPolicy, bool *fresh)
+					 LockWaitPolicy waitPolicy, uint8 *fresh)
 {
 	uint64		storageId = PgColumnarStorageId(rel);
 	LOCKMODE	lockmode = row_tag_mode(mode);
@@ -962,7 +1025,7 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 	 * LWLock (N2). LWLockAcquire holds interrupts, so a held LWLock shows here.
 	 */
 	Assert(InterruptHoldoffCount == 0);
-	*fresh = false;
+	*fresh = 0;
 
 	/*
 	 * Step 4d: raise the holder count before any tag or gate is taken, so a
@@ -971,25 +1034,39 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 	 */
 	PgColumnarRowCountRaise(RelationGetRelid(rel));
 
-	/* a tag this transaction already holds in this mode needs nothing more */
-#if PG_VERSION_NUM >= 170000
-	if (LockHeldByMe(&rowTag, lockmode, false))
-#else
-	if (LockHeldByMe(&rowTag, lockmode))
-#endif
+	/* a tag this transaction already holds in this mode or stronger needs nothing more */
+	if (row_tag_held_at_least(&rowTag, mode))
 		return TM_Ok;
 
 	if (*row_lock_granted() >= (uint64) pgcolumnar_row_lock_buckets)
 	{
+		uint8		escFresh = 0;
+
+		/*
+		 * For NOWAIT / SKIP LOCKED, check the row's tag before touching the
+		 * storage gates so an already-busy row never transiently takes a
+		 * storage gate (#2474 review).
+		 */
+		if (!mayWait)
+		{
+			if (!row_tag_try(&rowTag, lockmode, false))
+				return row_tag_busy(rel, waitPolicy);
+			LockRelease(&rowTag, lockmode, false);
+		}
+
 		/* past the budget: the gates to commit, and a test of the row's tag */
-		if (!row_esc_take(storageId, mode, mayWait))
+		if (!row_esc_take(storageId, mode, mayWait, &escFresh))
 			return row_tag_busy(rel, waitPolicy);
 
 		if (mayWait)
 			(void) LockAcquire(&rowTag, lockmode, false, false);
 		else if (!row_tag_try(&rowTag, lockmode, false))
+		{
+			row_esc_release(storageId, mode, escFresh);
 			return row_tag_busy(rel, waitPolicy);
+		}
 		LockRelease(&rowTag, lockmode, false);
+		*fresh = escFresh;
 		return TM_Ok;
 	}
 
@@ -1012,7 +1089,7 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 		if (row_tag_try(&rowTag, lockmode, true))
 		{
 			row_pass_release(storageId, mode);
-			*fresh = true;
+			*fresh = PGCOLUMNAR_ROW_FRESH_TAG;
 			PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_LOCKER);
 			return TM_Ok;
 		}
@@ -1029,7 +1106,7 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 		if (refused < 0)
 		{
 			row_pass_release(storageId, mode);
-			*fresh = counted;
+			*fresh = counted ? PGCOLUMNAR_ROW_FRESH_TAG : 0;
 			return TM_Ok;
 		}
 
@@ -1083,13 +1160,13 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
  */
 static LockAcquireResult
 row_pin_acquire(LOCKTAG *pin, Relation rel, uint64 rowNumber, LockTupleMode mode,
-				bool mayWait, bool *fresh)
+				bool mayWait, uint8 *fresh)
 {
 	LockAcquireResult r;
 
 	if (!mayWait)
 		return LockAcquire(pin, AccessShareLock, false, true);
-	if (fresh == NULL || !*fresh)
+	if (fresh == NULL || (*fresh & PGCOLUMNAR_ROW_FRESH_TAG) == 0)
 		return LockAcquire(pin, AccessShareLock, false, false);
 
 	r = LockAcquire(pin, AccessShareLock, false, true);
@@ -1097,7 +1174,7 @@ row_pin_acquire(LOCKTAG *pin, Relation rel, uint64 rowNumber, LockTupleMode mode
 		return r;
 
 	/* an open rewrite holds the pin: wait for it holding no fresh tag */
-	PgColumnarRowTagRelease(rel, rowNumber, mode);
+	PgColumnarRowTagRelease(rel, rowNumber, mode, PGCOLUMNAR_ROW_FRESH_TAG);
 	r = LockAcquire(pin, AccessShareLock, false, false);
 	(void) PgColumnarRowTagLock(rel, rowNumber, mode, LockWaitBlock, fresh);
 	return r;
@@ -1105,7 +1182,7 @@ row_pin_acquire(LOCKTAG *pin, Relation rel, uint64 rowNumber, LockTupleMode mode
 
 TM_Result
 PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockTupleMode mode,
-					  LockWaitPolicy waitPolicy, bool *fresh)
+					  LockWaitPolicy waitPolicy, uint8 *fresh)
 {
 	uint64		storageId = PgColumnarStorageId(rel);
 	bool		mayWait = (waitPolicy == LockWaitBlock);
@@ -1203,20 +1280,28 @@ PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber)
 
 /*
  * PgColumnarRowTagRelease
- *		Give back a tag PgColumnarRowTagLock newly granted (*fresh), with its
- *		place in the budget: SKIP LOCKED found the row marked by an open writer
- *		(section 5), and a skipped row must not stay locked.
+ *		Give back whatever PgColumnarRowTagLock newly granted (*fresh): a
+ *		below-budget row tag (with its place in the budget) and/or newly taken
+ *		escalation gates (#2095, #2474 review). Used when SKIP LOCKED skips a
+ *		row or when LockWaitBlock gives back a fresh tag across a wait (#2461).
  */
 void
-PgColumnarRowTagRelease(Relation rel, uint64 rowNumber, LockTupleMode mode)
+PgColumnarRowTagRelease(Relation rel, uint64 rowNumber, LockTupleMode mode,
+						uint8 fresh)
 {
 	uint64		storageId = PgColumnarStorageId(rel);
-	LOCKTAG		rowTag;
 
-	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
-						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
-	if (LockRelease(&rowTag, row_tag_mode(mode), false))
-		(*row_lock_granted())--;
+	if ((fresh & PGCOLUMNAR_ROW_FRESH_TAG) != 0)
+	{
+		LOCKTAG		rowTag;
+
+		SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
+							 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
+		if (LockRelease(&rowTag, row_tag_mode(mode), false))
+			(*row_lock_granted())--;
+	}
+	if ((fresh & (PGCOLUMNAR_ROW_FRESH_ESC_GATE | PGCOLUMNAR_ROW_FRESH_MODE_GATE)) != 0)
+		row_esc_release(storageId, mode, fresh);
 }
 
 /*

@@ -907,6 +907,21 @@ PgColumnarRowMarkCountOverflow(void)
 }
 
 /*
+ * PgColumnarRowMarkNoteFlush
+ *		Advance the flush counter once the flush holds every chunk-group lock
+ *		and before it writes any delete_vector row (#2474 review). A writer
+ *		that overflowed RowMarkTable never inserted into the shared table, so
+ *		counting here invalidates pgcolumnar_wait_flushed_mark's free-group
+ *		cache before the catalog row becomes visible.
+ */
+void
+PgColumnarRowMarkNoteFlush(void)
+{
+	if (RowMarks != NULL)
+		pg_atomic_fetch_add_u64(&RowMarks->flushes, 1);
+}
+
+/*
  * PgColumnarRowMarkFlushed
  *		The flush of this backend's marks of a storage under a subtransaction
  *		wrote its catalog row: remove those entries.
@@ -915,13 +930,9 @@ void
 PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid)
 {
 	/*
-	 * Counted before the entries go, so a writer that then finds no entry for
-	 * a row reads the new count (the table's LWLock orders the two), and tests
-	 * the group's lock again. And counted after the flush took its group
-	 * locks (delete_vector_flush_buffer), so a writer that cached "free"
-	 * before those locks sees the count move (step 6 review, F1). No arm
-	 * reaches either window: COUNTEARLY survives. See
-	 * pgcolumnar_wait_flushed_mark.
+	 * Counted again before the entries go, so a writer that then finds no
+	 * entry for a row reads a fresh count (the table's LWLock orders the two),
+	 * and tests the group's lock again (step 6 review, F1).
 	 */
 	if (RowMarks != NULL)
 		pg_atomic_fetch_add_u64(&RowMarks->flushes, 1);

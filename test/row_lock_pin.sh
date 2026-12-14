@@ -1209,6 +1209,169 @@ esccycle() {
 check "heap control: two lockers that each wait for a row the other holds deadlock: one gets 40P01" "$(esccycle heap)" "pre:- dl:1"
 check "an escalator waiting at its gate for a locker that waits on it is a deadlock: one gets 40P01, and neither hangs" "$(esccycle pgcolumnar)" "pre:1024,0 dl:1"
 
+# ---- #2474 review: ON CONFLICT DO UPDATE reads carried records at latest snapshot --------
+# a inserts a child row (FOR KEY SHARE on parent row 1). b runs a non-key UPDATE of row 1
+# (creating row 2 with a carried record naming a) and stays open. c runs a key-changing
+# ON CONFLICT DO UPDATE (statement snapshot predates b's commit) and waits for b. Once b
+# commits, c must still wait for a's carried record and fail with 23503, leaving 0 orphans.
+upsert_carried_key() {
+	local tp="uck${1:0:1}" tc w2 u2 orphans
+	tc="${tp}_c"
+	psql_run "DROP TABLE IF EXISTS $tc, $tp CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $tp (id int PRIMARY KEY, v int) USING $1;" >/dev/null
+	psql_run "CREATE TABLE $tc (pid int REFERENCES $tp(id));" >/dev/null
+	psql_run "INSERT INTO $tp VALUES (1, 1);" >/dev/null
+	send a "BEGIN; INSERT INTO $tc VALUES (1);"
+	sess_sync a "ucka$tp" >/dev/null
+	send b "BEGIN; UPDATE $tp SET v = 2 WHERE id = 1;"
+	sess_sync b "uckb$tp" >/dev/null
+	send c "\\echo <<uckc0$tp>>"
+	send c "BEGIN; INSERT INTO $tp VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET id = 2, v = 99;"
+	send c "\\echo <<uckc1$tp>>"
+	observe c "uckc1$tp" >/dev/null
+	send b "COMMIT;"
+	sess_sync b "uckb2$tp" >/dev/null
+	w2="$(observe c "uckc1$tp")"
+	send a "COMMIT;"
+	sess_sync a "ucka2$tp" >/dev/null
+	sess_sync c "uckc2$tp" >/dev/null
+	u2="$(since c "uckc0$tp")"
+	if [ "$u2" = ok ]; then
+		send c "COMMIT;"
+	else
+		send c "ROLLBACK;"
+	fi
+	sess_sync c "uckc3$tp" >/dev/null
+	orphans="$(q "SELECT count(*) FROM $tc WHERE NOT EXISTS (SELECT 1 FROM $tp WHERE $tp.id = $tc.pid)")"
+	echo "w:$w2 u2:$u2 orphans:$orphans"
+}
+check "heap control: a key-changing ON CONFLICT DO UPDATE that waited for a non-key UPDATE still waits for an open child INSERT's FOR KEY SHARE and leaves no orphan" \
+	"$(upsert_carried_key heap)" "w:waits u2:23503 orphans:0"
+check "a key-changing ON CONFLICT DO UPDATE that waited for a non-key UPDATE still waits for an open child INSERT's carried FOR KEY SHARE and leaves no orphan" \
+	"$(upsert_carried_key pgcolumnar)" "w:waits u2:23503 orphans:0"
+
+# Same setup, with a non-key ON CONFLICT DO UPDATE: c must carry a's FOR KEY SHARE forward
+# onto its new version so a DELETE while a is still open waits (55P03 under lock_timeout).
+upsert_carried_nokey() {
+	local tp="ucn${1:0:1}" tc u2 d orphans
+	tc="${tp}_c"
+	psql_run "DROP TABLE IF EXISTS $tc, $tp CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $tp (id int PRIMARY KEY, v int) USING $1;" >/dev/null
+	psql_run "CREATE TABLE $tc (pid int REFERENCES $tp(id));" >/dev/null
+	psql_run "INSERT INTO $tp VALUES (1, 1);" >/dev/null
+	send a "BEGIN; INSERT INTO $tc VALUES (1);"
+	sess_sync a "ucna$tp" >/dev/null
+	send b "BEGIN; UPDATE $tp SET v = 2 WHERE id = 1;"
+	sess_sync b "ucnb$tp" >/dev/null
+	send c "\\echo <<ucnc0$tp>>"
+	send c "BEGIN; INSERT INTO $tp VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET v = 99;"
+	send c "\\echo <<ucnc1$tp>>"
+	observe c "ucnc1$tp" >/dev/null
+	send b "COMMIT;"
+	sess_sync b "ucnb2$tp" >/dev/null
+	sess_sync c "ucnc2$tp" >/dev/null
+	u2="$(since c "ucnc0$tp")"
+	if [ "$u2" = ok ]; then
+		send c "COMMIT;"
+	else
+		send c "ROLLBACK;"
+	fi
+	sess_sync c "ucnc3$tp" >/dev/null
+	d="$(q_state "DELETE FROM $tp WHERE id = 1")"
+	send a "COMMIT;"
+	sess_sync a "ucna2$tp" >/dev/null
+	orphans="$(q "SELECT count(*) FROM $tc WHERE NOT EXISTS (SELECT 1 FROM $tp WHERE $tp.id = $tc.pid)")"
+	echo "u2:$u2 del:$d orphans:$orphans"
+}
+check "heap control: a non-key ON CONFLICT DO UPDATE that waited for a non-key UPDATE keeps an open child INSERT's FOR KEY SHARE so a DELETE waits and leaves no orphan" \
+	"$(upsert_carried_nokey heap)" "u2:ok del:55P03 orphans:0"
+check "a non-key ON CONFLICT DO UPDATE that waited for a non-key UPDATE carries an open child INSERT's FOR KEY SHARE forward so a DELETE waits and leaves no orphan" \
+	"$(upsert_carried_nokey pgcolumnar)" "u2:ok del:55P03 orphans:0"
+
+# ---- #2474 review: expire skips a group holding a live carried record --------------------
+expire_carried() {
+	local tp="ecp" tc="ecc" live orphans ended
+	psql_run "DROP TABLE IF EXISTS $tc, $tp CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $tp (id int PRIMARY KEY, ts timestamptz NOT NULL, v int) USING pgcolumnar;" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$tp', ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+	psql_run "CREATE TABLE $tc (pid int REFERENCES $tp(id));" >/dev/null
+	psql_run "INSERT INTO $tp VALUES (1, now() - interval '10 days', 1);" >/dev/null
+	send a "BEGIN; INSERT INTO $tc VALUES (1);"
+	sess_sync a "ecpa" >/dev/null
+	psql_run "UPDATE $tp SET v = 2 WHERE id = 1;" >/dev/null
+	live="$(qt "SELECT pgcolumnar.expire('$tp')")"
+	send a "COMMIT;"
+	sess_sync a "ecpb" >/dev/null
+	orphans="$(q "SELECT count(*) FROM $tc WHERE NOT EXISTS (SELECT 1 FROM $tp WHERE $tp.id = $tc.pid)")"
+	psql_run "DELETE FROM $tc;" >/dev/null
+	ended="$(qt "SELECT pgcolumnar.expire('$tp')")"
+	echo "live:$live|orphans:$orphans ended:$ended"
+}
+check "expire keeps the row group of a moved row whose carried record names an open child INSERT's FOR KEY SHARE, and retires it once the holder commits" \
+	"$(expire_carried)" "live:0|orphans:0 ended:2"
+
+# ---- #2474 review: escalated SKIP LOCKED releases newly taken gates when skipping --------
+esc_skip_no_leak() {
+	local ta="esa${1:0:1}" tb="esb${1:0:1}" pre=- skip1 free1 skip2 free2
+	psql_run "DROP TABLE IF EXISTS $ta, $tb CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $ta (id int PRIMARY KEY, v int) USING $1;" >/dev/null
+	psql_run "CREATE TABLE $tb (id int PRIMARY KEY, v int) USING $1;" >/dev/null
+	[ "$1" = pgcolumnar ] && psql_run "SELECT pgcolumnar.set_options('$ta', stripe_row_limit => 1000);" >/dev/null
+	psql_run "INSERT INTO $ta SELECT g, 0 FROM generate_series(1, 1022) g;" >/dev/null
+	psql_run "INSERT INTO $tb VALUES (1, 0), (2, 0), (3, 0);" >/dev/null
+	send a "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $ta ORDER BY id FOR KEY SHARE) s;"
+	sess_sync a "esaa$ta" >/dev/null
+	[ "$1" = pgcolumnar ] && pre="$(budget a)"
+	send b "BEGIN; SELECT id FROM $tb WHERE id = 1 FOR UPDATE;"
+	sess_sync b "esab1$ta" >/dev/null
+	send a "\\echo <<esaa1$ta>>"
+	send a "SELECT count(*) FROM (SELECT id FROM $tb WHERE id = 1 FOR UPDATE SKIP LOCKED) s;"
+	sess_sync a "esaa2$ta" >/dev/null
+	skip1="$(since a "esaa1$ta")"; skip1="${skip1#ok:}"
+	free1="$(qt "SELECT 'ok:' || id FROM $tb WHERE id = 3 FOR UPDATE NOWAIT")"
+	send b "ROLLBACK;"
+	sess_sync b "esab2$ta" >/dev/null
+	send b "BEGIN; DELETE FROM $tb WHERE id = 2;"
+	sess_sync b "esab3$ta" >/dev/null
+	send a "\\echo <<esaa3$ta>>"
+	send a "SELECT count(*) FROM (SELECT id FROM $tb WHERE id = 2 FOR UPDATE SKIP LOCKED) s;"
+	sess_sync a "esaa4$ta" >/dev/null
+	skip2="$(since a "esaa3$ta")"; skip2="${skip2#ok:}"
+	free2="$(qt "SELECT 'ok:' || id FROM $tb WHERE id = 3 FOR UPDATE NOWAIT")"
+	send b "ROLLBACK;"
+	sess_sync b "esab4$ta" >/dev/null
+	send a "ROLLBACK;"
+	sess_sync a "esaa5$ta" >/dev/null
+	echo "pre:$pre skip1:$skip1 free1:$free1 skip2:$skip2 free2:$free2"
+}
+check "heap control: a SKIP LOCKED that skips a busy row after 1022 locks on another table leaves a free row on that table lockable NOWAIT" \
+	"$(esc_skip_no_leak heap)" "pre:- skip1:0 free1:ok:3 skip2:0 free2:ok:3"
+check "an escalated SKIP LOCKED that skips a busy row on another table releases its newly taken gates so a free row on that table stays lockable NOWAIT" \
+	"$(esc_skip_no_leak pgcolumnar)" "pre:1024,0 skip1:0 free1:ok:3 skip2:0 free2:ok:3"
+
+# ---- #2474 review: re-locking own FOR UPDATE row in weaker mode beside an escalator ------
+relock_weaker_vs_esc() {
+	local t="rwv${1:0:1}" ao
+	fresh4 "$t" "$1"
+	send a "BEGIN; SELECT id FROM $t WHERE id = 1 FOR UPDATE;"
+	sess_sync a "rwva1$t" >/dev/null
+	send b "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id BETWEEN 2 AND 1501 ORDER BY id FOR UPDATE) s;"
+	sess_sync b "rwvb1$t" >/dev/null
+	send a "\\echo <<rwva2$t>>"
+	send a "SELECT id FROM $t WHERE id = 1 FOR KEY SHARE NOWAIT;"
+	sess_sync a "rwva3$t" >/dev/null
+	ao="$(since a "rwva2$t")"
+	send a "ROLLBACK;"
+	send b "ROLLBACK;"
+	sess_sync a "rwva4$t" >/dev/null
+	sess_sync b "rwvb2$t" >/dev/null
+	echo "$ao"
+}
+check "heap control: a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while another session locks 1500 other rows FOR UPDATE" \
+	"$(relock_weaker_vs_esc heap)" "ok:1"
+check "a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table" \
+	"$(relock_weaker_vs_esc pgcolumnar)" "ok:1"
+
 check "no backend was terminated by a signal" "$(( $(crashes) - CRASHES_BEFORE ))" "0"
 
 pgc_summary
