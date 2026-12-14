@@ -490,7 +490,8 @@ behaviour, the source of that number is named.
 - [442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw](#442-test_fk_crosscheckpy-a-foreign-key-action-at-repeatable-read-or-serializable-does-not-change-a-columnar-row-the-transaction-never-saw)
 - [443. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner](#443-test_maintenance_runs_as_ownerpy-a-maintenance-verb-runs-the-owners-index-code-as-the-owner)
 - [444. test_wide_table_projection.py: a scan costs what the projection is, not what the relation is](#444-test_wide_table_projectionpy-a-scan-costs-what-the-projection-is-not-what-the-relation-is)
-- [445. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock](#445-test_acl_recheck_after_lockpy-privileges-and-row-level-security-are-judged-after-the-table-lock)
+- [445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options](#445-test_owner_optionspy-a-tables-owner-may-set-and-reset-its-own-pgcolumnar-options)
+- [446. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock](#446-test_acl_recheck_after_lockpy-privileges-and-row-level-security-are-judged-after-the-table-lock)
 
 ## 1. How to read a test in here
 
@@ -19499,7 +19500,45 @@ Ledger: 32 rows, all on 15;16;17;18;19, 4 dated 2026-12-11 and 28 `never`. The s
 | `test_the_wide_relation_answers_what_the_narrow_one_and_the_heap_do` | one case per `run_case` the shell states, thirteen of them, each asserted twice -- projection on against off, and columnar against heap. Aggregates, hashes in id order, a qual on a column the target list never selects, a qual with a different column selected, an unprunable qual, an all-NULL column past the populated ones, an ORDER BY on a projected column, every populated column at once, the survivors after every seventh row is deleted, the same through a filter on an unselected column, and an ADD COLUMN default both beside other columns and projected alone |
 | `test_a_whole_row_reference_forces_the_all_columns_path` | a whole-row Var reports no projection, which routes the producer down the all-columns loop the change leaves verbatim, and it still answers what the heap does |
 
-## 445. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock
+## 445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options
+
+The twin of `test/owner_options.sh`, with the same 55 check names (#2477). `pgcolumnar.options` carries no GRANT, and `set_options` and `reset_options` ran with the caller's rights. So a table's owner who is not a superuser got 42501 on their own table through every route. Two of the routes never reach `set_options`: `ALTER TABLE ... RESET` and `CREATE TABLE ... PARTITION OF` write the catalog from C over SPI, as the caller.
+
+The fix has three parts. The two functions are `SECURITY DEFINER` with `search_path` pinned, and call `require_options_owner` first. It judges `GetOuterUserId()` before taking `ShareUpdateExclusiveLock` and again after, as #2472 does. The C writes run as the catalog's owner with `search_path` pinned on every major. Core has already checked ownership for each of them, so a relation it authorized is not judged again by the outer role. That authorization names one relation and is cleared in `PG_FINALLY`, so it never outlives a write that fails (review B1). `ATTACH PARTITION` resolves its parent and child once, before core runs, and copies only into a child the statement attached. A later lookup by name could find another role's table, because the partition key can change `search_path` during the ATTACH.
+
+Every group has a heap control: the same role doing the same thing to a heap table through core. The planted-operator arm puts `public.=(regclass, regclass)` ahead of `pg_catalog` and asserts that it never runs as a superuser. Pinning `search_path` in the C writes is what stops it.
+
+Red on main (e13369d1) with the first 45 checks, PG 18.7: 16 of the shell's 45 and the same 16 of the twin's. On PG 15, 15 of each, since the `PARTITION OF` arm declines. With the fix: all 55 on PG 17 and 18, and 49 plus 6 skipped on PG 15, in both harnesses. The ATTACH arms were red on b41bfa44, the first push of #2485: the copy missed the attached table and landed on another role's.
+
+Removal proof, PG 18.7, one part of the fix removed in each mutant. Each turns red the same checks in both harnesses, and nothing else:
+
+| mutant | what it removes | red |
+| --- | --- | --- |
+| NOOWNER | the whole owner check | 11: the non-owner, caught-error, trigger, no-queue and race arms |
+| GETUSER | `GetOuterUserId`, judged as `GetUserId` (the definer) | 9: the same refusals |
+| PRELOCK | the check before the lock | 2: the no-queue arms |
+| POSTLOCK | the check after the lock | 2: the race arms |
+| NODEFINER | `SECURITY DEFINER` on both functions | 5: the owner's direct calls and their lock waits |
+| NOSWITCH | the C writes' switch to the catalog's owner | 7: RESET, `PARTITION OF`, ATTACH, the no-`USAGE` DDL routes, the planted operator |
+| NOAUTH | the relation core already authorized | 1: the definer-function arm |
+| NOCLEAR | the clear on the error path, so a failed write leaves its relation authorized | 1: the caught-error arm |
+| AUTHANY | the relid comparison, so the authorization passes any relation | 1: the trigger arm on another role's table |
+| NOREVOKE | the REVOKE in both scripts | 1: the PUBLIC EXECUTE check |
+| NOPIN | the C writes' pinned `search_path` | 1: the planted-operator arm |
+
+Ledger: 55 rows, all on 15;16;17;18;19, 27 dated 2026-12-14 and 28 `never`. The `never` rows are the premises, the heap controls, and the checks that hold before the fix as well as after. A superuser is allowed. A non-owner's `ALTER TABLE ... SET` is refused, and so is an owner without `USAGE` calling `set_options`.
+
+The upgrade script carries the same definitions. `test_extension_upgrade.py`'s check that the upgraded catalog is identical to a fresh install catches both upgrade mutants. UPGDEF drops `SECURITY DEFINER` from the script, and UPGREVOKE drops its REVOKE on `require_options_owner`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_an_owner_may_set_their_own_options` | one test per check, by the shell's name: the premises, the owner through `ALTER TABLE ... SET` and `RESET`, `set_options` (and its retention options), `reset_options`, `CREATE TABLE ... WITH` and `DROP TABLE`; an owner without `USAGE` on `pgcolumnar` through the DDL routes; a non-owner refused and a superuser allowed; another role calling the owner's `SECURITY DEFINER` function; a non-owner's direct call after that function caught an error inside its option write; a superuser's trigger on `pgcolumnar.options` during the owner's write, aimed at the owner's other table and at another role's; PUBLIC's lack of EXECUTE on `require_options_owner`; a non-owner refused at once on a locked table; the planted operator; and the ownership race on both functions, each with its heap control |
+| `test_a_partition_of_the_owners_parent` | the owner's `CREATE TABLE ... PARTITION OF` their own parent, which a superuser gave options, copies them; declines on PostgreSQL 15 and 16 |
+| `test_attach_partition_copies_only_to_the_attached_table` | the owner's `ATTACH PARTITION`, with a partition key that changes `search_path` during the statement, copies the parent's options to the table core attached and never to another role's table of the same name, with its heap control; declines on PostgreSQL 15 and 16 |
+
+## 446. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock
 
 The twin of `test/acl_recheck_after_lock.sh`, with the same 188 check names (#2476). The privilege version of #2472. `column_extent`, `get_storage_id`, `read_projection`, `reconstruct_via_projection`, `export_parquet`, `export_arrow`, `parallel_export_parquet`, `import_parquet` and `import_arrow` checked SELECT or INSERT, and whether row-level security applies to the caller, before `table_open` or `relation_open`, which can wait, and never again after it. `stats`, `sort_status`, `rollup_source_groups` and `rollup_source_retired` call `require_caller_select`, which took no lock at all, and then wait in `get_storage_id`. `export_parquet` also checked USAGE on the server it was given before the lock. A `REVOKE`, a `REVOKE USAGE ON FOREIGN SERVER`, or `ENABLE ROW LEVEL SECURITY` plus a policy that committed during the wait was never seen. Each now takes `LockRelationOid`, in the mode its later open uses, before any of its checks: taking the lock accepts the invalidations that committed while it waited.
 

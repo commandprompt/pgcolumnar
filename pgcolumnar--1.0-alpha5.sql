@@ -481,6 +481,19 @@ COMMENT ON FUNCTION pgcolumnar.alter_table_set_access_method(text, text)
  * effect for writes that begin after they are set.
  * ------------------------------------------------------------------------- */
 
+-- The owner check set_options and reset_options make first (#2477). Both are
+-- SECURITY DEFINER, so that a table's owner may write pgcolumnar.options, which
+-- carries no GRANT; this is then what refuses a role that does not own the table.
+-- It judges the calling role before and after taking the table's lock.
+CREATE FUNCTION pgcolumnar.require_options_owner(rel regclass) RETURNS void
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_require_options_owner';
+
+REVOKE ALL ON FUNCTION pgcolumnar.require_options_owner(regclass) FROM PUBLIC;
+
+COMMENT ON FUNCTION pgcolumnar.require_options_owner(regclass)
+	IS 'raise 42501 unless the calling role owns the relation, judged before and after taking its lock; for set_options and reset_options (#2477)';
+
 CREATE FUNCTION pgcolumnar.set_options(
 	table_name regclass,
 	chunk_group_row_limit int DEFAULT NULL,
@@ -493,11 +506,22 @@ CREATE FUNCTION pgcolumnar.set_options(
 	ttl_interval interval DEFAULT NULL,
 	sketch_columns name[] DEFAULT NULL)
 	RETURNS void
-	LANGUAGE plpgsql
+	LANGUAGE plpgsql SECURITY DEFINER
+	SET search_path = pg_catalog, pg_temp
 	AS $set_options$
 DECLARE
 	col name;
 BEGIN
+	/*
+	 * THE OWNER FIRST (#2477). This function is SECURITY DEFINER, so that a
+	 * table's owner may write pgcolumnar.options, which carries no GRANT, and
+	 * nothing else refuses anyone. require_options_owner judges the calling
+	 * role, then takes the lock ALTER TABLE ... SET takes and judges it again,
+	 * so an ownership change that commits while this call waits refuses the
+	 * former owner, as core does.
+	 */
+	PERFORM pgcolumnar.require_options_owner(table_name);
+
 	/*
 	 * The options are per-relation and are read by the columnar writer, so a row
 	 * recorded for a relation that is not columnar can never be used. Storing one
@@ -712,9 +736,20 @@ CREATE FUNCTION pgcolumnar.reset_options(
 	sort_by bool DEFAULT false,
 	sketch_columns bool DEFAULT false)
 	RETURNS void
-	LANGUAGE plpgsql
+	LANGUAGE plpgsql SECURITY DEFINER
+	SET search_path = pg_catalog, pg_temp
 	AS $reset_options$
 BEGIN
+	/*
+	 * THE OWNER FIRST (#2477). This function is SECURITY DEFINER, so that a
+	 * table's owner may write pgcolumnar.options, which carries no GRANT, and
+	 * nothing else refuses anyone. require_options_owner judges the calling
+	 * role, then takes the lock ALTER TABLE ... SET takes and judges it again,
+	 * so an ownership change that commits while this call waits refuses the
+	 * former owner, as core does.
+	 */
+	PERFORM pgcolumnar.require_options_owner(table_name);
+
 	/*
 	 * THE SAME PREDICATE set_options USES, and the pair must stay that way
 	 * (#1265). This function had no guard at all -- no relam test, no relkind

@@ -2770,6 +2770,7 @@ entry_point_privilege	entry_point_privilege	read_projection refuses an unprivile
 entry_point_privilege	entry_point_privilege	recluster_hilbert refuses an unprivileged caller with 42501	15;16;17;18;19	2026-10-14	cluster_verb_validate without its owner check
 entry_point_privilege	entry_point_privilege	reconstruct_via_projection refuses an unprivileged caller with 42501	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	require_caller_select refuses an unprivileged caller with 42501	15;16;17;18;19	2026-10-14	require_caller_select checks nothing
+entry_point_privilege	entry_point_privilege	require_options_owner refuses an unprivileged caller with 42501	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing
 entry_point_privilege	entry_point_privilege	the catalog and the install script agree on the symbol set	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the catalog-governed class is the six from #560	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call cluster_hilbert, so a refusal below is a refusal	15;16;17;18;19	never	-
@@ -2778,6 +2779,7 @@ entry_point_privilege	entry_point_privilege	the owner can call read_projection, 
 entry_point_privilege	entry_point_privilege	the owner can call recluster_hilbert, so a refusal below is a refusal	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call reconstruct_via_projection, so a refusal below is a refusal	15;16;17;18;19	2026-10-14	reconstruct_via_projection refuses even a superuser owner
 entry_point_privilege	entry_point_privilege	the owner can call require_caller_select, so a refusal below is a refusal	15;16;17;18;19	never	-
+entry_point_privilege	entry_point_privilege	the owner can call require_options_owner, so a refusal below is a refusal	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call truncate, so a refusal below is a refusal	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call vm_is_visible, so a refusal below is a refusal	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call vm_selftest, so a refusal below is a refusal	15;16;17;18;19	never	-
@@ -9937,6 +9939,61 @@ objstore_web_identity	objstore_web_identity	userinfo in AWS_STS_ENDPOINT is refu
 objstore_web_identity	objstore_web_identity	web identity from the environment reads the object, signed with the stub's keys and session token	15;16;17;18;19	2026-12-06	main's module and FDW: no web identity
 objstore_web_identity	objstore_web_identity	whitespace or a control character in AWS_STS_ENDPOINT is refused, naming it, before any STS call (22023)	15;16;17;18;19	2026-12-07	main's module: only CR and LF refused in AWS_STS_ENDPOINT;columnar_objstore_module.c: the whitespace and control-character check dropped
 objstore_web_identity	objstore_web_identity	with no AWS_STS_ENDPOINT, STS is sts.<region>.amazonaws.com, and the allow-list refuses it by name (42501)	15;16;17;18;19	2026-12-06	main's module and FDW: no web identity
+owner_options	owner_options	ALTER TABLE ... SET and RESET with a planted operator succeed and never run it as a superuser	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller;NOPIN: the C option writes keep the caller's search_path
+owner_options	owner_options	ATTACH PARTITION copies the parent's options to the table core attached	15;16;17;18;19	2026-12-14	b41bfa44, before review: the ATTACH copy looked the child up by name again after the partition key changed search_path;NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	ATTACH PARTITION never copies them to another role's table that the changed search_path finds by the same name	15;16;17;18;19	2026-12-14	b41bfa44, before review: the ATTACH copy looked the child up by name again after the partition key changed search_path
+owner_options	owner_options	PUBLIC has no EXECUTE on pgcolumnar.require_options_owner	15;16;17;18;19	2026-12-14	NOREVOKE: neither script revokes require_options_owner from PUBLIC
+owner_options	owner_options	a non-owner's ALTER TABLE ... SET (compression) is refused with 42501 and changes nothing	15;16;17;18;19	never	-
+owner_options	owner_options	a non-owner's reset_options is refused with 42501 and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller
+owner_options	owner_options	a non-owner's reset_options on a locked table is refused at once (42501), not queued	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;PRELOCK: no ownership check before the lock, so a non-owner queues
+owner_options	owner_options	a non-owner's set_options is refused with 42501 and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller
+owner_options	owner_options	a non-owner's set_options on a heap table is refused with 42501	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller
+owner_options	owner_options	a non-owner's set_options on a locked table is refused at once (42501), not queued	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;PRELOCK: no ownership check before the lock, so a non-owner queues
+owner_options	owner_options	a superuser's reset_options on the owner's table succeeds	15;16;17;18;19	never	-
+owner_options	owner_options	a superuser's set_options on the owner's table succeeds	15;16;17;18;19	never	-
+owner_options	owner_options	a superuser's trigger on pgcolumnar.options cannot set another role's table during the owner's write (42501)	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;AUTHANY: the authorized relation is not compared by relid, so it passes any relation
+owner_options	owner_options	a superuser's trigger on pgcolumnar.options may set the owner's other table during the owner's write	15;16;17;18;19	never	-
+owner_options	owner_options	after the owner's function catches an error inside its option write, another role's set_options in the same transaction is refused (42501) and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;NOCLEAR: the authorized relation is cleared only when the option write succeeds
+owner_options	owner_options	an owner without USAGE on pgcolumnar still cannot call set_options (42501)	15;16;17;18;19	never	-
+owner_options	owner_options	an owner without USAGE on pgcolumnar: ALTER TABLE ... RESET (compression) succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	an owner without USAGE on pgcolumnar: ALTER TABLE ... SET (compression) succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	an owner without USAGE on pgcolumnar: CREATE TABLE ... WITH (...) succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	another role calling the owner's SECURITY DEFINER function that runs ALTER TABLE ... SET succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOAUTH: a write core authorized is judged again by the outer role
+owner_options	owner_options	heap control: a former owner's ALTER TABLE ... SET that waited for the lock is refused (42501)	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: a non-owner's ALTER TABLE ... SET (fillfactor) is refused with 42501	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: a non-owner's ALTER TABLE ... SET on a locked heap table is refused at once (42501)	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: after the owner's function catches a refused ALTER TABLE ... SET, another role's ALTER TABLE ... SET in the same transaction is refused (42501)	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: an owner without USAGE on pgcolumnar sets fillfactor on their heap table	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: another role calling the owner's SECURITY DEFINER function that sets fillfactor succeeds	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: core's ATTACH, with the partition key changing search_path, attaches the table it checked	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: the owner's ALTER TABLE ... SET (fillfactor) on a heap table succeeds	15;16;17;18;19	never	-
+owner_options	owner_options	premise: a holder keeps t and h locked	15;16;17;18;19	never	-
+owner_options	owner_options	premise: a superuser gave the owner's partitioned parent options	15;16;17;18;19	never	-
+owner_options	owner_options	premise: heap control ALTER TABLE SET finished after h passed to the heir	15;16;17;18;19	never	-
+owner_options	owner_options	premise: heap control ALTER TABLE SET passed any pre-lock check and queued on h's lock	15;16;17;18;19	never	-
+owner_options	owner_options	premise: heap control ALTER TABLE SET: the heir owns h	15;16;17;18;19	never	-
+owner_options	owner_options	premise: pgc_oo_own is not a superuser and holds USAGE on pgcolumnar	15;16;17;18;19	never	-
+owner_options	owner_options	premise: pgc_oo_plain has no USAGE on pgcolumnar	15;16;17;18;19	never	-
+owner_options	owner_options	premise: pgcolumnar.options still carries no grant to PUBLIC or the owner	15;16;17;18;19	never	-
+owner_options	owner_options	premise: reset_options finished after t passed to the heir	15;16;17;18;19	never	-
+owner_options	owner_options	premise: reset_options: the heir owns t	15;16;17;18;19	never	-
+owner_options	owner_options	premise: set_options finished after t passed to the heir	15;16;17;18;19	never	-
+owner_options	owner_options	premise: set_options: the heir owns t	15;16;17;18;19	never	-
+owner_options	owner_options	premise: the owner's function catches the error its ALTER TABLE ... SET (compression = 'bogus') raises	15;16;17;18;19	never	-
+owner_options	owner_options	premise: the partition key function changes search_path when it runs	15;16;17;18;19	never	-
+owner_options	owner_options	premise: the planted operator runs when public comes before pg_catalog	15;16;17;18;19	never	-
+owner_options	owner_options	reset_options waits for t's lock while the owner change is uncommitted	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOOWNER: require_options_owner checks nothing;NODEFINER: set_options and reset_options keep the caller's rights
+owner_options	owner_options	reset_options: a former owner who waited for the lock is refused (42501) and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;POSTLOCK: no ownership check after the lock
+owner_options	owner_options	set_options waits for t's lock while the owner change is uncommitted	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOOWNER: require_options_owner checks nothing;NODEFINER: set_options and reset_options keep the caller's rights
+owner_options	owner_options	set_options: a former owner who waited for the lock is refused (42501) and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;POSTLOCK: no ownership check after the lock
+owner_options	owner_options	the owner's ALTER TABLE ... RESET (compression) succeeds and clears the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	the owner's ALTER TABLE ... SET (compression) succeeds and records the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501)
+owner_options	owner_options	the owner's CREATE TABLE ... PARTITION OF their own parent succeeds and copies its options	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	the owner's CREATE TABLE ... USING pgcolumnar WITH (...) succeeds and records the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501)
+owner_options	owner_options	the owner's DROP TABLE of a table with options succeeds and clears its row	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501)
+owner_options	owner_options	the owner's reset_options succeeds and clears the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NODEFINER: set_options and reset_options keep the caller's rights
+owner_options	owner_options	the owner's set_options of the retention options succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NODEFINER: set_options and reset_options keep the caller's rights
+owner_options	owner_options	the owner's set_options succeeds and records the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NODEFINER: set_options and reset_options keep the caller's rights
 parallel	parallel	par count	15;16;17;18;19	2026-10-22	columnar_reader.c: a parallel custom scan claims row groups from its own rowGroupIndex, not the shared counter, so every participant reads every group (D6e)
 parallel	parallel	par filtered scan	15;16;17;18;19	2026-10-22	columnar_reader.c: a parallel custom scan claims row groups from its own rowGroupIndex, not the shared counter, so every participant reads every group (D6e)
 parallel	parallel	par no-filter	15;16;17;18;19	2026-10-22	columnar_reader.c: a parallel custom scan claims row groups from its own rowGroupIndex, not the shared counter, so every participant reads every group (D6e)

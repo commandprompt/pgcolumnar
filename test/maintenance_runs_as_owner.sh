@@ -324,7 +324,7 @@ recheck_fixture() {	# recheck_fixture OWNER -- 3000 expired rows, retention, pro
 	psql_run "DROP TABLE IF EXISTS t;"
 	psql_run "CREATE TABLE t (id int, ts timestamptz) USING pgcolumnar;"
 	psql_run "INSERT INTO t SELECT g, now() - interval '10 days' FROM generate_series(1, $ROWS2472) g;"
-	# a superuser declares the retention: its owner cannot write pgcolumnar.options
+	# a superuser declares the retention, as before #2477 its owner could not
 	psql_run "SELECT pgcolumnar.set_options('t', ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
 	psql_run "SELECT pgcolumnar.add_projection('t', 'p', ARRAY['id']);" >/dev/null
 	psql_run "ALTER TABLE t OWNER TO $1;"
