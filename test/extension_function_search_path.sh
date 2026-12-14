@@ -33,9 +33,15 @@
 # pass of the maintenance daemon over a table it must compact.
 #
 # The catalog arm: every function the extension owns (pg_depend), other than an
-# aggregate and the ones typed internal or as a handler, has search_path =
-# pg_catalog, pg_temp in pg_proc.proconfig. A function added later without the
-# pin turns it red.
+# aggregate, the ones typed internal or as a handler, and the three row loaders,
+# has search_path = pg_catalog, pg_temp in pg_proc.proconfig. A function added
+# later without the pin turns it red.
+#
+# THE ROW LOADERS are left with the caller's search_path: import_arrow,
+# import_parquet and parallel_copy store rows as COPY FROM does, firing the
+# target's triggers, and a trigger body resolves its names through the caller's
+# search_path, as it would under COPY. One arm holds that: import_parquet into a
+# table whose trigger writes to an unqualified table on the caller's path.
 #
 # Two premises keep the arms from passing vacuously: each probe, called directly
 # under the same search_path, records itself and returns pg_catalog's answer.
@@ -132,11 +138,12 @@ CATALOG_FNS="FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
 	  AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcolumnar')
 	  AND d.deptype = 'e' AND p.prokind <> 'a'
 	  AND NOT (p.prorettype::regtype::text IN ('internal', 'fdw_handler', 'table_am_handler', 'index_am_handler', 'tsm_handler', 'language_handler'))
-	  AND NOT ('internal'::regtype = ANY (p.proargtypes::oid[]))"
+	  AND NOT ('internal'::regtype = ANY (p.proargtypes::oid[]))
+	  AND p.proname NOT IN ('import_arrow', 'import_parquet', 'parallel_copy')"
 n_fns="$(q "SELECT count(*) $CATALOG_FNS;")"
-check "premise: the catalog arm reads at least 90 of the extension's functions" \
-	"$(pgc_is_number "$n_fns" && [ "$n_fns" -ge 90 ] && echo yes || echo "no [$n_fns]")" "yes"
-check_text "every extension function not typed internal or as a handler pins search_path to pg_catalog, pg_temp" \
+check "premise: the catalog arm reads at least 85 of the extension's functions" \
+	"$(pgc_is_number "$n_fns" && [ "$n_fns" -ge 85 ] && echo yes || echo "no [$n_fns]")" "yes"
+check_text "every extension function but the row loaders and those typed internal or as a handler pins search_path to pg_catalog, pg_temp" \
 	"$(q "SELECT coalesce(string_agg(p.oid::regprocedure::text, ', ' ORDER BY 1), 'none') $CATALOG_FNS
 	        AND NOT ('search_path=pg_catalog, pg_temp' = ANY (coalesce(p.proconfig, '{}')));")" "none"
 
@@ -313,6 +320,16 @@ done
 echo "        swept ${#SWEEP[@]} calls"
 check_text "every other function, called on real data, uses nothing in the caller's search_path" \
 	"${sweep_bad:-none}" "none"
+
+# ---- the row loaders keep the caller's search_path --------------------------
+psql_run "CREATE TABLE lt (id int, v int) USING pgcolumnar;
+CREATE TABLE lt_log (id int);
+CREATE FUNCTION lt_note() RETURNS trigger LANGUAGE plpgsql AS \$\$
+BEGIN INSERT INTO lt_log VALUES (NEW.id); RETURN NEW; END \$\$;
+CREATE TRIGGER lt_note AFTER INSERT ON lt FOR EACH ROW EXECUTE FUNCTION lt_note();" >/dev/null
+loaded="$(qe "SELECT pgcolumnar.import_parquet('lt', '$D/sw.parquet');")"
+check "row loaders: import_parquet fires the table's trigger under the caller's search_path" \
+	"$(pgc_is_number "$loaded" && [ "$loaded" -gt 0 ] && [ "$(q "SELECT count(*) FROM lt_log;")" = "$loaded" ] && echo yes || echo "no [$loaded]")" "yes"
 
 # ---- the control: core's own maintenance -----------------------------------
 psql_run "CREATE TABLE core_h (id int, v int);

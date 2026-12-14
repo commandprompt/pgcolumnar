@@ -2911,7 +2911,6 @@ CREATE FUNCTION pgcolumnar.parallel_copy(target regclass, filename text,
 										 encoding text DEFAULT NULL)
 	RETURNS bigint
 	LANGUAGE C
-	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_parallel_copy';
 
 COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean, text, "any", text, text, text, text, text[], text[], text)
@@ -3145,7 +3144,10 @@ UPDATE pgcolumnar.free_space f
 -- FUNCTION ... SET would replace the setting with the new definition's.
 -- The support functions of approx_count_distinct and the three handlers take
 -- or return internal or a handler type, are not callable from SQL, and are
--- left as they are, in both scripts.
+-- left as they are, in both scripts. So are the three row loaders,
+-- import_arrow, import_parquet and parallel_copy: they store rows as COPY FROM
+-- does, firing the target's triggers, whose bodies resolve names through the
+-- caller's search_path as they would under COPY.
 ALTER FUNCTION pgcolumnar.add_projection(regclass, text, text[], text[]) SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION pgcolumnar.cluster(regclass, name[]) SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION pgcolumnar.cluster_hilbert(regclass, name[]) SET search_path = pg_catalog, pg_temp;
@@ -3164,8 +3166,6 @@ ALTER FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text) SET search_path = 
 ALTER FUNCTION pgcolumnar.iceberg_rest_table_location(text, text, text) SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION pgcolumnar.iceberg_rest_tables(text, text) SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION pgcolumnar.iceberg_scan(text) SET search_path = pg_catalog, pg_temp;
-ALTER FUNCTION pgcolumnar.import_arrow(regclass, text) SET search_path = pg_catalog, pg_temp;
-ALTER FUNCTION pgcolumnar.import_parquet(regclass, text) SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION pgcolumnar.parquet_fdw_validator(text[], oid) SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION pgcolumnar.parquet_schema(text) SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION pgcolumnar.read_avro_manifest(text) SET search_path = pg_catalog, pg_temp;

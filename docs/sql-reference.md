@@ -20,7 +20,7 @@ and preserves its identity and dependents.
 
 `t` is a `regclass`, so an unqualified name is resolved through the caller's
 `search_path` when the function is called. A `text` value is accepted too, through
-its implicit cast to `regclass`. Like every function of the extension, the body
+its implicit cast to `regclass`. Like the extension's other functions, the body
 runs with `search_path` set to `pg_catalog, pg_temp`.
 
 <!-- doc-run: fixture

@@ -16,8 +16,11 @@ resolved a name through the caller's search_path leaves a row in probe_log.
 
 Each arm empties probe_log, runs one operation and asserts probe_log is still empty,
 beside a check that the operation did its normal work. The catalog arm: every
-function the extension owns, other than an aggregate and the ones typed internal or
-as a handler, has search_path = pg_catalog, pg_temp in proconfig. analyze needs
+function the extension owns, other than an aggregate, the ones typed internal or as a
+handler and the three row loaders, has search_path = pg_catalog, pg_temp in proconfig.
+The row loaders (import_arrow, import_parquet, parallel_copy) store rows as COPY FROM
+does and fire the target's triggers, whose bodies resolve names through the caller's
+search_path as under COPY; one arm holds that. analyze needs
 PostgreSQL 18 and a partitioned table carries an access method only from 17, so
 those arms decline below.
 
@@ -74,7 +77,8 @@ CATALOG_FNS = """FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
    AND d.deptype = 'e' AND p.prokind <> 'a'
    AND NOT (p.prorettype::regtype::text IN ('internal', 'fdw_handler', 'table_am_handler',
                                             'index_am_handler', 'tsm_handler', 'language_handler'))
-   AND NOT ('internal'::regtype = ANY (p.proargtypes::oid[]))"""
+   AND NOT ('internal'::regtype = ANY (p.proargtypes::oid[]))
+   AND p.proname NOT IN ('import_arrow', 'import_parquet', 'parallel_copy')"""
 
 LOGGED = ("SELECT coalesce(string_agg(DISTINCT fn COLLATE \"C\", ',' ORDER BY fn COLLATE \"C\"), 'none') "
           "FROM probe.probe_log")
@@ -291,6 +295,15 @@ def sp(pgc_cluster, server_dir):
                 bad.append(f"{fn} used {used}")
         r["sweep"] = "; ".join(bad) or "none"
 
+        db.run("CREATE TABLE lt (id int, v int) USING pgcolumnar")
+        db.run("CREATE TABLE lt_log (id int)")
+        db.run("CREATE FUNCTION lt_note() RETURNS trigger LANGUAGE plpgsql AS $$ "
+               "BEGIN INSERT INTO lt_log VALUES (NEW.id); RETURN NEW; END $$")
+        db.run("CREATE TRIGGER lt_note AFTER INSERT ON lt FOR EACH ROW EXECUTE FUNCTION lt_note()")
+        loaded = db.qe(f"SELECT pgcolumnar.import_parquet('lt', '{d}/sw.parquet')")
+        r["loader"] = ("yes" if loaded.isdigit() and int(loaded) > 0
+                       and db.qe("SELECT count(*) FROM lt_log") == loaded else f"no [{loaded}]")
+
         db.run("CREATE TABLE core_h (id int, v int)")
         db.run("INSERT INTO core_h SELECT g, g FROM generate_series(1, 100) g")
         db.clear()
@@ -346,13 +359,13 @@ def test_each_probe_records_itself(sp, expect):
 
 def test_the_catalog_arm_reads_the_extensions_functions(sp, expect):
     n = sp["catalog n"]
-    expect.text("yes" if n.isdigit() and int(n) >= 90 else f"no [{n}]", "yes",
-                "premise: the catalog arm reads at least 90 of the extension's functions")
+    expect.text("yes" if n.isdigit() and int(n) >= 85 else f"no [{n}]", "yes",
+                "premise: the catalog arm reads at least 85 of the extension's functions")
 
 
 def test_every_extension_function_pins_search_path(sp, expect):
     expect.text(sp["catalog unpinned"], "none",
-                "every extension function not typed internal or as a handler pins search_path to pg_catalog, pg_temp")
+                "every extension function but the row loaders and those typed internal or as a handler pins search_path to pg_catalog, pg_temp")
 
 
 ARMS = [
@@ -373,6 +386,7 @@ ARMS = [
     ("at reset", "none", "ALTER TABLE RESET: nothing in the caller's search_path is used"),
     ("at reset row", "null", "ALTER TABLE RESET: the option is cleared"),
     ("sweep", "none", "every other function, called on real data, uses nothing in the caller's search_path"),
+    ("loader", "yes", "row loaders: import_parquet fires the table's trigger under the caller's search_path"),
     ("core", "none",
      "control: core VACUUM FULL, ALTER TABLE SET and ANALYZE use nothing in the caller's search_path"),
     ("daemon compacted", "yes", "maintenance daemon: the pass compacted the table"),

@@ -1308,10 +1308,12 @@ CREATE FUNCTION pgcolumnar.parallel_export_parquet(target regclass, path text,
 COMMENT ON FUNCTION pgcolumnar.parallel_export_parquet(regclass, text, int, text, integer, boolean)
 	IS 'parallel Parquet export using read-only background workers into a directory readable by pgcolumnar.read_parquet: a single columnar table split by row-group ranges, or a partitioned columnar table one file per partition, each part compressed and encoded as export_parquet does (#2116); returns rows written (#300)';
 
+-- No SET search_path, like parallel_copy and import_parquet: it stores rows as
+-- COPY FROM does, firing the target's triggers, and a trigger body resolves its
+-- names through the caller's search_path, as it would under COPY.
 CREATE FUNCTION pgcolumnar.import_arrow(rel regclass, path text)
 	RETURNS bigint
 	LANGUAGE C
-	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_import_arrow';
 
 COMMENT ON FUNCTION pgcolumnar.import_arrow(regclass, text)
@@ -1326,10 +1328,12 @@ CREATE FUNCTION pgcolumnar.read_arrow(path text)
 COMMENT ON FUNCTION pgcolumnar.read_arrow(text)
 	IS 'read an Arrow IPC stream or file, a local path or an object-store URL, in place as a set of rows; requires a column definition list bound to the file''s columns by position, e.g. SELECT * FROM pgcolumnar.read_arrow(path) AS t(id int, name text) (#2121)';
 
+-- No SET search_path, like parallel_copy and import_arrow: it stores rows as
+-- COPY FROM does, firing the target's triggers, and a trigger body resolves its
+-- names through the caller's search_path, as it would under COPY.
 CREATE FUNCTION pgcolumnar.import_parquet(rel regclass, path text)
 	RETURNS bigint
 	LANGUAGE C STRICT
-	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_import_parquet';
 
 COMMENT ON FUNCTION pgcolumnar.import_parquet(regclass, text)
@@ -1837,6 +1841,9 @@ COMMENT ON FUNCTION pgcolumnar.file_split_offsets(text, int)
 -- transaction holds a lock on the target (e.g. after LOCK TABLE or a write to it):
 -- the loaders would block on that lock and the wait is invisible to the deadlock
 -- detector. See design/PARALLEL_COPY_PLAN.md.
+-- No SET search_path, like import_arrow and import_parquet: it stores rows as
+-- COPY FROM does, firing the target's triggers, and a trigger body resolves its
+-- names through the caller's search_path, as it would under COPY.
 CREATE FUNCTION pgcolumnar.parallel_copy(target regclass, filename text,
 										 workers int DEFAULT NULL,
 										 dedup boolean DEFAULT false,
@@ -1851,7 +1858,6 @@ CREATE FUNCTION pgcolumnar.parallel_copy(target regclass, filename text,
 										 encoding text DEFAULT NULL)
 	RETURNS bigint
 	LANGUAGE C
-	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_parallel_copy';
 
 COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean, text, "any", text, text, text, text, text[], text[], text)
