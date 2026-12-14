@@ -186,6 +186,26 @@ pgcolumnar_option_columns(DefElem *def, const char *value, bool single)
 }
 
 /*
+ * Run this file's SPI SQL under search_path pg_catalog, pg_temp, as the
+ * extension's functions are, and as core restricts it for maintenance code:
+ * these statements run inside the caller's DDL, and must resolve every
+ * operator and name in pg_catalog, never through a schema on the caller's
+ * search_path.
+ * Returns the GUC nest level to pass to AtEOXact_GUC once the SQL is done; an
+ * error unwinds it with the transaction.
+ */
+static int
+pgcolumnar_pin_search_path(void)
+{
+	int			nest = NewGUCNestLevel();
+
+	(void) set_config_option("search_path", "pg_catalog, pg_temp",
+							 PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
+	return nest;
+}
+
+/*
  * Store the options through set_options: SELECT pgcolumnar.set_options($1,
  * name => $n, ...), with only the options given.
  */
@@ -197,6 +217,7 @@ pgcolumnar_apply_reloptions(Oid relid, List *ours)
 	Datum		values[PGC_NOPTS + 1];
 	bool		seen[PGC_NOPTS];
 	int			nargs = 1;
+	int			nest;
 	ListCell   *lc;
 
 	if (ours == NIL)
@@ -280,11 +301,13 @@ pgcolumnar_apply_reloptions(Oid relid, List *ours)
 	appendStringInfoChar(&sql, ')');
 
 	CommandCounterIncrement();
+	nest = pgcolumnar_pin_search_path();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "SPI_connect failed");
 	if (SPI_execute_with_args(sql.data, nargs, types, values, NULL, false, 0) != SPI_OK_SELECT)
 		elog(ERROR, "pgcolumnar.set_options failed");
 	SPI_finish();
+	AtEOXact_GUC(true, nest);
 	CommandCounterIncrement();
 }
 
@@ -298,6 +321,7 @@ pgcolumnar_reset_reloptions(Oid relid, List *ours)
 	Datum		values[1];
 	ListCell   *lc;
 	bool		any = false;
+	int			nest;
 
 	if (ours == NIL)
 		return;
@@ -324,11 +348,13 @@ pgcolumnar_reset_reloptions(Oid relid, List *ours)
 	values[0] = ObjectIdGetDatum(relid);
 
 	CommandCounterIncrement();
+	nest = pgcolumnar_pin_search_path();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "SPI_connect failed");
 	if (SPI_execute_with_args(sql.data, 1, types, values, NULL, false, 0) != SPI_OK_UPDATE)
 		elog(ERROR, "clearing pgcolumnar options failed");
 	SPI_finish();
+	AtEOXact_GUC(true, nest);
 	CommandCounterIncrement();
 }
 
@@ -349,6 +375,7 @@ pgcolumnar_inherit_options(Oid child, Oid parent)
 	Datum		values[2];
 	StringInfoData sql;
 	int			i;
+	int			nest;
 
 	if (!OidIsValid(child) || !OidIsValid(parent) ||
 		get_rel_relkind(parent) != RELKIND_PARTITIONED_TABLE ||
@@ -359,6 +386,7 @@ pgcolumnar_inherit_options(Oid child, Oid parent)
 	values[1] = ObjectIdGetDatum(parent);
 
 	CommandCounterIncrement();
+	nest = pgcolumnar_pin_search_path();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "SPI_connect failed");
 	if (SPI_execute_with_args("SELECT 1 FROM pgcolumnar.options WHERE regclass = $1",
@@ -367,6 +395,7 @@ pgcolumnar_inherit_options(Oid child, Oid parent)
 	if (SPI_processed == 0)
 	{
 		SPI_finish();
+		AtEOXact_GUC(true, nest);
 		return;
 	}
 
@@ -387,6 +416,7 @@ pgcolumnar_inherit_options(Oid child, Oid parent)
 	if (SPI_execute_with_args(sql.data, 2, types, values, NULL, false, 0) != SPI_OK_INSERT)
 		elog(ERROR, "copying the parent's pgcolumnar options failed");
 	SPI_finish();
+	AtEOXact_GUC(true, nest);
 	CommandCounterIncrement();
 }
 
