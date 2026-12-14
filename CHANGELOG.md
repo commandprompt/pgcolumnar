@@ -1184,8 +1184,9 @@ true until the next version shipped.
   `search_path` at the call; a `text` argument still works through its implicit
   cast. `pgcolumnar.analyze` excludes the most common values with
   `array_position` rather than `<> ALL`. A message that names a table from
-  inside one of these functions now names it with its schema, as a `regclass`
-  prints under `pg_catalog, pg_temp`. The 1.0-alpha4 to 1.0-alpha5 upgrade
+  inside one of these functions, and the publication warning's list of covered
+  pgcolumnar tables, now name it with its schema, as a `regclass` prints under
+  `pg_catalog, pg_temp`. The 1.0-alpha4 to 1.0-alpha5 upgrade
   script sets the pin on the functions earlier scripts created and re-creates
   `alter_table_set_access_method`, so an upgraded catalog stays identical to a
   fresh one. `test/extension_function_search_path.sh` and
