@@ -36,6 +36,20 @@
 # export_parquet checked USAGE on its server before the lock as well: a REVOKE
 # USAGE ON SERVER that committed during the wait is raced the same way.
 #
+# Three more waits came after the checks (review of #2482). parallel_copy checks
+# INSERT and row-level security under ACCESS SHARE, lets that lock go, and later
+# waits for ROW EXCLUSIVE: a holder of SHARE, which lets ACCESS SHARE through,
+# commits a REVOKE, or upgrades to ACCESS EXCLUSIVE and commits a policy, while
+# it waits. parallel_export_parquet and the rollup report functions
+# (rollup_source_groups, rollup_source_retired and the leaf list
+# rollup_source_leaves under them) lock and check only a partitioned source, and
+# then wait for each partition's lock: a holder of one partition's lock commits
+# a REVOKE on the parent. Core's COPY FROM under the same SHARE lock, and core's
+# SELECT on the parent under the same partition lock, are raced as controls. A
+# policy on the parent cannot race the partition wait: ENABLE ROW LEVEL
+# SECURITY takes ACCESS EXCLUSIVE on the parent, which the call holds ACCESS
+# SHARE on throughout.
+#
 # The pytest twin is test/pytest/test_acl_recheck_after_lock.py, with the same
 # check names.
 #
@@ -44,7 +58,8 @@
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-export PGC_EXTRA_CONF=$'max_worker_processes=8'
+# parallel_copy prepares one transaction per loader.
+export PGC_EXTRA_CONF=$'max_worker_processes=8\nmax_prepared_transactions=8'
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
 q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
@@ -59,11 +74,14 @@ chmod 777 "$OUT"
 SELECT_FNS=(column_extent get_storage_id read_projection reconstruct_via_projection
 	export_parquet export_arrow parallel_export_parquet
 	stats sort_status rollup_source_groups rollup_source_retired)
-INSERT_FNS=(import_parquet import_arrow)
+INSERT_FNS=(import_parquet import_arrow parallel_copy)
 ALL_FNS=("${SELECT_FNS[@]}" "${INSERT_FNS[@]}")
 # The ones that refuse a caller under row-level security.
 RLS_FNS=(column_extent read_projection reconstruct_via_projection
-	export_parquet export_arrow parallel_export_parquet import_parquet import_arrow)
+	export_parquet export_arrow parallel_export_parquet import_parquet import_arrow
+	parallel_copy)
+# The ones that wait for a partition's lock after checking a partitioned source.
+PART_FNS=(parallel_export_parquet rollup_source_groups rollup_source_retired rollup_source_leaves)
 
 psql_run "DO \$\$ BEGIN CREATE ROLE $READER NOSUPERUSER LOGIN;
           EXCEPTION WHEN duplicate_object THEN NULL; END \$\$;"
@@ -110,9 +128,14 @@ policy_sql() {	# policy_sql TABLE -- the reader may see and write only id = 1
 	echo "ALTER TABLE $1 ENABLE ROW LEVEL SECURITY;
 CREATE POLICY only1 ON $1 TO $READER USING (id = 1) WITH CHECK (id = 1);"
 }
-privilege_of() { case "$1" in import_*) echo INSERT ;; *) echo SELECT ;; esac; }
+privilege_of() { case "$1" in import_* | parallel_copy) echo INSERT ;; *) echo SELECT ;; esac; }
 is_export() { case "$1" in export_parquet | export_arrow | parallel_export_parquet) return 0 ;; esac; return 1; }
-is_import() { case "$1" in import_parquet | import_arrow) return 0 ;; esac; return 1; }
+is_import() { case "$1" in import_parquet | import_arrow | parallel_copy) return 0 ;; esac; return 1; }
+# parallel_copy checks under ACCESS SHARE and lets it go before it waits for ROW
+# EXCLUSIVE, so its race holds SHARE, which lets the checks through and makes the
+# ROW EXCLUSIVE wait. Every other entry point's race holds ACCESS EXCLUSIVE.
+hold_mode_of() { case "$1" in parallel_copy) echo SHARE ;; *) echo "ACCESS EXCLUSIVE" ;; esac; }
+granted_mode_of() { case "$1" in parallel_copy) echo ShareLock ;; *) echo AccessExclusiveLock ;; esac; }
 
 target_of() {	# target_of FN ARM -> the path an export writes
 	case "$1" in
@@ -138,6 +161,7 @@ call_of() {	# call_of FN ARM -> the reader's statement
 		rollup_source_retired) echo "SELECT count(*) FROM pgcolumnar.rollup_source_retired('t');" ;;
 		import_parquet) echo "SELECT pgcolumnar.import_parquet('t', '$OUT/five.parquet');" ;;
 		import_arrow) echo "SELECT pgcolumnar.import_arrow('t', '$OUT/five.arrow');" ;;
+		parallel_copy) echo "SELECT pgcolumnar.parallel_copy('t', '$OUT/five.csv', 1, format => 'csv');" ;;
 	esac
 }
 
@@ -157,12 +181,14 @@ as_reader() {	# as_reader SQL FILE -- SQL on a login as the reader, output into 
 		-U "$READER" -d "$PGC_DB" -v VERBOSITY=verbose >"$2" 2>&1 <<<"$1"
 }
 
-# race TABLE HOLDER_SQL CALL FILE -- the holder runs HOLDER_SQL and stays open
-# until the reader's CALL is seen waiting for TABLE's lock, then commits. Sets
-# QUEUED and FINISHED. Every wait is bounded, and the holder commits whatever the
-# poll saw.
+# race TABLE HOLDER_SQL CALL FILE [AFTER_SQL [MODE]] -- the holder runs
+# HOLDER_SQL, which leaves it holding MODE (default AccessExclusiveLock) on
+# TABLE, and stays open until the reader's CALL is seen waiting for TABLE's lock;
+# then it runs AFTER_SQL, if any, and commits. Sets QUEUED and FINISHED. Every
+# wait is bounded, and the holder commits whatever the poll saw.
 race() {
-	local tbl="$1" hsql="$2" call="$3" f="$4" relid holder worker _i
+	local tbl="$1" hsql="$2" call="$3" f="$4" after="${5:-}" mode="${6:-AccessExclusiveLock}"
+	local relid holder worker _i
 	relid="$(q "SELECT '$tbl'::regclass::oid;")"
 	psql_run "TRUNCATE race_go;"
 	env PATH="$PGC_BINDIR:$PATH" PGAPPNAME=pgc2476_holder psql -X -At -h 127.0.0.1 -p "$PGC_PORT" \
@@ -170,12 +196,13 @@ race() {
 $hsql
 DO \$\$ BEGIN FOR i IN 1..3000 LOOP EXIT WHEN EXISTS (SELECT 1 FROM race_go);
   PERFORM pg_sleep(0.1); END LOOP; END \$\$;
+$after
 COMMIT;" &
 	holder=$!
 	for _i in $(seq 1 300); do
 		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
 		        WHERE a.application_name = 'pgc2476_holder' AND l.granted
-		          AND l.mode = 'AccessExclusiveLock' AND l.relation = $relid;")" = 1 ] && break
+		          AND l.mode = '$mode' AND l.relation = $relid;")" = 1 ] && break
 		sleep 0.05
 	done
 	as_reader "$call" "$f" &
@@ -205,7 +232,7 @@ for fn in "${ALL_FNS[@]}"; do
 	fixture_for "$fn"
 	f="$OUT/$fn.revoke"
 	race t "REVOKE $priv ON t FROM $READER;
-LOCK TABLE t IN ACCESS EXCLUSIVE MODE;" "$(call_of "$fn" revoke)" "$f"
+LOCK TABLE t IN $(hold_mode_of "$fn") MODE;" "$(call_of "$fn" revoke)" "$f" "" "$(granted_mode_of "$fn")"
 	check_text "premise: $fn queued on t's lock behind the uncommitted REVOKE" "$QUEUED" "True"
 	check_text "premise: $fn finished after the REVOKE committed" "$FINISHED" "True"
 	[ "$fn" = rollup_source_retired ] &&
@@ -223,7 +250,13 @@ done
 for fn in "${RLS_FNS[@]}"; do
 	fixture_for "$fn"
 	f="$OUT/$fn.policy"
-	race t "$(policy_sql t)" "$(call_of "$fn" policy)" "$f"
+	if [ "$(hold_mode_of "$fn")" = SHARE ]; then
+		# SHARE first; the policy upgrades it to ACCESS EXCLUSIVE once the call
+		# waits, which the call, holding nothing on t then, does not block
+		race t "LOCK TABLE t IN SHARE MODE;" "$(call_of "$fn" policy)" "$f" "$(policy_sql t)" ShareLock
+	else
+		race t "$(policy_sql t)" "$(call_of "$fn" policy)" "$f"
+	fi
 	check_text "premise: $fn queued on t's lock behind the uncommitted policy" "$QUEUED" "True"
 	check_text "premise: $fn finished after the policy committed" "$FINISHED" "True"
 	is_export "$fn" && check_num "$fn: no file is written after a policy during the lock wait" \
@@ -339,5 +372,84 @@ check_text "premise: core INSERT under a policy finished after the policy commit
 check_num "core INSERT: no row lands after a policy during the lock wait" "$(negative_rows h)" "0"
 check_text "core INSERT: a policy that commits during the lock wait refuses the rows (42501)" \
 	"$(first_sqlstate "$f")" "42501"
+
+# ---- core COPY FROM behind a SHARE lock: parallel_copy's race, on a heap ----------
+fixture h heap
+f="$OUT/core_copy_from_share.revoke"
+race h "REVOKE INSERT ON h FROM $READER;
+LOCK TABLE h IN SHARE MODE;" "$(core_call "core COPY FROM")" "$f" "" ShareLock
+check_text "premise: core COPY FROM behind a SHARE lock queued on h's lock behind the uncommitted REVOKE" "$QUEUED" "True"
+check_text "premise: core COPY FROM behind a SHARE lock finished after the REVOKE committed" "$FINISHED" "True"
+check_num "core COPY FROM behind a SHARE lock: no row lands after a REVOKE during the lock wait" \
+	"$(negative_rows h)" "0"
+check_text "core COPY FROM behind a SHARE lock: a REVOKE that commits while the statement waits for the lock is enforced (42501)" \
+	"$(first_sqlstate "$f")" "42501"
+
+fixture h heap
+f="$OUT/core_copy_from_share.policy"
+race h "LOCK TABLE h IN SHARE MODE;" "$(core_call "core COPY FROM")" "$f" "$(policy_sql h)" ShareLock
+check_text "premise: core COPY FROM behind a SHARE lock queued on h's lock behind the uncommitted policy" "$QUEUED" "True"
+check_text "premise: core COPY FROM behind a SHARE lock finished after the policy committed" "$FINISHED" "True"
+check_num "core COPY FROM behind a SHARE lock: no row lands after a policy during the lock wait" \
+	"$(negative_rows h)" "0"
+check_text "core COPY FROM behind a SHARE lock: a policy that commits while the statement waits for the lock is enforced (0A000)" \
+	"$(first_sqlstate "$f")" "0A000"
+
+# ---- a partitioned source: a REVOKE on the parent during a partition's lock wait --
+# The reader holds SELECT on the parent p only, as core's SELECT on p needs. The
+# holder locks the partition p_1, not p, so the call locks and checks p and then
+# waits for p_1.
+# As for t, rollup_source_retired with no retired group never lists the leaves
+# (its join with an empty retired_group ends first): p_1 holds an expired group.
+part_fixture() {	# p, two columnar partitions, p_1 with an expired group; the reader granted p
+	psql_run "DROP TABLE IF EXISTS p CASCADE;"
+	psql_run "CREATE TABLE p (id int, secret int, ts timestamptz) PARTITION BY RANGE (id);"
+	psql_run "CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (1) TO ($ROWS + 1) USING pgcolumnar;"
+	psql_run "CREATE TABLE p_2 PARTITION OF p FOR VALUES FROM ($ROWS + 1) TO (2 * $ROWS + 1) USING pgcolumnar;"
+	psql_run "INSERT INTO p SELECT g, g * 10, now() - interval '10 days' FROM generate_series(1, $ROWS) g;"
+	psql_run "INSERT INTO p SELECT g, g * 10, now() FROM generate_series(1, 2 * $ROWS) g;"
+	psql_run "SELECT pgcolumnar.set_options('p_1', ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+	psql_run "SELECT pgcolumnar.expire('p_1');" >/dev/null
+	psql_run "GRANT SELECT ON p TO $READER;"
+}
+part_target_of() { echo "$OUT/part.$1.$2.d"; }	# part_target_of FN ARM
+part_call_of() {	# part_call_of FN ARM -> the reader's statement on p
+	case "$1" in
+		parallel_export_parquet) echo "SELECT pgcolumnar.parallel_export_parquet('p', '$(part_target_of "$1" "$2")', 2);" ;;
+		rollup_source_groups) echo "SELECT sum(row_count) FROM pgcolumnar.rollup_source_groups('p');" ;;
+		rollup_source_retired) echo "SELECT count(*) FROM pgcolumnar.rollup_source_retired('p');" ;;
+		rollup_source_leaves) echo "SELECT count(*) FROM pgcolumnar.rollup_source_leaves('p');" ;;
+		"core SELECT") echo "SELECT count(*) FROM p;" ;;
+	esac
+}
+for fn in "${PART_FNS[@]}" "core SELECT"; do
+	part_fixture
+	f="$OUT/part.${fn// /_}.revoke"
+	race p_1 "REVOKE SELECT ON p FROM $READER;
+LOCK TABLE p_1 IN ACCESS EXCLUSIVE MODE;" "$(part_call_of "$fn" revoke)" "$f"
+	check_text "premise: $fn on a partitioned table queued on a partition's lock behind the uncommitted REVOKE" "$QUEUED" "True"
+	check_text "premise: $fn on a partitioned table finished after the REVOKE committed" "$FINISHED" "True"
+	[ "$fn" = rollup_source_retired ] &&
+		check_num "premise: rollup_source_retired on a partitioned table has a retired group to report" \
+			"$(q "SELECT count(*) FROM pgcolumnar.rollup_source_retired('p');")" "1"
+	is_export "$fn" && check_num "$fn on a partitioned table: no file is written after a REVOKE during a partition's lock wait" \
+		"$(files_at "$(part_target_of "$fn" revoke)")" "0"
+	check_text "$fn on a partitioned table: a REVOKE on the parent that commits while the call waits for a partition's lock is enforced (42501)" \
+		"$(first_sqlstate "$f")" "42501"
+done
+
+for fn in "${PART_FNS[@]}"; do
+	part_fixture
+	f="$OUT/part.$fn.granted"
+	as_reader "$(part_call_of "$fn" granted)" "$f"
+	check_text "$fn on a partitioned table: a reader who holds SELECT on the parent is served" "$(first_sqlstate "$f")" "none"
+	is_export "$fn" && check_num "$fn on a partitioned table: the served call writes a file per partition" \
+		"$(find "$(part_target_of "$fn" granted)" -name '*.parquet' 2>/dev/null | wc -l | tr -d ' ')" "2"
+	psql_run "REVOKE SELECT ON p FROM $READER;"
+	f="$OUT/part.$fn.revoked"
+	as_reader "$(part_call_of "$fn" revoked)" "$f"
+	check_text "$fn on a partitioned table: a reader whose SELECT on the parent was revoked before the call is refused (42501)" \
+		"$(first_sqlstate "$f")" "42501"
+done
 
 pgc_summary

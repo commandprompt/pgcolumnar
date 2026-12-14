@@ -33,6 +33,20 @@ core controls race SELECT, COPY TO, INSERT and COPY FROM on a heap the same way.
 export_parquet checked USAGE on its server before the lock as well: a REVOKE
 USAGE ON SERVER that committed during the wait is raced the same way.
 
+Three more waits came after the checks (review of #2482). parallel_copy checks
+INSERT and row-level security under ACCESS SHARE, lets that lock go, and later
+waits for ROW EXCLUSIVE: a holder of SHARE, which lets ACCESS SHARE through,
+commits a REVOKE, or upgrades to ACCESS EXCLUSIVE and commits a policy, while it
+waits. parallel_export_parquet and the rollup report functions
+(rollup_source_groups, rollup_source_retired and the leaf list
+rollup_source_leaves under them) lock and check only a partitioned source, and
+then wait for each partition's lock: a holder of one partition's lock commits a
+REVOKE on the parent. Core's COPY FROM under the same SHARE lock, and core's
+SELECT on the parent under the same partition lock, are raced as controls. A
+policy on the parent cannot race the partition wait: ENABLE ROW LEVEL SECURITY
+takes ACCESS EXCLUSIVE on the parent, which the call holds ACCESS SHARE on
+throughout.
+
 The reader is a real login, not SET ROLE: a failed SET ROLE would leave the
 session as the superuser, and a refusal would then pass for the wrong reason.
 """
@@ -52,19 +66,29 @@ SELECT_FNS = [
     "export_parquet", "export_arrow", "parallel_export_parquet",
     "stats", "sort_status", "rollup_source_groups", "rollup_source_retired",
 ]
-INSERT_FNS = ["import_parquet", "import_arrow"]
+INSERT_FNS = ["import_parquet", "import_arrow", "parallel_copy"]
 ALL_FNS = SELECT_FNS + INSERT_FNS
 RLS_FNS = [
     "column_extent", "read_projection", "reconstruct_via_projection",
     "export_parquet", "export_arrow", "parallel_export_parquet",
-    "import_parquet", "import_arrow",
+    "import_parquet", "import_arrow", "parallel_copy",
 ]
+# The ones that wait for a partition's lock after checking a partitioned source.
+PART_FNS = ["parallel_export_parquet", "rollup_source_groups", "rollup_source_retired",
+            "rollup_source_leaves"]
 EXPORTS = {"export_parquet", "export_arrow", "parallel_export_parquet"}
 IMPORTS = set(INSERT_FNS)
 
 
 def _privilege(fn):
     return "INSERT" if fn in IMPORTS else "SELECT"
+
+
+def _hold_mode(fn):
+    """parallel_copy checks under ACCESS SHARE and lets it go before it waits for
+    ROW EXCLUSIVE, so its race holds SHARE, which lets the checks through and makes
+    the ROW EXCLUSIVE wait. Every other entry point's race holds ACCESS EXCLUSIVE."""
+    return "SHARE" if fn == "parallel_copy" else "ACCESS EXCLUSIVE"
 
 
 def _target(d, fn, arm):
@@ -92,6 +116,8 @@ def _call(d, fn, arm):
         "rollup_source_retired": "SELECT count(*) FROM pgcolumnar.rollup_source_retired('t')",
         "import_parquet": f"SELECT pgcolumnar.import_parquet('t', '{os.path.join(str(d), 'five.parquet')}')",
         "import_arrow": f"SELECT pgcolumnar.import_arrow('t', '{os.path.join(str(d), 'five.arrow')}')",
+        "parallel_copy":
+            f"SELECT pgcolumnar.parallel_copy('t', '{os.path.join(str(d), 'five.csv')}', 1, format => 'csv')",
     }[fn]
 
 
@@ -188,9 +214,9 @@ def _as_reader(cluster, schema, sql):
         conn.close()
 
 
-def _race(cluster, admin, schema, table, holder_sql, sql):
+def _race(cluster, admin, schema, table, holder_sql, sql, after=()):
     """The holder runs holder_sql and stays open until the reader's sql is seen
-    waiting for table's lock, then commits whatever the poll saw.
+    waiting for table's lock, then runs `after` and commits whatever the poll saw.
     -> (queued, finished, SQLSTATE or "none", first column)."""
     relid = _one(admin, f"SELECT '{table}'::regclass::oid")
     holder = reader = None
@@ -226,6 +252,8 @@ def _race(cluster, admin, schema, table, holder_sql, sql):
             if not worker.is_alive():
                 break
             time.sleep(0.05)
+        for s in after:
+            holder.execute(s)
         holder.execute("COMMIT")
         worker.join(timeout=30)
         finished = not worker.is_alive()
@@ -257,7 +285,7 @@ def test_a_revoke_during_the_lock_wait_is_enforced(pgc_cluster, pgc_conn, arl, e
     _fixture_for(pgc_conn, fn)
     queued, finished, state, _ = _race(
         pgc_cluster, pgc_conn, schema, "t",
-        [f"REVOKE {priv} ON t FROM {READER}", "LOCK TABLE t IN ACCESS EXCLUSIVE MODE"],
+        [f"REVOKE {priv} ON t FROM {READER}", f"LOCK TABLE t IN {_hold_mode(fn)} MODE"],
         _call(d, fn, "revoke"))
     expect.text(repr(queued), "True", f"premise: {fn} queued on t's lock behind the uncommitted REVOKE")
     expect.text(repr(finished), "True", f"premise: {fn} finished after the REVOKE committed")
@@ -279,8 +307,15 @@ def test_a_policy_during_the_lock_wait_is_enforced(pgc_cluster, pgc_conn, arl, e
     """The holder keeps ENABLE ROW LEVEL SECURITY and a policy open until the call waits."""
     schema, d = arl
     _fixture_for(pgc_conn, fn)
-    queued, finished, state, _ = _race(pgc_cluster, pgc_conn, schema, "t", _policy("t"),
-                                       _call(d, fn, "policy"))
+    if _hold_mode(fn) == "SHARE":
+        # SHARE first; the policy upgrades it to ACCESS EXCLUSIVE once the call
+        # waits, which the call, holding nothing on t then, does not block
+        queued, finished, state, _ = _race(pgc_cluster, pgc_conn, schema, "t",
+                                           ["LOCK TABLE t IN SHARE MODE"],
+                                           _call(d, fn, "policy"), after=_policy("t"))
+    else:
+        queued, finished, state, _ = _race(pgc_cluster, pgc_conn, schema, "t", _policy("t"),
+                                           _call(d, fn, "policy"))
     expect.text(repr(queued), "True", f"premise: {fn} queued on t's lock behind the uncommitted policy")
     expect.text(repr(finished), "True", f"premise: {fn} finished after the policy committed")
     if fn in EXPORTS:
@@ -456,3 +491,119 @@ def test_core_insert_applies_a_policy_committed_during_the_lock_wait(pgc_cluster
                "core INSERT: no row lands after a policy during the lock wait")
     expect.text(state, "42501",
                 "core INSERT: a policy that commits during the lock wait refuses the rows (42501)")
+
+
+def _copy_from(d):
+    return f"COPY h FROM '{os.path.join(str(d), 'five.csv')}' WITH (FORMAT csv)"
+
+
+def test_core_copy_from_behind_a_share_lock_enforces_a_revoke(pgc_cluster, pgc_conn, arl, expect):
+    """The heap control for parallel_copy's race: core COPY FROM waits for ROW
+    EXCLUSIVE behind SHARE, and judges INSERT after the wait."""
+    schema, d = arl
+    _fixture(pgc_conn, "h", "heap")
+    queued, finished, state, _ = _race(
+        pgc_cluster, pgc_conn, schema, "h",
+        [f"REVOKE INSERT ON h FROM {READER}", "LOCK TABLE h IN SHARE MODE"], _copy_from(d))
+    expect.text(repr(queued), "True", "premise: core COPY FROM behind a SHARE lock queued on h's lock behind the uncommitted REVOKE")
+    expect.text(repr(finished), "True", "premise: core COPY FROM behind a SHARE lock finished after the REVOKE committed")
+    expect.num(_one(pgc_conn, "SELECT count(*) FROM h WHERE secret < 0"), 0,
+               "core COPY FROM behind a SHARE lock: no row lands after a REVOKE during the lock wait")
+    expect.text(state, "42501",
+                "core COPY FROM behind a SHARE lock: a REVOKE that commits while the statement waits for the lock is enforced (42501)")
+
+
+def test_core_copy_from_behind_a_share_lock_enforces_a_policy(pgc_cluster, pgc_conn, arl, expect):
+    """The heap control for parallel_copy's policy race: SHARE first, upgraded by
+    the policy once COPY FROM waits."""
+    schema, d = arl
+    _fixture(pgc_conn, "h", "heap")
+    queued, finished, state, _ = _race(
+        pgc_cluster, pgc_conn, schema, "h", ["LOCK TABLE h IN SHARE MODE"], _copy_from(d),
+        after=_policy("h"))
+    expect.text(repr(queued), "True", "premise: core COPY FROM behind a SHARE lock queued on h's lock behind the uncommitted policy")
+    expect.text(repr(finished), "True", "premise: core COPY FROM behind a SHARE lock finished after the policy committed")
+    expect.num(_one(pgc_conn, "SELECT count(*) FROM h WHERE secret < 0"), 0,
+               "core COPY FROM behind a SHARE lock: no row lands after a policy during the lock wait")
+    expect.text(state, "0A000",
+                "core COPY FROM behind a SHARE lock: a policy that commits while the statement waits for the lock is enforced (0A000)")
+
+
+def _part_fixture(conn):
+    """p, two columnar partitions, the reader granted p only, as core's SELECT on p
+    needs. As for t, rollup_source_retired with no retired group never lists the
+    leaves (its join with an empty retired_group ends first): p_1 holds an
+    expired group."""
+    conn.execute("DROP TABLE IF EXISTS p CASCADE")
+    conn.execute("CREATE TABLE p (id int, secret int, ts timestamptz) PARTITION BY RANGE (id)")
+    conn.execute(f"CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (1) TO ({ROWS} + 1) USING pgcolumnar")
+    conn.execute(f"CREATE TABLE p_2 PARTITION OF p FOR VALUES FROM ({ROWS} + 1) TO (2 * {ROWS} + 1)"
+                 " USING pgcolumnar")
+    conn.execute("INSERT INTO p SELECT g, g * 10, now() - interval '10 days'"
+                 f" FROM generate_series(1, {ROWS}) g")
+    conn.execute(f"INSERT INTO p SELECT g, g * 10, now() FROM generate_series(1, 2 * {ROWS}) g")
+    conn.execute("SELECT pgcolumnar.set_options('p_1', ttl_column => 'ts', ttl_interval => '1 day')")
+    conn.execute("SELECT pgcolumnar.expire('p_1')")
+    conn.execute(f"GRANT SELECT ON p TO {READER}")
+
+
+def _part_target(d, fn, arm):
+    return os.path.join(str(d), f"part.{fn}.{arm}.d")
+
+
+def _part_call(d, fn, arm):
+    """The reader's statement on p."""
+    return {
+        "parallel_export_parquet":
+            f"SELECT pgcolumnar.parallel_export_parquet('p', '{_part_target(d, fn, arm)}', 2)",
+        "rollup_source_groups": "SELECT sum(row_count) FROM pgcolumnar.rollup_source_groups('p')",
+        "rollup_source_retired": "SELECT count(*) FROM pgcolumnar.rollup_source_retired('p')",
+        "rollup_source_leaves": "SELECT count(*) FROM pgcolumnar.rollup_source_leaves('p')",
+        "core SELECT": "SELECT count(*) FROM p",
+    }[fn]
+
+
+@pytest.mark.parametrize("fn", PART_FNS + ["core SELECT"], ids=lambda a: a.replace(" ", "_"))
+def test_a_revoke_on_the_parent_during_a_partition_lock_wait_is_enforced(pgc_cluster, pgc_conn, arl,
+                                                                         expect, fn):
+    """The holder keeps REVOKE SELECT ON p plus LOCK TABLE p_1 open until the call,
+    having locked and checked p, waits for p_1. core SELECT is the control."""
+    schema, d = arl
+    _part_fixture(pgc_conn)
+    queued, finished, state, _ = _race(
+        pgc_cluster, pgc_conn, schema, "p_1",
+        [f"REVOKE SELECT ON p FROM {READER}", "LOCK TABLE p_1 IN ACCESS EXCLUSIVE MODE"],
+        _part_call(d, fn, "revoke"))
+    expect.text(repr(queued), "True",
+                f"premise: {fn} on a partitioned table queued on a partition's lock behind the uncommitted REVOKE")
+    expect.text(repr(finished), "True",
+                f"premise: {fn} on a partitioned table finished after the REVOKE committed")
+    if fn == "rollup_source_retired":
+        expect.num(_one(pgc_conn, "SELECT count(*) FROM pgcolumnar.rollup_source_retired('p')"), 1,
+                   "premise: rollup_source_retired on a partitioned table has a retired group to report")
+    if fn in EXPORTS:
+        expect.num(_files_at(_part_target(d, fn, "revoke")), 0,
+                   f"{fn} on a partitioned table: no file is written after a REVOKE during a partition's lock wait")
+    expect.text(state, "42501",
+                f"{fn} on a partitioned table: a REVOKE on the parent that commits while the call waits for"
+                " a partition's lock is enforced (42501)")
+
+
+@pytest.mark.parametrize("fn", PART_FNS)
+def test_a_partitioned_source_reader_is_served_and_a_revoked_one_refused(pgc_cluster, pgc_conn, arl,
+                                                                         expect, fn):
+    """The controls: no race, SELECT on p held, then revoked before the call."""
+    schema, d = arl
+    _part_fixture(pgc_conn)
+    state, _ = _as_reader(pgc_cluster, schema, _part_call(d, fn, "granted"))
+    expect.text(state, "none", f"{fn} on a partitioned table: a reader who holds SELECT on the parent is served")
+    if fn in EXPORTS:
+        n = 0
+        for _root, _dirs, files in os.walk(_part_target(d, fn, "granted")):
+            n += sum(1 for f in files if f.endswith(".parquet"))
+        expect.num(n, 2, f"{fn} on a partitioned table: the served call writes a file per partition")
+    pgc_conn.execute(f"REVOKE SELECT ON p FROM {READER}")
+    state, _ = _as_reader(pgc_cluster, schema, _part_call(d, fn, "revoked"))
+    expect.text(state, "42501",
+                f"{fn} on a partitioned table: a reader whose SELECT on the parent was revoked before the call"
+                " is refused (42501)")
