@@ -3271,11 +3271,8 @@ guard_tests 967
 # test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
 # suite states, thirteen of them) = 10281.
 # restated by jdatcmd onto 3268934d: 10281 + 2 (this branch's tests) = 10283.
-# pin search_path (OffgridwithJD): 10283 + 28 (test_extension_function_search_path.py: four
-# premise and catalog tests, 20 arms of test_an_operation_..., and the two analyze and two
-# PARTITION OF arms) = 10311. guard_tests stays 967, by collection over NO_CLUSTER with the
-# suite registered.
-# pin search_path, publications (OffgridwithJD): 10311 + 5 (test_an_operation_...: the
-# =(oid,integer) probe premise, and for CREATE and ALTER PUBLICATION a premise that the
-# member check ran and the arm) = 10316.
-cluster_tests 10316
+# restated by jdatcmd onto 6a83e920: 10283 + 55 (this branch's tests) = 10338.
+# pin search_path (OffgridwithJD), merged onto 6bc6526b (#2485): 10338 + 33
+# (test_extension_function_search_path.py: four premise and catalog tests, 25 arms of
+# test_an_operation_..., and the two analyze and two PARTITION OF arms) = 10371.
+cluster_tests 10371

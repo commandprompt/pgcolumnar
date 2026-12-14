@@ -48,6 +48,14 @@ through `set_options`. On a partitioned table that uses `pgcolumnar`
 (PostgreSQL 17 and later), the options are defaults for its new partitions. See
 [Configuration reference](configuration.md#per-table-storage-options).
 
+The table's owner, or a superuser, may set and reset its options. Any other role
+gets `42501`. `set_options` and `reset_options` check the role you are acting
+as, which `SET ROLE` changes. They check before and after taking the table's
+lock, so a call that waits while the table changes owner is refused. Calling
+them needs `USAGE` on the `pgcolumnar` schema. The `CREATE TABLE` and
+`ALTER TABLE` routes do not, because PostgreSQL has already checked that you
+own the table.
+
 `sort_by name[]` declares a physical sort key, applied by
 [`pgcolumnar.vacuum_sorted`](#pgcolumnarvacuum_sortedtablename-regclass-variadic-sort_columns-name)
 with no explicit columns. It is not auto-maintained; rows inserted after a sort

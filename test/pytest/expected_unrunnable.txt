@@ -609,6 +609,21 @@
 18 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
 19 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
 
+# A table's owner and its pgcolumnar options (#2477): the PARTITION OF and ATTACH
+# PARTITION arms need a pgcolumnar partitioned parent, which PostgreSQL 15 and 16
+# cannot hold.
+15 test_owner_options.py::test_a_partition_of_the_owners_parent[pp_premise]
+15 test_owner_options.py::test_a_partition_of_the_owners_parent[pp_child]
+15 test_owner_options.py::test_attach_partition_copies_only_to_the_attached_table[attach_premise]
+15 test_owner_options.py::test_attach_partition_copies_only_to_the_attached_table[attach_heap]
+15 test_owner_options.py::test_attach_partition_copies_only_to_the_attached_table[attach_child]
+15 test_owner_options.py::test_attach_partition_copies_only_to_the_attached_table[attach_victim]
+16 test_owner_options.py::test_a_partition_of_the_owners_parent[pp_premise]
+16 test_owner_options.py::test_a_partition_of_the_owners_parent[pp_child]
+16 test_owner_options.py::test_attach_partition_copies_only_to_the_attached_table[attach_premise]
+16 test_owner_options.py::test_attach_partition_copies_only_to_the_attached_table[attach_heap]
+16 test_owner_options.py::test_attach_partition_copies_only_to_the_attached_table[attach_child]
+16 test_owner_options.py::test_attach_partition_copies_only_to_the_attached_table[attach_victim]
 # test_extension_function_search_path.py: pgcolumnar.analyze() writes through
 # pg_restore_attribute_stats (PostgreSQL 18), and a partitioned table carries an access
 # method only from PostgreSQL 17, so those arms decline below them, as the shell skips.

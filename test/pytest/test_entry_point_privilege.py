@@ -62,6 +62,8 @@ GUARDED_BEHAVIOURAL = {
     "recluster_hilbert": "SELECT pgcolumnar.recluster_hilbert('ep_target', 'id')",
     "truncate": "SELECT pgcolumnar.truncate('ep_target')",
     "require_caller_select": "SELECT pgcolumnar.require_caller_select('ep_target')",
+    # #2477: set_options' and reset_options' owner check.
+    "require_options_owner": "SELECT pgcolumnar.require_options_owner('ep_target')",
 }
 # Where each other claimed-guarded entry point's bar is asserted (#1386): the pytest
 # file whose tests call it as a caller its bar should stop. A suite with no pytest twin
@@ -229,11 +231,11 @@ def test_every_relation_taking_entry_point_has_a_decided_bar(pgc_conn, pgc_clust
     expect.text(str(_one(conn, f"SELECT bool_and(has_function_privilege('{ROLE}', p.oid, 'EXECUTE')) {in_ext}"
                                " AND p.proname IN ('read_projection','reconstruct_via_projection',"
                                "'vm_is_visible','vm_selftest','cluster_hilbert','recluster_hilbert',"
-                               "'truncate','require_caller_select')")), "True",
+                               "'truncate','require_caller_select','require_options_owner')")), "True",
                 "premise: t_ep now holds EXECUTE, so a refusal below can only be the C check")
 
     import psycopg
-    expect.num(len(GUARDED_BEHAVIOURAL), 9, "premise: the behavioural loop covers the nine guarded names")
+    expect.num(len(GUARDED_BEHAVIOURAL), 10, "premise: the behavioural loop covers the ten guarded names")
     # In declaration order, as the shell's loop runs: the projection readers before the
     # Hilbert rewrites.
     for fn, sql in GUARDED_BEHAVIOURAL.items():

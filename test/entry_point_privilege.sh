@@ -146,7 +146,7 @@ CATALOG_GOVERNED="$(echo $CATALOG_GOVERNED)"
 # #1386 added the four after get_storage_id: each had no arm anywhere that calls it as
 # a caller its bar should stop (cluster_hilbert and recluster_hilbert share cluster's
 # owner check in code, which is a reason to expect a refusal, not an assertion of one).
-GUARDED_BEHAVIOURAL="read_projection reconstruct_via_projection vm_is_visible vm_selftest get_storage_id cluster_hilbert recluster_hilbert truncate require_caller_select"
+GUARDED_BEHAVIOURAL="read_projection reconstruct_via_projection vm_is_visible vm_selftest get_storage_id cluster_hilbert recluster_hilbert truncate require_caller_select require_options_owner"
 GUARDED_BEHAVIOURAL="$(echo $GUARDED_BEHAVIOURAL)"
 
 # ---- the enumeration, from the catalog -------------------------------------
@@ -433,7 +433,7 @@ call_for() {  # call_for <fn> -> a valid argument vector for that function
 	case "$1" in
 		read_projection|reconstruct_via_projection) echo "SELECT pgcolumnar.$1('ep_target','p1');" ;;
 		vm_is_visible|vm_selftest)                  echo "SELECT pgcolumnar.$1('ep_target',0);" ;;
-		get_storage_id|truncate|require_caller_select) echo "SELECT pgcolumnar.$1('ep_target');" ;;
+		get_storage_id|truncate|require_caller_select|require_options_owner) echo "SELECT pgcolumnar.$1('ep_target');" ;;
 		cluster_hilbert|recluster_hilbert)          echo "SELECT pgcolumnar.$1('ep_target', 'id');" ;;
 		export_arrow|export_parquet|import_arrow|import_parquet)
 			echo "SELECT pgcolumnar.$1('ep_target','/nonexistent/dir/x');" ;;
@@ -468,7 +468,8 @@ check "premise: t_ep now holds EXECUTE, so a refusal below can only be the C che
 	"$(q "SELECT bool_and(has_function_privilege('t_ep', p.oid, 'EXECUTE'))
 	      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 	      WHERE n.nspname='pgcolumnar' AND p.proname IN ('read_projection','reconstruct_via_projection','vm_is_visible','vm_selftest',
-	                                   'cluster_hilbert','recluster_hilbert','truncate','require_caller_select');")" \
+	                                   'cluster_hilbert','recluster_hilbert','truncate','require_caller_select',
+	                                   'require_options_owner');")" \
 	"t"
 
 for fn in $GUARDED_BEHAVIOURAL; do
