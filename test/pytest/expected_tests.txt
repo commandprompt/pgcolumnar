@@ -3274,4 +3274,7 @@ guard_tests 967
 # premise and catalog tests, 20 arms of test_an_operation_..., and the two analyze and two
 # PARTITION OF arms) = 10309. guard_tests stays 967, by collection over NO_CLUSTER with the
 # suite registered.
-cluster_tests 10309
+# pin search_path, publications (OffgridwithJD): 10309 + 5 (test_an_operation_...: the
+# =(oid,integer) probe premise, and for CREATE and ALTER PUBLICATION a premise that the
+# member check ran and the arm) = 10314.
+cluster_tests 10314

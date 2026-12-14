@@ -6189,10 +6189,12 @@ pgcolumnar_publication_members(const char *pubname)
 {
 	MemoryContext callerCxt = CurrentMemoryContext;
 	char	   *result = "{}";
+	int			nest;
 
 	if (IsBinaryUpgrade || !OidIsValid(PgColumnarAmOid()))
 		return result;
 
+	nest = pgcolumnar_pin_search_path();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pgcolumnar: SPI_connect failed");
 	if (SPI_execute(psprintf("SELECT pg_catalog.array_agg(m.oid)::pg_catalog.text FROM (%s) m",
@@ -6205,6 +6207,7 @@ pgcolumnar_publication_members(const char *pubname)
 			result = MemoryContextStrdup(callerCxt, v);
 	}
 	SPI_finish();
+	AtEOXact_GUC(true, nest);
 	return result;
 }
 
@@ -6213,10 +6216,12 @@ static void
 pgcolumnar_warn_publication_coverage(const char *pubname, const char *before)
 {
 	uint64		i;
+	int			nest;
 
 	if (IsBinaryUpgrade || !OidIsValid(PgColumnarAmOid()))
 		return;
 
+	nest = pgcolumnar_pin_search_path();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pgcolumnar: SPI_connect failed");
 	if (SPI_execute(psprintf("SELECT z.kind, pg_catalog.count(*), "
@@ -6262,6 +6267,7 @@ pgcolumnar_warn_publication_coverage(const char *pubname, const char *before)
 							 "with FOR TABLES IN SCHEMA.")));
 	}
 	SPI_finish();
+	AtEOXact_GUC(true, nest);
 }
 
 static void

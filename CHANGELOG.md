@@ -1171,7 +1171,8 @@ true until the next version shipped.
 - Every SQL-callable function of the extension now pins `search_path` to
   `pg_catalog, pg_temp`, as PostgreSQL recommends for the functions of an
   extension script, and so does the SQL the extension runs through SPI for
-  `ALTER TABLE ... SET`, `ALTER TABLE ... RESET`, `CREATE TABLE ... PARTITION OF`
+  `ALTER TABLE ... SET`, `ALTER TABLE ... RESET`, `CREATE TABLE ... PARTITION OF`,
+  the publication member check of `CREATE PUBLICATION` and `ALTER PUBLICATION`,
   and the maintenance daemon's worker. Fourteen functions had the pin before;
   the rest now have it too, except the `approx_count_distinct` support
   functions and the three handlers, which take or return `internal` or a

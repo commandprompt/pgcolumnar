@@ -341,6 +341,38 @@ qe "ANALYZE core_h;" >/dev/null
 check_text "control: core VACUUM FULL, ALTER TABLE SET and ANALYZE use nothing in the caller's search_path" \
 	"$(logged)" "none"
 
+# ---- CREATE and ALTER PUBLICATION ------------------------------------------
+# The utility hook reads a publication's members through SPI, before and after
+# the statement, to warn about the pgcolumnar tables it brings in. That SQL
+# compares relam with an integer literal, so its probe is =(oid,integer), made
+# for this arm only and dropped after it.
+psql_run "SET ROLE r_plain;
+CREATE FUNCTION probe.eq_oid_int(oid, integer) RETURNS bool LANGUAGE plpgsql AS \$\$
+BEGIN PERFORM probe.note('=(oid,integer)'); RETURN \$1 OPERATOR(pg_catalog.=) \$2::oid; END \$\$;
+CREATE OPERATOR probe.= (LEFTARG = oid, RIGHTARG = integer, FUNCTION = probe.eq_oid_int);
+RESET ROLE;"
+clear_log
+check_text "premise: the =(oid,integer) probe answers as pg_catalog would and records itself" \
+	"$(q "SELECT (0::oid = 0)::text || '|' || (0::oid = 1)::text;")|$(logged)" "true|false|=(oid,integer)"
+clear_log
+pub_out="$(qe "CREATE PUBLICATION pub_all FOR ALL TABLES;")"
+check "premise: CREATE PUBLICATION ran the member check, which warns about the pgcolumnar tables" \
+	"$(grep -q 'covers pgcolumnar tables' <<<"$pub_out" && echo yes || echo "no [$pub_out]")" "yes"
+check_text "CREATE PUBLICATION: nothing in the caller's search_path is used" "$(logged)" "none"
+# pub_s starts with a member, so the read of its members before the ALTER has a
+# row to compare.
+psql_run "CREATE SCHEMA pubs; CREATE TABLE pubs.h (id int);" >/dev/null
+psql_run "CREATE PUBLICATION pub_s FOR TABLES IN SCHEMA pubs;" >/dev/null 2>&1
+clear_log
+pub_out="$(qe "ALTER PUBLICATION pub_s ADD TABLES IN SCHEMA public;")"
+check "premise: ALTER PUBLICATION ran the member check, which warns about the pgcolumnar tables" \
+	"$(grep -q 'covers pgcolumnar tables' <<<"$pub_out" && echo yes || echo "no [$pub_out]")" "yes"
+check_text "ALTER PUBLICATION: nothing in the caller's search_path is used" "$(logged)" "none"
+psql_run "DROP PUBLICATION pub_all, pub_s;
+DROP SCHEMA pubs CASCADE;
+DROP OPERATOR probe.= (oid, integer);
+DROP FUNCTION probe.eq_oid_int(oid, integer);" >/dev/null
+
 # ---- one pass of the maintenance daemon -------------------------------------
 # The worker reads the table list and calls the verbs through SPI. It starts with
 # the database's search_path, which names probe.

@@ -312,6 +312,41 @@ def sp(pgc_cluster, server_dir):
         db.qe("ANALYZE core_h")
         r["core"] = db.logged()
 
+        # CREATE and ALTER PUBLICATION: the utility hook reads a publication's
+        # members through SPI to warn about the pgcolumnar tables it brings in. That
+        # SQL compares relam with an integer literal, so its probe is =(oid,integer),
+        # made for this arm only and dropped after it.
+        db.run("SET ROLE r_plain")
+        db.run("CREATE FUNCTION probe.eq_oid_int(oid, integer) RETURNS bool LANGUAGE plpgsql AS $$ "
+               "BEGIN PERFORM probe.note('=(oid,integer)'); RETURN $1 OPERATOR(pg_catalog.=) $2::oid; END $$")
+        db.run("CREATE OPERATOR probe.= (LEFTARG = oid, RIGHTARG = integer, FUNCTION = probe.eq_oid_int)")
+        db.run("RESET ROLE")
+        db.clear()
+        r["pub probe"] = (db.qe("SELECT (0::oid = 0)::text || '|' || (0::oid = 1)::text")
+                          + "|" + db.logged())
+        notes = []
+        db.conn.add_notice_handler(lambda d: notes.append(d.message_primary or ""))
+        db.clear()
+        db.qe("CREATE PUBLICATION pub_all FOR ALL TABLES")
+        r["pub create warned"] = ("yes" if any("covers pgcolumnar tables" in n for n in notes)
+                                  else f"no [{notes}]")
+        r["pub create"] = db.logged()
+        # pub_s starts with a member, so the read of its members before the ALTER
+        # has a row to compare.
+        db.run("CREATE SCHEMA pubs")
+        db.run("CREATE TABLE pubs.h (id int)")
+        db.run("CREATE PUBLICATION pub_s FOR TABLES IN SCHEMA pubs")
+        notes.clear()
+        db.clear()
+        db.qe("ALTER PUBLICATION pub_s ADD TABLES IN SCHEMA public")
+        r["pub alter warned"] = ("yes" if any("covers pgcolumnar tables" in n for n in notes)
+                                 else f"no [{notes}]")
+        r["pub alter"] = db.logged()
+        db.run("DROP PUBLICATION pub_all, pub_s")
+        db.run("DROP SCHEMA pubs CASCADE")
+        db.run("DROP OPERATOR probe.= (oid, integer)")
+        db.run("DROP FUNCTION probe.eq_oid_int(oid, integer)")
+
         db.run("CREATE TABLE av (id int, v int, pad text) USING pgcolumnar")
         db.run("SELECT pgcolumnar.set_options('av', chunk_group_row_limit => 1000)")
         db.run("INSERT INTO av SELECT g, g % 100, md5(g::text) FROM generate_series(1, 20000) g")
@@ -389,6 +424,14 @@ ARMS = [
     ("loader", "yes", "row loaders: import_parquet fires the table's trigger under the caller's search_path"),
     ("core", "none",
      "control: core VACUUM FULL, ALTER TABLE SET and ANALYZE use nothing in the caller's search_path"),
+    ("pub probe", "true|false|=(oid,integer)",
+     "premise: the =(oid,integer) probe answers as pg_catalog would and records itself"),
+    ("pub create warned", "yes",
+     "premise: CREATE PUBLICATION ran the member check, which warns about the pgcolumnar tables"),
+    ("pub create", "none", "CREATE PUBLICATION: nothing in the caller's search_path is used"),
+    ("pub alter warned", "yes",
+     "premise: ALTER PUBLICATION ran the member check, which warns about the pgcolumnar tables"),
+    ("pub alter", "none", "ALTER PUBLICATION: nothing in the caller's search_path is used"),
     ("daemon compacted", "yes", "maintenance daemon: the pass compacted the table"),
     ("daemon", "none", "maintenance daemon: nothing in the database's search_path is used"),
 ]

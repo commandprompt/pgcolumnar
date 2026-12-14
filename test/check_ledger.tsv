@@ -2648,10 +2648,12 @@ export_sink	export_sink	measured arrow size supports a mid-batch injection point
 export_sink	export_sink	no temp debris after successful exports	15;16;17;18;19	2026-10-21	the sink's finish never renames the temp file to the final name
 export_sink	export_sink	parquet export succeeds through the sink	15;16;17;18;19	never	-
 export_sink	export_sink	parquet round-trip hash-matches the source	15;16;17;18;19	2026-10-21	the sink's finish never renames the temp file to the final name
+extension_function_search_path	extension_function_search_path	ALTER PUBLICATION: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	columnar_tableam.c: pgcolumnar_publication_members without its pin;columnar_tableam.c: pgcolumnar_warn_publication_coverage without its pin;f3ff190a: the publication member check runs under the caller's search_path
 extension_function_search_path	extension_function_search_path	ALTER TABLE RESET: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	columnar_reloptions.c: pgcolumnar_pin_search_path sets no search_path;main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
 extension_function_search_path	extension_function_search_path	ALTER TABLE RESET: the option is cleared	15;16;17;18;19	never	-
 extension_function_search_path	extension_function_search_path	ALTER TABLE SET: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
 extension_function_search_path	extension_function_search_path	ALTER TABLE SET: the option is stored	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	CREATE PUBLICATION: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	columnar_tableam.c: pgcolumnar_warn_publication_coverage without its pin;f3ff190a: the publication member check runs under the caller's search_path
 extension_function_search_path	extension_function_search_path	PARTITION OF: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	columnar_reloptions.c: pgcolumnar_pin_search_path sets no search_path;main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
 extension_function_search_path	extension_function_search_path	PARTITION OF: the partition takes the parent's options	15;16;17;18;19	never	-
 extension_function_search_path	extension_function_search_path	alter_table_set_access_method: a text argument still resolves	15;16;17;18;19	never	-
@@ -2664,8 +2666,11 @@ extension_function_search_path	extension_function_search_path	every extension fu
 extension_function_search_path	extension_function_search_path	every other function, called on real data, uses nothing in the caller's search_path	15;16;17;18;19	never	-
 extension_function_search_path	extension_function_search_path	maintenance daemon: nothing in the database's search_path is used	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the worker without its search_path setting;main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
 extension_function_search_path	extension_function_search_path	maintenance daemon: the pass compacted the table	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	premise: ALTER PUBLICATION ran the member check, which warns about the pgcolumnar tables	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	premise: CREATE PUBLICATION ran the member check, which warns about the pgcolumnar tables	15;16;17;18;19	never	-
 extension_function_search_path	extension_function_search_path	premise: each probe answers as pg_catalog would	15;16;17;18;19	never	-
 extension_function_search_path	extension_function_search_path	premise: each probe, called under the caller's search_path, records itself	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	premise: the =(oid,integer) probe answers as pg_catalog would and records itself	15;16;17;18;19	never	-
 extension_function_search_path	extension_function_search_path	premise: the catalog arm reads at least 85 of the extension's functions	15;16;17;18;19	never	-
 extension_function_search_path	extension_function_search_path	rebuild_projections: a present projection is counted as not rebuilt and still reads	15;16;17;18;19	never	-
 extension_function_search_path	extension_function_search_path	rebuild_projections: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
