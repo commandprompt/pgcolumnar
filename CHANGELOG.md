@@ -1175,7 +1175,10 @@ true until the next version shipped.
   and the maintenance daemon's worker. Fourteen functions had the pin before;
   the rest now have it too, except the `approx_count_distinct` support
   functions and the three handlers, which take or return `internal` or a
-  handler type. `pgcolumnar.alter_table_set_access_method` takes `regclass`
+  handler type, and the three row loaders, `import_arrow`, `import_parquet`
+  and `parallel_copy`, which store rows as `COPY FROM` does and fire the
+  target's triggers, whose bodies resolve names through the caller's
+  `search_path` as they would under `COPY`. `pgcolumnar.alter_table_set_access_method` takes `regclass`
   instead of `text`, so the table name is resolved through the caller's
   `search_path` at the call; a `text` argument still works through its implicit
   cast. `pgcolumnar.analyze` excludes the most common values with
