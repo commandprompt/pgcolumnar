@@ -163,8 +163,16 @@ raw "BEGIN;
 HOLD_PID=$!
 sleep 3          # let B buffer its first row, which is when its id is drawn
 
-raw "SELECT pgcolumnar.recluster('d', 'id', 'k');" >/dev/null
+D_RECL="$(raw "SELECT pgcolumnar.recluster('d', 'id', 'k');")"
 wait $HOLD_PID   # B commits now, writing its group at an id below the rewrite's
+
+# The counts below mean nothing unless both sessions did their work. On December
+# 11 (#2475) this arm read sorted 0, appended 105000, and the log could not say
+# whether the recluster had run, because its result and any error were thrown away.
+check "premise: the held writer's 5000 rows committed" \
+	"$(raw "SELECT count(*) FROM d WHERE v LIKE 'late%';")" "5000"
+check "premise: the recluster beside the held writer reported groups reclustered" \
+	"$( [[ "$D_RECL" =~ ^[0-9]+$ ]] && (( D_RECL > 0 )) && echo yes || echo "no ($D_RECL)")" "yes"
 
 D_SORTED="$(raw "SELECT sorted_rows FROM pgcolumnar.sort_status('d');")"
 D_APPEND="$(raw "SELECT appended_rows FROM pgcolumnar.sort_status('d');")"
