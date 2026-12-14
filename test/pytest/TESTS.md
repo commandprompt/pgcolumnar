@@ -489,6 +489,7 @@ behaviour, the source of that number is named.
 - [441. test_unique_check_catalog_lock.py: no unique index insert waits on a catalog lock under the btree leaf lock](#441-test_unique_check_catalog_lockpy-no-unique-index-insert-waits-on-a-catalog-lock-under-the-btree-leaf-lock)
 - [442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw](#442-test_fk_crosscheckpy-a-foreign-key-action-at-repeatable-read-or-serializable-does-not-change-a-columnar-row-the-transaction-never-saw)
 - [443. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner](#443-test_maintenance_runs_as_ownerpy-a-maintenance-verb-runs-the-owners-index-code-as-the-owner)
+- [444. test_wide_table_projection.py: a scan costs what the projection is, not what the relation is](#444-test_wide_table_projectionpy-a-scan-costs-what-the-projection-is-not-what-the-relation-is)
 
 ## 1. How to read a test in here
 
@@ -19448,3 +19449,49 @@ Ledger: 48 new rows, 20 dated, 28 `never`. The 20 dated rows are the nine race a
 | `test_a_former_owner_who_waited_for_the_lock_is_refused` | one arm per entry point rechecked since #2472: `pgc_m2472` passes the pre-lock check and waits for `t`'s lock behind a superuser's uncommitted `ALTER TABLE t OWNER TO pgc_b2472` (premises: queued, then finished); once it commits, the call fails with `42501`, and `expire` keeps the heir's 3000 rows |
 | `test_a_non_owner_is_refused_without_a_race` | one arm per entry point: `pgc_b2472` owns `t` from the start, and `pgc_m2472`'s call fails with `42501`; `expire` keeps the 3000 rows |
 | `test_the_owners_own_call_succeeds` | one arm per entry point: `pgc_m2472` owns `t` throughout, and her call succeeds; `expire` removes the 3000 expired rows |
+
+## 444. test_wide_table_projection.py: a scan costs what the projection is, not what the relation is
+
+The twin of `test/wide_table_projection.sh`, with the same 32 check names (#2478). `pgcolumnar_native_next_row` decoded exactly the projected columns, as #338 intended, and then walked every other column of the relation once per row to write an explicit NULL into it. Correct answers, correct buffer counts, and a per-row cost proportional to the width of the TABLE rather than of the QUERY -- so adding columns to a table slowed down queries that never named them. `column_projection` cannot see it and did not: nothing above the scan reads those Datums, nothing extra is read from disk, and no EXPLAIN counter reports it.
+
+Three tables hold identical data in the only columns any query reads: a narrow columnar table, a wide one, and a heap of the same width. The wide and the narrow differ only in how many columns sit BEHIND the one being read, which is the single variable here; the heap is the control for what PostgreSQL itself charges for width, and it is flat because it deforms only as far as the highest attribute the plan asks for. The heap is built from the generator and the columnar tables from the heap, never the other way round -- the trap #1581 found in `column_projection.sh`.
+
+**WHY A TIMING RATIO.** This suite asserts a cost, which the project prefers not to do, and there is no other instrument: the waste is CPU in the producer's own loop. So the arms are built in the shape `lib.sh` documents as safe on a shared runner -- measured back to back in the same run, compared by MINIMUM over repeated executions, asserted as a ratio rather than against an absolute. Both arms move together under load, so `check_ratio` is right here and `check_ratio_needs_quiet_machine` is not, and the twin follows the shell in running the ratios under `PGC_SKIP_TIMING` rather than declining: a twin that declined would leave the property asserted in one harness only. The bound is 4x against a defect that measures 10-12x and a fix that measures about 1.2x.
+
+Red on main (238eeb69) with these tests, PG 18.7, the fixed tree's reader replaced by main's: 2 of the shell's 32 checks red and 2 of the twin's 17 tests, in both cases the two ratios, with every correctness arm green either way. Measured, one projected column:
+
+| tree | narrow(4) | wide(400) | heap(400) | wide/narrow | wide/heap |
+| --- | --- | --- | --- | --- | --- |
+| shell, 500,000 rows, this head | 20.9 ms | 25.0 ms | 21.6 ms | 1.20x | 1.16x |
+| shell, 500,000 rows, main's reader | 23.1 ms | 234.0 ms | 19.4 ms | **10.13x** | **12.08x** |
+| twin, 200,000 rows, this head | 8.6 ms | 10.8 ms | 8.5 ms | 1.26x | 1.26x |
+
+@jdatcmd measured the same two checks red on a busier box, at 5.29x and 6.15x against 1.39x and 1.80x on this head, which is the margin the 4x bound is sized for.
+
+Removal proof. The six mutants below are @jdatcmd's, measured on PG 18 at f97fd0ab, one line of the change removed in each; the two marked **re-run** were measured again here, and DELNOCURSOR's row is the one that moved.
+
+| mutant | what it removes | caught by |
+| --- | --- | --- |
+| PASS2NOSKIP | pass two's skip for a rejected row | `wide_table_projection` and 4 more |
+| PASS1NOQUAL | pass one's qual column decode | `wide_table_projection` and 4 more |
+| DELNOCURSOR (**re-run**) | the filtered path's cursor walk for a deleted row | `wide_table_projection`, 2 checks -- was `column_projection` only, before the arm this review asked for |
+| NOSETPROJ | the list rebuild in `PgColumnarReadSetProjection` | `native_index_projection` (parallel index build) |
+| SKIPVECNOQUAL | the qual decode in `pgcolumnar_native_qual_skipvec` | `native_decode_gating`, `native_decode_gate_width` |
+| NOFILL | the bulk fill in the single-pass producer | nothing |
+| main's reader (**re-run**) | the whole change | `wide_table_projection`, the two ratios |
+
+NOFILL surviving is expected and is kept: nothing above the scan reads a column outside the projection, so the clear cannot be seen from SQL.
+
+DELNOCURSOR is why `after the delete, a qual on a column the target list never selects` exists. The arm beside it runs without a qual and takes the single-pass producer; this one filters on a column the target list never selects, so the row is decoded in two passes with the delete between them, which is a different cursor walk. Under the mutant both of its checks go red and the other 30 stay green -- and the COUNT is identical on both sides (4815) while the hash differs, which is the whole reason the arm compares a hash of every surviving value rather than a count.
+
+Ledger: 32 rows, all on 15;16;17;18;19, 4 dated 2026-12-11 and 28 `never`. The suite has no version branch, so its checks exist on every major in the matrix; only PG 18.7 has been observed, which is what the dates record. The dated rows are the two ratios (main's reader) and the two arms of the delete-then-filter case (DELNOCURSOR). The 28 `never` rows are the three premises and the correctness arms, which pass before the fix as well as after -- that is what they are for, and a mutant that reddens one of them is a change to what the reader RETURNS rather than to what it costs.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_three_scans_were_measured` | three premises: the narrow, wide and heap scans each returned a positive reading, so no ratio below is formed out of a measurement nobody took |
+| `test_a_wide_relation_costs_what_a_narrow_one_does_to_read_one_column` | reading one column of a 400-column table costs at most 4x what it costs in a 4-column one |
+| `test_and_what_the_heap_of_the_same_width_costs` | and at most 4x what the heap of the same width costs for the same data |
+| `test_the_wide_relation_answers_what_the_narrow_one_and_the_heap_do` | one case per `run_case` the shell states, thirteen of them, each asserted twice -- projection on against off, and columnar against heap. Aggregates, hashes in id order, a qual on a column the target list never selects, a qual with a different column selected, an unprunable qual, an all-NULL column past the populated ones, an ORDER BY on a projected column, every populated column at once, the survivors after every seventh row is deleted, the same through a filter on an unselected column, and an ADD COLUMN default both beside other columns and projected alone |
+| `test_a_whole_row_reference_forces_the_all_columns_path` | a whole-row Var reports no projection, which routes the producer down the all-columns loop the change leaves verbatim, and it still answers what the heap does |

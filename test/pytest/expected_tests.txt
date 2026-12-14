@@ -409,7 +409,11 @@
 # restated by jdatcmd onto 126bd43e: 956 + 3 (this branch's guard tests) = 959.
 # restated by jdatcmd onto 9c7c9980: 959 + 1 (this branch's guard tests) = 960.
 # restated by jdatcmd onto a6ec02fa: 960 + 1 (this branch's guard tests) = 961.
-guard_tests 961
+# #2478 (OffgridwithJD): 961 + 6 (registering test/wide_table_projection.sh in the runner,
+# which the per-suite guards parametrise over) = 967. Its pytest twin adds none: the guard
+# files parametrise over the SHELL corpus, so collection is 967 either side of the twin,
+# measured both ways.
+guard_tests 967
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3263,4 +3267,7 @@ guard_tests 961
 # restated after merging origin/main (7803c04a) into fix/2053-index-rebuild-owner:
 # 10213 + 24 (the 24 tests of test_maintenance_runs_as_owner.py, #2053 + #2053 review) = 10237.
 # #2472 (OffgridwithJD): 10237 + 27 (test_maintenance_runs_as_owner.py: the race test, the non-owner control and the owner control, nine entry points each) = 10264.
-cluster_tests 10264
+# #2478 (OffgridwithJD): 10264 + 17 (test_wide_table_projection.py: the three-premise
+# test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
+# suite states, thirteen of them) = 10281.
+cluster_tests 10281
