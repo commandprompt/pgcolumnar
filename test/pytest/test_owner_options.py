@@ -196,6 +196,32 @@ def _measure(d):
         r["pp premise"] = d.opt("pp", ["compression"])
         s = d.st(f"SET ROLE {OWN}; CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (100)")
         r["pp child"] = f"{s}|{d.opt('pp1', ['compression'])}"
+        # ATTACH copies to the table core attached, and only to it (#2477 review)
+        d.run(f"DROP SCHEMA IF EXISTS att CASCADE; DROP TABLE IF EXISTS public.ac, public.hc; "
+              f"CREATE SCHEMA att AUTHORIZATION {OWN}; "
+              "CREATE TABLE public.ac (id int) USING pgcolumnar; INSERT INTO public.ac SELECT generate_series(1, 10); "
+              "CREATE TABLE public.hc (id int) USING heap; INSERT INTO public.hc SELECT generate_series(1, 10); "
+              f"ALTER TABLE public.ac OWNER TO {HEIR}; ALTER TABLE public.hc OWNER TO {HEIR}; "
+              "CREATE FUNCTION att.k(int) RETURNS int LANGUAGE plpgsql IMMUTABLE "
+              "AS $$ BEGIN PERFORM set_config('search_path', 'public, att', false); RETURN $1; END $$; "
+              f"ALTER FUNCTION att.k(int) OWNER TO {OWN}; "
+              "CREATE TABLE att.ap (id int) PARTITION BY RANGE (att.k(id)) USING pgcolumnar; "
+              "CREATE TABLE att.ac (id int) USING pgcolumnar; INSERT INTO att.ac VALUES (1); "
+              "CREATE TABLE att.hp (id int) PARTITION BY RANGE (att.k(id)) USING heap; "
+              "CREATE TABLE att.hc (id int) USING heap; INSERT INTO att.hc VALUES (1); "
+              f"ALTER TABLE att.ap OWNER TO {OWN}; ALTER TABLE att.ac OWNER TO {OWN}; "
+              f"ALTER TABLE att.hp OWNER TO {OWN}; ALTER TABLE att.hc OWNER TO {OWN}; "
+              "SELECT pgcolumnar.set_options('att.ap', compression => 'zstd')")
+        r["attach premise"] = d.q("SET search_path = att, public; SELECT att.k(1); "
+                                  "SELECT current_setting('search_path')")
+        s = d.st(f"SET ROLE {OWN}; SET search_path = att, public; "
+                 "ALTER TABLE hp ATTACH PARTITION hc FOR VALUES FROM (0) TO (100000)")
+        r["attach heap"] = f"{s}|" + d.q("SELECT inhparent::regclass FROM pg_inherits WHERE inhrelid = 'att.hc'::regclass")
+        s = d.st(f"SET ROLE {OWN}; SET search_path = att, public; "
+                 "ALTER TABLE ap ATTACH PARTITION ac FOR VALUES FROM (0) TO (100000)")
+        r["attach child"] = f"{s}|{d.opt('att.ac', ['compression'])}"
+        r["attach victim"] = d.opt("public.ac", ["compression"])
+        d.run("DROP SCHEMA att CASCADE; DROP TABLE public.ac, public.hc")
 
     # ---- an owner without USAGE on pgcolumnar, through the DDL routes
     d.fresh(PLAIN)
@@ -255,6 +281,30 @@ def _measure(d):
     bogus_set = (f"SET ROLE {OTHER}; SELECT oo_bogus_t(); "
                  "SELECT pgcolumnar.set_options('t', compression => 'lz4')")
     r["bogus set"] = f"{d.st(bogus_set)}|{d.opt('t', ['compression'])}"
+    # the authorized relation is the relation core checked, and no other (#2477 review)
+    d.run("DROP TABLE IF EXISTS t3, tv, oo_trig_target; "
+          f"CREATE TABLE t3 (id int) USING pgcolumnar; ALTER TABLE t3 OWNER TO {OWN}; "
+          f"CREATE TABLE tv (id int) USING pgcolumnar; ALTER TABLE tv OWNER TO {HEIR}; "
+          "CREATE TABLE oo_trig_target (rel regclass); "
+          "CREATE OR REPLACE FUNCTION oo_trig() RETURNS trigger LANGUAGE plpgsql "
+          "SET search_path = pg_catalog, pg_temp "
+          "AS $$ DECLARE r regclass; BEGIN "
+          "SELECT rel INTO r FROM public.oo_trig_target; "
+          "IF r IS NOT NULL AND NEW.regclass <> r THEN "
+          "PERFORM pgcolumnar.set_options(r, compression => 'lz4'); "
+          "END IF; RETURN NEW; END $$; "
+          "CREATE TRIGGER oo_trig BEFORE INSERT OR UPDATE ON pgcolumnar.options "
+          "FOR EACH ROW EXECUTE FUNCTION oo_trig()")
+    d.run("INSERT INTO oo_trig_target VALUES ('t3')")
+    s = d.st(f"SET ROLE {OWN}; ALTER TABLE t SET (compression = 'none')")
+    r["trig own"] = f"{s}|{d.opt('t3', ['compression'])}"
+    d.run("TRUNCATE oo_trig_target; INSERT INTO oo_trig_target VALUES ('tv')")
+    s = d.st(f"SET ROLE {OWN}; ALTER TABLE t SET (compression = 'lz4')")
+    r["trig other"] = f"{s}|{d.opt('tv', ['compression'])}"
+    d.run("DROP TRIGGER oo_trig ON pgcolumnar.options; DROP FUNCTION oo_trig(); DROP TABLE oo_trig_target, t3, tv")
+    r["revoke"] = d.q("SELECT count(*) FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a "
+                      "WHERE p.oid = 'pgcolumnar.require_options_owner(regclass)'::regprocedure "
+                      "AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'")
 
     # ---- a role that owns nothing does not queue for the lock (#568)
     d.fresh(OWN)
@@ -356,6 +406,11 @@ CHECKS = [
      'bogus heap', '42501|90'),
     ("after the owner's function catches an error inside its option write, another role's set_options in the same transaction is refused (42501) and changes nothing",
      'bogus set', '42501|zstd'),
+    ("a superuser's trigger on pgcolumnar.options may set the owner's other table during the owner's write",
+     'trig own', 'ok|lz4'),
+    ("a superuser's trigger on pgcolumnar.options cannot set another role's table during the owner's write (42501)",
+     'trig other', '42501|no row'),
+    ('PUBLIC has no EXECUTE on pgcolumnar.require_options_owner', 'revoke', '0'),
     ('premise: a holder keeps t and h locked', 'locked', '2'),
     ("heap control: a non-owner's ALTER TABLE ... SET on a locked heap table is refused at once (42501)",
      'queue heap', '42501'),
@@ -392,6 +447,16 @@ PARENT_CHECKS = [
 ]
 
 
+ATTACH_CHECKS = [
+    ("premise: the partition key function changes search_path when it runs", "attach premise", "public, att"),
+    ("heap control: core's ATTACH, with the partition key changing search_path, attaches the table it checked",
+     "attach heap", "ok|att.hp"),
+    ("ATTACH PARTITION copies the parent's options to the table core attached", "attach child", "ok|zstd"),
+    ("ATTACH PARTITION never copies them to another role's table that the changed search_path finds by the same name",
+     "attach victim", "no row"),
+]
+
+
 @pytest.mark.parametrize("name,key,want", CHECKS, ids=[k.replace(" ", "_") for _n, k, _w in CHECKS])
 def test_an_owner_may_set_their_own_options(oo, expect, name, key, want):
     expect.text(oo[key], want, name)
@@ -399,6 +464,16 @@ def test_an_owner_may_set_their_own_options(oo, expect, name, key, want):
 
 @pytest.mark.parametrize("name,key,want", PARENT_CHECKS, ids=[k.replace(" ", "_") for _n, k, _w in PARENT_CHECKS])
 def test_a_partition_of_the_owners_parent(oo, expect, name, key, want):
+    if oo["major"] < 17:
+        expect.cannot_run("UNSUPPORTED_MAJOR",
+                          f"a partitioned table cannot carry an access method before PostgreSQL 17; "
+                          f"this server is {oo['major']}", name=name)
+        return
+    expect.text(oo[key], want, name)
+
+
+@pytest.mark.parametrize("name,key,want", ATTACH_CHECKS, ids=[k.replace(" ", "_") for _n, k, _w in ATTACH_CHECKS])
+def test_attach_partition_copies_only_to_the_attached_table(oo, expect, name, key, want):
     if oo["major"] < 17:
         expect.cannot_run("UNSUPPORTED_MAJOR",
                           f"a partitioned table cannot carry an access method before PostgreSQL 17; "

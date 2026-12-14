@@ -597,8 +597,8 @@ struct PgColumnarOptionsWork
 	Oid			relid;
 	List	   *sets;
 	List	   *resets;
-	RangeVar   *parentRv;
-	List	   *attached;		/* RangeVars */
+	Oid			attachParent;	/* ATTACH PARTITION: resolved once, before core runs */
+	List	   *attached;		/* their children's OIDs, resolved with it */
 	struct PgColumnarOptionsWork *outer;
 };
 
@@ -690,8 +690,6 @@ PgColumnarOptionsBefore(Node **parsetree, bool *skip)
 
 		work = palloc0(sizeof(PgColumnarOptionsWork));
 		work->tag = T_AlterTableStmt;
-		work->parentRv = copyObject(stmt->relation);
-
 		if (ours)
 		{
 			/*
@@ -735,13 +733,33 @@ PgColumnarOptionsBefore(Node **parsetree, bool *skip)
 			}
 		}
 
-		foreach(lc, stmt->cmds)
+		/*
+		 * ATTACH PARTITION copies the parent's options to the child once the
+		 * statement is done, as the catalog's owner. So both are resolved here,
+		 * once, under the locks core takes for them: the parent with core's
+		 * ownership test, and the child in ACCESS EXCLUSIVE, before any user
+		 * code runs. They are never looked up by name again: the partition key
+		 * runs user code during the ATTACH, and that code may change
+		 * search_path, after which the same names can find another role's
+		 * tables (#2477 review). A missing name is left for core to report.
+		 */
+		if (attach)
 		{
-			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+			work->attachParent = RangeVarGetRelidExtended(stmt->relation,
+														  ShareUpdateExclusiveLock,
+														  RVR_MISSING_OK,
+														  RangeVarCallbackOwnsRelation,
+														  NULL);
+			foreach(lc, stmt->cmds)
+			{
+				AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
-			if (cmd->subtype == AT_AttachPartition)
-				work->attached = lappend(work->attached,
-										 copyObject(((PartitionCmd *) cmd->def)->name));
+				if (cmd->subtype == AT_AttachPartition)
+					work->attached =
+						lappend_oid(work->attached,
+									RangeVarGetRelid(((PartitionCmd *) cmd->def)->name,
+													 AccessExclusiveLock, true));
+			}
 		}
 		return work;
 	}
@@ -749,12 +767,14 @@ PgColumnarOptionsBefore(Node **parsetree, bool *skip)
 	return NULL;
 }
 
-/* any transaction end: nothing is in flight */
+/*
+ * any transaction end: nothing is in flight. pgcolumnar_options_authorized
+ * needs no reset here: each write restores it in PG_FINALLY, on error too.
+ */
 void
 PgColumnarOptionsReset(void)
 {
 	pgcolumnar_creating = NULL;
-	pgcolumnar_options_authorized = InvalidOid;
 }
 
 /* the statement ended in error: stop noting relations for it */
@@ -799,12 +819,17 @@ PgColumnarOptionsAfter(PgColumnarOptionsWork *work)
 		pgcolumnar_apply_reloptions(work->relid, work->sets);
 		pgcolumnar_reset_reloptions(work->relid, work->resets);
 	}
-	if (work->attached != NIL)
+	/*
+	 * Copy only into a child that this statement made a partition of the parent
+	 * resolved before it ran. Anything else is left alone.
+	 */
+	foreach(lc, work->attached)
 	{
-		Oid			parent = RangeVarGetRelid(work->parentRv, NoLock, true);
+		Oid			child = lfirst_oid(lc);
 
-		foreach(lc, work->attached)
-			pgcolumnar_inherit_options(RangeVarGetRelid(lfirst_node(RangeVar, lc), NoLock, true),
-									   parent);
+		if (OidIsValid(child) && OidIsValid(work->attachParent) &&
+			get_rel_relispartition(child) &&
+			get_partition_parent(child, true) == work->attachParent)
+			pgcolumnar_inherit_options(child, work->attachParent);
 	}
 }

@@ -3272,4 +3272,6 @@ guard_tests 967
 # suite states, thirteen of them) = 10281.
 # #2477 (jdatcmd): 10281 + 48 (test_owner_options.py: 46 checks by name, and the two
 # PARTITION OF cases) = 10329.
-cluster_tests 10329
+# #2485 review (jdatcmd): 10329 + 7 (test_owner_options.py: the trigger pair, the REVOKE
+# check and the four ATTACH PARTITION cases) = 10336.
+cluster_tests 10336

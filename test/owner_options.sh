@@ -134,6 +134,48 @@ else
 	done
 fi
 
+# ATTACH PARTITION copies the parent's options to the table core attached, and only to
+# it (#2477 review). The partition key calls a function that changes search_path, and
+# the validation scan calls it during the ATTACH. A second lookup of the child by name
+# after the statement would then land on another role's table of the same name, and
+# the copy runs as the catalog's owner.
+if [ "$MAJOR" -ge 17 ]; then
+	psql_run "DROP SCHEMA IF EXISTS att CASCADE; DROP TABLE IF EXISTS public.ac, public.hc;
+	          CREATE SCHEMA att AUTHORIZATION $OWN;
+	          CREATE TABLE public.ac (id int) USING pgcolumnar; INSERT INTO public.ac SELECT generate_series(1, 10);
+	          CREATE TABLE public.hc (id int) USING heap; INSERT INTO public.hc SELECT generate_series(1, 10);
+	          ALTER TABLE public.ac OWNER TO $HEIR; ALTER TABLE public.hc OWNER TO $HEIR;
+	          CREATE FUNCTION att.k(int) RETURNS int LANGUAGE plpgsql IMMUTABLE
+	            AS \$\$ BEGIN PERFORM set_config('search_path', 'public, att', false); RETURN \$1; END \$\$;
+	          ALTER FUNCTION att.k(int) OWNER TO $OWN;
+	          CREATE TABLE att.ap (id int) PARTITION BY RANGE (att.k(id)) USING pgcolumnar;
+	          CREATE TABLE att.ac (id int) USING pgcolumnar; INSERT INTO att.ac VALUES (1);
+	          CREATE TABLE att.hp (id int) PARTITION BY RANGE (att.k(id)) USING heap;
+	          CREATE TABLE att.hc (id int) USING heap; INSERT INTO att.hc VALUES (1);
+	          ALTER TABLE att.ap OWNER TO $OWN; ALTER TABLE att.ac OWNER TO $OWN;
+	          ALTER TABLE att.hp OWNER TO $OWN; ALTER TABLE att.hc OWNER TO $OWN;
+	          SELECT pgcolumnar.set_options('att.ap', compression => 'zstd');" >/dev/null
+	check_text "premise: the partition key function changes search_path when it runs" \
+		"$(q "SET search_path = att, public; SELECT att.k(1); SELECT current_setting('search_path');" | tail -1)" "public, att"
+	check "heap control: core's ATTACH, with the partition key changing search_path, attaches the table it checked" \
+		"$(st "SET ROLE $OWN; SET search_path = att, public; ALTER TABLE hp ATTACH PARTITION hc FOR VALUES FROM (0) TO (100000)")|$(q "SELECT inhparent::regclass FROM pg_inherits WHERE inhrelid = 'att.hc'::regclass;")" \
+		"ok|att.hp"
+	check "ATTACH PARTITION copies the parent's options to the table core attached" \
+		"$(st "SET ROLE $OWN; SET search_path = att, public; ALTER TABLE ap ATTACH PARTITION ac FOR VALUES FROM (0) TO (100000)")|$(opt att.ac compression)" \
+		"ok|zstd"
+	check_text "ATTACH PARTITION never copies them to another role's table that the changed search_path finds by the same name" "$(opt public.ac compression)" "no row"
+	psql_run "DROP SCHEMA att CASCADE; DROP TABLE public.ac, public.hc;" >/dev/null
+else
+	for arm in "premise: the partition key function changes search_path when it runs" \
+		"heap control: core's ATTACH, with the partition key changing search_path, attaches the table it checked" \
+		"ATTACH PARTITION copies the parent's options to the table core attached" \
+		"ATTACH PARTITION never copies them to another role's table that the changed search_path finds by the same name"; do
+		check_skip "$arm" \
+			"SKIP  $arm (a partitioned table cannot carry an access method before PG17; this server is $PGC_MAJOR)" \
+			"partitioned relam needs PG17+"
+	done
+fi
+
 # ---- an owner without USAGE on pgcolumnar, through the DDL routes ---------------------
 fresh "$PLAIN"
 check "heap control: an owner without USAGE on pgcolumnar sets fillfactor on their heap table" \
@@ -205,6 +247,37 @@ check "heap control: after the owner's function catches a refused ALTER TABLE ..
 	"$(st "SET ROLE $OTHER; SELECT oo_bogus_h(); ALTER TABLE h SET (fillfactor = 50)")|$(fillfactor h)" "42501|90"
 check "after the owner's function catches an error inside its option write, another role's set_options in the same transaction is refused (42501) and changes nothing" \
 	"$(st "SET ROLE $OTHER; SELECT oo_bogus_t(); SELECT pgcolumnar.set_options('t', compression => 'lz4')")|$(opt t compression)" "42501|zstd"
+
+# The authorized relation is the relation core checked, and no other (#2477 review). A
+# superuser's trigger on pgcolumnar.options runs inside the owner's write, while t is
+# authorized, and calls set_options on the table oo_trig_target names. For the owner's
+# own t3 that is allowed; for another role's tv it is refused, so the authorization
+# never reaches a relation core did not check.
+psql_run "DROP TABLE IF EXISTS t3, tv, oo_trig_target;
+          CREATE TABLE t3 (id int) USING pgcolumnar; ALTER TABLE t3 OWNER TO $OWN;
+          CREATE TABLE tv (id int) USING pgcolumnar; ALTER TABLE tv OWNER TO $HEIR;
+          CREATE TABLE oo_trig_target (rel regclass);
+          CREATE OR REPLACE FUNCTION oo_trig() RETURNS trigger LANGUAGE plpgsql
+            SET search_path = pg_catalog, pg_temp
+            AS \$\$ DECLARE r regclass; BEGIN
+                 SELECT rel INTO r FROM public.oo_trig_target;
+                 IF r IS NOT NULL AND NEW.regclass <> r THEN
+                   PERFORM pgcolumnar.set_options(r, compression => 'lz4');
+                 END IF;
+                 RETURN NEW; END \$\$;
+          CREATE TRIGGER oo_trig BEFORE INSERT OR UPDATE ON pgcolumnar.options
+            FOR EACH ROW EXECUTE FUNCTION oo_trig();" >/dev/null
+psql_run "INSERT INTO oo_trig_target VALUES ('t3');" >/dev/null
+check "a superuser's trigger on pgcolumnar.options may set the owner's other table during the owner's write" \
+	"$(st "SET ROLE $OWN; ALTER TABLE t SET (compression = 'none')")|$(opt t3 compression)" "ok|lz4"
+psql_run "TRUNCATE oo_trig_target; INSERT INTO oo_trig_target VALUES ('tv');" >/dev/null
+check "a superuser's trigger on pgcolumnar.options cannot set another role's table during the owner's write (42501)" \
+	"$(st "SET ROLE $OWN; ALTER TABLE t SET (compression = 'lz4')")|$(opt tv compression)" "42501|no row"
+psql_run "DROP TRIGGER oo_trig ON pgcolumnar.options; DROP FUNCTION oo_trig(); DROP TABLE oo_trig_target, t3, tv;" >/dev/null
+check_text "PUBLIC has no EXECUTE on pgcolumnar.require_options_owner" \
+	"$(q "SELECT count(*) FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+	      WHERE p.oid = 'pgcolumnar.require_options_owner(regclass)'::regprocedure
+	        AND a.grantee = 0 AND a.privilege_type = 'EXECUTE';")" "0"
 
 # ---- a role that owns nothing does not queue for the lock (#568) --------------------
 # A holder keeps t and h locked. A non-owner is refused at once, before any lock wait,
