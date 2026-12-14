@@ -3270,5 +3270,5 @@ guard_tests 967
 # #2478 (OffgridwithJD): 10264 + 17 (test_wide_table_projection.py: the three-premise
 # test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
 # suite states, thirteen of them) = 10281.
-# restated by jdatcmd onto e13369d1: 10281 + 2 (this branch's tests) = 10283.
+# restated by jdatcmd onto 3268934d: 10281 + 2 (this branch's tests) = 10283.
 cluster_tests 10283
