@@ -371,6 +371,23 @@ else
 		"ok|0"
 fi
 
+# ---- event triggers --------------------------------------------------------------
+# An ALTER TABLE whose every subcommand is a pgcolumnar option never reaches core's
+# ALTER TABLE, so no event trigger sees it. docs/limitations.md states this. The
+# trigger logs one row each time it fires, so these arms fail if that changes. A
+# statement that also sets a core option does reach core, and fires the trigger.
+psql_run "CREATE TABLE cw_evt_log (obj text); CREATE FUNCTION cw_evt() RETURNS event_trigger LANGUAGE plpgsql AS \$\$ BEGIN INSERT INTO public.cw_evt_log VALUES (tg_tag); END \$\$; CREATE EVENT TRIGGER cw_evt ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION cw_evt(); CREATE TABLE cw_evh (a int) USING heap; CREATE TABLE cw_evc (a int) USING pgcolumnar;" >/dev/null
+psql_run "TRUNCATE cw_evt_log;" >/dev/null
+check "heap control: ALTER TABLE ... SET (fillfactor) on a heap table fires a ddl_command_end event trigger" \
+	"$(st "ALTER TABLE cw_evh SET (fillfactor = 80)")|$(q "SELECT count(*) FROM cw_evt_log;")" "ok|1"
+psql_run "TRUNCATE cw_evt_log;" >/dev/null
+check "an ALTER TABLE ... SET that also sets a core option fires the event trigger" \
+	"$(st "ALTER TABLE cw_evc SET (compression = 'none', parallel_workers = 2)")|$(q "SELECT count(*) FROM cw_evt_log;")" "ok|1"
+psql_run "TRUNCATE cw_evt_log;" >/dev/null
+check "an ALTER TABLE ... SET made only of pgcolumnar options fires no event trigger (a documented limit)" \
+	"$(st "ALTER TABLE cw_evc SET (compression = 'lz4')")|$(q "SELECT count(*) FROM cw_evt_log;")" "ok|0"
+psql_run "DROP EVENT TRIGGER cw_evt; DROP FUNCTION cw_evt(); DROP TABLE cw_evt_log, cw_evh, cw_evc;" >/dev/null
+
 # ---- pg_dump carries the options, and the restore does not double them --------
 
 if [ "$PGC_MAJOR" -ge 17 ]; then

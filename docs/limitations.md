@@ -1568,6 +1568,26 @@ As on heap, a physical standby does not receive an unlogged table's rows and
 cannot read the table. `ALTER TABLE ... SET TABLESPACE` is still refused for a
 columnar table, unlogged or not (#2102).
 
+## Event triggers and storage options
+
+An `ALTER TABLE` that changes only pgcolumnar's storage options fires no event
+trigger. pgcolumnar stores those options in `pgcolumnar.options`, not in
+`pg_class.reloptions`, so it takes them out of the statement before core runs it.
+When nothing else is left, core never runs the statement, and its
+`ddl_command_start` and `ddl_command_end` triggers never see it.
+Examples of such options are `compression`, `stripe_row_limit` and `sort_by`.
+
+A statement that also changes a core option, such as `parallel_workers`, still
+reaches core and fires the triggers. `pgcolumnar.set_options` and
+`pgcolumnar.reset_options` are function calls, so no event trigger fires for them
+either.
+
+So an audit that relies on event triggers does not record changes to these
+options. Since #2477, a table's owner can make those changes, not only a
+superuser. To record them, read `pgcolumnar.options`, or audit calls to the two
+functions with your own wrapper. The `create_with_options` suite checks this
+behaviour.
+
 ## Replication and backup
 
 - Physical replication and physical backups (`pg_basebackup`, snapshots) include

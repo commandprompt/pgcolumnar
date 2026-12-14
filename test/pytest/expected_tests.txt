@@ -3275,4 +3275,6 @@ guard_tests 967
 # #2487 (OffgridwithJD), merged onto 6bc6526b (#2485): 10338 + 44 (test_autovacuum_sort_key.py: the
 # scan-order digest premise, the two daemon premises, the daemon-on check and ten tests parametrised
 # over the four arms comma, quote, multi and hilbert) = 10382.
-cluster_tests 10382
+# docs/options-event-triggers (jdatcmd): 10382 + 3 (test_create_with_options.py: the three
+# event-trigger checks) = 10385.
+cluster_tests 10385
