@@ -3270,8 +3270,6 @@ guard_tests 967
 # #2478 (OffgridwithJD): 10264 + 17 (test_wide_table_projection.py: the three-premise
 # test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
 # suite states, thirteen of them) = 10281.
-# #2477 (jdatcmd): 10281 + 48 (test_owner_options.py: 46 checks by name, and the two
-# PARTITION OF cases) = 10329.
-# #2485 review (jdatcmd): 10329 + 7 (test_owner_options.py: the trigger pair, the REVOKE
-# check and the four ATTACH PARTITION cases) = 10336.
-cluster_tests 10336
+# restated by jdatcmd onto 3268934d: 10281 + 2 (this branch's tests) = 10283.
+# restated by jdatcmd onto 6a83e920: 10283 + 55 (this branch's tests) = 10338.
+cluster_tests 10338
