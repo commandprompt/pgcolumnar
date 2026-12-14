@@ -1126,6 +1126,23 @@ pgcolumnar_parallel_export_parquet(PG_FUNCTION_ARGS)
 	if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 	{
 		npart = pexport_leaf_partitions(relid, &leafoids);
+
+		/*
+		 * SELECT and row-level security on the parent again, now that every
+		 * leaf is locked (#2476). pexport_leaf_partitions took each leaf's
+		 * ACCESS SHARE, held to the end of the transaction, and could wait for
+		 * it; the checks above ran under the parent's lock alone, so a REVOKE
+		 * on the parent that committed during that wait was not seen. Core's
+		 * SELECT on a partitioned table judges it after the leaf locks too.
+		 */
+		{
+			AclResult	ac = pg_class_aclcheck(relid, GetUserId(), ACL_SELECT);
+
+			if (ac != ACLCHECK_OK)
+				aclcheck_error(ac, OBJECT_TABLE, get_rel_name(relid));
+		}
+		PgColumnarRequireNoRowSecurity(relid);
+
 		if (npart == 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
