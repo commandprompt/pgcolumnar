@@ -15135,6 +15135,38 @@ wal_envelope	wal_envelope	the delay is cleared after the truncate	15;16;17;18;19
 wal_envelope	wal_envelope	the one btree record is XLOG_BTREE_REUSE_PAGE, in PgColumnarLogReuseConflict, with no block registered	15;16;17;18;19	2026-12-07	columnar_storage.c: a second btree XLogInsert in PgColumnarLogReuseConflict;columnar_storage.c: the btree record type XLOG_BTREE_DELETE, not XLOG_BTREE_REUSE_PAGE;columnar_storage.c: the conflict record written under RM_HEAP2_ID;the code before #2440: two direct XLogInserts and no PgColumnarLogReuseConflict
 wal_envelope	wal_envelope	the record is written inside the critical section	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the critical section entered after the record;the truncate record written under RM_XLOG_ID
 wal_envelope	wal_envelope	the truncate record covers the main fork only	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the truncate record's flags set to SMGR_TRUNCATE_ALL
+wide_table_projection	wide_table_projection	a column past the populated ones, entirely NULL :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	a column past the populated ones, entirely NULL :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	after deleting every seventh row, the survivors still decode :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	after deleting every seventh row, the survivors still decode :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	after the delete, a qual on a column the target list never selects :: columnar==heap	15;16;17;18;19	2026-12-11	columnar_reader.c: the filtered path drops the cursor walk for a deleted row, so pgcolumnar_native_next_row leaves the wanted columns unadvanced
+wide_table_projection	wide_table_projection	after the delete, a qual on a column the target list never selects :: on==off	15;16;17;18;19	2026-12-11	columnar_reader.c: the filtered path drops the cursor walk for a deleted row, so pgcolumnar_native_next_row leaves the wanted columns unadvanced
+wide_table_projection	wide_table_projection	an ADD COLUMN default survives the bulk fill :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	an ADD COLUMN default survives the bulk fill :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	an unprunable qual, so the filter runs per row :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	an unprunable qual, so the filter runs per row :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	and about what the heap of the same width costs for the same data	15;16;17;18;19	2026-12-11	main before #2478: the row producer bounded by the relation, not the projection (src/columnar_reader.c at 238eeb69)
+wide_table_projection	wide_table_projection	every populated column at once :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	every populated column at once :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	one column, aggregated :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	one column, aggregated :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	one column, hashed in order :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	one column, hashed in order :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	ordered by a projected column :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	ordered by a projected column :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	premise: the heap scan was measured	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	premise: the narrow scan was measured	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	premise: the wide scan was measured	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	qual on a column the target list never selects :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	qual on a column the target list never selects :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	qual on one column, a different one selected :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	qual on one column, a different one selected :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	reading one column of a 400-column table costs about what it costs in a 4-column one	15;16;17;18;19	2026-12-11	main before #2478: the row producer bounded by the relation, not the projection (src/columnar_reader.c at 238eeb69)
+wide_table_projection	wide_table_projection	the added column alone, projected by itself :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	the added column alone, projected by itself :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	two of the three populated columns :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	two of the three populated columns :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	whole-row reference, which forces the all-columns path :: columnar==heap	15;16;17;18;19	never	-
 write_fsst_compressed	write_fsst_compressed	FSST is not chosen for text the codec compresses better alone	15;16;17;18;19	2026-10-19	FSST kept however the codec scores it, and the post-codec encoding choice (#1132) off by default
 write_fsst_compressed	write_fsst_compressed	FSST is not chosen where it cost 5.8x the write time for a larger file	15;16;17;18;19	2026-10-19	FSST kept however the codec scores it, and the post-codec encoding choice (#1132) off by default
 write_fsst_compressed	write_fsst_compressed	FSST is still chosen where it genuinely wins after compression	15;16;17;18;19	2026-10-19	FSST always dropped (if (true) on the keep/drop decision);a reused HELPS verdict read as HURTS
