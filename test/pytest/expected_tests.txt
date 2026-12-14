@@ -3270,4 +3270,9 @@ guard_tests 967
 # #2478 (OffgridwithJD): 10264 + 17 (test_wide_table_projection.py: the three-premise
 # test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
 # suite states, thirteen of them) = 10281.
-cluster_tests 10281
+# #2476 (OffgridwithJD): 10281 + 63 (test_acl_recheck_after_lock.py: the REVOKE race and
+# the two controls for 13 entry points, the policy race and its control for 8, the server
+# USAGE race and its controls for export_parquet, and 6 core heap controls) = 10344.
+# guard_tests stays 967: registering test/acl_recheck_after_lock.sh in the runner moves
+# no guard collection, measured on e13369d1 and on this branch (967 both).
+cluster_tests 10344

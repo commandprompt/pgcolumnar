@@ -490,6 +490,7 @@ behaviour, the source of that number is named.
 - [442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw](#442-test_fk_crosscheckpy-a-foreign-key-action-at-repeatable-read-or-serializable-does-not-change-a-columnar-row-the-transaction-never-saw)
 - [443. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner](#443-test_maintenance_runs_as_ownerpy-a-maintenance-verb-runs-the-owners-index-code-as-the-owner)
 - [444. test_wide_table_projection.py: a scan costs what the projection is, not what the relation is](#444-test_wide_table_projectionpy-a-scan-costs-what-the-projection-is-not-what-the-relation-is)
+- [445. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock](#445-test_acl_recheck_after_lockpy-privileges-and-row-level-security-are-judged-after-the-table-lock)
 
 ## 1. How to read a test in here
 
@@ -19495,3 +19496,46 @@ Ledger: 32 rows, all on 15;16;17;18;19, 4 dated 2026-12-11 and 28 `never`. The s
 | `test_and_what_the_heap_of_the_same_width_costs` | and at most 4x what the heap of the same width costs for the same data |
 | `test_the_wide_relation_answers_what_the_narrow_one_and_the_heap_do` | one case per `run_case` the shell states, thirteen of them, each asserted twice -- projection on against off, and columnar against heap. Aggregates, hashes in id order, a qual on a column the target list never selects, a qual with a different column selected, an unprunable qual, an all-NULL column past the populated ones, an ORDER BY on a projected column, every populated column at once, the survivors after every seventh row is deleted, the same through a filter on an unselected column, and an ADD COLUMN default both beside other columns and projected alone |
 | `test_a_whole_row_reference_forces_the_all_columns_path` | a whole-row Var reports no projection, which routes the producer down the all-columns loop the change leaves verbatim, and it still answers what the heap does |
+
+## 445. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock
+
+The twin of `test/acl_recheck_after_lock.sh`, with the same 142 check names (#2476). The privilege version of #2472. `column_extent`, `get_storage_id`, `read_projection`, `reconstruct_via_projection`, `export_parquet`, `export_arrow`, `parallel_export_parquet`, `import_parquet` and `import_arrow` checked SELECT or INSERT, and whether row-level security applies to the caller, before `table_open` or `relation_open`, which can wait, and never again after it. `stats`, `sort_status`, `rollup_source_groups` and `rollup_source_retired` call `require_caller_select`, which took no lock at all, and then wait in `get_storage_id`. `export_parquet` also checked USAGE on the server it was given before the lock. A `REVOKE`, a `REVOKE USAGE ON FOREIGN SERVER`, or `ENABLE ROW LEVEL SECURITY` plus a policy that committed during the wait was never seen. Each now takes `LockRelationOid`, in the mode its later open uses, before any of its checks: taking the lock accepts the invalidations that committed while it waited.
+
+The race is made with locks, never with sleeps for ordering. A superuser holds the change uncommitted (the `REVOKE` plus `LOCK TABLE ... ACCESS EXCLUSIVE`, or `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` and `CREATE POLICY`, which take `ACCESS EXCLUSIVE` themselves) until the reader's call is seen waiting for the table's lock in `pg_locks`, then commits. The call must refuse, `42501` after a `REVOKE` and `0A000` after a policy, with no file written and no row inserted. The reader `pgc_r2476` is a real login, not `SET ROLE`. Controls per entry point: a reader holding the privilege is served, and a `REVOKE` or a policy committed before the call is refused. The server arm exports to a local path: the USAGE check is the same for an `s3://` path. Core has no server check on `COPY TO` to race; the comparison is core's order, every privilege of a statement judged after its relation locks, which the core arms show on a heap for `SELECT`, `COPY TO`, `INSERT` and `COPY FROM`, and for a policy under `SELECT` and `INSERT`.
+
+Red on main (e13369d1) with these tests, on PG 15, 16, 17, 18, 19 and 18 cassert alike: shell 33 of 142 checks red, pytest 22 of 63 tests red. The 33 are the 13 REVOKE race arms, the 8 policy race arms, the server race arm, and the 11 `no file is written` and `no row lands` checks beside them. Every premise, control and core arm passes on main. Green with the fix: 142 of 142 and 63 of 63 on every one of the six builds.
+
+Removal proof on PG 18 release and PG 18 cassert (identical), one mutant per lock site, shell checks red / pytest tests red. Every other check and test stayed green under each, and the union of the shell reds is exactly the 33 red on main:
+
+| mutant | shell checks red | pytest tests red |
+| --- | --- | --- |
+| no lock in `pgcolumnar_column_extent` | 2: its REVOKE and policy race arms | 2 |
+| no lock in `pgcolumnar_relation_storageid` (`get_storage_id`) | 1: its REVOKE race arm | 1 |
+| no lock in `pgcolumnar_require_caller_select` | 4: the REVOKE race arms of `stats`, `sort_status`, `rollup_source_groups`, `rollup_source_retired` | 4 |
+| no lock in `pgcolumnar_read_projection` | 2: its REVOKE and policy race arms | 2 |
+| no lock in `pgcolumnar_reconstruct_via_projection` | 2: its REVOKE and policy race arms | 2 |
+| no lock in `pgcolumnar_export_parquet` | 6: its REVOKE, policy and server race arms and their three no-file checks | 3 |
+| no lock in `pgcolumnar_export_arrow` | 4: its two race arms and their no-file checks | 2 |
+| no lock in `pgcolumnar_parallel_export_parquet` | 4: its two race arms and their no-file checks | 2 |
+| no lock in `pgcolumnar_import_parquet` | 4: its two race arms and their no-row checks | 2 |
+| no lock in `pgcolumnar_import_arrow` | 4: its two race arms and their no-row checks | 2 |
+| `export_parquet`'s lock below the server block, not above it | 2: the server race arm and its no-file check | 1 |
+
+Ledger: 142 rows, all on 15;16;17;18;19, 33 dated 2026-12-14 (the 33 red on main, each also red under its own mutant above) and 109 `never`: the premises, the served and refused controls, which the lock does not change, and the core arms, which no change to the extension can redden.
+
+Sites not changed, and why. `create_rollup` checks SELECT on each leaf with `has_table_privilege` and no lock of its own, but it is not reachable: `rollup_source_leaves` lists the leaves with `pg_partition_tree`, which locks every leaf `AccessShareLock` (`find_all_inheritors`) before the check is evaluated. Measured on main and on the fix: a `REVOKE` on a leaf held with that leaf's `ACCESS EXCLUSIVE` lock, or with the parent's, queues `create_rollup` and is refused `42501`, and so is a `REVOKE` on a plain source held with its lock; a `REVOKE` committed during a later wait on an unrelated lock (`pgcolumnar.rollup`) creates the rollup, which is what a `REVOKE` committed just after it does, and `refresh_rollup` then refuses `42501`. The Iceberg REST server check (`rest_resolve_server`) is made by functions that take no relation, so no relation lock follows it.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_a_revoke_during_the_lock_wait_is_enforced` | one arm per entry point, 13: the reader queued on `t`'s lock behind the uncommitted `REVOKE` and finished after it committed (premises), `rollup_source_retired` has a retired group (premise); the call fails `42501`, an export writes no file and an import lands no row |
+| `test_a_policy_during_the_lock_wait_is_enforced` | one arm per entry point that refuses row-level security, 8: the same race with `ENABLE ROW LEVEL SECURITY` and a policy; the call fails `0A000`, with no file and no row |
+| `test_a_reader_who_holds_the_privilege_is_served` | the control, 13: no race, the reader granted, the call succeeds, an export writes its file and an import lands its 5 rows |
+| `test_a_reader_whose_privilege_was_revoked_is_refused` | the control, 13: the `REVOKE` committed before the call, which fails `42501` |
+| `test_a_reader_under_a_committed_policy_is_refused` | the control, 8: the policy committed before the call, which fails `0A000` |
+| `test_a_server_usage_revoke_during_the_lock_wait_is_enforced` | `export_parquet` to a `pgcolumnar_parquet` server: queued behind an uncommitted `REVOKE USAGE ON FOREIGN SERVER` plus `LOCK TABLE t` and finished after it committed (premises); the call fails `42501` and writes no file |
+| `test_a_server_usage_holder_is_served_and_a_revoked_one_refused` | the controls: holding USAGE, the export succeeds and writes its file; after a `REVOKE USAGE` committed first, it fails `42501` |
+| `test_core_enforces_a_revoke_during_the_lock_wait` | core on a heap, 4: `SELECT`, `COPY TO`, `INSERT` and `COPY FROM` raced the same way fail `42501`, with no file and no row |
+| `test_core_select_applies_a_policy_committed_during_the_lock_wait` | core `SELECT` raced against a policy returns only the policy's row (`10..10`) |
+| `test_core_insert_applies_a_policy_committed_during_the_lock_wait` | core `INSERT` raced against a policy fails `42501` and lands no row |

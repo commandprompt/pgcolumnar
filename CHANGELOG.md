@@ -1170,6 +1170,21 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- Functions that check a privilege or row-level security on a table now check
+  it after they take the table's lock, not before (#2476). `column_extent`,
+  `get_storage_id`, `read_projection`, `reconstruct_via_projection`,
+  `export_parquet`, `export_arrow`, `parallel_export_parquet`, `import_parquet`
+  and `import_arrow` checked SELECT or INSERT, and whether a policy applied to
+  the caller, and then waited for the lock. A `REVOKE`, or `ENABLE ROW LEVEL
+  SECURITY` plus a policy, that committed during the wait was never seen, and
+  the call read or wrote the table anyway. `stats`, `sort_status`,
+  `rollup_source_groups` and `rollup_source_retired` checked SELECT with no lock
+  at all. `export_parquet` checked USAGE on its server before the lock too, so
+  a `REVOKE USAGE ON SERVER` that committed during the wait was missed as well.
+  Each refuses with SQLSTATE 42501 or 0A000 now, as PostgreSQL's `SELECT`,
+  `COPY` and `INSERT` do. A caller without the privilege now waits behind an
+  exclusive lock before it is refused, as a core `SELECT` does.
+  `test/acl_recheck_after_lock.sh` and `test_acl_recheck_after_lock.py`.
 - A scan now costs what the query's projection is rather than what the
   relation's column count is, so adding columns to a table no longer slows down
   queries that never name them (#2478). The row producer decoded exactly the

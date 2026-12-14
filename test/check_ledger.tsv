@@ -1,3 +1,145 @@
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_extent.c: pgcolumnar_column_extent takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_extent.c: pgcolumnar_column_extent takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY FROM: a REVOKE that commits while the statement waits for the lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY FROM: no row lands after a REVOKE during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY TO: a REVOKE that commits while the statement waits for the lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY TO: no file is written after a REVOKE during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core INSERT: a REVOKE that commits while the statement waits for the lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core INSERT: a policy that commits during the lock wait refuses the rows (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core INSERT: no row lands after a REVOKE during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core INSERT: no row lands after a policy during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core SELECT: a REVOKE that commits while the statement waits for the lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core SELECT: a policy that commits during the lock wait filters the rows	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_export_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_export_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: no file is written after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_export_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: no file is written after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_export_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: the served call writes its file	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a REVOKE USAGE ON SERVER that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes its LockRelationOid after the server USAGE check, not before it;columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader who holds USAGE on the server is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader whose USAGE on the server was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: no file is written after a REVOKE USAGE ON SERVER during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes its LockRelationOid after the server USAGE check, not before it;columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: no file is written after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: no file is written after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: the served call to a server writes its file	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: the served call writes its file	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	get_storage_id: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_relation_storageid takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	get_storage_id: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	get_storage_id: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_import_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_import_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: no row lands after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_import_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: no row lands after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_import_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: the served call lands its 5 rows	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parquet_reader.c: pgcolumnar_import_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_parquet_reader.c: pgcolumnar_import_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: no row lands after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet_reader.c: pgcolumnar_import_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: no row lands after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet_reader.c: pgcolumnar_import_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: the served call lands its 5 rows	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: no file is written after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: no file is written after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: the served call writes its file	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: column_extent finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: column_extent finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: column_extent queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: column_extent queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY FROM finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY FROM queued on h's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY TO finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY TO queued on h's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core INSERT finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core INSERT queued on h's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core INSERT under a policy finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core INSERT under a policy queued on h's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT queued on h's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT under a policy finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT under a policy queued on h's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_arrow finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_arrow finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_arrow queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_arrow queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet to a server finished after the REVOKE USAGE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet to a server queued on t's lock behind the uncommitted REVOKE USAGE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: get_storage_id finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: get_storage_id queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_arrow finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_arrow finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_arrow queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_arrow queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_parquet finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_parquet finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_parquet queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_parquet queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: read_projection finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: read_projection finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: read_projection queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: read_projection queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: reconstruct_via_projection finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: reconstruct_via_projection finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: reconstruct_via_projection queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: reconstruct_via_projection queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_groups finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_groups queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_retired finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_retired has a retired group to report	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_retired queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: sort_status finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: sort_status queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: stats finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: stats queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_projection.c: pgcolumnar_read_projection takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_projection.c: pgcolumnar_read_projection takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_projection.c: pgcolumnar_reconstruct_via_projection takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_projection.c: pgcolumnar_reconstruct_via_projection takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_groups: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_require_caller_select takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_groups: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_groups: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_retired: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_require_caller_select takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_retired: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_retired: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	sort_status: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_require_caller_select takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	sort_status: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	sort_status: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	stats: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_require_caller_select takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	stats: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	stats: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
 advisory_lock_class	advisory_lock_class	a bulk UPDATE of 200000 rows holds one row-identity lock per bucket, row_lock_buckets of them	15;16;17;18;19	2026-10-15	columnar_row_lock.c: the row-identity bucket taken as the key mod 4294967291, not mod row_lock_buckets (one lock per row)
 advisory_lock_class	advisory_lock_class	a duplicate key is still rejected	15;16;17;18;19	never	-
 advisory_lock_class	advisory_lock_class	a user advisory lock on that tag does not block a columnar insert	15;16;17;18;19	2026-10-15	PGCOLUMNAR_LOCKCLASS_UNIQUE_KEY 103 changed to 2, the #430 defect (src/columnar.h)
