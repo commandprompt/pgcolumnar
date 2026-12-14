@@ -33,6 +33,9 @@
 # The reader is a real login, not SET ROLE: a failed SET ROLE would leave the
 # session as the superuser and a refusal arm would pass for the wrong reason.
 #
+# export_parquet checked USAGE on its server before the lock as well: a REVOKE
+# USAGE ON SERVER that committed during the wait is raced the same way.
+#
 # The pytest twin is test/pytest/test_acl_recheck_after_lock.py, with the same
 # check names.
 #
@@ -69,6 +72,11 @@ psql_run "GRANT pg_read_server_files, pg_write_server_files TO $READER;"
 psql_run "GRANT EXECUTE ON FUNCTION pgcolumnar.read_projection(regclass, text),
           pgcolumnar.reconstruct_via_projection(regclass, text) TO $READER;"
 psql_run "DROP TABLE IF EXISTS race_go; CREATE TABLE race_go (x int);"
+# export_parquet's third argument names a pgcolumnar_parquet server, whose USAGE
+# it checks too. A local path keeps the arms off the object store: the check is
+# the same for either.
+SERVER=arl_srv
+psql_run "DROP SERVER IF EXISTS $SERVER; CREATE SERVER $SERVER FOREIGN DATA WRAPPER pgcolumnar_parquet;"
 
 # The files the import arms read: five rows (g, -g), so a row that lands is
 # told apart from the fixture's by its sign. five.csv is core COPY FROM's.
@@ -225,6 +233,35 @@ for fn in "${RLS_FNS[@]}"; do
 	check_text "$fn: a policy that commits while the call waits for the lock is enforced (0A000)" \
 		"$(first_sqlstate "$f")" "0A000"
 done
+
+# ---- export_parquet's server: a REVOKE USAGE that commits during the lock wait ----
+# The server's USAGE was checked before the table lock too. Core has no server
+# check on COPY TO to race; the comparison is core's order, every privilege of a
+# statement judged after its relation locks, which the core COPY TO arm shows.
+srv_call() { echo "SELECT pgcolumnar.export_parquet('t', '$OUT/server.$1.parquet', '$SERVER');"; }
+fixture t pgcolumnar
+psql_run "GRANT USAGE ON FOREIGN SERVER $SERVER TO $READER;"
+f="$OUT/server.revoke"
+race t "REVOKE USAGE ON FOREIGN SERVER $SERVER FROM $READER;
+LOCK TABLE t IN ACCESS EXCLUSIVE MODE;" "$(srv_call revoke)" "$f"
+check_text "premise: export_parquet to a server queued on t's lock behind the uncommitted REVOKE USAGE" "$QUEUED" "True"
+check_text "premise: export_parquet to a server finished after the REVOKE USAGE committed" "$FINISHED" "True"
+check_num "export_parquet: no file is written after a REVOKE USAGE ON SERVER during the lock wait" \
+	"$(files_at "$OUT/server.revoke.parquet")" "0"
+check_text "export_parquet: a REVOKE USAGE ON SERVER that commits while the call waits for the lock is enforced (42501)" \
+	"$(first_sqlstate "$f")" "42501"
+
+fixture t pgcolumnar
+psql_run "GRANT USAGE ON FOREIGN SERVER $SERVER TO $READER;"
+f="$OUT/server.granted"
+as_reader "$(srv_call granted)" "$f"
+check_text "export_parquet: a reader who holds USAGE on the server is served" "$(first_sqlstate "$f")" "none"
+check_num "export_parquet: the served call to a server writes its file" "$(files_at "$OUT/server.granted.parquet")" "1"
+psql_run "REVOKE USAGE ON FOREIGN SERVER $SERVER FROM $READER;"
+f="$OUT/server.revoked"
+as_reader "$(srv_call revoked)" "$f"
+check_text "export_parquet: a reader whose USAGE on the server was revoked before the call is refused (42501)" \
+	"$(first_sqlstate "$f")" "42501"
 
 # ---- the controls: served when granted, refused when the change came first --------
 for fn in "${ALL_FNS[@]}"; do

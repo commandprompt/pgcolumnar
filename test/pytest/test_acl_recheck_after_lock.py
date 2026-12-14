@@ -30,6 +30,9 @@ inserted. Three controls per entry point: a reader holding the privilege is
 served, and with no race a REVOKE or a policy committed first is refused. The
 core controls race SELECT, COPY TO, INSERT and COPY FROM on a heap the same way.
 
+export_parquet checked USAGE on its server before the lock as well: a REVOKE
+USAGE ON SERVER that committed during the wait is raced the same way.
+
 The reader is a real login, not SET ROLE: a failed SET ROLE would leave the
 session as the superuser, and a refusal would then pass for the wrong reason.
 """
@@ -325,6 +328,67 @@ def test_a_reader_under_a_committed_policy_is_refused(pgc_cluster, pgc_conn, arl
     state, _ = _as_reader(pgc_cluster, schema, _call(d, fn, "policied"))
     expect.text(state, "0A000",
                 f"{fn}: a reader under a policy committed before the call is refused (0A000)")
+
+
+@pytest.fixture
+def arl_server(pgc_conn, arl):
+    """A pgcolumnar_parquet server for export_parquet's third argument, the reader
+    granted USAGE. A local path keeps the arms off the object store: the check is
+    the same for either. -> its name."""
+    name = f"arl_srv_{os.getpid()}_{time.monotonic_ns()}"
+    pgc_conn.execute(f"CREATE SERVER {name} FOREIGN DATA WRAPPER pgcolumnar_parquet")
+    pgc_conn.execute(f"GRANT USAGE ON FOREIGN SERVER {name} TO {READER}")
+    try:
+        yield name
+    finally:
+        pgc_conn.execute(f"DROP SERVER IF EXISTS {name} CASCADE")
+
+
+def _server_target(d, arm):
+    return os.path.join(str(d), f"server.{arm}.parquet")
+
+
+def _server_call(d, server, arm):
+    return f"SELECT pgcolumnar.export_parquet('t', '{_server_target(d, arm)}', '{server}')"
+
+
+def test_a_server_usage_revoke_during_the_lock_wait_is_enforced(pgc_cluster, pgc_conn, arl,
+                                                                 arl_server, expect):
+    """export_parquet checked its server's USAGE before the table lock too. Core has
+    no server check on COPY TO to race; the comparison is core's order, every
+    privilege of a statement judged after its relation locks, which the core COPY
+    TO arm shows."""
+    schema, d = arl
+    _fixture(pgc_conn, "t", "pgcolumnar")
+    queued, finished, state, _ = _race(
+        pgc_cluster, pgc_conn, schema, "t",
+        [f"REVOKE USAGE ON FOREIGN SERVER {arl_server} FROM {READER}",
+         "LOCK TABLE t IN ACCESS EXCLUSIVE MODE"],
+        _server_call(d, arl_server, "revoke"))
+    expect.text(repr(queued), "True",
+                "premise: export_parquet to a server queued on t's lock behind the uncommitted REVOKE USAGE")
+    expect.text(repr(finished), "True",
+                "premise: export_parquet to a server finished after the REVOKE USAGE committed")
+    expect.num(_files_at(_server_target(d, "revoke")), 0,
+               "export_parquet: no file is written after a REVOKE USAGE ON SERVER during the lock wait")
+    expect.text(state, "42501",
+                "export_parquet: a REVOKE USAGE ON SERVER that commits while the call waits for the lock"
+                " is enforced (42501)")
+
+
+def test_a_server_usage_holder_is_served_and_a_revoked_one_refused(pgc_cluster, pgc_conn, arl,
+                                                                     arl_server, expect):
+    """The controls: no race, USAGE held, then revoked before the call."""
+    schema, d = arl
+    _fixture(pgc_conn, "t", "pgcolumnar")
+    state, _ = _as_reader(pgc_cluster, schema, _server_call(d, arl_server, "granted"))
+    expect.text(state, "none", "export_parquet: a reader who holds USAGE on the server is served")
+    expect.num(_files_at(_server_target(d, "granted")), 1,
+               "export_parquet: the served call to a server writes its file")
+    pgc_conn.execute(f"REVOKE USAGE ON FOREIGN SERVER {arl_server} FROM {READER}")
+    state, _ = _as_reader(pgc_cluster, schema, _server_call(d, arl_server, "revoked"))
+    expect.text(state, "42501",
+                "export_parquet: a reader whose USAGE on the server was revoked before the call is refused (42501)")
 
 
 CORE_ARMS = ["core SELECT", "core COPY TO", "core INSERT", "core COPY FROM"]
