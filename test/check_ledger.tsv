@@ -1106,6 +1106,12 @@ bench_guards	bench_guards	[run_bench_readstream.sh] and lets a non-assert build 
 bench_guards	bench_guards	[run_bench_readstream.sh] and offers a named override rather than only refusing	15;16;17;18;19	2026-10-21	bench/run_*.sh: every runner ignores its ALLOW_CASSERT override
 bench_guards	bench_guards	[run_bench_readstream.sh] refuses an assert build rather than documenting the requirement	15;16;17;18;19	never	-
 bench_guards	bench_guards	[run_bench_readstream.sh] refuses when it CANNOT TELL, rather than treating that as a pass	15;16;17;18;19	2026-10-21	bench/run_*.sh: in every runner, an empty --configure capture is no longer refused
+bench_guards	bench_guards	[run_bench_width.sh] and does not decide from an unbuffered pipe into grep -c	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] and exits non-zero rather than warning past it	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] and lets a non-assert build through	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] and offers a named override rather than only refusing	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] refuses an assert build rather than documenting the requirement	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] refuses when it CANNOT TELL, rather than treating that as a pass	15;16;17;18;19	never	-
 bench_guards	bench_guards	[run_clickbench.sh] and does not decide from an unbuffered pipe into grep -c	15;16;17;18;19	2026-10-21	bench/run_*.sh: every runner decides from pg_config --configure piped straight into grep -c
 bench_guards	bench_guards	[run_clickbench.sh] and exits non-zero rather than warning past it	15;16;17;18;19	2026-10-21	bench/run_*.sh: in every runner, the assert-build refusal warns past it (its exit 1 became true)
 bench_guards	bench_guards	[run_clickbench.sh] and lets a non-assert build through	15;16;17;18;19	2026-10-21	bench/run_*.sh: every runner refuses every build as an assert build (over-applied)
