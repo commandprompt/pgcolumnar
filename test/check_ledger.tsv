@@ -4306,8 +4306,10 @@ hash_fn_query	hash_fn_query	perform: merge_small_groups: the rows match heap's	1
 hash_fn_query	hash_fn_query	perform: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
 hash_fn_query	hash_fn_query	premise: exc: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
 hash_fn_query	hash_fn_query	premise: perform: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: seen: both inserts succeed and the hash function ran once a row on each side	15;16;17;18;19	never	-
 hash_fn_query	hash_fn_query	premise: self: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
 hash_fn_query	hash_fn_query	premise: subq: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	seen: a read inside a hash function sees none of its statement's buffered rows, where heap sees every row so far (documented limit)	15;16;17;18;19	2026-12-14	SCANFLUSH (PG 18.7) - the busy skip in PgColumnarFlushWriteStateForRelation removed so the nested read re-entered the buffer
 hash_fn_query	hash_fn_query	self: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
 hash_fn_query	hash_fn_query	self: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
 hash_fn_query	hash_fn_query	self: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row

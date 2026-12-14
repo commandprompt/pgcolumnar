@@ -203,6 +203,38 @@ for t in perform subq self exc; do
 		"$(q "SELECT count(*) > 0 FROM pgcolumnar.bloom WHERE storage_id = pgcolumnar.get_storage_id('${t}_c') AND column_index = 0")" "t"
 done
 
+# ---- what a read inside the write sees: a documented limit ------------------
+
+# The busy guard defers every flush of the buffer while a row goes in, so a
+# support function that reads the table being written does not see the rows its
+# own statement has buffered. Heap, through a hash index on the same type, calls
+# the same function after each row is in, and its read sees every row so far.
+# This arm pins the difference, so a change to it is a decision someone makes,
+# and docs/limitations.md states it.
+q "CREATE TABLE seen_log (am text, id int, n bigint);
+CREATE TYPE seen_t AS (a int, am text);
+CREATE FUNCTION seen_eq(seen_t, seen_t) RETURNS bool LANGUAGE sql IMMUTABLE AS \$\$SELECT \$1.a = \$2.a\$\$;
+CREATE OPERATOR === (LEFTARG = seen_t, RIGHTARG = seen_t, FUNCTION = seen_eq);
+CREATE FUNCTION seen_h(seen_t) RETURNS int LANGUAGE plpgsql AS \$\$
+DECLARE n bigint;
+BEGIN
+	IF (\$1).am = 'c' THEN SELECT count(*) INTO n FROM public.seen_c; ELSE SELECT count(*) INTO n FROM public.seen_h; END IF;
+	INSERT INTO public.seen_log VALUES ((\$1).am, (\$1).a, n);
+	RETURN hashint4((\$1).a);
+END \$\$;
+CREATE OPERATOR CLASS seen_hash_ops DEFAULT FOR TYPE seen_t USING hash AS OPERATOR 1 ===, FUNCTION 1 seen_h(seen_t);
+CREATE TABLE seen_c (k seen_t, id int) USING pgcolumnar;
+CREATE TABLE seen_h (k seen_t, id int);
+CREATE INDEX ON seen_h USING hash (k);" >/dev/null
+q "TRUNCATE seen_log;" >/dev/null
+seen_c="$(hq_run "INSERT INTO seen_c SELECT ROW(g, 'c')::seen_t, g FROM generate_series(1, 6) g;")"
+seen_h="$(hq_run "INSERT INTO seen_h SELECT ROW(g, 'h')::seen_t, g FROM generate_series(1, 6) g;")"
+check "premise: seen: both inserts succeed and the hash function ran once a row on each side" \
+	"$seen_c/$seen_h/$(q "SELECT count(*) FILTER (WHERE am = 'c') || '|' || count(*) FILTER (WHERE am = 'h') FROM seen_log")" "ok/ok/6|6"
+check "seen: a read inside a hash function sees none of its statement's buffered rows, where heap sees every row so far (documented limit)" \
+	"$(q "SELECT 'c=' || string_agg(n::text, ',' ORDER BY id) FILTER (WHERE am = 'c') || ' h=' || string_agg(n::text, ',' ORDER BY id) FILTER (WHERE am = 'h') FROM seen_log")" \
+	"c=0,0,0,0,0,0 h=1,2,3,4,5,6"
+
 # ---- cancellation ----------------------------------------------------------
 
 # wait's hash proc sleeps 50 ms a row, so 200 rows take 10 s; the timeout must

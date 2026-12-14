@@ -198,6 +198,33 @@ def hq(pgc_cluster):
                               f"pgcolumnar.get_storage_id('{t}_c') AND column_index = 0")
                  for t in ["perform", "subq", "self", "exc"]}
 
+        # what a read inside the write sees: a documented limit (see the shell twin)
+        _run(dsn, [
+            "CREATE TABLE seen_log (am text, id int, n bigint)",
+            "CREATE TYPE seen_t AS (a int, am text)",
+            "CREATE FUNCTION seen_eq(seen_t, seen_t) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT $1.a = $2.a$$",
+            "CREATE OPERATOR === (LEFTARG = seen_t, RIGHTARG = seen_t, FUNCTION = seen_eq)",
+            "CREATE FUNCTION seen_h(seen_t) RETURNS int LANGUAGE plpgsql AS $$ "
+            "DECLARE n bigint; BEGIN "
+            "IF ($1).am = 'c' THEN SELECT count(*) INTO n FROM public.seen_c; "
+            "ELSE SELECT count(*) INTO n FROM public.seen_h; END IF; "
+            "INSERT INTO public.seen_log VALUES (($1).am, ($1).a, n); "
+            "RETURN hashint4(($1).a); END $$",
+            "CREATE OPERATOR CLASS seen_hash_ops DEFAULT FOR TYPE seen_t USING hash AS "
+            "OPERATOR 1 ===, FUNCTION 1 seen_h(seen_t)",
+            "CREATE TABLE seen_c (k seen_t, id int) USING pgcolumnar",
+            "CREATE TABLE seen_h (k seen_t, id int)",
+            "CREATE INDEX ON seen_h USING hash (k)",
+        ])
+        seen_c = _run(dsn, ["INSERT INTO seen_c SELECT ROW(g, 'c')::seen_t, g FROM generate_series(1, 6) g"])
+        seen_h = _run(dsn, ["INSERT INTO seen_h SELECT ROW(g, 'h')::seen_t, g FROM generate_series(1, 6) g"])
+        seen_ran = _one(dsn, "SELECT count(*) FILTER (WHERE am = 'c') || '|' || "
+                             "count(*) FILTER (WHERE am = 'h') FROM seen_log")
+        seen = {"premise": f"{seen_c}/{seen_h}/{seen_ran}",
+                "seen": _one(dsn, "SELECT 'c=' || string_agg(n::text, ',' ORDER BY id) FILTER (WHERE am = 'c') "
+                                  "|| ' h=' || string_agg(n::text, ',' ORDER BY id) FILTER (WHERE am = 'h') "
+                                  "FROM seen_log")}
+
         # cancellation: 200 rows at 50 ms a row is 10 s; the timeout ends it in about one
         started = time.monotonic()
         cancel = _run(dsn, ["SET statement_timeout = '1s'",
@@ -208,7 +235,7 @@ def hq(pgc_cluster):
         now = crashes()
         wait_crashes = now - crash0 if isinstance(now, int) and isinstance(crash0, int) else now
         yield {"results": results, "bloom": bloom, "cancel": cancel, "elapsed": elapsed,
-               "after": after, "wait_crashes": wait_crashes}
+               "after": after, "wait_crashes": wait_crashes, "seen": seen}
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
             a.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
@@ -237,3 +264,11 @@ def test_a_statement_timeout_cancels_the_write(hq, expect):
     expect.at_least(10, round(hq["elapsed"], 3), "wait: the cancel lands within 10 seconds")
     expect.text(hq["after"], "ok/1", "wait: the table is writable and readable after the cancel")
     expect.text(str(hq["wait_crashes"]), "0", "wait: no backend terminated by signal and no TRAP")
+
+
+def test_a_read_inside_the_write_misses_the_buffered_rows(hq, expect):
+    expect.text(hq["seen"]["premise"], "ok/ok/6|6",
+                "premise: seen: both inserts succeed and the hash function ran once a row on each side")
+    expect.text(hq["seen"]["seen"], "c=0,0,0,0,0,0 h=1,2,3,4,5,6",
+                "seen: a read inside a hash function sees none of its statement's buffered rows, "
+                "where heap sees every row so far (documented limit)")

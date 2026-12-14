@@ -1336,8 +1336,10 @@ PgColumnarWriteRowCid(PgColumnarWriteState *writeState, Relation rel,
  *		Bracket a change to the buffer during which a column type's support
  *		function may run (#2486). Every flush from outside the change skips a
  *		busy buffer and leaves it to the flush after the change: the statement's
- *		own end, the row-group limit, or commit. Rows already appended stay
- *		readable from the buffer meanwhile; only a flush is deferred.
+ *		own end, the row-group limit, or commit. A read of the table inside the
+ *		change therefore does not see the rows the statement has buffered so far
+ *		(heap's would, through an index on the type; docs/limitations.md says so
+ *		and hash_fn_query pins it). They are all there once the statement ends.
  *
  *		No PG_TRY: an error out of the change aborts the subtransaction it began
  *		in, or one above it. The buffer is either that subtransaction's, and is

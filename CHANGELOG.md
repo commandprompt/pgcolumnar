@@ -1182,8 +1182,10 @@ true until the next version shipped.
   now marked busy while a row goes in or the buffer is flushed, and no other
   flush touches it until the change is done. A support function that writes
   to the table its own write is buffering is refused with SQLSTATE 55000
-  rather than corrupting the buffer. `test/hash_fn_query.sh` and
-  `test_hash_fn_query.py`.
+  rather than corrupting the buffer. One documented limit: a support
+  function's read of the table being written does not see the rows its own
+  statement has buffered, where heap's would through an index on the type.
+  `test/hash_fn_query.sh` and `test_hash_fn_query.py`.
 - A scan now costs what the query's projection is rather than what the
   relation's column count is, so adding columns to a table no longer slows down
   queries that never name them (#2478). The row producer decoded exactly the

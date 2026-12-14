@@ -3271,5 +3271,5 @@ guard_tests 967
 # test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
 # suite states, thirteen of them) = 10281.
 # restated by jdatcmd onto 3268934d: 10281 + 2 (this branch's tests) = 10283.
-# #2486 (OffgridwithJD): 10283 + 55 (test_hash_fn_query.py: fifty type-and-arm cases, four bloom premises and the cancel test) = 10338.
-cluster_tests 10338
+# #2486 (OffgridwithJD): 10283 + 56 (test_hash_fn_query.py: fifty type-and-arm cases, four bloom premises, the cancel test and the documented read-visibility limit) = 10339.
+cluster_tests 10339
