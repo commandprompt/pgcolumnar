@@ -334,12 +334,13 @@ def test_a_reader_under_a_committed_policy_is_refused(pgc_cluster, pgc_conn, arl
 def arl_server(pgc_conn, arl):
     """A pgcolumnar_parquet server for export_parquet's third argument, the reader
     granted USAGE. A local path keeps the arms off the object store: the check is
-    the same for either. -> its name."""
+    the same for either. -> (schema, directory, server name)."""
+    schema, d = arl
     name = f"arl_srv_{os.getpid()}_{time.monotonic_ns()}"
     pgc_conn.execute(f"CREATE SERVER {name} FOREIGN DATA WRAPPER pgcolumnar_parquet")
     pgc_conn.execute(f"GRANT USAGE ON FOREIGN SERVER {name} TO {READER}")
     try:
-        yield name
+        yield schema, d, name
     finally:
         pgc_conn.execute(f"DROP SERVER IF EXISTS {name} CASCADE")
 
@@ -352,19 +353,19 @@ def _server_call(d, server, arm):
     return f"SELECT pgcolumnar.export_parquet('t', '{_server_target(d, arm)}', '{server}')"
 
 
-def test_a_server_usage_revoke_during_the_lock_wait_is_enforced(pgc_cluster, pgc_conn, arl,
-                                                                 arl_server, expect):
+def test_a_server_usage_revoke_during_the_lock_wait_is_enforced(pgc_cluster, pgc_conn, arl_server,
+                                                                 expect):
     """export_parquet checked its server's USAGE before the table lock too. Core has
     no server check on COPY TO to race; the comparison is core's order, every
     privilege of a statement judged after its relation locks, which the core COPY
     TO arm shows."""
-    schema, d = arl
+    schema, d, server = arl_server
     _fixture(pgc_conn, "t", "pgcolumnar")
     queued, finished, state, _ = _race(
         pgc_cluster, pgc_conn, schema, "t",
-        [f"REVOKE USAGE ON FOREIGN SERVER {arl_server} FROM {READER}",
+        [f"REVOKE USAGE ON FOREIGN SERVER {server} FROM {READER}",
          "LOCK TABLE t IN ACCESS EXCLUSIVE MODE"],
-        _server_call(d, arl_server, "revoke"))
+        _server_call(d, server, "revoke"))
     expect.text(repr(queued), "True",
                 "premise: export_parquet to a server queued on t's lock behind the uncommitted REVOKE USAGE")
     expect.text(repr(finished), "True",
@@ -376,17 +377,17 @@ def test_a_server_usage_revoke_during_the_lock_wait_is_enforced(pgc_cluster, pgc
                 " is enforced (42501)")
 
 
-def test_a_server_usage_holder_is_served_and_a_revoked_one_refused(pgc_cluster, pgc_conn, arl,
-                                                                     arl_server, expect):
+def test_a_server_usage_holder_is_served_and_a_revoked_one_refused(pgc_cluster, pgc_conn, arl_server,
+                                                                     expect):
     """The controls: no race, USAGE held, then revoked before the call."""
-    schema, d = arl
+    schema, d, server = arl_server
     _fixture(pgc_conn, "t", "pgcolumnar")
-    state, _ = _as_reader(pgc_cluster, schema, _server_call(d, arl_server, "granted"))
+    state, _ = _as_reader(pgc_cluster, schema, _server_call(d, server, "granted"))
     expect.text(state, "none", "export_parquet: a reader who holds USAGE on the server is served")
     expect.num(_files_at(_server_target(d, "granted")), 1,
                "export_parquet: the served call to a server writes its file")
-    pgc_conn.execute(f"REVOKE USAGE ON FOREIGN SERVER {arl_server} FROM {READER}")
-    state, _ = _as_reader(pgc_cluster, schema, _server_call(d, arl_server, "revoked"))
+    pgc_conn.execute(f"REVOKE USAGE ON FOREIGN SERVER {server} FROM {READER}")
+    state, _ = _as_reader(pgc_cluster, schema, _server_call(d, server, "revoked"))
     expect.text(state, "42501",
                 "export_parquet: a reader whose USAGE on the server was revoked before the call is refused (42501)")
 
