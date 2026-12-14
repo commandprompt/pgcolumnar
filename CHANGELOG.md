@@ -1183,7 +1183,12 @@ true until the next version shipped.
   a `REVOKE USAGE ON SERVER` that committed during the wait was missed as well.
   Each refuses with SQLSTATE 42501 or 0A000 now, as PostgreSQL's `SELECT`,
   `COPY` and `INSERT` do. A caller without the privilege now waits behind an
-  exclusive lock before it is refused, as a core `SELECT` does.
+  exclusive lock before it is refused, as a core `SELECT` does. Three calls
+  also waited after their checks (review of #2482): `parallel_copy` checked
+  under an `ACCESS SHARE` lock it then let go, and waited for `ROW EXCLUSIVE`;
+  on a partitioned table, `parallel_export_parquet`, `rollup_source_groups`
+  and `rollup_source_retired` checked the parent and then waited for each
+  partition's lock. Each checks again once those locks are held.
   `test/acl_recheck_after_lock.sh` and `test_acl_recheck_after_lock.py`.
 - A scan now costs what the query's projection is rather than what the
   relation's column count is, so adding columns to a table no longer slows down

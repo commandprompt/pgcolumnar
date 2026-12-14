@@ -3276,4 +3276,9 @@ guard_tests 967
 # USAGE race and its controls for export_parquet, and 6 core heap controls) = 10346.
 # guard_tests stays 967: registering test/acl_recheck_after_lock.sh in the runner moves
 # no guard collection, measured on e13369d1 and on this branch (967 both).
-cluster_tests 10346
+# review of #2482 (OffgridwithJD): 10346 + 16 (test_acl_recheck_after_lock.py: parallel_copy in
+# the REVOKE race, the policy race and their three controls, 5; the two core COPY FROM races
+# behind a SHARE lock, 2; the partition race for parallel_export_parquet,
+# rollup_source_groups, rollup_source_retired, rollup_source_leaves and core SELECT, 5; and
+# their served-and-refused controls, 4) = 10362.
+cluster_tests 10362
