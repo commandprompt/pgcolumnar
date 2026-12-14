@@ -3271,4 +3271,7 @@ guard_tests 967
 # test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
 # suite states, thirteen of them) = 10281.
 # restated by jdatcmd onto 3268934d: 10281 + 2 (this branch's tests) = 10283.
-cluster_tests 10283
+# #2487 (OffgridwithJD): 10283 + 44 (test_autovacuum_sort_key.py: the scan-order digest premise, the two
+# daemon premises, the daemon-on check and ten tests parametrised over the four arms comma, quote, multi
+# and hilbert) = 10327.
+cluster_tests 10327

@@ -490,6 +490,7 @@ behaviour, the source of that number is named.
 - [442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw](#442-test_fk_crosscheckpy-a-foreign-key-action-at-repeatable-read-or-serializable-does-not-change-a-columnar-row-the-transaction-never-saw)
 - [443. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner](#443-test_maintenance_runs_as_ownerpy-a-maintenance-verb-runs-the-owners-index-code-as-the-owner)
 - [444. test_wide_table_projection.py: a scan costs what the projection is, not what the relation is](#444-test_wide_table_projectionpy-a-scan-costs-what-the-projection-is-not-what-the-relation-is)
+- [445. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key](#445-test_autovacuum_sort_keypy-the-maintenance-daemon-reclusters-on-exactly-the-declared-key)
 
 ## 1. How to read a test in here
 
@@ -19497,3 +19498,40 @@ Ledger: 32 rows, all on 15;16;17;18;19, 4 dated 2026-12-11 and 28 `never`. The s
 | `test_and_what_the_heap_of_the_same_width_costs` | and at most 4x what the heap of the same width costs for the same data |
 | `test_the_wide_relation_answers_what_the_narrow_one_and_the_heap_do` | one case per `run_case` the shell states, thirteen of them, each asserted twice -- projection on against off, and columnar against heap. Aggregates, hashes in id order, a qual on a column the target list never selects, a qual with a different column selected, an unprunable qual, an all-NULL column past the populated ones, an ORDER BY on a projected column, every populated column at once, the survivors after every seventh row is deleted, the same through a filter on an unselected column, and an ADD COLUMN default both beside other columns and projected alone |
 | `test_a_whole_row_reference_forces_the_all_columns_path` | a whole-row Var reports no projection, which routes the producer down the all-columns loop the change leaves verbatim, and it still answers what the heap does |
+
+## 445. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key
+
+The twin of `test/autovacuum_sort_key.sh`, with the same 46 check names (#2487). The daemon read a table's key as `array_to_string(sort_key, ',')` and called recluster with `VARIADIC string_to_array(<that>, ',')::name[]`, so a column whose name holds a comma was split in two. A table keyed on the one column `"c,d"` was reclustered on the plain columns `c` and `d`, and recorded as sorted on `{c,d}`. The daemon now passes the array's own text form, quoted as a literal and cast back to `name[]`.
+
+Four arms, each a pair of twins built and decayed identically: `comma` (key `"c,d"`, beside plain columns `c` and `d`), `quote` (key `q"x`, which the split never broke and an unquoted array literal does), `multi` (`"c,d"` with the plain column `a`) and `hilbert` (the same key on the Hilbert curve, so the `recluster_hilbert` dispatch is covered). `av_<arm>` is left decayed for the daemon. `ref_<arm>` is the control: reclustered by an explicit `recluster` or `recluster_hilbert` call with the same key while the daemon is off. The daemon must fold av's tail, keep its declared key and curve, and lay it out row for row as the explicit call laid out ref. ref has no tail, and its layout is asserted unchanged across the window, so a daemon that reclustered both on the wrong key cannot make them agree.
+
+Red on main (3268934d), PG 18.7, both harnesses: 6 of 46 shell checks and 6 of 44 tests, the key and layout arms of `comma`, `multi` and `hilbert`. The daemon recorded `{c,d}` and `{c,d,a}`.
+
+Removal proof, PG 18.7, both harnesses, the same checks red in each:
+
+| mutant | what it does | red |
+| --- | --- | --- |
+| split | the key joined on `,` and split again by `string_to_array`, main's code | 6: the key and layout arms of comma, multi and hilbert |
+| unquoted | an array literal built from the joined names, without quoting | 8: those six, and quote's fold and layout arms (the literal `{q"x}` is malformed, so the recluster fails) |
+| novariadic | the key array passed without `VARIADIC` | 8: every arm's fold and layout checks |
+
+Ledger: 46 rows, all on 15;16;17;18;19, 11 dated 2026-12-14 and 35 `never`. The dated rows are the eleven arms above that some mutant reddened. The `never` rows are the premises (the three scan-order oracle premises among them), the controls, and quote's key arm, which no mutant reddens: a recluster that fails leaves the recorded key as it was.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_scan_order_digest_is_order_sensitive` | the three premises of the shell's `pgc_check_ordered_oracle`: the scan-order digest notices a reordering and agrees with itself, and the set digest does not notice one |
+| `test_the_maintenance_launcher_is_running_for_the_sort_key_daemon` | premise: the launcher is running |
+| `test_the_daemon_is_off_while_the_fixtures_are_built` | premise: the daemon is off until every pair is built |
+| `test_av_records_its_declared_key_and_curve` | per arm, premise: av records the declared key and curve before the daemon runs |
+| `test_the_daemon_will_find_av_due_a_recluster` | per arm, premise: `maintenance_due` says a recluster is due and a compaction is not, so the recluster is the daemon's only reason to touch av |
+| `test_an_explicit_recluster_on_the_same_key_runs` | per arm, control: the explicit call on ref raises nothing |
+| `test_the_explicit_recluster_folded_the_tail` | per arm, control: and it folded ref's tail |
+| `test_the_explicit_recluster_kept_the_declared_key` | per arm, control: and ref records the declared key and curve |
+| `test_av_is_not_laid_out_as_ref_before_the_daemon_runs` | per arm, premise: av and ref differ before the daemon, so the layout arm below cannot pass on a daemon that did nothing |
+| `test_the_daemon_is_now_on_for_the_sort_key_arms` | the reload turned the daemon on |
+| `test_the_daemon_reclustered_av` | per arm: the daemon folded av's tail |
+| `test_the_daemon_kept_the_declared_key` | per arm: av still records the declared key and curve |
+| `test_the_daemon_laid_av_out_as_the_explicit_recluster` | per arm: av's scan order equals ref's, row for row |
+| `test_the_daemon_left_ref_alone` | per arm, control: ref's scan order did not change across the daemon window |
