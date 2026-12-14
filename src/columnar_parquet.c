@@ -2166,6 +2166,15 @@ pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 				 errmsg("server must not be null")));
+
+	/*
+	 * The lock before the checks (#2476), the server's USAGE among them. Taking
+	 * it accepts what committed while it waited, so a REVOKE on the table or on
+	 * the server, or a policy, that commits during the wait is seen. table_open
+	 * below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
+
 	if (PG_NARGS() > 2 && NameStr(*PG_GETARG_NAME(2))[0] != '\0')
 	{
 		ForeignServer *server;
@@ -2200,13 +2209,6 @@ pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
 		cfgp = &cfg;
 		PgColumnarObjStoreConfigForServer(server->serverid, cfgp);
 	}
-
-	/*
-	 * The lock before the checks (#2476). Taking it accepts what committed while
-	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
-	 * table_open below takes it again.
-	 */
-	LockRelationOid(relid, AccessShareLock);
 
 	/*
 	 * SELECT on the source, before the file is opened (#559). The server-file
