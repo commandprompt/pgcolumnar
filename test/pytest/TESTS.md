@@ -490,6 +490,7 @@ behaviour, the source of that number is named.
 - [442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw](#442-test_fk_crosscheckpy-a-foreign-key-action-at-repeatable-read-or-serializable-does-not-change-a-columnar-row-the-transaction-never-saw)
 - [443. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner](#443-test_maintenance_runs_as_ownerpy-a-maintenance-verb-runs-the-owners-index-code-as-the-owner)
 - [444. test_wide_table_projection.py: a scan costs what the projection is, not what the relation is](#444-test_wide_table_projectionpy-a-scan-costs-what-the-projection-is-not-what-the-relation-is)
+- [445. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path](#445-test_extension_function_search_pathpy-every-extension-function-and-the-sql-the-extension-runs-from-c-pin-search_path)
 
 ## 1. How to read a test in here
 
@@ -19495,3 +19496,45 @@ Ledger: 32 rows, all on 15;16;17;18;19, 4 dated 2026-12-11 and 28 `never`. The s
 | `test_and_what_the_heap_of_the_same_width_costs` | and at most 4x what the heap of the same width costs for the same data |
 | `test_the_wide_relation_answers_what_the_narrow_one_and_the_heap_do` | one case per `run_case` the shell states, thirteen of them, each asserted twice -- projection on against off, and columnar against heap. Aggregates, hashes in id order, a qual on a column the target list never selects, a qual with a different column selected, an unprunable qual, an all-NULL column past the populated ones, an ORDER BY on a projected column, every populated column at once, the survivors after every seventh row is deleted, the same through a filter on an unselected column, and an ADD COLUMN default both beside other columns and projected alone |
 | `test_a_whole_row_reference_forces_the_all_columns_path` | a whole-row Var reports no projection, which routes the producer down the all-columns loop the change leaves verbatim, and it still answers what the heap does |
+
+## 445. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path
+
+The twin of `test/extension_function_search_path.sh`, with the same 27 check names. PostgreSQL recommends that the functions of an extension script pin `search_path`, so that an operator or function name in a body means the `pg_catalog` one whatever the caller's `search_path` holds. Every SQL-callable function of the extension now carries `SET search_path = pg_catalog, pg_temp`, and so does the SQL that `ALTER TABLE ... SET`, `ALTER TABLE ... RESET` and `CREATE TABLE ... PARTITION OF` run through SPI (`src/columnar_reloptions.c`) and the SQL of the maintenance daemon's worker (`src/columnar_autovacuum.c`). The tests check that same-named objects in the caller's search_path are not used.
+
+**THE PROBES.** An ordinary role, `r_plain`, owns a schema `probe` that is on the private database's `search_path`, after `public`. In it are exact-match operators and functions for argument types where `pg_catalog` has only an inexact match: `>` (real, integer), `=` (oid, regclass), `=` (regclass, oid), `=` (regclass, regclass), `*` (numeric, double precision), `format(text, text, text)`, `pg_sleep(real)` and `quote_ident(name)`. Each one inserts its name into `probe.probe_log` and returns exactly what the `pg_catalog` operator or function returns, so nothing behaves differently; a body that resolved a name through the caller's `search_path` leaves a row. Two premises keep the arms from passing vacuously: every probe, called directly, records itself and answers as `pg_catalog` would.
+
+Each arm empties `probe_log`, runs one operation and asserts it is still empty, beside a check that the operation did its normal work: `vacuum_full`, `set_options`, `reset_options`, `analyze` (PG18+), `rebuild_projections`, `alter_table_set_access_method` (and its `text` call form), `ALTER TABLE SET`, `ALTER TABLE RESET`, `CREATE TABLE ... PARTITION OF` a parent with options (PG17+), 46 calls of every other function that works on local data, and one pass of the maintenance daemon over a table it must compact. The catalog arm asserts that every function the extension owns, other than the aggregate and the ones typed `internal` or as a handler, has `search_path=pg_catalog, pg_temp` in `proconfig`, so a function added without the pin is red. The control: core's `VACUUM FULL`, `ALTER TABLE SET` and `ANALYZE` on a heap table leave `probe_log` empty.
+
+Red on main (e13369d1), both harnesses, every major:
+
+| major | shell red | twin red | red checks |
+| --- | --- | --- | --- |
+| 15, 16 | 9 of 23 (4 skipped) | 9 of 27 (4 declined) | catalog, vacuum_full, set_options, reset_options, rebuild_projections, alter_table_set_access_method, ALTER TABLE SET, ALTER TABLE RESET, daemon |
+| 17 | 10 of 25 (2 skipped) | 10 of 27 (2 declined) | the nine, and PARTITION OF |
+| 18, 18 cassert, 19 | 11 of 27 | 11 of 27 | the ten, and analyze |
+
+With the fix every check passes on 15 to 19 and 18 cassert in both harnesses. Under main the probes recorded: `vacuum_full` `>(real,integer)` and `pg_sleep(real)`; `set_options` and `ALTER TABLE SET` `=(oid,regclass)`; `reset_options` and `rebuild_projections` `=(oid,regclass)` and `=(regclass,regclass)`; `analyze` `*(numeric,double precision)` and `=(oid,regclass)`; `alter_table_set_access_method` `format(text,text,text)`; `ALTER TABLE RESET` and `PARTITION OF` `=(regclass,regclass)`; the daemon `=(regclass,oid)` and `quote_ident(name)`.
+
+Mutants, PG 18.7, both harnesses:
+
+| mutant | red |
+| --- | --- |
+| `vacuum_full` without its SET clause | `vacuum_full: nothing in the caller's search_path is used`, and the catalog arm |
+| `set_options` without its SET clause | `set_options: nothing in the caller's search_path is used`, and the catalog arm. `ALTER TABLE SET` stays green: the C side's own pin covers the body |
+| `pgcolumnar_pin_search_path` sets nothing | `ALTER TABLE RESET` and `PARTITION OF` |
+| the daemon worker without its search_path | `maintenance daemon: nothing in the database's search_path is used` |
+| an added function with no SET clause | the catalog arm |
+
+Ledger: 27 rows, all on 15;16;17;18;19, 11 dated 2026-12-14 (the catalog arm and the ten probe arms, red on main) and 16 `never` (the premises, the result checks, the sweep, the control and the daemon's compaction). `entry_point_privilege`'s `the relation-by-other-means class is the three that are known` becomes `... is the two that are known`: `alter_table_set_access_method` takes `regclass` now, so the catalog sees it as relation-taking, and it moves to `NO_BAR_NEEDED` (core's ownership check on its `ALTER TABLE` is its bar). `analyze_function`'s refusal message names the table with its schema, as a function under `pg_catalog, pg_temp` prints a `regclass`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_each_probe_answers_as_pg_catalog_would` | premise: each probe returns what the `pg_catalog` operator or function would |
+| `test_each_probe_records_itself` | premise: each probe, called under the caller's `search_path`, records its name |
+| `test_the_catalog_arm_reads_the_extensions_functions` | premise: the catalog arm reads at least 90 of the extension's functions |
+| `test_every_extension_function_pins_search_path` | every extension function not typed `internal` or as a handler has `search_path=pg_catalog, pg_temp` in `proconfig` |
+| `test_an_operation_uses_nothing_in_the_callers_search_path` | one case per arm: `vacuum_full`, `set_options`, `reset_options`, `rebuild_projections`, `alter_table_set_access_method`, `ALTER TABLE SET` and `RESET`, the sweep of every other function, the core control and the daemon pass leave `probe_log` empty, each beside its normal result |
+| `test_analyze_uses_nothing_in_the_callers_search_path` | `analyze` leaves `probe_log` empty and writes statistics for every column; declines below PG18 |
+| `test_partition_of_uses_nothing_in_the_callers_search_path` | `CREATE TABLE ... PARTITION OF` leaves `probe_log` empty and the partition takes the parent's options; declines below PG17 |

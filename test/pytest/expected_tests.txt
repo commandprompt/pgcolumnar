@@ -3270,4 +3270,8 @@ guard_tests 967
 # #2478 (OffgridwithJD): 10264 + 17 (test_wide_table_projection.py: the three-premise
 # test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
 # suite states, thirteen of them) = 10281.
-cluster_tests 10281
+# pin search_path (OffgridwithJD): 10281 + 27 (test_extension_function_search_path.py: four
+# premise and catalog tests, 19 arms of test_an_operation_..., and the two analyze and two
+# PARTITION OF arms) = 10308. guard_tests stays 967, by collection over NO_CLUSTER with the
+# suite registered.
+cluster_tests 10308
