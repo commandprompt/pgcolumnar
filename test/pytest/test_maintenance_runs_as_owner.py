@@ -453,7 +453,7 @@ def _recheck_fixture(cur, owner):
     cur.execute("CREATE TABLE t (id int, ts timestamptz) USING pgcolumnar")
     cur.execute("INSERT INTO t SELECT g, now() - interval '10 days'"
                 f" FROM generate_series(1, {ROWS_2472}) g")
-    # A superuser declares the retention: its owner cannot write pgcolumnar.options.
+    # A superuser declares the retention, as before #2477 its owner could not.
     cur.execute("SELECT pgcolumnar.set_options('t', ttl_column => 'ts',"
                 " ttl_interval => '1 day')")
     cur.execute("SELECT pgcolumnar.add_projection('t', 'p', ARRAY['id'])")

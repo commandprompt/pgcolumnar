@@ -1170,7 +1170,21 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A table's owner can now set and reset its pgcolumnar options without being a
+  superuser (#2477). Before, every route refused them with `42501`, because
+  `pgcolumnar.options` has no `GRANT`. That covered `ALTER TABLE ... SET` and
+  `RESET`, `CREATE TABLE ... WITH`, `set_options`, `reset_options`, and
+  `CREATE TABLE ... PARTITION OF` a parent with options. `set_options` and
+  `reset_options` are now `SECURITY DEFINER`. They refuse a caller who does not
+  own the table, and check again after taking the table's lock. So if an
+  `ALTER TABLE ... OWNER TO` commits while they wait, the former owner is
+  refused. The `ALTER TABLE` and `CREATE TABLE` routes write the options as the
+  extension's owner, with `search_path` fixed, after PostgreSQL has checked
+  ownership. They no longer need `USAGE` on the `pgcolumnar` schema. Calling
+  `set_options` or `reset_options` still does. `test/owner_options.sh` and
+  `test_owner_options.py`.
 - A scan now costs what the query's projection is rather than what the
+  relation's column count is, so adding columns to a table no longer slows down
   relation's column count is, so adding columns to a table no longer slows down
   queries that never name them (#2478). The row producer decoded exactly the
   projected columns, as #338 intended, and then walked every other column of the

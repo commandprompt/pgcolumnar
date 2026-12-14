@@ -59,12 +59,15 @@
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
+#include "storage/lmgr.h"
+#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+#include "utils/syscache.h"
 #include "utils/varlena.h"
 
 #include "columnar_reloptions.h"
@@ -186,6 +189,125 @@ pgcolumnar_option_columns(DefElem *def, const char *value, bool single)
 }
 
 /*
+ * The relation whose options the statement now being finished may write
+ * (#2477), or InvalidOid. Set only around this file's own SPI writes, which
+ * run after core has checked ownership of that relation under its lock: ALTER
+ * TABLE through RangeVarCallbackOwnsRelation, CREATE TABLE because the caller
+ * made the table, and PARTITION OF and ATTACH PARTITION because core requires
+ * the caller to own the parent. require_options_owner then has nothing left to
+ * check for it.
+ */
+static Oid	pgcolumnar_options_authorized = InvalidOid;
+
+/* The caller's identity, saved while this file writes pgcolumnar.options. */
+typedef struct OptionsWriter
+{
+	Oid			userid;
+	int			secContext;
+	int			gucNestLevel;
+	Oid			authorized;
+} OptionsWriter;
+
+/*
+ * options_writer_begin
+ *		Write pgcolumnar.options as the catalog's owner, for a relation core has
+ *		already let the caller change (#2477).
+ *
+ *		The catalog carries no GRANT, and the pgcolumnar schema does not grant
+ *		USAGE to PUBLIC, so as the caller these writes refused every owner who is
+ *		not a superuser, through core statements that core had already allowed.
+ *		The statements are this file's own, with the values as parameters, and
+ *		search_path is pinned on every major, because the catalog's owner is a
+ *		superuser and an operator must not resolve through a path the caller
+ *		chose. RestrictSearchPath exists only from 17, so set_config_option does
+ *		what it does.
+ *
+ *		A failure needs no restore of the user or the GUC level: transaction and
+ *		subtransaction abort put them back. The authorized relation is put back
+ *		by options_writer_end in the caller's PG_FINALLY, and at transaction end.
+ */
+static void
+options_writer_begin(OptionsWriter *w, Oid relid)
+{
+	Oid			nsp = get_namespace_oid("pgcolumnar", false);
+	Oid			catalog = get_relname_relid("options", nsp);
+	HeapTuple	tup;
+	Oid			owner;
+
+	if (!OidIsValid(catalog))
+		elog(ERROR, "pgcolumnar.options does not exist");
+	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(catalog));
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for relation %u", catalog);
+	owner = ((Form_pg_class) GETSTRUCT(tup))->relowner;
+	ReleaseSysCache(tup);
+
+	GetUserIdAndSecContext(&w->userid, &w->secContext);
+	SetUserIdAndSecContext(owner, w->secContext | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+	w->gucNestLevel = NewGUCNestLevel();
+	(void) set_config_option("search_path", "pg_catalog, pg_temp",
+							 PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE,
+							 true, 0, false);
+	w->authorized = pgcolumnar_options_authorized;
+	pgcolumnar_options_authorized = relid;
+}
+
+/* options_writer_end: the caller's identity back, on the success path. */
+static void
+options_writer_end(OptionsWriter *w)
+{
+	AtEOXact_GUC(false, w->gucNestLevel);
+	SetUserIdAndSecContext(w->userid, w->secContext);
+}
+
+/*
+ * pgcolumnar.require_options_owner(rel regclass) -> void
+ *		Raise 42501 unless the caller owns rel; called first by set_options and
+ *		reset_options (#2477).
+ *
+ *		Those two are SECURITY DEFINER, so that a table's owner may write the
+ *		catalog without a GRANT on it, and this is then the only thing that
+ *		refuses anyone. GetOuterUserId, as in require_caller_select (#560):
+ *		inside a SECURITY DEFINER function GetUserId is the function's owner, a
+ *		superuser, for whom every ownership test passes.
+ *
+ *		The caller is judged before the lock and again after it, as #2472 does
+ *		for the maintenance verbs. Before, so a role that owns nothing never
+ *		queues for a lock on a table it cannot change (#568). After, because an
+ *		ALTER TABLE ... OWNER TO can commit while the call waits, and the former
+ *		owner must then be refused, as core's ALTER TABLE ... SET refuses her.
+ *		The lock is ShareUpdateExclusiveLock, the one ALTER TABLE ... SET takes
+ *		for a reloption, so a call and the statement exclude each other alike.
+ *
+ *		A write this file makes for a statement core has already authorized
+ *		skips the test: core checked the role the statement ran as, which inside
+ *		another role's SECURITY DEFINER function is that role, not the outer one.
+ */
+PG_FUNCTION_INFO_V1(pgcolumnar_require_options_owner);
+
+Datum
+pgcolumnar_require_options_owner(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	Oid			caller = GetOuterUserId();
+
+	if (OidIsValid(pgcolumnar_options_authorized) && relid == pgcolumnar_options_authorized)
+		PG_RETURN_VOID();
+
+	if (!COLUMNAR_TABLE_OWNERCHECK_ROLE(relid, caller))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, get_rel_name(relid));
+	LockRelationOid(relid, ShareUpdateExclusiveLock);
+	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_TABLE),
+				 errmsg("relation with OID %u does not exist", relid)));
+	if (!COLUMNAR_TABLE_OWNERCHECK_ROLE(relid, caller))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, get_rel_name(relid));
+	PG_RETURN_VOID();
+}
+
+/*
  * Store the options through set_options: SELECT pgcolumnar.set_options($1,
  * name => $n, ...), with only the options given.
  */
@@ -198,6 +320,7 @@ pgcolumnar_apply_reloptions(Oid relid, List *ours)
 	bool		seen[PGC_NOPTS];
 	int			nargs = 1;
 	ListCell   *lc;
+	OptionsWriter w;
 
 	if (ours == NIL)
 		return;
@@ -280,11 +403,21 @@ pgcolumnar_apply_reloptions(Oid relid, List *ours)
 	appendStringInfoChar(&sql, ')');
 
 	CommandCounterIncrement();
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "SPI_connect failed");
-	if (SPI_execute_with_args(sql.data, nargs, types, values, NULL, false, 0) != SPI_OK_SELECT)
-		elog(ERROR, "pgcolumnar.set_options failed");
-	SPI_finish();
+	options_writer_begin(&w, relid);
+	PG_TRY();
+	{
+		if (SPI_connect() != SPI_OK_CONNECT)
+			elog(ERROR, "SPI_connect failed");
+		if (SPI_execute_with_args(sql.data, nargs, types, values, NULL, false, 0) != SPI_OK_SELECT)
+			elog(ERROR, "pgcolumnar.set_options failed");
+		SPI_finish();
+	}
+	PG_FINALLY();
+	{
+		pgcolumnar_options_authorized = w.authorized;
+	}
+	PG_END_TRY();
+	options_writer_end(&w);
 	CommandCounterIncrement();
 }
 
@@ -298,6 +431,7 @@ pgcolumnar_reset_reloptions(Oid relid, List *ours)
 	Datum		values[1];
 	ListCell   *lc;
 	bool		any = false;
+	OptionsWriter w;
 
 	if (ours == NIL)
 		return;
@@ -324,11 +458,21 @@ pgcolumnar_reset_reloptions(Oid relid, List *ours)
 	values[0] = ObjectIdGetDatum(relid);
 
 	CommandCounterIncrement();
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "SPI_connect failed");
-	if (SPI_execute_with_args(sql.data, 1, types, values, NULL, false, 0) != SPI_OK_UPDATE)
-		elog(ERROR, "clearing pgcolumnar options failed");
-	SPI_finish();
+	options_writer_begin(&w, relid);
+	PG_TRY();
+	{
+		if (SPI_connect() != SPI_OK_CONNECT)
+			elog(ERROR, "SPI_connect failed");
+		if (SPI_execute_with_args(sql.data, 1, types, values, NULL, false, 0) != SPI_OK_UPDATE)
+			elog(ERROR, "clearing pgcolumnar options failed");
+		SPI_finish();
+	}
+	PG_FINALLY();
+	{
+		pgcolumnar_options_authorized = w.authorized;
+	}
+	PG_END_TRY();
+	options_writer_end(&w);
 	CommandCounterIncrement();
 }
 
@@ -342,13 +486,14 @@ pgcolumnar_reset_reloptions(Oid relid, List *ours)
  * parent defaults -- an extension not yet updated -- is never asked for a
  * column it lacks: its set_options refuses a parent, so no parent has a row.
  */
+static void inherit_options_spi(Oid *types, Datum *values);
+
 static void
 pgcolumnar_inherit_options(Oid child, Oid parent)
 {
 	Oid			types[2] = {REGCLASSOID, REGCLASSOID};
 	Datum		values[2];
-	StringInfoData sql;
-	int			i;
+	OptionsWriter w;
 
 	if (!OidIsValid(child) || !OidIsValid(parent) ||
 		get_rel_relkind(parent) != RELKIND_PARTITIONED_TABLE ||
@@ -359,6 +504,27 @@ pgcolumnar_inherit_options(Oid child, Oid parent)
 	values[1] = ObjectIdGetDatum(parent);
 
 	CommandCounterIncrement();
+	options_writer_begin(&w, child);
+	PG_TRY();
+	{
+		inherit_options_spi(types, values);
+	}
+	PG_FINALLY();
+	{
+		pgcolumnar_options_authorized = w.authorized;
+	}
+	PG_END_TRY();
+	options_writer_end(&w);
+	CommandCounterIncrement();
+}
+
+/* pgcolumnar_inherit_options' reads and write, as the catalog's owner */
+static void
+inherit_options_spi(Oid *types, Datum *values)
+{
+	StringInfoData sql;
+	int			i;
+
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "SPI_connect failed");
 	if (SPI_execute_with_args("SELECT 1 FROM pgcolumnar.options WHERE regclass = $1",
@@ -387,7 +553,6 @@ pgcolumnar_inherit_options(Oid child, Oid parent)
 	if (SPI_execute_with_args(sql.data, 2, types, values, NULL, false, 0) != SPI_OK_INSERT)
 		elog(ERROR, "copying the parent's pgcolumnar options failed");
 	SPI_finish();
-	CommandCounterIncrement();
 }
 
 /*
@@ -589,6 +754,7 @@ void
 PgColumnarOptionsReset(void)
 {
 	pgcolumnar_creating = NULL;
+	pgcolumnar_options_authorized = InvalidOid;
 }
 
 /* the statement ended in error: stop noting relations for it */

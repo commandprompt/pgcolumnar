@@ -292,6 +292,7 @@ SUITES=(
 	objstore_tls_read
 	objstore_userinfo
 	objstore_web_identity
+	owner_options
 	parallel
 	parallel_am_scan
 	parallel_copy

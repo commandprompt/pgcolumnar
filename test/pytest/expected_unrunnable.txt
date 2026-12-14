@@ -608,3 +608,10 @@
 17 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
 18 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
 19 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+
+# A table's owner and its pgcolumnar options (#2477): the PARTITION OF arm needs a
+# pgcolumnar partitioned parent, which PostgreSQL 15 and 16 cannot hold.
+15 test_owner_options.py::test_a_partition_of_the_owners_parent[pp_premise]
+15 test_owner_options.py::test_a_partition_of_the_owners_parent[pp_child]
+16 test_owner_options.py::test_a_partition_of_the_owners_parent[pp_premise]
+16 test_owner_options.py::test_a_partition_of_the_owners_parent[pp_child]
