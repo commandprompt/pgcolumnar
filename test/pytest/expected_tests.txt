@@ -3271,4 +3271,5 @@ guard_tests 967
 # test, the two ratios, the whole-row arm and one parametrised case per run_case the shell
 # suite states, thirteen of them) = 10281.
 # restated by jdatcmd onto 3268934d: 10281 + 2 (this branch's tests) = 10283.
-cluster_tests 10283
+# restated by jdatcmd onto 6a83e920: 10283 + 55 (this branch's tests) = 10338.
+cluster_tests 10338

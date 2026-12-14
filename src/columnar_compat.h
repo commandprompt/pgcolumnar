@@ -111,9 +111,13 @@ PgColumnarOpInterpStrategy(const OpBtreeInterpretation *o)
 #if PG_VERSION_NUM >= 160000
 #define COLUMNAR_TABLE_OWNERCHECK(relid) \
 	object_ownercheck(RelationRelationId, (relid), GetUserId())
+#define COLUMNAR_TABLE_OWNERCHECK_ROLE(relid, roleid) \
+	object_ownercheck(RelationRelationId, (relid), (roleid))
 #else
 #define COLUMNAR_TABLE_OWNERCHECK(relid) \
 	pg_class_ownercheck((relid), GetUserId())
+#define COLUMNAR_TABLE_OWNERCHECK_ROLE(relid, roleid) \
+	pg_class_ownercheck((relid), (roleid))
 #endif
 
 /* -------------------------------------------------------------------------
