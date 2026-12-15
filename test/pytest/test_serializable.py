@@ -237,6 +237,37 @@ def test_serializable_refuses_a_write_skew(pgc_cluster, pgc_conn, expect):
                                    f"SELECT count(*) FROM dd1_pgcolumnar WHERE ctid = '{tid}'"),
                 "1/1/1", "a serializable read of a columnar table holds a relation-level SIRead lock on the table, by a "
                 "scan, through an index and by ctid (#2498)")
+    # A fetch-free index-only read takes no relation lock: core locks the page of each
+    # TID it returns, and a delete's check names the row's page to see it.
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE dio_pgcolumnar (id int) USING pgcolumnar")
+        cur.execute("INSERT INTO dio_pgcolumnar SELECT g FROM generate_series(1, 8000) g")
+        cur.execute("CREATE INDEX dio_pgcolumnar_id ON dio_pgcolumnar (id)")
+        cur.execute("VACUUM ANALYZE dio_pgcolumnar")
+        for s in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            cur.execute(f"SET {s} = off")
+        cur.execute("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
+                    "SELECT count(*) FROM dio_pgcolumnar WHERE id BETWEEN 4000 AND 4002")
+        ios = "\n".join(r[0] for r in cur.fetchall())
+        for s in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            cur.execute(f"RESET {s}")
+    expect.text(str(int("Index Only Scan using dio_pgcolumnar_id" in ios) + int("Heap Fetches: 0" in ios)), "2",
+                "premise: a read of a few ids is an index-only scan with no heap fetch")
+    c = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
+    try:
+        c.execute(f'SET search_path TO "{schema}", public')
+        c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        for s in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            c.execute(f"SET LOCAL {s} = off")
+        c.execute("SELECT count(*) FROM dio_pgcolumnar WHERE id BETWEEN 4000 AND 4002")
+        pages = c.execute("SELECT count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND locktype = 'page' "
+                          "AND relation = 'dio_pgcolumnar'::regclass AND pid = pg_backend_pid()").fetchone()[0]
+        c.execute("COMMIT")
+    finally:
+        c.close()
+    expect.text("held" if pages >= 1 else str(pages), "held",
+                "a serializable fetch-free index-only read of a columnar table holds a page-level SIRead lock on the "
+                "table (#2498)")
     dread, dinv = "SELECT count(*) FROM %t WHERE on_call AND id > 0", "SELECT count(*) FROM %t WHERE on_call"
     d1, d2 = "DELETE FROM %t WHERE id = 1", "DELETE FROM %t WHERE id = 2"
     skewed = "|40001/ssi|1  |40001/ssi|1"
