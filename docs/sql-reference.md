@@ -768,6 +768,7 @@ A declaration that names a virtual generated column is skipped with a WARNING (#
 Builds before #2494 could record one, and a dump of such a database carries it.
 The other declarations are still built.
 Drop the skipped one with `pgcolumnar.drop_projection`, as the WARNING's `HINT` says.
+A table rewrite and the first write after an unlogged table's crash reset skip it the same way (#2503).
 
 ```sql
 SELECT pgcolumnar.rebuild_projections();
