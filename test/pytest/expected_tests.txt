@@ -3275,9 +3275,8 @@ guard_tests 967
 # #2487 (OffgridwithJD), merged onto 6bc6526b (#2485): 10338 + 44 (test_autovacuum_sort_key.py: the
 # scan-order digest premise, the two daemon premises, the daemon-on check and ten tests parametrised
 # over the four arms comma, quote, multi and hilbert) = 10382.
-# #2476 (OffgridwithJD), merged onto ed0396d0 (#2488): 10382 + 79 (test_acl_recheck_after_lock.py: the
-# REVOKE race and the two controls for 14 entry points, the policy race and its control for
-# 9, the server USAGE race and its controls for export_parquet, 6 core heap controls, the two
-# core COPY FROM races behind a SHARE lock, the partition race for four entry points and core
-# SELECT, and their served-and-refused controls for four) = 10461. guard_tests stays 967.
-cluster_tests 10461
+# #2486 (OffgridwithJD), merged onto ed0396d0 (#2488): 10382 + 57 (test_hash_fn_query.py: fifty type-and-arm
+# cases, four bloom premises, the cancel test, the documented read-visibility limit and the own-table
+# write refusal) = 10439.
+# #2476 (OffgridwithJD), merged onto a2dd2c58 (#2489): 10439 + 79 (test_acl_recheck_after_lock.py: the REVOKE, policy, server-USAGE and partition races with their heap and core controls) = 10518.
+cluster_tests 10518

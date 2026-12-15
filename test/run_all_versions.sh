@@ -128,6 +128,7 @@ SUITES=(
 	hardening
 	harness_isolation
 	harness_selftest
+	hash_fn_query
 	hilbert_cluster
 	hilbert_curve
 	hilbert_locality

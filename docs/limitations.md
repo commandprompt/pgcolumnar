@@ -1888,6 +1888,20 @@ Before #2071, a load failed once one column's values in one row group passed
 than about 7 KB per row. Lowering `stripe_row_limit` and `chunk_group_row_limit`
 is no longer needed for such rows.
 
+### A column type's support function that reads the table being written
+
+The writer calls a column type's own support functions while a row goes into
+the write buffer, and while the buffer is written out. These are the hash
+function for the per-chunk bloom filter, and the comparison function for the
+chunk's minimum and maximum. No flush may touch a buffer in the middle of such
+a change (#2486). So when one of those functions runs a query, that query reads
+the table without the rows its own statement has buffered so far. Heap
+differs. A hash index on the same type calls the same function after each row
+is in, and the function's query sees every row so far. Only a support function
+that reads the very table being written can observe this. The statement's rows
+are all there once it ends. A support function that writes to that table is
+refused with SQLSTATE 55000.
+
 ## Export size limits
 
 `export_parquet`, `export_arrow` and `parallel_export_parquet` write a table of any
