@@ -3272,5 +3272,6 @@ guard_tests 967
 # suite states, thirteen of them) = 10281.
 # restated by jdatcmd onto e13369d1: 10281 + 489 (this branch's tests) = 10770.
 # #2474 review: 10770 + 9 (test_row_lock_pin.py: upsert carried key/nokey, expire carried, escalated skip no leak, relock weaker vs escalator, 57 -> 66) = 10779.
-# test/2425-rc-follow-arms (OffgridwithJD), merged onto 90df08c2: 10779 + 85 (test_rc_follow.py) = 10864.
-cluster_tests 10864
+# #2474 review follow-up: 10779 + 4 (test_row_lock_pin.py: esc_skip_follow_no_leak and esc_skip_queue_no_leak with heap controls, 66 -> 70) = 10783.
+# test/2425-rc-follow-arms (OffgridwithJD), merged onto 4fabf738: 10783 + 85 (test_rc_follow.py) = 10868.
+cluster_tests 10868

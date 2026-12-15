@@ -700,7 +700,10 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 	/*
 	 * Invalidate pgcolumnar_wait_flushed_mark's free-group cache once every
 	 * group lock is held and before any delete_vector row is written (#2474
-	 * review), covering marks that overflowed RowMarkTable.
+	 * review), covering marks that overflowed RowMarkTable. No dedicated test
+	 * arm reaches this window alone: hitting it under RowMarkTable overflow
+	 * requires a hold point between CatalogTupleInsert and
+	 * PgColumnarRowMarkFlushed (delete_flush_hold() pauses before the write).
 	 */
 	PgColumnarRowMarkNoteFlush();
 

@@ -1169,21 +1169,35 @@ def _esc_skip_no_leak(dsn, am):
         rl1._one(dsn, f"SELECT pgcolumnar.set_options('{ta}', stripe_row_limit => 1000)")
     rl1._one(dsn, f"INSERT INTO {ta} SELECT g, 0 FROM generate_series(1, 1022) g")
     rl1._one(dsn, f"INSERT INTO {tb} VALUES (1, 0), (2, 0), (3, 0)")
-    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
-    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s -c lock_timeout=3s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s -c lock_timeout=3s")
     pre = "-"
+    skip1 = free1 = skip2 = free2 = "err"
     try:
         a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {ta} ORDER BY id FOR KEY SHARE) s").fetchall()
         if am == "pgcolumnar":
             pre = _budget(dsn, a.info.backend_pid)
         b.execute(f"SELECT id FROM {tb} WHERE id = 1 FOR UPDATE").fetchall()
-        skip1 = a.execute(f"SELECT count(*) FROM (SELECT id FROM {tb} WHERE id = 1 "
-                          "FOR UPDATE SKIP LOCKED) s").fetchone()[0]
+        try:
+            skip1 = a.execute(f"SELECT count(*) FROM (SELECT id FROM {tb} WHERE id = 1 "
+                              "FOR UPDATE SKIP LOCKED) s").fetchone()[0]
+        except psycopg.Error as exc:
+            skip1 = rl1._err(exc)
+            a.rollback()
         free1 = _q(dsn, f"SELECT 'ok:' || id FROM {tb} WHERE id = 3 FOR UPDATE NOWAIT")
         b.rollback()
-        b.execute(f"DELETE FROM {tb} WHERE id = 2")
-        skip2 = a.execute(f"SELECT count(*) FROM (SELECT id FROM {tb} WHERE id = 2 "
-                          "FOR UPDATE SKIP LOCKED) s").fetchone()[0]
+        try:
+            b.execute(f"DELETE FROM {tb} WHERE id = 2")
+        except psycopg.Error as exc:
+            skip2 = rl1._err(exc)
+            b.rollback()
+        else:
+            try:
+                skip2 = a.execute(f"SELECT count(*) FROM (SELECT id FROM {tb} WHERE id = 2 "
+                                  "FOR UPDATE SKIP LOCKED) s").fetchone()[0]
+            except psycopg.Error as exc:
+                skip2 = rl1._err(exc)
+                a.rollback()
         free2 = _q(dsn, f"SELECT 'ok:' || id FROM {tb} WHERE id = 3 FOR UPDATE NOWAIT")
         b.rollback()
         a.rollback()
@@ -1191,6 +1205,115 @@ def _esc_skip_no_leak(dsn, am):
         a.close()
         b.close()
     return f"pre:{pre} skip1:{skip1} free1:{free1} skip2:{skip2} free2:{free2}"
+
+
+def _esc_skip_follow_no_leak(dsn, am):
+    """#2474 review: escalated FOR KEY SHARE SKIP LOCKED following an open non-key
+    UPDATE + DELETE chain must release every gate count it took (OK and ALREADY_HELD)
+    -> as the shell's esc_skip_follow_no_leak()"""
+    ta, tb = "esfa" + am[0], "esfb" + am[0]
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {ta}, {tb} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {ta} (id int PRIMARY KEY, v int) USING {am}")
+    rl1._one(dsn, f"CREATE TABLE {tb} (id int PRIMARY KEY, v int) USING {am}")
+    if am == "pgcolumnar":
+        rl1._one(dsn, f"SELECT pgcolumnar.set_options('{ta}', stripe_row_limit => 1000)")
+    rl1._one(dsn, f"INSERT INTO {ta} SELECT g, 0 FROM generate_series(1, 1022) g")
+    rl1._one(dsn, f"INSERT INTO {tb} VALUES (1, 0), (2, 0), (3, 0)")
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s -c lock_timeout=3s")
+    pre = "-"
+    skip = "err"
+    gates = "-"
+    free = "err"
+    try:
+        a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {ta} ORDER BY id FOR KEY SHARE) s").fetchall()
+        if am == "pgcolumnar":
+            pre = _budget(dsn, a.info.backend_pid)
+        b.execute(f"UPDATE {tb} SET v = 1 WHERE id = 1")
+        b.execute(f"DELETE FROM {tb} WHERE id = 1")
+        a.execute("SAVEPOINT sp")
+        try:
+            a.execute("SET LOCAL lock_timeout = '2s'")
+            skip = str(a.execute(f"SELECT count(*) FROM (SELECT id FROM {tb} WHERE id = 1 "
+                                 "FOR KEY SHARE SKIP LOCKED) s").fetchone()[0])
+        except psycopg.Error as exc:
+            skip = rl1._err(exc)
+            a.execute("ROLLBACK TO SAVEPOINT sp")
+        if am == "pgcolumnar":
+            gates = rl1._read(dsn, "SELECT count(*) FROM pg_locks "
+                              f"WHERE pid = {a.info.backend_pid} AND locktype = 'advisory' "
+                              "AND objsubid = 115 AND granted")
+        free = _q(dsn, f"SELECT 'ok:' || id FROM {tb} WHERE id = 3 FOR UPDATE NOWAIT")
+        b.rollback()
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+    if am == "pgcolumnar":
+        return f"pre:{pre} skip:{skip} gates:{gates} free:{free}"
+    return f"pre:{pre} free:{free}"
+
+
+def _esc_skip_queue_no_leak(dsn, am):
+    """#2474 review: escalated FOR KEY SHARE SKIP LOCKED refused by the gate queue alone
+    must release ROW_GATE_ESCALATORS so a later escalated FOR UPDATE NOWAIT succeeds
+    -> as the shell's esc_skip_queue_no_leak()"""
+    ta, tb = "esqa" + am[0], "esqb" + am[0]
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {ta}, {tb} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {ta} (id int PRIMARY KEY, v int) USING {am}")
+    rl1._one(dsn, f"CREATE TABLE {tb} (id int PRIMARY KEY, v int) USING {am}")
+    if am == "pgcolumnar":
+        rl1._one(dsn, f"SELECT pgcolumnar.set_options('{ta}', stripe_row_limit => 1000)")
+        rl1._one(dsn, f"SELECT pgcolumnar.set_options('{tb}', stripe_row_limit => 1000)")
+    rl1._one(dsn, f"INSERT INTO {ta} SELECT g, 0 FROM generate_series(1, 1022) g")
+    rl1._one(dsn, f"INSERT INTO {tb} SELECT g, 0 FROM generate_series(1, 1500) g")
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    c = psycopg.connect(dsn, options="-c statement_timeout=30s -c lock_timeout=3s")
+    d = psycopg.connect(dsn, options="-c statement_timeout=30s -c lock_timeout=3s")
+    pre = "-"
+    w = "err"
+    skip = "err"
+    gates = "-"
+    free = "err"
+    try:
+        a.execute(f"SELECT count(*) FROM (SELECT 1 FROM {tb} WHERE id <= 1100 ORDER BY id FOR KEY SHARE) s").fetchall()
+        got = {}
+        tb_b = _run_into(b, f"SELECT id FROM {tb} WHERE id = 1 FOR UPDATE", got, "b")
+        with psycopg.connect(dsn, autocommit=True) as wc:
+            w = rl1._watch(wc, b.info.backend_pid, tb_b)
+        c.execute(f"SELECT count(*) FROM (SELECT 1 FROM {ta} ORDER BY id FOR KEY SHARE) s").fetchall()
+        if am == "pgcolumnar":
+            pre = _budget(dsn, c.info.backend_pid)
+        try:
+            skip = str(c.execute(f"SELECT count(*) FROM (SELECT id FROM {tb} WHERE id = 1200 "
+                                 "FOR KEY SHARE SKIP LOCKED) s").fetchone()[0])
+        except psycopg.Error as exc:
+            skip = rl1._err(exc)
+            c.rollback()
+        a.commit()
+        tb_b.join(timeout=15)
+        b.commit()
+        if am == "pgcolumnar":
+            gates = rl1._read(dsn, "SELECT count(*) FROM pg_locks "
+                              f"WHERE pid = {c.info.backend_pid} AND locktype = 'advisory' "
+                              "AND objsubid = 115 AND granted")
+        try:
+            d.execute(f"SELECT count(*) FROM (SELECT 1 FROM {ta} ORDER BY id FOR KEY SHARE) s").fetchall()
+            free = d.execute(f"SELECT 'ok:' || id FROM {tb} WHERE id = 1300 FOR UPDATE NOWAIT").fetchone()[0]
+            d.rollback()
+        except psycopg.Error as exc:
+            free = rl1._err(exc)
+            d.rollback()
+        c.rollback()
+    finally:
+        a.close()
+        b.close()
+        c.close()
+        d.close()
+    if am == "pgcolumnar":
+        return f"pre:{pre} w:{w} skip:{skip} gates:{gates} free:{free}"
+    return f"pre:{pre} w:{w} free:{free}"
 
 
 def _relock_weaker_vs_esc(dsn, am):
@@ -1287,6 +1410,10 @@ def rp(pgc_cluster):
         r["expcarried"] = _expire_carried(dsn)
         r["escskipheap"] = _esc_skip_no_leak(dsn, "heap")
         r["escskip"] = _esc_skip_no_leak(dsn, "pgcolumnar")
+        r["escskipfollowheap"] = _esc_skip_follow_no_leak(dsn, "heap")
+        r["escskipfollow"] = _esc_skip_follow_no_leak(dsn, "pgcolumnar")
+        r["escskipqueueheap"] = _esc_skip_queue_no_leak(dsn, "heap")
+        r["escskipqueue"] = _esc_skip_queue_no_leak(dsn, "pgcolumnar")
         r["relockheap"] = _relock_weaker_vs_esc(dsn, "heap")
         r["relock"] = _relock_weaker_vs_esc(dsn, "pgcolumnar")
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
@@ -1609,6 +1736,26 @@ def test_esc_skip_no_leak_heap(rp, expect):
 def test_esc_skip_no_leak(rp, expect):
     expect.text(rp["escskip"], "pre:1024,0 skip1:0 free1:ok:3 skip2:0 free2:ok:3",
                 "an escalated SKIP LOCKED that skips a busy row on another table releases its newly taken gates so a free row on that table stays lockable NOWAIT")
+
+
+def test_esc_skip_follow_no_leak_heap(rp, expect):
+    expect.text(rp["escskipfollowheap"], "pre:- free:ok:3",
+                "heap control: after FOR KEY SHARE SKIP LOCKED meets an open update-then-delete on row 1, free row 3 stays lockable NOWAIT")
+
+
+def test_esc_skip_follow_no_leak(rp, expect):
+    expect.text(rp["escskipfollow"], "pre:1024,0 skip:0 gates:0 free:ok:3",
+                "an escalated FOR KEY SHARE SKIP LOCKED that follows an open update-then-delete chain releases every gate count it took so a free row stays lockable NOWAIT")
+
+
+def test_esc_skip_queue_no_leak_heap(rp, expect):
+    expect.text(rp["escskipqueueheap"], "pre:- w:waits free:ok:1300",
+                "heap control: after FOR KEY SHARE SKIP LOCKED runs beside a queued FOR UPDATE, a later FOR UPDATE NOWAIT on another free row succeeds")
+
+
+def test_esc_skip_queue_no_leak(rp, expect):
+    expect.text(rp["escskipqueue"], "pre:1024,0 w:waits skip:0 gates:0 free:ok:1300",
+                "an escalated FOR KEY SHARE SKIP LOCKED refused by the gate queue alone releases its escalators gate so a later escalated FOR UPDATE NOWAIT succeeds")
 
 
 def test_relock_weaker_vs_esc_heap(rp, expect):
