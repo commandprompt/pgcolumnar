@@ -9027,7 +9027,7 @@ native_truncate	native_truncate	truncate reclaims once the snapshot from just be
 native_truncate	native_truncate	truncate reclaims once the writer in another database ends	15;16;17;18;19	never	-
 native_truncate	native_truncate	truncate refused inside a transaction block	15;16;17;18;19	2026-10-16	pgcolumnar.truncate() runs inside a transaction block, its IsTransactionBlock refusal removed (columnar_vacuum.c)
 native_truncate	native_truncate	truncate returned blocks	15;16;17;18;19	2026-11-02	pgc_retry_past_horizon cut to one call (the code before the fix), a second session holding a snapshot from before the DELETE (#1979);pgcolumnar.truncate() returns 0 without truncating (columnar_vacuum.c)
-native_upgrade_converge	native_upgrade_converge	1.0-alpha -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	2026-12-15	pgcolumnar--1.0-alpha4--1.0-alpha5.sql: the COMMENT ON FOREIGN DATA WRAPPER of one Iceberg wrapper left out, or of both (#2492)
 native_upgrade_converge	native_upgrade_converge	1.0-alpha -> 1.0-alpha5 upgrade applies without error	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	1.0-alpha is at 1.0-alpha5 after upgrade	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	1.0-alpha2 -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	never	-
@@ -9055,6 +9055,7 @@ native_upgrade_converge	native_upgrade_converge	premise: no earlier run of this 
 native_upgrade_converge	native_upgrade_converge	premise: that catalog has no retired_group, which this library deletes from	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	premise: the epoch-1 cluster is in epoch 1, at 1.0-alpha4, with six 32-bit freed_xid rows	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	premise: the fixture sweep found fixtures to compare against their tags	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	premise: the fresh 1.0-alpha5 snapshot records the comment on all three foreign-data wrappers	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	premise: the window database runs this library over the previous release's catalog	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	the 1.0-alpha2 fixture is byte-identical to what v1.0-alpha2 shipped	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	the 1.0-alpha3 fixture is byte-identical to what v1.0-alpha3 shipped	15;16;17;18;19	never	-

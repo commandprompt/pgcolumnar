@@ -1190,6 +1190,13 @@ true until the next version shipped.
   and `rollup_source_retired` checked the parent and then waited for each
   partition's lock. Each checks again once those locks are held.
   `test/acl_recheck_after_lock.sh` and `test_acl_recheck_after_lock.py`.
+- A database upgraded to `1.0-alpha5` from `1.0-dev` or `1.0-alpha` now has the
+  comments on the `pgcolumnar_iceberg` and `pgcolumnar_iceberg_catalog`
+  foreign-data wrappers that a fresh install has (#2492). The alpha4 to alpha5
+  upgrade script sets both. The upgrade-convergence snapshots in
+  `native_upgrade_converge` and `extension_upgrade`, and their pytest twins, now
+  compare each foreign-data wrapper's comment, owner and ACL as well as its
+  handler and validator.
 - A column whose type's hash or btree comparison function runs a query no
   longer crashes the writer (#2486). The writer calls those functions while it
   buffers a row (the hash for the bloom filter, the comparison for the chunk's

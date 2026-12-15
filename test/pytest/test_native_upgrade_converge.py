@@ -43,8 +43,8 @@ VERSIONS = ["1.0-alpha", "1.0-alpha2", "1.0-alpha3", "1.0-alpha4"]
 
 # One line per object in the pgcolumnar schema: every function's definition, ACL and
 # comment; every relation's kind, ACL and comment; every column's type, NOT NULL and
-# comment; every non-base type; every foreign-data wrapper's handler and validator; and every
-# column default, index definition, constraint, row-level-security flag and policy. The
+# comment; every non-base type; every foreign-data wrapper's handler, validator, owner,
+# ACL and comment; and every column default, index definition, constraint, row-level-security flag and policy. The
 # comments are here because pg_get_functiondef does not emit COMMENT.
 SNAPSHOT = """
   SELECT 'FN|'||p.oid::regprocedure||'|'||CASE WHEN p.prokind='a' THEN md5((SELECT ag::text FROM pg_aggregate ag WHERE ag.aggfnoid=p.oid)) ELSE md5(pg_get_functiondef(p.oid)) END||'|'||coalesce(p.proacl::text,'(def)')||'|'||md5(coalesce(obj_description(p.oid,'pg_proc'),''))
@@ -56,7 +56,7 @@ SNAPSHOT = """
     WHERE n.nspname='pgcolumnar' AND c.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped
   UNION ALL SELECT 'TYP|'||t.typname||'|'||t.typtype::text FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
     WHERE n.nspname='pgcolumnar' AND t.typtype<>'b'
-  UNION ALL SELECT 'FDW|'||w.fdwname||'|'||coalesce(h.oid::regproc::text,'-')||'|'||coalesce(v.oid::regproc::text,'-')
+  UNION ALL SELECT 'FDW|'||w.fdwname||'|'||coalesce(h.oid::regproc::text,'-')||'|'||coalesce(v.oid::regproc::text,'-')||'|'||w.fdwowner::regrole::text||'|'||coalesce(w.fdwacl::text,'(def)')||'|cmt='||coalesce(obj_description(w.oid,'pg_foreign_data_wrapper'),'')
     FROM pg_foreign_data_wrapper w LEFT JOIN pg_proc h ON h.oid=w.fdwhandler LEFT JOIN pg_proc v ON v.oid=w.fdwvalidator
     WHERE w.fdwname LIKE 'pgcolumnar%'
   UNION ALL SELECT 'DEF|'||c.relname||'.'||a.attname||'|'||pg_get_expr(d.adbin,d.adrelid)
@@ -289,6 +289,11 @@ def test_the_upgrade_window(window_db, expect):
                 "after ALTER EXTENSION UPDATE, TRUNCATE and DROP TABLE succeed")
 
 
+def _commented_fdws(snapshot):
+    """-> the sorted names of the foreign-data wrappers whose snapshot row has a comment."""
+    return sorted(r.split("|")[1] for r in snapshot if r.startswith("FDW|") and not r.endswith("|cmt="))
+
+
 def _snapshot(dsn):
     with psycopg.connect(dsn, autocommit=True) as c:
         return sorted("|".join(r) for r in c.execute(SNAPSHOT).fetchall())
@@ -368,6 +373,10 @@ def test_each_release_upgrades_to_a_fresh_catalog(pgc_cluster, staging, referenc
     # In this test, not one of its own: two empty snapshots compare equal, so the
     # comparison below is evidence only where this holds.
     expect.at_least(len(ref), 101, f"fresh {target} install has objects to compare")
+    # Two empty FDW comments compare equal, so the reference must hold them (#2492).
+    expect.text(",".join(_commented_fdws(ref)),
+                "pgcolumnar_iceberg,pgcolumnar_iceberg_catalog,pgcolumnar_parquet",
+                f"premise: the fresh {target} snapshot records the comment on all three foreign-data wrappers")
     if not (extdir / f"pgcolumnar--{from_}.sql").exists():
         expect.text("missing", "present", f"fixture for {from_} present")
     db = "pgc_conv_from_" + re.sub(r"[.-]", "_", from_)
