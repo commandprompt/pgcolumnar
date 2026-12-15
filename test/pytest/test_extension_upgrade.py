@@ -46,7 +46,7 @@ SRCDIR = pathlib.Path(__file__).resolve().parent.parent.parent
 # The shell gate's object list, one line per object in the pgcolumnar schema: every
 # function's definition (which carries its link symbol), ACL and comment; every
 # relation's kind, ACL and comment; every column's type, NOT NULL and comment; every
-# non-base type; every foreign-data wrapper's handler and validator.
+# non-base type; every foreign-data wrapper's handler, validator, owner, ACL and comment.
 SNAPSHOT = """
   SELECT 'FN|'||p.oid::regprocedure||'|'||CASE WHEN p.prokind='a' THEN md5((SELECT ag::text FROM pg_aggregate ag WHERE ag.aggfnoid=p.oid)) ELSE md5(pg_get_functiondef(p.oid)) END||'|'||coalesce(p.proacl::text,'(def)')||'|'||md5(coalesce(obj_description(p.oid,'pg_proc'),''))
     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='pgcolumnar'
@@ -57,7 +57,7 @@ SNAPSHOT = """
     WHERE n.nspname='pgcolumnar' AND c.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped
   UNION ALL SELECT 'TYP|'||t.typname||'|'||t.typtype::text FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
     WHERE n.nspname='pgcolumnar' AND t.typtype<>'b'
-  UNION ALL SELECT 'FDW|'||w.fdwname||'|'||coalesce(h.oid::regproc::text,'-')||'|'||coalesce(v.oid::regproc::text,'-')
+  UNION ALL SELECT 'FDW|'||w.fdwname||'|'||coalesce(h.oid::regproc::text,'-')||'|'||coalesce(v.oid::regproc::text,'-')||'|'||w.fdwowner::regrole::text||'|'||coalesce(w.fdwacl::text,'(def)')||'|cmt='||coalesce(obj_description(w.oid,'pg_foreign_data_wrapper'),'')
     FROM pg_foreign_data_wrapper w LEFT JOIN pg_proc h ON h.oid=w.fdwhandler LEFT JOIN pg_proc v ON v.oid=w.fdwvalidator
     WHERE w.fdwname LIKE 'pgcolumnar%'
 """
@@ -228,6 +228,11 @@ def test_an_old_install_works_under_this_library(pgc_cluster, expect):
         fresh = _catalog(cluster.dsn("eu_fresh"))
         expect.text("yes" if fresh else f"no: {fresh_err}", "yes",
                     "premise: a fresh install of the new default stood up to compare against")
+        # Two empty FDW comments compare equal, so the reference must hold them (#2492).
+        commented = sorted(r.split("|")[1] for r in fresh if r.startswith("FDW|") and not r.endswith("|cmt="))
+        expect.text(",".join(commented),
+                    "pgcolumnar_iceberg,pgcolumnar_iceberg_catalog,pgcolumnar_parquet",
+                    "premise: the fresh snapshot records the comment on all three foreign-data wrappers")
         if fresh:
             upgraded = _catalog(dsn)
             gone = sorted(set(fresh) - set(upgraded))
