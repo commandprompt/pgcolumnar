@@ -38,8 +38,8 @@
 # definition (pg_get_functiondef, which includes the AS '...','symbol' clause, so
 # a wrong link symbol shows up here), its ACL, and its comment; every relation's
 # kind, ACL, and comment; every column's type, NOT NULL, and comment; every
-# non-base type; every foreign-data wrapper's handler and validator; and every
-# column default, index definition, constraint, row-level-security flag and policy.
+# non-base type; every foreign-data wrapper's handler, validator, owner, ACL and
+# comment; and every column default, index definition, constraint, row-level-security flag and policy.
 # AN AGGREGATE HAS NO pg_get_functiondef: it raises "is an aggregate function", and the
 # whole snapshot with it, so the fresh install read as having nothing to compare
 # (#1309's approx_count_distinct). An aggregate is snapshotted by its pg_aggregate row,
@@ -285,7 +285,7 @@ snap() {
 	    WHERE n.nspname='pgcolumnar' AND c.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped
 	  UNION ALL SELECT 'TYP|'||t.typname||'|'||t.typtype::text FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
 	    WHERE n.nspname='pgcolumnar' AND t.typtype<>'b'
-	  UNION ALL SELECT 'FDW|'||w.fdwname||'|'||coalesce(h.oid::regproc::text,'-')||'|'||coalesce(v.oid::regproc::text,'-')
+	  UNION ALL SELECT 'FDW|'||w.fdwname||'|'||coalesce(h.oid::regproc::text,'-')||'|'||coalesce(v.oid::regproc::text,'-')||'|'||w.fdwowner::regrole::text||'|'||coalesce(w.fdwacl::text,'(def)')||'|cmt='||coalesce(obj_description(w.oid,'pg_foreign_data_wrapper'),'')
 	    FROM pg_foreign_data_wrapper w LEFT JOIN pg_proc h ON h.oid=w.fdwhandler LEFT JOIN pg_proc v ON v.oid=w.fdwvalidator
 	    WHERE w.fdwname LIKE 'pgcolumnar%'
 	  UNION ALL SELECT 'DEF|'||c.relname||'.'||a.attname||'|'||pg_get_expr(d.adbin,d.adrelid)
@@ -311,6 +311,13 @@ P -d conv_fresh -c "CREATE EXTENSION pgcolumnar VERSION '$TARGET';" >/dev/null
 REF="$(mktemp)"; snap conv_fresh > "$REF"
 check "fresh $TARGET install has objects to compare" \
 	"$([ "$(wc -l <"$REF")" -gt 100 ] && echo yes || echo no)" "yes"
+# The FDW rows carry each wrapper's comment, owner and ACL (#2492). An upgrade from
+# 1.0-dev or 1.0-alpha left the two Iceberg wrappers uncommented, and the snapshot,
+# which recorded only name, handler and validator, could not see it. Two empty
+# comments compare equal, so the reference must hold them for the diff to mean anything.
+check "premise: the fresh $TARGET snapshot records the comment on all three foreign-data wrappers" \
+	"$(grep '^FDW|' "$REF" | grep -v '|cmt=$' | cut -d'|' -f2 | LC_ALL=C sort | paste -sd, -)" \
+	"pgcolumnar_iceberg,pgcolumnar_iceberg_catalog,pgcolumnar_parquet"
 
 # Each released starting point must upgrade to an identical catalog.
 for from in "${_NUC_FIXTURES[@]}"; do
