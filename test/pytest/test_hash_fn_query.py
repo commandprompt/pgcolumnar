@@ -198,6 +198,39 @@ def hq(pgc_cluster):
                               f"pgcolumnar.get_storage_id('{t}_c') AND column_index = 0")
                  for t in ["perform", "subq", "self", "exc"]}
 
+        # a support function that writes to its own table (see the shell twin)
+        for w in ("ww", "wx"):
+            ins = (f"EXECUTE format('INSERT INTO public.{w}_%s VALUES (ROW(%s, ''n'')::{w}_t, %s)', "
+                   "($1).am, -($1).a, -($1).a);")
+            if w == "wx":
+                ins = f"BEGIN {ins} EXCEPTION WHEN division_by_zero THEN NULL; END;"
+            _run(dsn, [
+                f"CREATE TYPE {w}_t AS (a int, am text)",
+                f"CREATE FUNCTION {w}_eq({w}_t, {w}_t) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT $1.a = $2.a$$",
+                f"CREATE OPERATOR === (LEFTARG = {w}_t, RIGHTARG = {w}_t, FUNCTION = {w}_eq)",
+                f"CREATE FUNCTION {w}_h({w}_t) RETURNS int LANGUAGE plpgsql VOLATILE AS $$BEGIN "
+                f"IF ($1).am IN ('c', 'h') THEN {ins} END IF; RETURN hashint4(($1).a); END$$",
+                f"CREATE OPERATOR CLASS {w}_hash_ops DEFAULT FOR TYPE {w}_t USING hash AS "
+                f"OPERATOR 1 ===, FUNCTION 1 {w}_h({w}_t)",
+                f"CREATE TABLE {w}_c (k {w}_t, id int) USING pgcolumnar",
+                f"CREATE TABLE {w}_h (k {w}_t, id int)",
+                f"CREATE INDEX ON {w}_h USING hash (k)",
+            ])
+        write = {}
+        for w in ("ww", "wx"):
+            for side in ("c", "h"):
+                write[f"{w}_{side}"] = _run(dsn, [f"INSERT INTO {w}_{side} SELECT ROW(g, '{side}')::{w}_t, g "
+                                                   "FROM generate_series(1, 3) g"])
+        write["volatile"] = _one(dsn, "SELECT string_agg(proname || '=' || provolatile::text, ',' ORDER BY proname) "
+                                      "FROM pg_proc WHERE proname IN ('ww_h', 'wx_h')")
+        write["ww_c rows"] = _one(dsn, "SELECT count(*) FROM ww_c")
+        write["ww_h rows"] = _one(dsn, "SELECT count(*) FROM ww_h")
+        write["wx_c ids"] = _one(dsn, "SELECT string_agg(id::text, ',' ORDER BY id) FROM wx_c")
+        write["wx_h ids"] = _one(dsn, "SELECT string_agg(id::text, ',' ORDER BY id) FROM wx_h")
+        now = crashes()
+        write["crashes"] = now - crash0 if isinstance(now, int) and isinstance(crash0, int) else now
+        crash0 = now
+
         # what a read inside the write sees: a documented limit (see the shell twin)
         _run(dsn, [
             "CREATE TABLE seen_log (am text, id int, n bigint)",
@@ -235,7 +268,7 @@ def hq(pgc_cluster):
         now = crashes()
         wait_crashes = now - crash0 if isinstance(now, int) and isinstance(crash0, int) else now
         yield {"results": results, "bloom": bloom, "cancel": cancel, "elapsed": elapsed,
-               "after": after, "wait_crashes": wait_crashes, "seen": seen}
+               "after": after, "wait_crashes": wait_crashes, "seen": seen, "write": write}
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
             a.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
@@ -272,3 +305,17 @@ def test_a_read_inside_the_write_misses_the_buffered_rows(hq, expect):
     expect.text(hq["seen"]["seen"], "c=0,0,0,0,0,0 h=1,2,3,4,5,6",
                 "seen: a read inside a hash function sees none of its statement's buffered rows, "
                 "where heap sees every row so far (documented limit)")
+
+
+def test_a_support_function_that_writes_to_its_own_table(hq, expect):
+    w = hq["write"]
+    expect.text(w["volatile"], "ww_h=v,wx_h=v", "premise: write: both hash functions are VOLATILE")
+    expect.text(w["ww_c"], '55000 cannot write to table "ww_c" from a function called while a row of it '
+                           'is being written',
+                "write: a hash function that inserts into its own columnar table is refused with 55000")
+    expect.text(w["ww_c rows"], "0", "write: the refused statement leaves the columnar table empty")
+    expect.text(f'{w["ww_h"]}/{w["ww_h rows"]}', "ok/6", "write: heap takes the same write through its hash index")
+    expect.text(f'{w["wx_c"]}/{w["wx_h"]}', "ok/ok",
+                "write: inside an EXCEPTION block the same write succeeds on columnar, as on heap")
+    expect.text(w["wx_c ids"], w["wx_h ids"], "write: inside an EXCEPTION block the columnar rows match heap's")
+    expect.text(str(w["crashes"]), "0", "write: no backend terminated by signal and no TRAP")

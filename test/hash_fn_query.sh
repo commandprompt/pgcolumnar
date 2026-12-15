@@ -203,6 +203,50 @@ for t in perform subq self exc; do
 		"$(q "SELECT count(*) > 0 FROM pgcolumnar.bloom WHERE storage_id = pgcolumnar.get_storage_id('${t}_c') AND column_index = 0")" "t"
 done
 
+# ---- a support function that writes to its own table -----------------------
+
+# docs/limitations.md promises SQLSTATE 55000 for a support function that writes
+# to the very table whose row it is hashing: the row in progress is half in the
+# buffer, so a second cannot go in beside it. Heap, through a hash index on the
+# same type, takes the write. The same write inside an EXCEPTION block runs in a
+# subtransaction with a buffer of its own, and there columnar matches heap.
+# Each function inserts one marker row (am 'n'), whose own hash does nothing,
+# so the recursion stops after one level. VOLATILE, or PostgreSQL itself refuses
+# the INSERT with 0A000, on heap too.
+for w in ww wx; do
+	if [ "$w" = ww ]; then
+		body="IF (\$1).am IN ('c', 'h') THEN EXECUTE format('INSERT INTO public.${w}_%s VALUES (ROW(%s, ''n'')::${w}_t, %s)', (\$1).am, -(\$1).a, -(\$1).a); END IF; RETURN hashint4((\$1).a);"
+	else
+		body="IF (\$1).am IN ('c', 'h') THEN BEGIN EXECUTE format('INSERT INTO public.${w}_%s VALUES (ROW(%s, ''n'')::${w}_t, %s)', (\$1).am, -(\$1).a, -(\$1).a); EXCEPTION WHEN division_by_zero THEN NULL; END; END IF; RETURN hashint4((\$1).a);"
+	fi
+	q "CREATE TYPE ${w}_t AS (a int, am text);
+CREATE FUNCTION ${w}_eq(${w}_t, ${w}_t) RETURNS bool LANGUAGE sql IMMUTABLE AS \$\$SELECT \$1.a = \$2.a\$\$;
+CREATE OPERATOR === (LEFTARG = ${w}_t, RIGHTARG = ${w}_t, FUNCTION = ${w}_eq);
+CREATE FUNCTION ${w}_h(${w}_t) RETURNS int LANGUAGE plpgsql VOLATILE AS \$\$BEGIN $body END\$\$;
+CREATE OPERATOR CLASS ${w}_hash_ops DEFAULT FOR TYPE ${w}_t USING hash AS OPERATOR 1 ===, FUNCTION 1 ${w}_h(${w}_t);
+CREATE TABLE ${w}_c (k ${w}_t, id int) USING pgcolumnar;
+CREATE TABLE ${w}_h (k ${w}_t, id int);
+CREATE INDEX ON ${w}_h USING hash (k);" >/dev/null
+done
+ww_c="$(hq_run "INSERT INTO ww_c SELECT ROW(g, 'c')::ww_t, g FROM generate_series(1, 3) g;")"
+ww_h="$(hq_run "INSERT INTO ww_h SELECT ROW(g, 'h')::ww_t, g FROM generate_series(1, 3) g;")"
+check "premise: write: both hash functions are VOLATILE" \
+	"$(q "SELECT string_agg(proname || '=' || provolatile::text, ',' ORDER BY proname) FROM pg_proc WHERE proname IN ('ww_h', 'wx_h')")" "ww_h=v,wx_h=v"
+check "write: a hash function that inserts into its own columnar table is refused with 55000" \
+	"$ww_c" '55000 cannot write to table "ww_c" from a function called while a row of it is being written'
+check "write: the refused statement leaves the columnar table empty" "$(q "SELECT count(*) FROM ww_c")" "0"
+check "write: heap takes the same write through its hash index" \
+	"$ww_h/$(q "SELECT count(*) FROM ww_h")" "ok/6"
+wx_c="$(hq_run "INSERT INTO wx_c SELECT ROW(g, 'c')::wx_t, g FROM generate_series(1, 3) g;")"
+wx_h="$(hq_run "INSERT INTO wx_h SELECT ROW(g, 'h')::wx_t, g FROM generate_series(1, 3) g;")"
+check "write: inside an EXCEPTION block the same write succeeds on columnar, as on heap" "$wx_c/$wx_h" "ok/ok"
+check "write: inside an EXCEPTION block the columnar rows match heap's" \
+	"$(q "SELECT string_agg(id::text, ',' ORDER BY id) FROM wx_c")" \
+	"$(q "SELECT string_agg(id::text, ',' ORDER BY id) FROM wx_h")"
+now="$(hq_crashes)"
+check "write: no backend terminated by signal and no TRAP" \
+	"$(pgc_is_number "$now" && pgc_is_number "$CRASH0" && echo $(( now - CRASH0 )) || echo "$now")" "0"
+
 # ---- what a read inside the write sees: a documented limit ------------------
 
 # The busy guard defers every flush of the buffer while a row goes in, so a

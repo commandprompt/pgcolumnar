@@ -1341,6 +1341,13 @@ PgColumnarWriteRowCid(PgColumnarWriteState *writeState, Relation rel,
  *		(heap's would, through an index on the type; docs/limitations.md says so
  *		and hash_fn_query pins it). They are all there once the statement ends.
  *
+ *		Four other flushes do not check the mark: PgColumnarGetWriteState,
+ *		PgColumnarWriteStateAfterAppend, PgColumnarResetProjectionWritersForRelation
+ *		and PgColumnarFlushAllPendingWrites. The last runs only at pre-commit, and
+ *		the others only through a write or DDL, none of which a change runs. If one
+ *		is ever reached inside a change, write_state_enter in the flush it makes
+ *		raises an error rather than writing through a half-built row.
+ *
  *		No PG_TRY: an error out of the change aborts the subtransaction it began
  *		in, or one above it. The buffer is either that subtransaction's, and is
  *		dropped with it, or an enclosing one's written by a kept flush (#1360),
