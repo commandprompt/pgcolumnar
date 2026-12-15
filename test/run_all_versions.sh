@@ -63,6 +63,7 @@ SUITES=(
 	audit
 	autovacuum
 	autovacuum_expire
+	autovacuum_sort_key
 	autovacuum_verb_txn
 	autovacuum_yield
 	avro_codecs

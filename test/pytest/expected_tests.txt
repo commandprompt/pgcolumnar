@@ -3272,9 +3272,12 @@ guard_tests 967
 # suite states, thirteen of them) = 10281.
 # restated by jdatcmd onto 3268934d: 10281 + 2 (this branch's tests) = 10283.
 # restated by jdatcmd onto 6a83e920: 10283 + 55 (this branch's tests) = 10338.
-# #2476 (OffgridwithJD), merged onto 6bc6526b: 10338 + 79 (test_acl_recheck_after_lock.py: the
+# #2487 (OffgridwithJD), merged onto 6bc6526b (#2485): 10338 + 44 (test_autovacuum_sort_key.py: the
+# scan-order digest premise, the two daemon premises, the daemon-on check and ten tests parametrised
+# over the four arms comma, quote, multi and hilbert) = 10382.
+# #2476 (OffgridwithJD), merged onto ed0396d0 (#2488): 10382 + 79 (test_acl_recheck_after_lock.py: the
 # REVOKE race and the two controls for 14 entry points, the policy race and its control for
 # 9, the server USAGE race and its controls for export_parquet, 6 core heap controls, the two
 # core COPY FROM races behind a SHARE lock, the partition race for four entry points and core
-# SELECT, and their served-and-refused controls for four) = 10417. guard_tests stays 967.
-cluster_tests 10417
+# SELECT, and their served-and-refused controls for four) = 10461. guard_tests stays 967.
+cluster_tests 10461

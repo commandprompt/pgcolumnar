@@ -998,6 +998,52 @@ autovacuum_expire	autovacuum_expire	the maintenance launcher is running	15;16;17
 autovacuum_expire	autovacuum_expire	yield: and it was granted fast (<= 8s, far under the 30s hold)	15;16;17;18;19	2026-10-12	the daemon worker no longer sets PROC_IS_AUTOVACUUM, so core never cancels it for a stronger lock
 autovacuum_expire	autovacuum_expire	yield: the AccessExclusive lock on a table in expire was granted	15;16;17;18;19	2026-10-12	the daemon worker no longer sets PROC_IS_AUTOVACUUM, so core never cancels it for a stronger lock
 autovacuum_expire	autovacuum_expire	yield: the daemon logged cancelling expire	15;16;17;18;19	2026-10-12	pgcolumnar_maintenance_hold removed from expire, so the daemon holds no lock inside expire long enough to yield;the daemon never runs expire, its call guarded by false;the daemon runs expire on every table and PgColumnarReadTtl invents a 1 day retention on ts where none is declared;the daemon worker no longer sets PROC_IS_AUTOVACUUM, so core never cancels it for a stronger lock;the daemon's 'skipped expire on <t>' LOG line removed
+autovacuum_sort_key	autovacuum_sort_key	comma: the daemon kept av_comma's declared key and curve	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted
+autovacuum_sort_key	autovacuum_sort_key	comma: the daemon laid av_comma out row for row as the explicit recluster laid out ref_comma	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	comma: the daemon reclustered av_comma (its appended tail folded to 0)	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	control: comma: an explicit recluster on the same key runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: comma: the daemon left ref_comma alone	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: comma: the explicit recluster folded ref_comma's tail	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: comma: the explicit recluster kept the declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: hilbert: an explicit recluster on the same key runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: hilbert: the daemon left ref_hilbert alone	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: hilbert: the explicit recluster folded ref_hilbert's tail	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: hilbert: the explicit recluster kept the declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: multi: an explicit recluster on the same key runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: multi: the daemon left ref_multi alone	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: multi: the explicit recluster folded ref_multi's tail	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: multi: the explicit recluster kept the declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: quote: an explicit recluster on the same key runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: quote: the daemon left ref_quote alone	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: quote: the explicit recluster folded ref_quote's tail	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: quote: the explicit recluster kept the declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: the set oracle is order-blind by design	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	hilbert: the daemon kept av_hilbert's declared key and curve	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted
+autovacuum_sort_key	autovacuum_sort_key	hilbert: the daemon laid av_hilbert out row for row as the explicit recluster laid out ref_hilbert	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	hilbert: the daemon reclustered av_hilbert (its appended tail folded to 0)	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	multi: the daemon kept av_multi's declared key and curve	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted
+autovacuum_sort_key	autovacuum_sort_key	multi: the daemon laid av_multi out row for row as the explicit recluster laid out ref_multi	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	multi: the daemon reclustered av_multi (its appended tail folded to 0)	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	premise: comma: av_comma is not laid out as ref_comma before the daemon runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: comma: av_comma records its declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: comma: the daemon will find av_comma due a recluster and not a compaction	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: hilbert: av_hilbert is not laid out as ref_hilbert before the daemon runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: hilbert: av_hilbert records its declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: hilbert: the daemon will find av_hilbert due a recluster and not a compaction	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: multi: av_multi is not laid out as ref_multi before the daemon runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: multi: av_multi records its declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: multi: the daemon will find av_multi due a recluster and not a compaction	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: quote: av_quote is not laid out as ref_quote before the daemon runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: quote: av_quote records its declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: quote: the daemon will find av_quote due a recluster and not a compaction	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: the daemon is off while the fixtures are built	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: the maintenance launcher is running	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: the ordered oracle agrees with itself	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: the ordered oracle is order-sensitive	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	quote: the daemon kept av_quote's declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	quote: the daemon laid av_quote out row for row as the explicit recluster laid out ref_quote	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	quote: the daemon reclustered av_quote (its appended tail folded to 0)	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	the daemon is now on	15;16;17;18;19	never	-
 autovacuum_verb_txn	autovacuum_verb_txn	a LOCK TABLE with a 1 s deadlock_timeout was granted beside the paused compact_rewrite	15;16;17;18;19	never	-
 autovacuum_verb_txn	autovacuum_verb_txn	after its cancelled compact_rewrite, the daemon's next verb on dl is the next pass's compact_rewrite, not a recluster	15;16;17;18;19	2026-11-27	columnar_autovacuum.c: a failed or cancelled compact_rewrite does not end the table's pass (recluster runs after it)
 autovacuum_verb_txn	autovacuum_verb_txn	and that writer commits	15;16;17;18;19	never	-
