@@ -671,6 +671,8 @@ than the base table, the planner scans the projection instead. See
 Declares a projection on `rel` named `name`, storing `columns`, sorted on
 `sort_key`. When you add the projection, pgColumnar fills it with the rows that exist.
 
+A virtual generated column cannot be in `columns` or `sort_key`; it is refused with `0A000` (#2494).
+
 It takes a SHARE lock on `rel` and holds it until the transaction ends, as
 `CREATE INDEX` does (#2215). Writes from other sessions wait for that
 transaction, and it waits for theirs, so every row reaches the projection. Reads

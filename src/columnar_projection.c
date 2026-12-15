@@ -289,6 +289,54 @@ materialize_projection(Relation rel, char *projname, ArrayType *colsArr,
 }
 
 /*
+ * refuse_virtual_generated
+ *		Refuse a virtual generated column among names (#2494).
+ *
+ * pgcolumnar stores no data for a virtual generated column, and a projection is
+ * read directly rather than through the rewriter that expands one, so the
+ * projection held NULL for it in every row. Refused with 0A000, as core refuses
+ * an index on one. A name that does not resolve is left for resolve_columns.
+ */
+static void
+refuse_virtual_generated(Relation rel, ArrayType *names)
+{
+#if PG_VERSION_NUM >= 180000
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Datum	   *elems;
+	bool	   *nulls;
+	int			count;
+	int			i;
+
+	if (names == NULL)
+		return;
+
+	deconstruct_array(names, TEXTOID, -1, false, TYPALIGN_INT,
+					  &elems, &nulls, &count);
+
+	for (i = 0; i < count; i++)
+	{
+		char	   *colname;
+		AttrNumber	attno;
+
+		if (nulls[i])
+			continue;
+		colname = text_to_cstring(DatumGetTextPP(elems[i]));
+		attno = get_attnum(RelationGetRelid(rel), colname);
+		if (attno <= 0 || attno > tupdesc->natts)
+			continue;
+		if (TupleDescAttr(tupdesc, attno - 1)->attgenerated ==
+			ATTRIBUTE_GENERATED_VIRTUAL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot use virtual generated column \"%s\" in a projection",
+							colname),
+					 errdetail("pgcolumnar stores no data for a virtual generated column."),
+					 errhint("Use a STORED generated column instead.")));
+	}
+#endif
+}
+
+/*
  * pgcolumnar.add_projection(rel, name, columns text[], sort_key text[])
  *		Declare a projection: a named column subset sorted on sort_key.
  */
@@ -342,6 +390,15 @@ pgcolumnar_add_projection(PG_FUNCTION_ARGS)
 	 */
 	rel = table_open(relid, ShareLock);
 	PgColumnarRequireTableOwnerAfterLock(rel, ShareLock);
+
+	/*
+	 * Here rather than in materialize_projection, which the post-rewrite repair
+	 * and the crash-reset path also call: there a raise would fail an unrelated
+	 * statement or a write. Before the sort-key subset check, so a virtual sort
+	 * key gets this error whether or not it is also in columns.
+	 */
+	refuse_virtual_generated(rel, colsArr);
+	refuse_virtual_generated(rel, sortArr);
 
 	materialize_projection(rel, projname, colsArr, sortArr);
 

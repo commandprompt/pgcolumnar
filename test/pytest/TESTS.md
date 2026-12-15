@@ -493,6 +493,7 @@ behaviour, the source of that number is named.
 - [445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options](#445-test_owner_optionspy-a-tables-owner-may-set-and-reset-its-own-pgcolumnar-options)
 - [446. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key](#446-test_autovacuum_sort_keypy-the-maintenance-daemon-reclusters-on-exactly-the-declared-key)
 - [447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query](#447-test_hash_fn_querypy-a-column-type-whose-hash-or-comparison-function-runs-a-query)
+- [448. test_projection_virtual_generated.py: add_projection refuses a PostgreSQL 18+ virtual generated column](#448-test_projection_virtual_generatedpy-add_projection-refuses-a-postgresql-18-virtual-generated-column)
 
 ## 1. How to read a test in here
 
@@ -19623,3 +19624,31 @@ Ledger: 158 rows, all on 15;16;17;18;19, 93 dated 2026-12-14 and 65 `never`. The
 | `test_a_statement_timeout_cancels_the_write` | a 1 s `statement_timeout` cancels a write whose hash sleeps, within 10 s, and the table takes a row and reads it back afterwards, with no crash |
 | `test_a_read_inside_the_write_misses_the_buffered_rows` | the documented limit: a hash function's read of the table being written sees none of its statement's buffered rows, where heap's sees every row so far; with a premise that both inserts succeed and the function ran once a row on each side |
 | `test_a_support_function_that_writes_to_its_own_table` | the 55000 refusal of a hash function that inserts into its own columnar table, the empty table after it, heap taking the same write, and the same write succeeding inside an `EXCEPTION` block with heap's rows; premise: both functions are VOLATILE |
+
+## 448. test_projection_virtual_generated.py: add_projection refuses a PostgreSQL 18+ virtual generated column
+
+The twin of `test/projection_virtual_generated.sh`, with the same 12 check names (#2494). pgColumnar stores no data for a virtual generated column (`attgenerated = 'v'`). A query on the table is right, because the rewriter expands the column into its expression. A projection is read directly, though. `add_projection` accepted a virtual column, in `columns` or as the sort key, and the projection then held NULL for it in every row. A virtual sort key ordered nothing.
+
+The fix refuses one in `add_projection` with 0A000, naming the column, as PostgreSQL 18 refuses an index on one. The check runs before the sort-key subset check. The two sort-key arms put the virtual column in `sort_key` and not in `columns`, so only a check of `sort_key` gives 0A000 there; without it the subset check gives 22023.
+
+Controls on every major: a STORED generated column is accepted and its projection holds the computed values, for rows written before and after it exists. An ordinary projection on the same table works after the refusals. The virtual arms decline as UNSUPPORTED_MAJOR on 15 to 17, each by its own name, and are listed in `expected_unrunnable.txt`.
+
+Red on main (fb917169), and the two removal mutants, on PG 18.7 cassert and PG 19.0:
+
+| run | shell checks red | twin tests red |
+| --- | --- | --- |
+| main | 7 of 12 | 7 of 12 |
+| sort_key not checked | 2 of 12: the two sort-key arms (22023) | 2 of 12 |
+| columns not checked | 4 of 12: the columns arm, the message, both empty-catalog checks | 4 of 12 |
+
+Ledger: 12 rows on 15;16;17;18;19, 7 dated 2026-12-15 and 5 `never`: the four controls and the premise.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_stored_generated_column_is_accepted` | `add_projection` accepts a STORED generated column, on every major |
+| `test_stored_generated_projection_holds_the_computed_values` | that projection's rows equal the table's, rows written after it included |
+| `test_ordinary_projection_is_accepted` | an ordinary projection on the same table is accepted, after the refusals on 18+ |
+| `test_ordinary_projection_holds_the_tables_values` | that projection's rows equal the table's |
+| `test_virtual_generated_refusal` | PostgreSQL 18+, eight cases: premise that `v` is virtual; 0A000 for a virtual column in `columns`, in both, as the only sort key and among several; the message naming the column; no projection row and no declaration row left after the refusals |

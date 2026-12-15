@@ -1170,6 +1170,13 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `pgcolumnar.add_projection` refuses a PostgreSQL 18+ `VIRTUAL` generated
+  column, in `columns` or `sort_key`, with `0A000`, naming the column (#2494).
+  pgColumnar stores no data for a virtual column, so the projection held `NULL`
+  for it in every row and a virtual sort key ordered nothing. PostgreSQL 18
+  refuses an index on one the same way. `STORED` generated columns are still
+  accepted. `test/projection_virtual_generated.sh` and
+  `test_projection_virtual_generated.py`.
 - A column whose type's hash or btree comparison function runs a query no
   longer crashes the writer (#2486). The writer calls those functions while it
   buffers a row (the hash for the bloom filter, the comparison for the chunk's

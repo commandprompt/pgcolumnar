@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+#
+# pgColumnar: add_projection refuses a PostgreSQL 18+ VIRTUAL generated column
+# (#2494).
+#
+# pgColumnar stores no column data for a virtual generated column
+# (attgenerated = 'v', src/columnar_write_state.c). The rewriter expands one into
+# its expression before planning, so a query on the table is right. A projection
+# is read directly, though: add_projection accepted a virtual column, as a stored
+# column or as the sort key, and the projection then held NULL for it in every
+# row, and a virtual sort key ordered nothing. read_projection and
+# reconstruct_via_projection returned those NULLs.
+#
+# add_projection now refuses one with 0A000 (feature_not_supported), naming the
+# column, the way PostgreSQL 18 refuses an index on a virtual generated column.
+# The check runs before the sort-key subset check, so a virtual sort key that is
+# also missing from the column list gets 0A000, not 22023. That is what lets the
+# sort-key arms below fail when only the column list is checked.
+#
+# Controls on every major: a STORED generated column is still accepted and its
+# projection holds the computed values, including for rows written after it
+# exists; and an ordinary projection on the same table still works, after the
+# refusals.
+#
+# On PostgreSQL 15 to 17 there are no virtual generated columns, so every
+# virtual arm is recorded as a SKIP under its own name.
+#
+# The pytest twin is test/pytest/test_projection_virtual_generated.py, with the
+# same check names.
+#
+# Usage:  test/projection_virtual_generated.sh [PG_CONFIG]
+
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+pgc_setup "${1:-/usr/local/pg18/bin/pg_config}"
+
+q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+
+# The SQLSTATE and the primary message of one statement, as "STATE|message";
+# "00000|" when it succeeded. Verbose, so the SQLSTATE is a typed field rather
+# than inferred from the text.
+attempt() {
+	local out code msg
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" -Atq -v VERBOSITY=verbose -c "$1" 2>&1)"
+	code="$(sed -n 's/^.*ERROR:[[:space:]]*\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$out" | head -1)"
+	msg="$(sed -n 's/^.*ERROR:[[:space:]]*[0-9A-Z]\{5\}:[[:space:]]*//p' <<<"$out" | head -1)"
+	printf '%s|%s\n' "${code:-00000}" "$msg"
+}
+state_of() { printf '%s\n' "${1%%|*}"; }
+
+counted_hash() { echo "$(q "SELECT count(*) FROM ($1) _c"):$(pgc_set_hash "$1")"; }
+
+if ! pgc_is_number "${PGC_MAJOR:-}"; then
+	pgc_fail "could not read the server major, so the virtual arms cannot be gated" \
+		"got [${PGC_MAJOR:-<none>}]"
+	pgc_summary
+fi
+
+# One table on every major. On 18+ it also carries a virtual column, so the
+# ordinary control runs on the very table the refusals were raised against.
+virtual_col=""
+[ "$PGC_MAJOR" -ge 18 ] && virtual_col=", v bigint GENERATED ALWAYS AS (a * 3) VIRTUAL"
+psql_run "CREATE TABLE pvg (a int, k int,
+	s bigint GENERATED ALWAYS AS (a * 2) STORED$virtual_col) USING pgcolumnar;
+INSERT INTO pvg (a, k) SELECT g, g % 5 FROM generate_series(1, 500) g;" >/dev/null
+
+# ---- STORED generated column control (every major) ------------------------
+check "stored generated: add_projection accepts a STORED generated column" \
+	"$(state_of "$(attempt "SELECT pgcolumnar.add_projection('pvg', 'ps', ARRAY['a','s'], ARRAY['s']);")")" \
+	"00000"
+# Rows written after the projection exists reach it through the write path, not
+# the back-fill, so both halves are compared.
+psql_run "INSERT INTO pvg (a, k) SELECT g, g % 5 FROM generate_series(501, 800) g;" >/dev/null
+check_text "stored generated: the projection holds the computed values" \
+	"$(counted_hash "SELECT r FROM pgcolumnar.read_projection('pvg', 'ps') r")" \
+	"$(counted_hash "SELECT a || '|' || s AS r FROM pvg")"
+
+# ---- VIRTUAL generated columns (PostgreSQL 18+) ----------------------------
+# The names are literal in the loop header, so the skip-loop sweep
+# (.github/scripts/skip-loop-arms.py) can compare them with the arms below.
+if [ "$PGC_MAJOR" -lt 18 ]; then
+	for name in \
+		"premise: v is a virtual generated column" \
+		"virtual generated: a virtual column in columns is refused (0A000)" \
+		"virtual generated: the refusal names the column" \
+		"virtual generated: a virtual column in columns and sort_key is refused (0A000)" \
+		"virtual generated: a virtual column as the only sort key is refused (0A000)" \
+		"virtual generated: a virtual column among several sort keys is refused (0A000)" \
+		"virtual generated: no projection is left after the refusals" \
+		"virtual generated: no declaration is left after the refusals"; do
+		check_skip "$name" \
+			"SKIP  $name (VIRTUAL generated columns arrived in PostgreSQL 18; this server is $PGC_MAJOR)" \
+			"needs VIRTUAL generated columns, PG18+"
+	done
+else
+	check "premise: v is a virtual generated column" \
+		"$(q "SELECT attgenerated FROM pg_attribute WHERE attrelid = 'pvg'::regclass AND attname = 'v';")" \
+		"v"
+
+	r_cols="$(attempt "SELECT pgcolumnar.add_projection('pvg', 'pv_cols', ARRAY['a','v']);")"
+	check "virtual generated: a virtual column in columns is refused (0A000)" \
+		"$(state_of "$r_cols")" "0A000"
+	check_text "virtual generated: the refusal names the column" \
+		"${r_cols#*|}" \
+		'cannot use virtual generated column "v" in a projection'
+
+	check "virtual generated: a virtual column in columns and sort_key is refused (0A000)" \
+		"$(state_of "$(attempt "SELECT pgcolumnar.add_projection('pvg', 'pv_both', ARRAY['a','v'], ARRAY['v']);")")" \
+		"0A000"
+	# The virtual column is a sort key and NOT in the column list, so only a check
+	# of sort_key can give 0A000 here; without it the subset check gives 22023.
+	check "virtual generated: a virtual column as the only sort key is refused (0A000)" \
+		"$(state_of "$(attempt "SELECT pgcolumnar.add_projection('pvg', 'pv_sort1', ARRAY['a','k'], ARRAY['v']);")")" \
+		"0A000"
+	check "virtual generated: a virtual column among several sort keys is refused (0A000)" \
+		"$(state_of "$(attempt "SELECT pgcolumnar.add_projection('pvg', 'pv_sort2', ARRAY['a','k'], ARRAY['k','v']);")")" \
+		"0A000"
+
+	check "virtual generated: no projection is left after the refusals" \
+		"$(q "SELECT count(*) FROM pgcolumnar.projection
+		      WHERE storage_id = pgcolumnar.get_storage_id('pvg') AND name LIKE 'pv\_%';")" \
+		"0"
+	check "virtual generated: no declaration is left after the refusals" \
+		"$(q "SELECT count(*) FROM pgcolumnar.projection_declaration
+		      WHERE rel = 'pvg'::regclass AND name LIKE 'pv\_%';")" \
+		"0"
+fi
+
+# ---- ordinary projection on the same table (every major) -------------------
+# After the refusals on 18+, so a refusal that left the table in a bad state
+# shows here too.
+check "ordinary projection: add_projection accepts plain columns" \
+	"$(state_of "$(attempt "SELECT pgcolumnar.add_projection('pvg', 'po', ARRAY['a','k'], ARRAY['k']);")")" \
+	"00000"
+psql_run "INSERT INTO pvg (a, k) SELECT g, g % 5 FROM generate_series(801, 900) g;" >/dev/null
+check_text "ordinary projection: the projection holds the table's values" \
+	"$(counted_hash "SELECT r FROM pgcolumnar.read_projection('pvg', 'po') r")" \
+	"$(counted_hash "SELECT a || '|' || k AS r FROM pvg")"
+
+pgc_summary
