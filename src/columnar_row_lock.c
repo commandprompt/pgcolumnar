@@ -836,8 +836,10 @@ row_esc_release(uint64 storageId, LockTupleMode mode, uint8 fresh)
  *		Past the budget: hold the escalators' gate in row_tag_mode(mode) and
  *		mode's gate in ShareLock, to commit. Returns false when the caller may
  *		not wait and a conflicting holder is there, or the queue alone refuses.
- *		Records newly acquired gates in *escFresh so a SKIP LOCKED caller that
- *		later skips the row releases what this call took (#2474 review).
+ *		Records every gate acquisition taken by this call (OK or ALREADY_HELD)
+ *		in *escFresh so a SKIP LOCKED caller that later skips the row (on the
+ *		base row or while following an update chain) releases every count this
+ *		call took, without touching counts held before this call (#2474 review).
  */
 static bool
 row_esc_take(uint64 storageId, LockTupleMode mode, bool mayWait, uint8 *escFresh)
@@ -853,8 +855,7 @@ row_esc_take(uint64 storageId, LockTupleMode mode, bool mayWait, uint8 *escFresh
 	r = LockAcquire(&escTag, lockmode, false, !mayWait);
 	if (r == LOCKACQUIRE_NOT_AVAIL)
 		return false;
-	if (r == LOCKACQUIRE_OK)
-		*escFresh |= PGCOLUMNAR_ROW_FRESH_ESC_GATE;
+	*escFresh |= PGCOLUMNAR_ROW_FRESH_ESC_GATE;
 
 	row_mode_gate_tag(&modeTag, storageId, mode);
 	for (;;)
@@ -865,8 +866,7 @@ row_esc_take(uint64 storageId, LockTupleMode mode, bool mayWait, uint8 *escFresh
 		r = LockAcquire(&modeTag, ShareLock, false, true);
 		if (r != LOCKACQUIRE_NOT_AVAIL)
 		{
-			if (r == LOCKACQUIRE_OK)
-				*escFresh |= PGCOLUMNAR_ROW_FRESH_MODE_GATE;
+			*escFresh |= PGCOLUMNAR_ROW_FRESH_MODE_GATE;
 			return true;
 		}
 		holders = GetLockConflicts(&modeTag, ShareLock, &n);
@@ -880,9 +880,8 @@ row_esc_take(uint64 storageId, LockTupleMode mode, bool mayWait, uint8 *escFresh
 				*escFresh = 0;
 				return false;
 			}
-			r = LockAcquire(&modeTag, ShareLock, false, false);
-			if (r == LOCKACQUIRE_OK)
-				*escFresh |= PGCOLUMNAR_ROW_FRESH_MODE_GATE;
+			(void) LockAcquire(&modeTag, ShareLock, false, false);
+			*escFresh |= PGCOLUMNAR_ROW_FRESH_MODE_GATE;
 			return true;
 		}
 		/* passers between their steps: they end without waiting */
@@ -961,29 +960,6 @@ row_tag_try(const LOCKTAG *tag, LOCKMODE lockmode, bool count)
 }
 
 /*
- * PgColumnarRowTagLock
- *		Take the row-lock tag of (rel's storage, rowNumber) in mode, to
- *		transaction end. Returns TM_Ok when it is held and TM_WouldBlock when
- *		SKIP LOCKED found it busy; NOWAIT raises 55P03.
- *
- *		Below the budget (section 3): take the storage's gate in the row's
- *		mode, then the row's tag without waiting. Granted, release the gate.
- *		Busy, release the gate and wait for the tag holding nothing else, then
- *		keep the tag and take the gate without waiting. A free gate means no
- *		escalator holds it, so release it and keep the FIFO place the wait
- *		earned (F). A busy gate means an escalator came first: release the tag,
- *		wait at the gate holding nothing, and start again.
- *
- *		So the gate is held only across a grant that does not wait: one busy
- *		row never stalls the storage (G1) and never closes a cycle (G2). And a
- *		newcomer confirms the gate is free while it holds its tag, which is the
- *		race the gate exists for.
- *
- *		Past the budget the transaction holds the gate in its mode to commit,
- *		and for each further row takes the tag and releases it at once. That
- *		waits for the row's current holders, and newcomers stop at the gate.
- */
-/*
  * row_tag_held_at_least
  *		Does this transaction already hold rowTag in mode or any strictly
  *		stronger row-lock mode (#2474 review)? The four conflict sets are
@@ -1007,6 +983,29 @@ row_tag_held_at_least(const LOCKTAG *rowTag, LockTupleMode mode)
 	return false;
 }
 
+/*
+ * PgColumnarRowTagLock
+ *		Take the row-lock tag of (rel's storage, rowNumber) in mode, to
+ *		transaction end. Returns TM_Ok when it is held and TM_WouldBlock when
+ *		SKIP LOCKED found it busy; NOWAIT raises 55P03.
+ *
+ *		Below the budget (section 3): take the storage's gate in the row's
+ *		mode, then the row's tag without waiting. Granted, release the gate.
+ *		Busy, release the gate and wait for the tag holding nothing else, then
+ *		keep the tag and take the gate without waiting. A free gate means no
+ *		escalator holds it, so release it and keep the FIFO place the wait
+ *		earned (F). A busy gate means an escalator came first: release the tag,
+ *		wait at the gate holding nothing, and start again.
+ *
+ *		So the gate is held only across a grant that does not wait: one busy
+ *		row never stalls the storage (G1) and never closes a cycle (G2). And a
+ *		newcomer confirms the gate is free while it holds its tag, which is the
+ *		race the gate exists for.
+ *
+ *		Past the budget the transaction holds the gate in its mode to commit,
+ *		and for each further row takes the tag and releases it at once. That
+ *		waits for the row's current holders, and newcomers stop at the gate.
+ */
 TM_Result
 PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 					 LockWaitPolicy waitPolicy, uint8 *fresh)
@@ -1034,25 +1033,20 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 	 */
 	PgColumnarRowCountRaise(RelationGetRelid(rel));
 
-	/* a tag this transaction already holds in this mode or stronger needs nothing more */
+	/*
+	 * A tag this transaction already holds in this mode or stronger needs
+	 * nothing more. *fresh stays 0 because this call took no new lock count
+	 * (not reached by a mutant-catching arm: TM_SelfModified already holds
+	 * our own exclusive mark, and releasing a strictly weaker mode on a
+	 * stronger held tag is a LockRelease no-op, but returning TAG would
+	 * corrupt *row_lock_granted() on a same-mode TM_SelfModified).
+	 */
 	if (row_tag_held_at_least(&rowTag, mode))
 		return TM_Ok;
 
 	if (*row_lock_granted() >= (uint64) pgcolumnar_row_lock_buckets)
 	{
 		uint8		escFresh = 0;
-
-		/*
-		 * For NOWAIT / SKIP LOCKED, check the row's tag before touching the
-		 * storage gates so an already-busy row never transiently takes a
-		 * storage gate (#2474 review).
-		 */
-		if (!mayWait)
-		{
-			if (!row_tag_try(&rowTag, lockmode, false))
-				return row_tag_busy(rel, waitPolicy);
-			LockRelease(&rowTag, lockmode, false);
-		}
 
 		/* past the budget: the gates to commit, and a test of the row's tag */
 		if (!row_esc_take(storageId, mode, mayWait, &escFresh))

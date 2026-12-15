@@ -3272,4 +3272,5 @@ guard_tests 967
 # suite states, thirteen of them) = 10281.
 # restated by jdatcmd onto e13369d1: 10281 + 489 (this branch's tests) = 10770.
 # #2474 review: 10770 + 9 (test_row_lock_pin.py: upsert carried key/nokey, expire carried, escalated skip no leak, relock weaker vs escalator, 57 -> 66) = 10779.
-cluster_tests 10779
+# #2474 review follow-up: 10779 + 4 (test_row_lock_pin.py: esc_skip_follow_no_leak and esc_skip_queue_no_leak with heap controls, 66 -> 70) = 10783.
+cluster_tests 10783

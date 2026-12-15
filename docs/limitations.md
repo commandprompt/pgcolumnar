@@ -1143,6 +1143,10 @@ lock fails with `0A000`.
   `serialization_failure`, and the application retries it (#683). A row that a
   waited-for `DELETE` removed is skipped, as on heap. #2425 tracks following the
   new version.
+- **`FOR KEY SHARE SKIP LOCKED` skips an open update-then-delete chain.**
+  Another open transaction runs a non-key `UPDATE` on a row and then deletes it.
+  `FOR KEY SHARE SKIP LOCKED` follows to the new version and skips the row.
+  Heap waits in the update chain instead (#2425).
 - **An online rewrite can move a row a later lock needs.** The rewrites are
   `compact_rewrite`, `recluster`, `merge_small_groups` and the maintenance
   daemon. A row lock keeps a rewrite off the row's row group. But a

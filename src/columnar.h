@@ -1425,10 +1425,15 @@ extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,
 									TransactionId **xids);
 extern void PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber,
 									  LockTupleMode mode);
-/* flags for *fresh returned by PgColumnarRowTagLock (#2095, #2474 review) */
+/*
+ * flags for *fresh returned by PgColumnarRowTagLock (#2095, #2474 review).
+ * The gate bits record every acquisition taken by this call (LOCKACQUIRE_OK or
+ * LOCKACQUIRE_ALREADY_HELD) so releasing one count on skip balances exactly
+ * this call without dropping any gate count held before this call.
+ */
 #define PGCOLUMNAR_ROW_FRESH_TAG		0x01	/* below-budget row tag newly taken */
-#define PGCOLUMNAR_ROW_FRESH_ESC_GATE	0x02	/* escalators' gate newly taken */
-#define PGCOLUMNAR_ROW_FRESH_MODE_GATE	0x04	/* mode gate newly taken */
+#define PGCOLUMNAR_ROW_FRESH_ESC_GATE	0x02	/* escalators' gate count taken by this call */
+#define PGCOLUMNAR_ROW_FRESH_MODE_GATE	0x04	/* mode gate count taken by this call */
 
 extern TM_Result PgColumnarRowTagLock(Relation rel, uint64 rowNumber,
 									  LockTupleMode mode,

@@ -1349,6 +1349,105 @@ check "heap control: a SKIP LOCKED that skips a busy row after 1022 locks on ano
 check "an escalated SKIP LOCKED that skips a busy row on another table releases its newly taken gates so a free row on that table stays lockable NOWAIT" \
 	"$(esc_skip_no_leak pgcolumnar)" "pre:1024,0 skip1:0 free1:ok:3 skip2:0 free2:ok:3"
 
+# ---- #2474 review: escalated SKIP LOCKED following an update-then-delete chain ----------
+# a reaches the budget on ta (0 gates on tb). b runs a non-key UPDATE then a DELETE on tb
+# row 1 in one open transaction. a runs FOR KEY SHARE SKIP LOCKED on tb row 1, follows to
+# the new version (taking the gates a second time, ALREADY_HELD), and skips. Both gate
+# acquisitions must be released so a holds 0 gates on tb and another session can lock free
+# row 3 FOR UPDATE NOWAIT. On heap, SKIP LOCKED waits in the update chain (hitting
+# lock_timeout inside a savepoint), and free row 3 still stays lockable NOWAIT.
+esc_skip_follow_no_leak() {
+	local ta="esfa${1:0:1}" tb="esfb${1:0:1}" pre=- skip gates free
+	psql_run "DROP TABLE IF EXISTS $ta, $tb CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $ta (id int PRIMARY KEY, v int) USING $1;" >/dev/null
+	psql_run "CREATE TABLE $tb (id int PRIMARY KEY, v int) USING $1;" >/dev/null
+	[ "$1" = pgcolumnar ] && psql_run "SELECT pgcolumnar.set_options('$ta', stripe_row_limit => 1000);" >/dev/null
+	psql_run "INSERT INTO $ta SELECT g, 0 FROM generate_series(1, 1022) g;" >/dev/null
+	psql_run "INSERT INTO $tb VALUES (1, 0), (2, 0), (3, 0);" >/dev/null
+	send a "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $ta ORDER BY id FOR KEY SHARE) s;"
+	sess_sync a "esfaa$ta" >/dev/null
+	[ "$1" = pgcolumnar ] && pre="$(budget a)"
+	send b "BEGIN; UPDATE $tb SET v = 1 WHERE id = 1; DELETE FROM $tb WHERE id = 1;"
+	sess_sync b "esfab1$ta" >/dev/null
+	send a "SAVEPOINT sp;"
+	send a "\\echo <<esfaa1$ta>>"
+	send a "SET LOCAL lock_timeout = '2s'; SELECT count(*) FROM (SELECT id FROM $tb WHERE id = 1 FOR KEY SHARE SKIP LOCKED) s;"
+	sess_sync a "esfaa2$ta" >/dev/null
+	skip="$(since a "esfaa1$ta")"; skip="${skip#ok:}"
+	if [ "$skip" != 0 ]; then
+		send a "ROLLBACK TO SAVEPOINT sp;"
+		sess_sync a "esfaa3$ta" >/dev/null
+	fi
+	if [ "$1" = pgcolumnar ]; then
+		gates="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_a' AND l.locktype = 'advisory' AND l.objsubid = 115 AND l.granted")"
+	fi
+	free="$(qt "SELECT 'ok:' || id FROM $tb WHERE id = 3 FOR UPDATE NOWAIT")"
+	send b "ROLLBACK;"
+	sess_sync b "esfab2$ta" >/dev/null
+	send a "ROLLBACK;"
+	sess_sync a "esfaa4$ta" >/dev/null
+	if [ "$1" = pgcolumnar ]; then
+		echo "pre:$pre skip:$skip gates:$gates free:$free"
+	else
+		echo "pre:$pre free:$free"
+	fi
+}
+check "heap control: after FOR KEY SHARE SKIP LOCKED meets an open update-then-delete on row 1, free row 3 stays lockable NOWAIT" \
+	"$(esc_skip_follow_no_leak heap)" "pre:- free:ok:3"
+check "an escalated FOR KEY SHARE SKIP LOCKED that follows an open update-then-delete chain releases every gate count it took so a free row stays lockable NOWAIT" \
+	"$(esc_skip_follow_no_leak pgcolumnar)" "pre:1024,0 skip:0 gates:0 free:ok:3"
+
+# ---- #2474 review: escalated SKIP LOCKED refused by the gate queue alone ----------------
+# E1 (a) holds escalated FOR KEY SHARE on tb; P (b) queues FOR UPDATE behind E1 on tb's
+# mode gate. E2 (c), escalated on ta, tries FOR KEY SHARE SKIP LOCKED on free row 1200 of
+# tb: E2 takes ROW_GATE_ESCALATORS, is refused by the queue alone on the mode gate, and
+# must release ROW_GATE_ESCALATORS. Once E1 and P commit, a later escalated FOR UPDATE
+# NOWAIT on row 1300 must succeed (ok:1300), not 55P03.
+esc_skip_queue_no_leak() {
+	local ta="esqa${1:0:1}" tb="esqb${1:0:1}" pre=- w skip gates free
+	psql_run "DROP TABLE IF EXISTS $ta, $tb CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $ta (id int PRIMARY KEY, v int) USING $1;" >/dev/null
+	psql_run "CREATE TABLE $tb (id int PRIMARY KEY, v int) USING $1;" >/dev/null
+	if [ "$1" = pgcolumnar ]; then
+		psql_run "SELECT pgcolumnar.set_options('$ta', stripe_row_limit => 1000);" >/dev/null
+		psql_run "SELECT pgcolumnar.set_options('$tb', stripe_row_limit => 1000);" >/dev/null
+	fi
+	psql_run "INSERT INTO $ta SELECT g, 0 FROM generate_series(1, 1022) g;" >/dev/null
+	psql_run "INSERT INTO $tb SELECT g, 0 FROM generate_series(1, 1500) g;" >/dev/null
+	send a "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $tb WHERE id <= 1100 ORDER BY id FOR KEY SHARE) s;"
+	sess_sync a "esqa1$ta" >/dev/null
+	send b "BEGIN; SELECT id FROM $tb WHERE id = 1 FOR UPDATE;"
+	send b "\\echo <<esqb1$ta>>"
+	w="$(observe b "esqb1$ta")"
+	send c "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $ta ORDER BY id FOR KEY SHARE) s;"
+	sess_sync c "esqc1$ta" >/dev/null
+	[ "$1" = pgcolumnar ] && pre="$(budget c)"
+	send c "\\echo <<esqc2$ta>>"
+	send c "SELECT count(*) FROM (SELECT id FROM $tb WHERE id = 1200 FOR KEY SHARE SKIP LOCKED) s;"
+	sess_sync c "esqc3$ta" >/dev/null
+	skip="$(since c "esqc2$ta")"; skip="${skip#ok:}"
+	send a "COMMIT;"
+	sess_sync a "esqa2$ta" >/dev/null
+	sess_sync b "esqb2$ta" >/dev/null
+	send b "COMMIT;"
+	sess_sync b "esqb3$ta" >/dev/null
+	if [ "$1" = pgcolumnar ]; then
+		gates="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_c' AND l.locktype = 'advisory' AND l.objsubid = 115 AND l.granted")"
+	fi
+	free="$(qt "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $ta ORDER BY id FOR KEY SHARE) s; SELECT 'ok:' || id FROM $tb WHERE id = 1300 FOR UPDATE NOWAIT; ROLLBACK;" | tail -1)"
+	send c "ROLLBACK;"
+	sess_sync c "esqc4$ta" >/dev/null
+	if [ "$1" = pgcolumnar ]; then
+		echo "pre:$pre w:$w skip:$skip gates:$gates free:$free"
+	else
+		echo "pre:$pre w:$w free:$free"
+	fi
+}
+check "heap control: after FOR KEY SHARE SKIP LOCKED runs beside a queued FOR UPDATE, a later FOR UPDATE NOWAIT on another free row succeeds" \
+	"$(esc_skip_queue_no_leak heap)" "pre:- w:waits free:ok:1300"
+check "an escalated FOR KEY SHARE SKIP LOCKED refused by the gate queue alone releases its escalators gate so a later escalated FOR UPDATE NOWAIT succeeds" \
+	"$(esc_skip_queue_no_leak pgcolumnar)" "pre:1024,0 w:waits skip:0 gates:0 free:ok:1300"
+
 # ---- #2474 review: re-locking own FOR UPDATE row in weaker mode beside an escalator ------
 relock_weaker_vs_esc() {
 	local t="rwv${1:0:1}" ao
