@@ -3279,4 +3279,5 @@ guard_tests 967
 # cases, four bloom premises, the cancel test, the documented read-visibility limit and the own-table
 # write refusal) = 10439.
 # restated by jdatcmd onto a2dd2c58: 10439 + 3 (this branch's tests) = 10442.
-cluster_tests 10442
+# #2505 (jdatcmd): 10442 + 16 (test_cluster_virtual_generated.py: 4 stored controls, 1 virtual premise, 1 vacuum_sorted control, 8 four-verb virtual refusals, 1 unsupported-type ordering refusal, 1 non-virtual base control) = 10458.
+cluster_tests 10458

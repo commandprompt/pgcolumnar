@@ -82,6 +82,7 @@ SUITES=(
 	catalog_plan_index
 	catalog_scan_index
 	cluster_key_types
+	cluster_virtual_generated
 	codec_untrusted_sizes
 	collation_change
 	column_extent
