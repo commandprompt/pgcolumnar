@@ -3127,3 +3127,15 @@ UPDATE pgcolumnar.free_space f
    SET freed_xid = c.cur - ((c.cur - f.freed_xid) % 4294967296)
   FROM (SELECT pg_current_xact_id()::text::bigint AS cur) c
  WHERE f.freed_xid >= 3 AND f.freed_xid < 4294967296 AND f.freed_xid <= c.cur;
+
+-- The two Iceberg foreign-data wrappers carry their comments (#2492). The
+-- 1.0-alpha--1.0-alpha2 script created both without one, and no later script
+-- added it, so a database that started at 1.0-dev or 1.0-alpha had none while a
+-- fresh install had both. Commenting again is idempotent, so the paths from
+-- 1.0-alpha2, 1.0-alpha3 and 1.0-alpha4 are unchanged. The text is the base
+-- script's, byte for byte.
+COMMENT ON FOREIGN DATA WRAPPER pgcolumnar_iceberg
+	IS 'read an Apache Iceberg table as a foreign table, pruning data files by a predicate on an identity-partition column; table option: metadata_path (#388)';
+
+COMMENT ON FOREIGN DATA WRAPPER pgcolumnar_iceberg_catalog
+	IS 'name an Iceberg REST catalog: a SERVER holds catalog_uri, a USER MAPPING holds the bearer token; the iceberg_rest_* functions accept a server name in place of a catalog URI (#656)';

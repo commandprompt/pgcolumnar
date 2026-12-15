@@ -291,8 +291,9 @@ check_text "every C function's link name is namespaced" "${missing:-none outside
 # Diff the upgraded schema against a fresh CREATE EXTENSION of the new default, object
 # by object: every function's definition (which carries its link symbol) and ACL, every
 # relation's kind and ACL, every column's type and NOT NULL, every non-base type, and
-# every foreign-data wrapper. This runs the real released upgrade path (dev->alpha2 via
-# the chain) to convergence, which a single-library test cannot reach.
+# every foreign-data wrapper's handler, validator, owner, ACL and comment. This runs
+# the real released upgrade path (dev->alpha2 via the chain) to convergence, which a
+# single-library test cannot reach.
 snap () {
 	runpg "$BINDIR/psql" -h /tmp -p "$PORT" -d "$1" -X -F'|' -Atc "
 	  SELECT 'FN|'||p.oid::regprocedure||'|'||CASE WHEN p.prokind='a' THEN md5((SELECT ag::text FROM pg_aggregate ag WHERE ag.aggfnoid=p.oid)) ELSE md5(pg_get_functiondef(p.oid)) END||'|'||coalesce(p.proacl::text,'(def)')||'|'||md5(coalesce(obj_description(p.oid,'pg_proc'),''))
@@ -304,7 +305,7 @@ snap () {
 	    WHERE n.nspname='pgcolumnar' AND c.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped
 	  UNION ALL SELECT 'TYP|'||t.typname||'|'||t.typtype::text FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
 	    WHERE n.nspname='pgcolumnar' AND t.typtype<>'b'
-	  UNION ALL SELECT 'FDW|'||w.fdwname||'|'||coalesce(h.oid::regproc::text,'-')||'|'||coalesce(v.oid::regproc::text,'-')
+	  UNION ALL SELECT 'FDW|'||w.fdwname||'|'||coalesce(h.oid::regproc::text,'-')||'|'||coalesce(v.oid::regproc::text,'-')||'|'||w.fdwowner::regrole::text||'|'||coalesce(w.fdwacl::text,'(def)')||'|cmt='||coalesce(obj_description(w.oid,'pg_foreign_data_wrapper'),'')
 	    FROM pg_foreign_data_wrapper w LEFT JOIN pg_proc h ON h.oid=w.fdwhandler LEFT JOIN pg_proc v ON v.oid=w.fdwvalidator
 	    WHERE w.fdwname LIKE 'pgcolumnar%'
 	  ORDER BY 1;" 2>&1 | sort
@@ -314,6 +315,10 @@ fresh_err=$(runpg "$BINDIR/psql" -h /tmp -p "$PORT" -d extfresh -X -Atc "CREATE 
 fresh_snap=$(snap extfresh)
 check "premise: a fresh install of the new default stood up to compare against" \
 	"$([ -n "$fresh_snap" ] && echo yes || echo "no: $fresh_err")" "yes"
+# Two empty FDW comments compare equal, so the reference must hold them (#2492).
+check "premise: the fresh snapshot records the comment on all three foreign-data wrappers" \
+	"$(printf '%s\n' "$fresh_snap" | grep '^FDW|' | grep -v '|cmt=$' | cut -d'|' -f2 | LC_ALL=C sort | paste -sd, -)" \
+	"pgcolumnar_iceberg,pgcolumnar_iceberg_catalog,pgcolumnar_parquet"
 if [ -n "$fresh_snap" ]; then
 	conv_diff=$(diff <(printf '%s\n' "$fresh_snap") <(snap extupg) || true)
 	echo "        compared $(printf '%s\n' "$fresh_snap" | grep -c .) objects"

@@ -1177,6 +1177,13 @@ true until the next version shipped.
   refuses an index on one the same way. `STORED` generated columns are still
   accepted. `test/projection_virtual_generated.sh` and
   `test_projection_virtual_generated.py`.
+- A database upgraded to `1.0-alpha5` from `1.0-dev` or `1.0-alpha` now has the
+  comments on the `pgcolumnar_iceberg` and `pgcolumnar_iceberg_catalog`
+  foreign-data wrappers that a fresh install has (#2492). The alpha4 to alpha5
+  upgrade script sets both. The upgrade-convergence snapshots in
+  `native_upgrade_converge` and `extension_upgrade`, and their pytest twins, now
+  compare each foreign-data wrapper's comment, owner and ACL as well as its
+  handler and validator.
 - A column whose type's hash or btree comparison function runs a query no
   longer crashes the writer (#2486). The writer calls those functions while it
   buffers a row (the hash for the bloom filter, the comparison for the chunk's
