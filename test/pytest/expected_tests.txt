@@ -3285,4 +3285,8 @@ guard_tests 967
 # #2494 review (OffgridwithJD): 10454 + 8 (test_projection_virtual_generated.py: the stale-declaration
 # premise and seven arms for rebuild_projections skipping a virtual-column declaration and drop_projection
 # removing it) = 10462.
-cluster_tests 10462
+# #2503 (OffgridwithJD): 10462 + 20 (test_projection_virtual_generated.py: ten rewrite cases for the
+# repair after a rewrite skipping a virtual-column declaration, two premises, five arms and three
+# controls, and ten crash-reset cases for the first write after an unlogged crash reset, three premises,
+# four arms and three controls) = 10482.
+cluster_tests 10482

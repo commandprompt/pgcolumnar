@@ -28,6 +28,12 @@
 # table. drop_projection then removes the skipped declaration, which has no
 # storage behind it; it used to refuse with 42704.
 #
+# The repair after a rewrite and the crash reset of an unlogged table build a
+# projection straight from its declaration, without add_projection (#2503).
+# Both built the stale one, with NULL for the virtual column. Each now skips it
+# with rebuild_projections()'s WARNING, and still builds the good declaration on
+# the same table. The crash arm stops this suite's server with -m immediate.
+#
 # On PostgreSQL 15 to 17 there are no virtual generated columns, so every
 # virtual arm is recorded as a SKIP under its own name.
 #
@@ -56,6 +62,42 @@ attempt() {
 state_of() { printf '%s\n' "${1%%|*}"; }
 
 counted_hash() { echo "$(q "SELECT count(*) FROM ($1) _c"):$(pgc_set_hash "$1")"; }
+
+# An immediate stop and a start, as test/unlogged.sh does it: core resets every
+# unlogged table on the way up.
+restart_immediate() {
+	pgc_pg "pg_ctl -D '$PGC_PGDATA' stop -m immediate -w" >/dev/null 2>&1
+	for _a in 1 2 3 4 5 6; do
+		pgc_pg "pg_ctl -D '$PGC_PGDATA' -l '$PGC_LOGFILE' start -w" >/dev/null 2>&1 && break
+		sleep 2
+	done
+	for _a in $(seq 1 60); do
+		[ "$(q "SELECT 1")" = "1" ] && break
+		sleep 0.5
+	done
+}
+
+# Every "could not rebuild projection" WARNING in verbose psql output, one
+# "SQLSTATE|message" line each.
+rebuild_warnings() {
+	sed -n 's/^WARNING:[[:space:]]*\([0-9A-Z]\{5\}\):[[:space:]]*\(could not rebuild projection.*\)/\1|\2/p' <<<"$1"
+}
+
+# Readings for a path that builds projections from their declarations, taken
+# after the statement that ran it (#2503). Each path's checks below are written
+# out with literal names, so the twin's names can be matched one for one.
+#   stale_stays T STALE   -> "declarations/projections" named STALE on T
+#   drop_stale T STALE    -> drop_projection's SQLSTATE, then the declarations left
+stale_stays() {
+	q "SELECT (SELECT count(*) FROM pgcolumnar.projection_declaration
+	            WHERE rel = '$1'::regclass AND name = '$2') || '/' ||
+	           (SELECT count(*) FROM pgcolumnar.projection
+	            WHERE storage_id = pgcolumnar.get_storage_id('$1') AND name = '$2');"
+}
+drop_stale() {
+	echo "$(state_of "$(attempt "SELECT pgcolumnar.drop_projection('$1', '$2');")")|$(q "SELECT count(*)
+		FROM pgcolumnar.projection_declaration WHERE rel = '$1'::regclass AND name = '$2';")"
+}
 
 if ! pgc_is_number "${PGC_MAJOR:-}"; then
 	pgc_fail "could not read the server major, so the virtual arms cannot be gated" \
@@ -102,7 +144,27 @@ if [ "$PGC_MAJOR" -lt 18 ]; then
 		"stale declaration: the WARNING names the table and projection" \
 		"stale declaration: the HINT says to drop it with drop_projection" \
 		"stale declaration: drop_projection removes the stale declaration" \
-		"stale declaration: no declaration is left for it afterwards"; do
+		"stale declaration: no declaration is left for it afterwards" \
+		"premise: the rewrite table has two stale declarations and a good one, none built" \
+		"premise: the rewriting ALTER TABLE succeeds" \
+		"rewrite: the stale declaration stays, with no projection built for it" \
+		"rewrite: the WARNING names the table, projection and virtual column" \
+		"rewrite: the WARNING is SQLSTATE 0A000" \
+		"rewrite: the HINT says to drop it with drop_projection" \
+		"rewrite: a declaration with v only in its sort key is skipped with the WARNING too" \
+		"rewrite control: the good declaration is rebuilt and holds the table's rows" \
+		"rewrite control: a query of v gives the heap answer" \
+		"rewrite control: drop_projection removes the stale declaration" \
+		"premise: before the crash the stale declaration is unbuilt and the good one built" \
+		"premise: the crash reset emptied the unlogged table" \
+		"premise: the first write after the crash succeeds" \
+		"crash reset: the stale declaration stays, with no projection built for it" \
+		"crash reset: the WARNING names the table, projection and virtual column" \
+		"crash reset: the WARNING is SQLSTATE 0A000" \
+		"crash reset: the HINT says to drop it with drop_projection" \
+		"crash reset control: the good declaration is rebuilt and holds the table's rows" \
+		"crash reset control: a query of v gives the heap answer" \
+		"crash reset control: drop_projection removes the stale declaration"; do
 		check_skip "$name" \
 			"SKIP  $name (VIRTUAL generated columns arrived in PostgreSQL 18; this server is $PGC_MAJOR)" \
 			"needs VIRTUAL generated columns, PG18+"
@@ -192,6 +254,121 @@ INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VAL
 	check "stale declaration: no declaration is left for it afterwards" \
 		"$(q "SELECT count(*) FROM pgcolumnar.projection_declaration WHERE name = 'pv_stale';")" \
 		"0"
+
+	# ---- the same stale declaration, met by the repair after a rewrite --------
+	# A rewrite re-records every declared projection under the new storage id,
+	# straight from the declaration and without add_projection (#2503). It
+	# materialised the stale one, with NULL for v in every row, although
+	# rebuild_projections() had warned it could not. It now skips it with
+	# rebuild_projections()'s WARNING, and still builds the good one. ALTER
+	# COLUMN ... TYPE on k is the rewrite; v does not depend on k. pw_stale_sort
+	# names v only in its sort key, which rebuild_projections() also skips. The
+	# good declaration holds the STORED column s, so a skip of every generated
+	# column fails its control. pvw_heap is a heap table with the same rows.
+	psql_run "CREATE TABLE pvw (a int, k int, s bigint GENERATED ALWAYS AS (a * 2) STORED, v bigint GENERATED ALWAYS AS (a * 3) VIRTUAL) USING pgcolumnar;
+CREATE TABLE pvw_heap (a int, k int, v bigint GENERATED ALWAYS AS (a * 3) VIRTUAL);
+INSERT INTO pvw (a, k) SELECT g, g % 7 FROM generate_series(1, 200) g;
+INSERT INTO pvw_heap (a, k) SELECT g, g % 7 FROM generate_series(1, 200) g;
+INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VALUES
+	('pvw', 'pw_stale', ARRAY['a','v'], ARRAY['a']),
+	('pvw', 'pw_stale_sort', ARRAY['a','k'], ARRAY['v']),
+	('pvw', 'pw_ok', ARRAY['a','k','s'], ARRAY['k']);" >/dev/null
+
+	check "premise: the rewrite table has two stale declarations and a good one, none built" \
+		"$(q "SELECT (SELECT count(*) FROM pgcolumnar.projection p
+		               WHERE p.name IN ('pw_stale', 'pw_stale_sort', 'pw_ok')) || '/' ||
+		              (SELECT count(*) FROM pgcolumnar.projection_declaration d
+		               WHERE d.rel = 'pvw'::regclass AND d.name IN ('pw_stale', 'pw_stale_sort', 'pw_ok'));")" \
+		"0/3"
+
+	rw_sid0="$(q "SELECT pgcolumnar.get_storage_id('pvw');")"
+	rw_out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" -At -v VERBOSITY=verbose \
+		-c "ALTER TABLE pvw ALTER COLUMN k TYPE bigint;" 2>&1)"
+	rw_state="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$rw_out" | head -1)"
+	# a new storage id is what makes it a rewrite, and the repair's job
+	check "premise: the rewriting ALTER TABLE succeeds" \
+		"${rw_state:-00000}|$(q "SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+		      WHERE attrelid = 'pvw'::regclass AND attname = 'k';")|$(q "SELECT CASE
+		      WHEN pgcolumnar.get_storage_id('pvw') <> ${rw_sid0:-0} THEN 'rewritten' ELSE 'same storage' END;")" \
+		"00000|bigint|rewritten"
+	rw_warn="$(rebuild_warnings "$rw_out" | head -1)"
+	check "rewrite: the stale declaration stays, with no projection built for it" \
+		"$(stale_stays pvw pw_stale)" "1/0"
+	check_text "rewrite: the WARNING names the table, projection and virtual column" \
+		"${rw_warn#*|}" \
+		'could not rebuild projection "pw_stale" on pvw: column "v" is a virtual generated column'
+	check "rewrite: the WARNING is SQLSTATE 0A000" "${rw_warn%%|*}" "0A000"
+	check_text "rewrite: the HINT says to drop it with drop_projection" \
+		"$(sed -n 's/^HINT:[[:space:]]*\(Drop it with .*\)/\1/p' <<<"$rw_out" | head -1)" \
+		"Drop it with pgcolumnar.drop_projection('pvw', 'pw_stale')."
+	check_text "rewrite control: the good declaration is rebuilt and holds the table's rows" \
+		"$(counted_hash "SELECT r FROM pgcolumnar.read_projection('pvw', 'pw_ok') r")" \
+		"$(counted_hash "SELECT a || '|' || k || '|' || s AS r FROM pvw")"
+	check_text "rewrite control: a query of v gives the heap answer" \
+		"$(counted_hash "SELECT a || '|' || v AS r FROM pvw")" \
+		"$(counted_hash "SELECT a || '|' || v AS r FROM pvw_heap")"
+	check "rewrite control: drop_projection removes the stale declaration" \
+		"$(drop_stale pvw pw_stale)" "00000|0"
+	# add_projection's subset check never records a sort key outside columns, so
+	# this pins only that the sort key is checked, as rebuild_projections() checks
+	# it. Here alone: on the crash path materialising it raises 22023, which
+	# fails the write, and the rewrite catches that in a subtransaction.
+	check "rewrite: a declaration with v only in its sort key is skipped with the WARNING too" \
+		"$(stale_stays pvw pw_stale_sort)/$(
+			grep -qxF '0A000|could not rebuild projection "pw_stale_sort" on pvw: column "v" is a virtual generated column' \
+				<<<"$(rebuild_warnings "$rw_out")" && echo warned || echo "not warned")" \
+		"1/0/warned"
+
+	# ---- and by the crash reset of an unlogged table ---------------------------
+	# After an immediate stop an unlogged table is reset, and its first write
+	# moves it to new storage and records every declared projection there,
+	# again straight from the declaration (#2105, #2503). The good projection is
+	# built with add_projection before the crash, as a user would have it.
+	psql_run "CREATE UNLOGGED TABLE pvu (a int, k int, s bigint GENERATED ALWAYS AS (a * 2) STORED, v bigint GENERATED ALWAYS AS (a * 3) VIRTUAL) USING pgcolumnar;
+CREATE TABLE pvu_heap (a int, k int, v bigint GENERATED ALWAYS AS (a * 3) VIRTUAL);
+INSERT INTO pvu (a, k) SELECT g, g % 7 FROM generate_series(1, 200) g;
+SELECT pgcolumnar.add_projection('pvu', 'pu_ok', ARRAY['a','k','s'], ARRAY['k']);
+INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VALUES
+	('pvu', 'pu_stale', ARRAY['a','v'], ARRAY['a']);" >/dev/null
+
+	check "premise: before the crash the stale declaration is unbuilt and the good one built" \
+		"$(q "SELECT (SELECT count(*) FROM pgcolumnar.projection p
+		               WHERE p.storage_id = pgcolumnar.get_storage_id('pvu') AND p.name = 'pu_stale') || '/' ||
+		              (SELECT count(*) FROM pgcolumnar.projection_declaration d
+		               WHERE d.rel = 'pvu'::regclass AND d.name = 'pu_stale') || '/' ||
+		              (SELECT count(*) FROM pgcolumnar.projection p
+		               WHERE p.storage_id = pgcolumnar.get_storage_id('pvu') AND p.name = 'pu_ok');")" \
+		"0/1/1"
+
+	restart_immediate
+	check "premise: the crash reset emptied the unlogged table" \
+		"$(q "SELECT count(*) FROM pvu;")" "0"
+
+	cr_out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" -At -v VERBOSITY=verbose \
+		-c "INSERT INTO pvu (a, k) SELECT g, g % 7 FROM generate_series(1, 150) g;" 2>&1)"
+	psql_run "INSERT INTO pvu_heap (a, k) SELECT g, g % 7 FROM generate_series(1, 150) g;" >/dev/null
+	cr_state="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$cr_out" | head -1)"
+	check "premise: the first write after the crash succeeds" "${cr_state:-00000}" "00000"
+	cr_warn="$(rebuild_warnings "$cr_out" | head -1)"
+	check "crash reset: the stale declaration stays, with no projection built for it" \
+		"$(stale_stays pvu pu_stale)" "1/0"
+	check_text "crash reset: the WARNING names the table, projection and virtual column" \
+		"${cr_warn#*|}" \
+		'could not rebuild projection "pu_stale" on pvu: column "v" is a virtual generated column'
+	check "crash reset: the WARNING is SQLSTATE 0A000" "${cr_warn%%|*}" "0A000"
+	check_text "crash reset: the HINT says to drop it with drop_projection" \
+		"$(sed -n 's/^HINT:[[:space:]]*\(Drop it with .*\)/\1/p' <<<"$cr_out" | head -1)" \
+		"Drop it with pgcolumnar.drop_projection('pvu', 'pu_stale')."
+	check_text "crash reset control: the good declaration is rebuilt and holds the table's rows" \
+		"$(counted_hash "SELECT r FROM pgcolumnar.read_projection('pvu', 'pu_ok') r")" \
+		"$(counted_hash "SELECT a || '|' || k || '|' || s AS r FROM pvu")"
+	check_text "crash reset control: a query of v gives the heap answer" \
+		"$(counted_hash "SELECT a || '|' || v AS r FROM pvu")" \
+		"$(counted_hash "SELECT a || '|' || v AS r FROM pvu_heap")"
+	check "crash reset control: drop_projection removes the stale declaration" \
+		"$(drop_stale pvu pu_stale)" "00000|0"
 fi
 
 # ---- ordinary projection on the same table (every major) -------------------
