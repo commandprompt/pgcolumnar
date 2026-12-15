@@ -493,6 +493,7 @@ behaviour, the source of that number is named.
 - [445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options](#445-test_owner_optionspy-a-tables-owner-may-set-and-reset-its-own-pgcolumnar-options)
 - [446. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key](#446-test_autovacuum_sort_keypy-the-maintenance-daemon-reclusters-on-exactly-the-declared-key)
 - [447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query](#447-test_hash_fn_querypy-a-column-type-whose-hash-or-comparison-function-runs-a-query)
+- [448. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit](#448-test_on_commit_delete_rowspy-a-temp-table-on-commit-delete-rows-empties-at-every-commit)
 
 ## 1. How to read a test in here
 
@@ -19623,3 +19624,39 @@ Ledger: 158 rows, all on 15;16;17;18;19, 93 dated 2026-12-14 and 65 `never`. The
 | `test_a_statement_timeout_cancels_the_write` | a 1 s `statement_timeout` cancels a write whose hash sleeps, within 10 s, and the table takes a row and reads it back afterwards, with no crash |
 | `test_a_read_inside_the_write_misses_the_buffered_rows` | the documented limit: a hash function's read of the table being written sees none of its statement's buffered rows, where heap's sees every row so far; with a premise that both inserts succeed and the function ran once a row on each side |
 | `test_a_support_function_that_writes_to_its_own_table` | the 55000 refusal of a hash function that inserts into its own columnar table, the empty table after it, heap taking the same write, and the same write succeeding inside an `EXCEPTION` block with heap's rows; premise: both functions are VOLATILE |
+
+## 448. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit
+
+The twin of `test/on_commit_delete_rows.sh`, with the same 22 check names (#2496). Core empties such a table in `PreCommit_on_commit_actions`, by `heap_truncate`, which calls our nontransactional truncate. Our `XACT_EVENT_PRE_COMMIT` callback runs just before it. The extent pre-commit there deletes and re-inserts `column_extent` rows, with no `CommandCounterIncrement` after them. The truncate's scan still saw the rows deleted in the current command, and deleting them again failed with XX000 `tuple already updated by self`. Every COMMIT after a write failed and rolled back the transaction's other writes.
+
+The fix is a `CommandCounterIncrement` at the top of `pgcolumnar_relation_nontransactional_truncate`, which covers every pre-commit writer at once. With it, the table's indexes are rebuilt empty at pre-commit, where no snapshot is active. The serial index build read under the unregistered transaction snapshot, and a PG 18 assert build trapped in a catalog scan. It now registers the snapshot, as heap's build does.
+
+Each arm runs in one session, on a pgcolumnar table and on a heap twin. It reports the rows it read and the SQLSTATE of every error, or `connlost` for a lost connection. Both sides must equal the stated answer. Arms: an autocommit INSERT; a transaction that also writes another temp table; a unique index, re-inserting the same key after the commit; savepoints rolled back and released; 5000 rows in five row groups over seven types, with and without a btree opclass; an UPDATE and a DELETE before the commit; one table across three transactions. The controls are an ON COMMIT DROP table and a plain temp table. A columnar-only session counts the table's rows in every pgcolumnar catalog with a `storage_id` column, inside each transaction (a premise) and after each commit, and every such row in the database before and after.
+
+Red on main (82e29239) with these tests:
+
+| build | shell checks red | twin tests red |
+| --- | --- | --- |
+| PG 18.7 cassert | 8 of 22 (XX000 at every COMMIT) | 8 of 13 |
+| PG 15.20 release | 8 of 22 | 8 of 13 |
+
+Green with the fix on PG 15, 16, 17, 18 (cassert) and 19: 22 of 22 shell checks and 13 of 13 twin tests on each, with no TRAP and no backend terminated by signal.
+
+Removal proof:
+
+| mutant | what it removes | caught by |
+| --- | --- | --- |
+| NOCCI | the `CommandCounterIncrement` in the truncate | 8 shell checks and 8 twin tests on PG 18.7 cassert and on PG 15.20, the same as main |
+| NOREG | the snapshot registration in the serial index build | on PG 18.7 cassert, 2 shell checks and 3 twin tests: the index arm and the crash check (TRAP). The twin's third is a later arm, whose new session reused the crashed backend's temp schema and was refused 0A000. It survives on PG 19 release, which has no assertions |
+
+Ledger: 22 rows, all on 15;16;17;18;19, 9 dated 2026-12-15 and 13 `never`. The `never` rows are the heap controls, the two controls that pass on main, the premise, and the database-wide count. That count passes on main too, because the failed COMMIT rolls back the rows it would have leaked.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_on_commit_arm_matches_heap` | one case per arm, nine in all: the heap twin and the columnar table both read the stated rows with the stated errors (none) |
+| `test_catalog_rows_exist_inside_each_transaction` | premise: inside each of three transactions the table has rows in the pgcolumnar catalogs, so the count can see them |
+| `test_no_catalog_rows_left_after_each_commit` | after each of three commits the table has no pgcolumnar catalog rows left, and no statement failed |
+| `test_no_catalog_rows_leak_into_the_database` | the database holds no more pgcolumnar catalog rows after the three commits than before |
+| `test_on_commit_no_crash` | the server log gained no backend terminated by signal and no TRAP |

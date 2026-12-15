@@ -1170,6 +1170,13 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A columnar temp table created `ON COMMIT DELETE ROWS` no longer fails every
+  COMMIT after a write with XX000 `tuple already updated by self` (#2496). The
+  failed COMMIT used to roll back the transaction's other writes too. The
+  truncate that empties the table at commit now makes the transaction's own
+  pre-commit catalog writes visible before it deletes the table's catalog rows.
+  An index on such a table is rebuilt empty at the same point, and that rebuild
+  now reads under a registered snapshot: an assert build stopped there.
 - A database upgraded to `1.0-alpha5` from `1.0-dev` or `1.0-alpha` now has the
   comments on the `pgcolumnar_iceberg` and `pgcolumnar_iceberg_catalog`
   foreign-data wrappers that a fresh install has (#2492). The alpha4 to alpha5
