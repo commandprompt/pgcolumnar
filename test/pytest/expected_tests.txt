@@ -3282,4 +3282,6 @@ guard_tests 967
 # #2496 (OffgridwithJD): 10442 + 13 (test_on_commit_delete_rows.py: nine arms each against
 # its heap twin, the catalog-row premise, the per-commit leak check, the database-wide leak check
 # and the crash check) = 10455.
-cluster_tests 10455
+# #2501 review: 10455 + 1 (test_on_commit_no_resource_leak, the server log's
+# 'resource was not closed' warnings, which catch a snapshot left registered) = 10456.
+cluster_tests 10456

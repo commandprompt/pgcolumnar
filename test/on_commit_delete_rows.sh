@@ -18,7 +18,7 @@
 # same answer, which is also written out. The columnar arms then count the
 # table's catalog rows across commits, so a truncate that skips rows it cannot
 # see shows up as a leak. The server log must show no backend terminated by
-# signal and no TRAP.
+# signal, no TRAP and no "resource was not closed" warning.
 #
 # The pytest twin is test/pytest/test_on_commit_delete_rows.py, every check by
 # the same name.
@@ -33,6 +33,15 @@ pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 ocd_crashes() {
 	local n
 	n="$(pgc_pg "grep -c -e 'terminated by signal' -e 'TRAP:' '$PGC_LOGFILE'" 2>/dev/null)"
+	case "$n" in '' | *[!0-9]*) echo "(server log unreadable)";; *) echo "$n";; esac
+}
+
+# The resource-leak warnings in the server log (#2501 review). A snapshot
+# registered and never unregistered warns "resource was not closed" at the
+# resource owner's release, and kills nothing, so the crash count misses it.
+ocd_leaks() {
+	local n
+	n="$(pgc_pg "grep -c -e 'resource was not closed' '$PGC_LOGFILE'" 2>/dev/null)"
 	case "$n" in '' | *[!0-9]*) echo "(server log unreadable)";; *) echo "$n";; esac
 }
 
@@ -90,6 +99,7 @@ BEGIN
 END \$f\$;" >/dev/null
 
 CRASH0="$(ocd_crashes)"
+LEAK0="$(ocd_leaks)"
 
 KEEP_TT="SELECT (SELECT count(*) FROM keep)::text || '/' || (SELECT count(*) FROM tt)::text"
 
@@ -272,6 +282,12 @@ if [ -n "${CRASH0//[0-9]/}" ] || [ -n "${CRASH1//[0-9]/}" ]; then
 	check "no backend terminated by signal and no TRAP" "$CRASH0 $CRASH1" "0"
 else
 	check "no backend terminated by signal and no TRAP" "$((CRASH1 - CRASH0))" "0"
+fi
+LEAK1="$(ocd_leaks)"
+if [ -n "${LEAK0//[0-9]/}" ] || [ -n "${LEAK1//[0-9]/}" ]; then
+	check "the server log has no 'resource was not closed' warning" "$LEAK0 $LEAK1" "0"
+else
+	check "the server log has no 'resource was not closed' warning" "$((LEAK1 - LEAK0))" "0"
 fi
 
 pgc_summary

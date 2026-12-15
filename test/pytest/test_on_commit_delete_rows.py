@@ -15,7 +15,8 @@ Each arm runs in one session, on a pgcolumnar table and on a heap twin, and repo
 the rows it read and the SQLSTATE of every error. Both must give the same answer,
 which is also written out. The columnar arms then count the table's catalog rows
 across commits, so a truncate that skips rows it cannot see shows up as a leak.
-The server log must show no backend terminated by signal and no TRAP.
+The server log must show no backend terminated by signal, no TRAP and no
+"resource was not closed" warning.
 """
 import time
 
@@ -236,11 +237,21 @@ def ocd(pgc_cluster):
             return "(server log unreadable)"
         return t.count("terminated by signal") + t.count("TRAP:")
 
+    # The resource-leak warnings (#2501 review): a snapshot registered and
+    # never unregistered warns "resource was not closed" and kills nothing.
+    def leaks():
+        try:
+            t = log.read_text(errors="replace")
+        except OSError:
+            return "(server log unreadable)"
+        return t.count("resource was not closed")
+
     try:
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute("CREATE EXTENSION pgcolumnar")
             c.execute(PGC_META)
         crash0 = crashes()
+        leak0 = leaks()
         arms = {name: (_session(dsn, script, "heap"), _session(dsn, script, "pgcolumnar"))
                 for name, _want, script in ARMS}
         meta_out = _session(dsn, META, "pgcolumnar")
@@ -249,7 +260,10 @@ def ocd(pgc_cluster):
         crash1 = crashes()
         crash = crash1 - crash0 if isinstance(crash0, int) and isinstance(crash1, int) \
             else f"{crash0} {crash1}"
-        yield {"arms": arms, "meta": meta, "meta_err": err, "crashes": crash}
+        leak1 = leaks()
+        leak = leak1 - leak0 if isinstance(leak0, int) and isinstance(leak1, int) \
+            else f"{leak0} {leak1}"
+        yield {"arms": arms, "meta": meta, "meta_err": err, "crashes": crash, "leaks": leak}
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
             a.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
@@ -283,3 +297,7 @@ def test_no_catalog_rows_leak_into_the_database(ocd, expect):
 
 def test_on_commit_no_crash(ocd, expect):
     expect.num(ocd["crashes"], 0, "no backend terminated by signal and no TRAP")
+
+
+def test_on_commit_no_resource_leak(ocd, expect):
+    expect.num(ocd["leaks"], 0, "the server log has no 'resource was not closed' warning")

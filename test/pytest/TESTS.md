@@ -19627,7 +19627,7 @@ Ledger: 158 rows, all on 15;16;17;18;19, 93 dated 2026-12-14 and 65 `never`. The
 
 ## 448. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit
 
-The twin of `test/on_commit_delete_rows.sh`, with the same 22 check names (#2496). Core empties such a table in `PreCommit_on_commit_actions`, by `heap_truncate`, which calls our nontransactional truncate. Our `XACT_EVENT_PRE_COMMIT` callback runs just before it. The extent pre-commit there deletes and re-inserts `column_extent` rows, with no `CommandCounterIncrement` after them. The truncate's scan still saw the rows deleted in the current command, and deleting them again failed with XX000 `tuple already updated by self`. Every COMMIT after a write failed and rolled back the transaction's other writes.
+The twin of `test/on_commit_delete_rows.sh`, with the same 23 check names (#2496). Core empties such a table in `PreCommit_on_commit_actions`, by `heap_truncate`, which calls our nontransactional truncate. Our `XACT_EVENT_PRE_COMMIT` callback runs just before it. The extent pre-commit there deletes and re-inserts `column_extent` rows, with no `CommandCounterIncrement` after them. The truncate's scan still saw the rows deleted in the current command, and deleting them again failed with XX000 `tuple already updated by self`. Every COMMIT after a write failed and rolled back the transaction's other writes.
 
 The fix is a `CommandCounterIncrement` at the top of `pgcolumnar_relation_nontransactional_truncate`, which covers every pre-commit writer at once. With it, the table's indexes are rebuilt empty at pre-commit, where no snapshot is active. The serial index build read under the unregistered transaction snapshot, and a PG 18 assert build trapped in a catalog scan. It now registers the snapshot, as heap's build does.
 
@@ -19640,7 +19640,7 @@ Red on main (82e29239) with these tests:
 | PG 18.7 cassert | 8 of 22 (XX000 at every COMMIT) | 8 of 13 |
 | PG 15.20 release | 8 of 22 | 8 of 13 |
 
-Green with the fix on PG 15, 16, 17, 18 (cassert) and 19: 22 of 22 shell checks and 13 of 13 twin tests on each, with no TRAP and no backend terminated by signal.
+Green with the fix on PG 15, 16, 17, 18 (cassert) and 19: 22 of 22 shell checks and 13 of 13 twin tests on each, with no TRAP and no backend terminated by signal. The resource-leak check, added in review, is green on PG 18.7 cassert: 23 of 23 and 14 of 14.
 
 Removal proof:
 
@@ -19648,8 +19648,9 @@ Removal proof:
 | --- | --- | --- |
 | NOCCI | the `CommandCounterIncrement` in the truncate | 8 shell checks and 8 twin tests on PG 18.7 cassert and on PG 15.20, the same as main |
 | NOREG | the snapshot registration in the serial index build | on PG 18.7 cassert, 2 shell checks and 3 twin tests: the index arm and the crash check (TRAP). The twin's third is a later arm, whose new session reused the crashed backend's temp schema and was refused 0A000. It survives on PG 19 release, which has no assertions |
+| NOUNREG | the `UnregisterSnapshot` after the serial index build's read | on PG 18.7 cassert, 1 shell check and 1 twin test: the server log gained 7 `resource was not closed` warnings |
 
-Ledger: 22 rows, all on 15;16;17;18;19, 9 dated 2026-12-15 and 13 `never`. The `never` rows are the heap controls, the two controls that pass on main, the premise, and the database-wide count. That count passes on main too, because the failed COMMIT rolls back the rows it would have leaked.
+Ledger: 23 rows, all on 15;16;17;18;19, 10 dated 2026-12-15 and 13 `never`. The `never` rows are the heap controls, the two controls that pass on main, the premise, and the database-wide count. That count passes on main too, because the failed COMMIT rolls back the rows it would have leaked.
 
 ### Every test
 
@@ -19660,3 +19661,4 @@ Ledger: 22 rows, all on 15;16;17;18;19, 9 dated 2026-12-15 and 13 `never`. The `
 | `test_no_catalog_rows_left_after_each_commit` | after each of three commits the table has no pgcolumnar catalog rows left, and no statement failed |
 | `test_no_catalog_rows_leak_into_the_database` | the database holds no more pgcolumnar catalog rows after the three commits than before |
 | `test_on_commit_no_crash` | the server log gained no backend terminated by signal and no TRAP |
+| `test_on_commit_no_resource_leak` | the server log gained no `resource was not closed` warning, which a snapshot left registered prints |
