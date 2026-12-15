@@ -282,6 +282,19 @@ def _measure(cluster, d):
               "WITH (stripe_row_limit = 1000, compression = 'none'); "
               "CREATE TABLE cd_p1 PARTITION OF cd_p FOR VALUES FROM ('2020-01-01') TO ('2021-01-01')")
 
+    # ---- event triggers: an options-only ALTER TABLE never reaches core's
+    d.run("CREATE TABLE cw_evt_log (obj text); CREATE FUNCTION cw_evt() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO public.cw_evt_log VALUES (tg_tag); END $$; CREATE EVENT TRIGGER cw_evt ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION cw_evt(); CREATE TABLE cw_evh (a int) USING heap; CREATE TABLE cw_evc (a int) USING pgcolumnar")
+    d.run("TRUNCATE cw_evt_log")
+    s = d.st("ALTER TABLE cw_evh SET (fillfactor = 80)")
+    r["evt heap"] = f"{s}|" + d.q("SELECT count(*) FROM cw_evt_log")
+    d.run("TRUNCATE cw_evt_log")
+    s = d.st("ALTER TABLE cw_evc SET (compression = 'none', parallel_workers = 2)")
+    r["evt mixed"] = f"{s}|" + d.q("SELECT count(*) FROM cw_evt_log")
+    d.run("TRUNCATE cw_evt_log")
+    s = d.st("ALTER TABLE cw_evc SET (compression = 'lz4')")
+    r["evt ours"] = f"{s}|" + d.q("SELECT count(*) FROM cw_evt_log")
+    d.run("DROP EVENT TRIGGER cw_evt; DROP FUNCTION cw_evt(); DROP TABLE cw_evt_log, cw_evh, cw_evc")
+
     # ---- pg_dump
     rows_sql = ("SELECT string_agg(o.regclass::text || '=' || concat_ws('/', "
                 + ", ".join(f"o.{c}" for c in ALL) + "), ' ' ORDER BY o.regclass::text) FROM pgcolumnar.options o")
@@ -453,6 +466,13 @@ CHECKS = [
      "plain parent", "42809"),
     ("WITH (compression) on a partitioned parent without the pgcolumnar access method is refused as core "
      "refuses an unknown name there", "plain parent with", "@core says"),
+    # event triggers
+    ("heap control: ALTER TABLE ... SET (fillfactor) on a heap table fires a ddl_command_end event trigger",
+     "evt heap", "ok|1"),
+    ("an ALTER TABLE ... SET that also sets a core option fires the event trigger",
+     "evt mixed", "ok|1"),
+    ("an ALTER TABLE ... SET made only of pgcolumnar options fires no event trigger (a documented limit)",
+     "evt ours", "ok|0"),
     # pg_dump
     ("premise: the source holds options rows to carry", "rows to carry", "yes"),
     ("pg_dump exited 0", "dump rc", "0"),

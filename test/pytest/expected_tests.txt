@@ -3278,4 +3278,5 @@ guard_tests 967
 # #2486 (OffgridwithJD), merged onto ed0396d0 (#2488): 10382 + 57 (test_hash_fn_query.py: fifty type-and-arm
 # cases, four bloom premises, the cancel test, the documented read-visibility limit and the own-table
 # write refusal) = 10439.
-cluster_tests 10439
+# restated by jdatcmd onto a2dd2c58: 10439 + 3 (this branch's tests) = 10442.
+cluster_tests 10442
