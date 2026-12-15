@@ -1170,6 +1170,22 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A column whose type's hash or btree comparison function runs a query no
+  longer crashes the writer (#2486). The writer calls those functions while it
+  buffers a row (the hash for the bloom filter, the comparison for the chunk's
+  min/max), and the flush calls the comparison too. The query's own statement
+  end flushed every write buffer of the subtransaction, so it flushed the very
+  buffer the row was half-way into. A multi-row `INSERT`, `COPY`, `VACUUM FULL`
+  or `compact_rewrite` then died with signal 11 on a release build and spun,
+  ignoring cancel, on an assert build; with a comparison function the nested
+  flush wrote the row group twice (duplicate `column_chunk_pkey`). A buffer is
+  now marked busy while a row goes in or the buffer is flushed, and no other
+  flush touches it until the change is done. A support function that writes
+  to the table its own write is buffering is refused with SQLSTATE 55000
+  rather than corrupting the buffer. One documented limit: a support
+  function's read of the table being written does not see the rows its own
+  statement has buffered, where heap's would through an index on the type.
+  `test/hash_fn_query.sh` and `test_hash_fn_query.py`.
 - The maintenance daemon reclusters a table on exactly its declared sort key,
   whatever characters the column names hold (#2487). It joined the key into
   one string on commas and split it again, so a column whose name holds a

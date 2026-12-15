@@ -492,6 +492,7 @@ behaviour, the source of that number is named.
 - [444. test_wide_table_projection.py: a scan costs what the projection is, not what the relation is](#444-test_wide_table_projectionpy-a-scan-costs-what-the-projection-is-not-what-the-relation-is)
 - [445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options](#445-test_owner_optionspy-a-tables-owner-may-set-and-reset-its-own-pgcolumnar-options)
 - [446. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key](#446-test_autovacuum_sort_keypy-the-maintenance-daemon-reclusters-on-exactly-the-declared-key)
+- [447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query](#447-test_hash_fn_querypy-a-column-type-whose-hash-or-comparison-function-runs-a-query)
 
 ## 1. How to read a test in here
 
@@ -19576,3 +19577,49 @@ Ledger: 46 rows, all on 15;16;17;18;19, 11 dated 2026-12-14 and 35 `never`. The 
 | `test_the_daemon_kept_the_declared_key` | per arm: av still records the declared key and curve |
 | `test_the_daemon_laid_av_out_as_the_explicit_recluster` | per arm: av's scan order equals ref's, row for row |
 | `test_the_daemon_left_ref_alone` | per arm, control: ref's scan order did not change across the daemon window |
+
+## 447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query
+
+The twin of `test/hash_fn_query.sh`, with the same 167 check names (#2486). The writer calls a column type's own support functions while it buffers a row: the hash proc for the per-chunk bloom filter and the btree comparison proc for the chunk's min/max. The flush calls the comparison too. When one of them runs a query (plpgsql `PERFORM`, a SQL function with a subquery), that query is a nested statement, and `pgcolumnar_executor_end` flushed every write buffer of the current subtransaction. That included the buffer the row was half-way into. `reset_stripe` reset the stripe context under `PgColumnarWriteRow`, which went on writing through the freed chunk group. A release build died with signal 11 on the second row (the first is safe because a flush of an empty buffer is a no-op). An assert build spun at 100% CPU and ignored cancel. With a comparison proc, the nested flush re-entered the flush and wrote the row group twice (duplicate `column_chunk_pkey`). Diagnosed with tagged `elog(LOG)` probes: `reset_stripe` ran with the append in progress, called from `PgColumnarFlushPendingWritesOfSubXact`. A hash function whose query ran inside an `EXCEPTION` block (a child subtransaction, which that flush skips) did not crash.
+
+The fix marks a buffer busy while a row goes in or the buffer is flushed (`busyUnder`, the subtransaction the change began in). Every flush from outside the change skips a busy buffer, and the change's own statement flushes it at its end. A support function that writes to the table its own write is buffering is refused with SQLSTATE 55000 rather than allowed to interleave a second row with the half-written one.
+
+Heap is the oracle, with a hash (or btree) index on the column, so heap calls the SAME function at the same point of its insert. That is the heap behaviour a bloom filter has to match: PostgreSQL already calls an opclass's support function from inside a write, safely. Five types: `perform` (plpgsql `PERFORM 1`), `subq` (a SQL function with a subquery), `self` (reads the very columnar table being written, schema-qualified because `VACUUM FULL` runs index support functions under a `pg_catalog` search_path), `exc` (catches an error in an `EXCEPTION` block, then runs `PERFORM 1`) and `cmp` (a btree comparison proc running `PERFORM 1`). Each runs ten arms in order on the columnar table and its heap twin: two single-row INSERTs, a 20-row INSERT, `merge_small_groups`, an INSERT crossing chunk-group and row-group flushes, COPY, UPDATE, a DELETE then `compact_rewrite`, `VACUUM FULL`, and a read back by equality. Each arm checks that both statements succeed, that the rows match, and that the server log gained no "terminated by signal" and no `TRAP:`. The maintenance verbs divide by zero unless they rewrote a row group, so an arm that did nothing fails rather than passing vacuously. A sixth type, `wait`, sleeps in its hash: a `statement_timeout` of 1 s must cancel a 10 s write from inside it, and the table must be usable after.
+
+Every statement runs under a watchdog that SIGKILLs its backend after 30 s and waits out the crash restart, so a red run on an assert build reports instead of hanging.
+
+Red on main (3268934d) with these tests:
+
+| build | shell checks red | twin tests red |
+| --- | --- | --- |
+| PG 18.7 release | 92 of 158 (signal 11, duplicate `column_chunk_pkey`) | 45 of 55 |
+| PG 18.7 cassert | 97 of 158, 17 statements spinning past the watchdog, the cancel arm among them | 45 of 55 |
+
+Removal proof, PG 18.7 release, one part of the fix removed in each:
+
+| mutant | what it removes | caught by |
+| --- | --- | --- |
+| SUBXACT | the busy skip in `PgColumnarFlushPendingWritesOfSubXact` | 75 shell checks, 45 twin tests, every type |
+| SCANFLUSH | the busy skip in `PgColumnarFlushWriteStateForRelation` | 16 shell checks, 10 twin tests: the `self` arms (the nested read of the table being written) and both `seen` checks |
+| FLUSHGUARD | the busy mark around `flush_row_group` | 8 shell checks, 6 twin tests, all `cmp` (stack depth exceeded, duplicate `column_chunk_pkey`) |
+| DISCARD | `>=` turned into `<=` in the subtransaction-abort clear | 19 shell checks, 9 twin tests, all `exc` |
+| DISCARDNONE | the subtransaction-abort clear altogether | nothing |
+| NOROWREFUSE | the 55000 refusal in `PgColumnarWriteRow` | 1 shell check, 1 twin test: the `write` refusal (`write_state_enter` raises XX000 `re-entered` instead) |
+
+DISCARDNONE surviving is expected. The clear matters only when an error escapes a kept flush (#1360) of an enclosing subtransaction's buffer, which leaves the buffer alive with the mark set. No arm here reaches that, and its effect would be a flush deferred to commit rather than a wrong row.
+
+A support function that writes to the table whose row it is hashing is refused with SQLSTATE 55000, as `docs/limitations.md` says. The `write` arm pins it: a VOLATILE hash function that inserts one marker row into its own table is refused on columnar and leaves the table empty, while heap, through a hash index on the same type, takes the write (6 rows). The same insert inside an `EXCEPTION` block runs in a subtransaction with a buffer of its own, and there columnar succeeds with the same rows as heap. A premise checks both functions are VOLATILE, because PostgreSQL refuses an INSERT in a non-volatile function with 0A000 on heap too. Added in review (#2489).
+
+A read inside the change does not see the rows the change's own statement has buffered: its scan-start flush is skipped. That is visible only from inside a support function. The `seen` arm pins it against heap, whose hash index calls the same function after each row is in: during a 6-row INSERT the function's `count(*)` reads `0,0,0,0,0,0` on columnar and `1,2,3,4,5,6` on heap, and a premise checks both inserts succeed and the function ran once a row on each side. `docs/limitations.md` states the limit. Added in review; under SCANFLUSH the columnar insert fails with `write buffer ... re-entered` and both `seen` checks are red, in both harnesses.
+
+Ledger: 158 rows, all on 15;16;17;18;19, 93 dated 2026-12-14 and 65 `never`. The dated rows went red on main or under one of the four caught mutants. The `never` rows are the single-row arms, which pass on main as well (one row never flushes mid-row), the crash checks of arms whose statement survived, the four bloom premises, and the cancel arm's check that the table is usable afterwards. The premises went red on main, where the crash left no bloom, but the gate refuses a dated premise, so they stay `never`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_arm_matches_heap` | one case per type and arm, fifty in all: both statements succeed, the columnar rows match the heap twin's, and the server log gained no signal termination and no TRAP |
+| `test_the_column_carries_bloom_filters` | premise, per hash type: the columnar table's column has bloom filters, so the arms reached the bloom hash |
+| `test_a_statement_timeout_cancels_the_write` | a 1 s `statement_timeout` cancels a write whose hash sleeps, within 10 s, and the table takes a row and reads it back afterwards, with no crash |
+| `test_a_read_inside_the_write_misses_the_buffered_rows` | the documented limit: a hash function's read of the table being written sees none of its statement's buffered rows, where heap's sees every row so far; with a premise that both inserts succeed and the function ran once a row on each side |
+| `test_a_support_function_that_writes_to_its_own_table` | the 55000 refusal of a hash function that inserts into its own columnar table, the empty table after it, heap taking the same write, and the same write succeeding inside an `EXCEPTION` block with heap's rows; premise: both functions are VOLATILE |

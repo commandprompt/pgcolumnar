@@ -4265,6 +4265,173 @@ harness_selftest	670-a-twin-the-sweep-cannot-measure-says-why	the unmeasured ver
 harness_selftest	670-a-twin-the-sweep-cannot-measure-says-why	the unmeasured verdict: an unset S3 integration endpoint is accepted	15;16;17;18;19	2026-12-07	pgc_twin_unmeasured_verdict answers refused for every reason
 harness_selftest	670-a-twin-the-sweep-cannot-measure-says-why	the unmeasured verdict: the opt-in arms that need several GB are accepted	15;16;17;18;19	2026-12-07	pgc_twin_unmeasured_verdict answers refused for every reason
 harness_selftest	670-a-twin-the-sweep-cannot-measure-says-why	the unmeasured verdict: the timing flag the sweep sets is accepted	15;16;17;18;19	2026-12-07	pgc_twin_unmeasured_verdict answers refused for every reason
+hash_fn_query	hash_fn_query	cmp: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	cmp: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	cmp: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	cmp: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	cmp: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	premise: exc: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: perform: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: seen: both inserts succeed and the hash function ran once a row on each side	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: self: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: subq: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: write: both hash functions are VOLATILE	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	seen: a read inside a hash function sees none of its statement's buffered rows, where heap sees every row so far (documented limit)	15;16;17;18;19	2026-12-14	SCANFLUSH (PG 18.7) - the busy skip in PgColumnarFlushWriteStateForRelation removed so the nested read re-entered the buffer
+hash_fn_query	hash_fn_query	self: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	wait: a statement_timeout cancels a write whose hash function runs a query	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	wait: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	wait: the cancel lands within 10 seconds	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	wait: the table is writable and readable after the cancel	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: a hash function that inserts into its own columnar table is refused with 55000	15;16;17;18;19	2026-12-15	NOROWREFUSE (PG 18.7) - the 55000 refusal in PgColumnarWriteRow removed so write_state_enter raised XX000 re-entered
+hash_fn_query	hash_fn_query	write: heap takes the same write through its hash index	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: inside an EXCEPTION block the columnar rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: inside an EXCEPTION block the same write succeeds on columnar, as on heap	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: the refused statement leaves the columnar table empty	15;16;17;18;19	never	-
 hilbert_curve	hilbert_curve	C0 premise: the battery encoded every case and every point	15;16;17;18;19	never	-
 hilbert_curve	hilbert_curve	C0 premise: the encoder was called once per point	15;16;17;18;19	never	-
 hilbert_curve	hilbert_curve	C1 the Hilbert index set is exactly the contiguous range	15;16;17;18;19	2026-10-21	columnar_curve.c: the transpose clears the top bit of X[0], so curve indices collide
