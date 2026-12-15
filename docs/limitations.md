@@ -1585,7 +1585,9 @@ Three kinds of code then never see the statement:
   pg_stat_statements and pgaudit. Measured with pg_stat_statements on
   PostgreSQL 18: listed first, it records only the statement that also set
   `parallel_workers`; listed after pgcolumnar, it records both.
-- **Core itself,** so nothing in core logs or counts the statement.
+- **Core's statement execution,** so core's own DDL processing never runs.
+  `log_statement = 'ddl'` still logs the statement, because core logs it when
+  it parses it, before any hook.
 
 A statement that also changes a core option, such as `parallel_workers`, still
 reaches core and every hook. `pgcolumnar.set_options` and
@@ -1595,6 +1597,10 @@ them either.
 So an audit can miss changes to these options. Since #2477, a table's owner can
 make those changes, not only a superuser. To record them:
 
+- set `log_statement = 'ddl'`, which needs no particular load order. It logs an
+  `ALTER TABLE` sent by a client. It does not log a call to `set_options` or
+  `reset_options`, or an `ALTER TABLE` run inside a function. Measured on
+  PostgreSQL 18;
 - list pgaudit and other libraries with a utility hook after `pgcolumnar` in
   `shared_preload_libraries`, so their hook runs first;
 - log calls to the two functions, for example with pgaudit's `function` class;
