@@ -1568,25 +1568,39 @@ As on heap, a physical standby does not receive an unlogged table's rows and
 cannot read the table. `ALTER TABLE ... SET TABLESPACE` is still refused for a
 columnar table, unlogged or not (#2102).
 
-## Event triggers and storage options
+## Statements made only of storage options
 
-An `ALTER TABLE` that changes only pgcolumnar's storage options fires no event
-trigger. pgcolumnar stores those options in `pgcolumnar.options`, not in
-`pg_class.reloptions`, so it takes them out of the statement before core runs it.
-When nothing else is left, core never runs the statement, and its
-`ddl_command_start` and `ddl_command_end` triggers never see it.
-Examples of such options are `compression`, `stripe_row_limit` and `sort_by`.
+An `ALTER TABLE` that changes only pgcolumnar's storage options never reaches
+core. pgcolumnar stores those options in `pgcolumnar.options`, not in
+`pg_class.reloptions`, so it takes them out of the statement first. When nothing
+else is left, its utility hook ends the statement there. Examples of such
+options are `compression`, `stripe_row_limit` and `sort_by`.
+
+Three kinds of code then never see the statement:
+
+- **Event triggers:** `ddl_command_start` and `ddl_command_end` do not fire,
+  including an extension's own event triggers.
+- **Utility hooks loaded before pgcolumnar:** a library listed before
+  `pgcolumnar` in `shared_preload_libraries` is not called. Examples are
+  pg_stat_statements and pgaudit. Measured with pg_stat_statements on
+  PostgreSQL 18: listed first, it records only the statement that also set
+  `parallel_workers`; listed after pgcolumnar, it records both.
+- **Core itself,** so nothing in core logs or counts the statement.
 
 A statement that also changes a core option, such as `parallel_workers`, still
-reaches core and fires the triggers. `pgcolumnar.set_options` and
-`pgcolumnar.reset_options` are function calls, so no event trigger fires for them
-either.
+reaches core and every hook. `pgcolumnar.set_options` and
+`pgcolumnar.reset_options` are function calls, so no event trigger fires for
+them either.
 
-So an audit that relies on event triggers does not record changes to these
-options. Since #2477, a table's owner can make those changes, not only a
-superuser. To record them, read `pgcolumnar.options`, or audit calls to the two
-functions with your own wrapper. The `create_with_options` suite checks this
-behaviour.
+So an audit can miss changes to these options. Since #2477, a table's owner can
+make those changes, not only a superuser. To record them:
+
+- list pgaudit and other libraries with a utility hook after `pgcolumnar` in
+  `shared_preload_libraries`, so their hook runs first;
+- log calls to the two functions, for example with pgaudit's `function` class;
+- or read `pgcolumnar.options`, which always holds the current values.
+
+The `create_with_options` suite checks the event-trigger part.
 
 ## Replication and backup
 
