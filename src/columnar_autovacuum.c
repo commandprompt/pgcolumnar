@@ -360,6 +360,7 @@ av_maintain_one(const char *qualname)
 	bool		compactDue = false;
 	bool		reclusterDue = false;
 	char	   *sortKey = NULL;
+	char	   *sortKeyArray = NULL;
 	char	   *sortedKind = NULL;
 	char		q[512];
 	char		done[512];
@@ -387,10 +388,17 @@ av_maintain_one(const char *qualname)
 		 * function's signature -- and so the upgrade path -- unchanged; both are
 		 * SECURITY DEFINER reports over the same storage row, and this worker is
 		 * a superuser, so neither adds an access question.
+		 *
+		 * THE KEY IS READ TWICE (#2487). The joined form is for the log line
+		 * only. The recluster gets the array's own text form, which quotes any
+		 * name holding a comma, a quote, a brace or a space, and casts it back
+		 * to name[]. Joining on ',' and splitting again made a table keyed on
+		 * the one column "c,d" recluster on the columns c and d.
 		 */
 		if (SPI_execute_with_args(
 				"SELECT m.compact_rewrite_due, m.recluster_due, "
-				"       array_to_string(m.sort_key, ','), s.sorted_kind "
+				"       array_to_string(m.sort_key, ','), s.sorted_kind, "
+				"       m.sort_key::text "
 				"FROM pgcolumnar.maintenance_due($1, $2, $3) m, "
 				"     pgcolumnar.sort_status($1) s",
 				3, argtypes, argvals, NULL, true, 1) == SPI_OK_SELECT &&
@@ -410,6 +418,9 @@ av_maintain_one(const char *qualname)
 			d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 4, &isnull);
 			if (!isnull)
 				sortedKind = MemoryContextStrdup(TopMemoryContext, TextDatumGetCString(d));
+			d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 5, &isnull);
+			if (!isnull)
+				sortKeyArray = MemoryContextStrdup(TopMemoryContext, TextDatumGetCString(d));
 		}
 
 		SPI_finish();
@@ -449,7 +460,8 @@ av_maintain_one(const char *qualname)
 	 * a no-op when nothing decayed, so calling it here is cheap when the
 	 * gate was optimistic.
 	 */
-	if (reclusterDue && sortKey != NULL && sortKey[0] != '\0')
+	if (reclusterDue && sortKey != NULL && sortKey[0] != '\0' &&
+		sortKeyArray != NULL)
 	{
 		/*
 		 * DISPATCH ON THE RECORDED KIND (#889). This line hard-coded
@@ -467,19 +479,29 @@ av_maintain_one(const char *qualname)
 			 strcmp(sortedKind, COLUMNAR_CURVE_HILBERT) == 0)
 			? "pgcolumnar.recluster_hilbert" : "pgcolumnar.recluster";
 
-		snprintf(q, sizeof(q),
-				 "SELECT %s(%s, VARIADIC string_to_array(%s, ',')::name[])",
-				 reclusterVerb,
-				 quote_literal_cstr(qualname),
-				 quote_literal_cstr(sortKey));
+		/*
+		 * Built to its full length rather than into q[]: a key of long quoted
+		 * names would not fit 512 bytes, and a truncated statement is a
+		 * syntax error the daemon would log and repeat every naptime.
+		 */
+		char	   *relLit = quote_literal_cstr(qualname);
+		char	   *keyLit = quote_literal_cstr(sortKeyArray);
+		char	   *rq = psprintf("SELECT %s(%s, VARIADIC %s::name[])",
+								  reclusterVerb, relLit, keyLit);
+
 		snprintf(done, sizeof(done), "recluster %s by (%s) on the %s curve",
 				 qualname, sortKey,
 				 sortedKind != NULL ? sortedKind : COLUMNAR_CURVE_ZORDER);
-		(void) av_run_verb(qualname, q, done);
+		(void) av_run_verb(qualname, rq, done);
+		pfree(rq);
+		pfree(keyLit);
+		pfree(relLit);
 	}
 
 	if (sortKey != NULL)
 		pfree(sortKey);
+	if (sortKeyArray != NULL)
+		pfree(sortKeyArray);
 	if (sortedKind != NULL)
 		pfree(sortedKind);
 }

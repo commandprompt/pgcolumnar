@@ -491,7 +491,9 @@ behaviour, the source of that number is named.
 - [443. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner](#443-test_maintenance_runs_as_ownerpy-a-maintenance-verb-runs-the-owners-index-code-as-the-owner)
 - [444. test_wide_table_projection.py: a scan costs what the projection is, not what the relation is](#444-test_wide_table_projectionpy-a-scan-costs-what-the-projection-is-not-what-the-relation-is)
 - [445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options](#445-test_owner_optionspy-a-tables-owner-may-set-and-reset-its-own-pgcolumnar-options)
-- [446. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path](#446-test_extension_function_search_pathpy-every-extension-function-and-the-sql-the-extension-runs-from-c-pin-search_path)
+- [446. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key](#446-test_autovacuum_sort_keypy-the-maintenance-daemon-reclusters-on-exactly-the-declared-key)
+- [447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query](#447-test_hash_fn_querypy-a-column-type-whose-hash-or-comparison-function-runs-a-query)
+- [448. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path](#448-test_extension_function_search_pathpy-every-extension-function-and-the-sql-the-extension-runs-from-c-pin-search_path)
 
 ## 1. How to read a test in here
 
@@ -19538,7 +19540,90 @@ The upgrade script carries the same definitions. `test_extension_upgrade.py`'s c
 | `test_a_partition_of_the_owners_parent` | the owner's `CREATE TABLE ... PARTITION OF` their own parent, which a superuser gave options, copies them; declines on PostgreSQL 15 and 16 |
 | `test_attach_partition_copies_only_to_the_attached_table` | the owner's `ATTACH PARTITION`, with a partition key that changes `search_path` during the statement, copies the parent's options to the table core attached and never to another role's table of the same name, with its heap control; declines on PostgreSQL 15 and 16 |
 
-## 446. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path
+## 446. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key
+
+The twin of `test/autovacuum_sort_key.sh`, with the same 46 check names (#2487). The daemon read a table's key as `array_to_string(sort_key, ',')` and called recluster with `VARIADIC string_to_array(<that>, ',')::name[]`, so a column whose name holds a comma was split in two. A table keyed on the one column `"c,d"` was reclustered on the plain columns `c` and `d`, and recorded as sorted on `{c,d}`. The daemon now passes the array's own text form, quoted as a literal and cast back to `name[]`.
+
+Four arms, each a pair of twins built and decayed identically: `comma` (key `"c,d"`, beside plain columns `c` and `d`), `quote` (key `q"x`, which the split never broke and an unquoted array literal does), `multi` (`"c,d"` with the plain column `a`) and `hilbert` (the same key on the Hilbert curve, so the `recluster_hilbert` dispatch is covered). `av_<arm>` is left decayed for the daemon. `ref_<arm>` is the control: reclustered by an explicit `recluster` or `recluster_hilbert` call with the same key while the daemon is off. The daemon must fold av's tail, keep its declared key and curve, and lay it out row for row as the explicit call laid out ref. ref has no tail, and its layout is asserted unchanged across the window, so a daemon that reclustered both on the wrong key cannot make them agree.
+
+Red on main (3268934d), PG 18.7, both harnesses: 6 of 46 shell checks and 6 of 44 tests, the key and layout arms of `comma`, `multi` and `hilbert`. The daemon recorded `{c,d}` and `{c,d,a}`.
+
+Removal proof, PG 18.7, both harnesses, the same checks red in each:
+
+| mutant | what it does | red |
+| --- | --- | --- |
+| split | the key joined on `,` and split again by `string_to_array`, main's code | 6: the key and layout arms of comma, multi and hilbert |
+| unquoted | an array literal built from the joined names, without quoting | 8: those six, and quote's fold and layout arms (the literal `{q"x}` is malformed, so the recluster fails) |
+| novariadic | the key array passed without `VARIADIC` | 8: every arm's fold and layout checks |
+
+Ledger: 46 rows, all on 15;16;17;18;19, 11 dated 2026-12-14 and 35 `never`. The dated rows are the eleven arms above that some mutant reddened. The `never` rows are the premises (the three scan-order oracle premises among them), the controls, and quote's key arm, which no mutant reddens: a recluster that fails leaves the recorded key as it was.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_scan_order_digest_is_order_sensitive` | the three premises of the shell's `pgc_check_ordered_oracle`: the scan-order digest notices a reordering and agrees with itself, and the set digest does not notice one |
+| `test_the_maintenance_launcher_is_running_for_the_sort_key_daemon` | premise: the launcher is running |
+| `test_the_daemon_is_off_while_the_fixtures_are_built` | premise: the daemon is off until every pair is built |
+| `test_av_records_its_declared_key_and_curve` | per arm, premise: av records the declared key and curve before the daemon runs |
+| `test_the_daemon_will_find_av_due_a_recluster` | per arm, premise: `maintenance_due` says a recluster is due and a compaction is not, so the recluster is the daemon's only reason to touch av |
+| `test_an_explicit_recluster_on_the_same_key_runs` | per arm, control: the explicit call on ref raises nothing |
+| `test_the_explicit_recluster_folded_the_tail` | per arm, control: and it folded ref's tail |
+| `test_the_explicit_recluster_kept_the_declared_key` | per arm, control: and ref records the declared key and curve |
+| `test_av_is_not_laid_out_as_ref_before_the_daemon_runs` | per arm, premise: av and ref differ before the daemon, so the layout arm below cannot pass on a daemon that did nothing |
+| `test_the_daemon_is_now_on_for_the_sort_key_arms` | the reload turned the daemon on |
+| `test_the_daemon_reclustered_av` | per arm: the daemon folded av's tail |
+| `test_the_daemon_kept_the_declared_key` | per arm: av still records the declared key and curve |
+| `test_the_daemon_laid_av_out_as_the_explicit_recluster` | per arm: av's scan order equals ref's, row for row |
+| `test_the_daemon_left_ref_alone` | per arm, control: ref's scan order did not change across the daemon window |
+
+## 447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query
+
+The twin of `test/hash_fn_query.sh`, with the same 167 check names (#2486). The writer calls a column type's own support functions while it buffers a row: the hash proc for the per-chunk bloom filter and the btree comparison proc for the chunk's min/max. The flush calls the comparison too. When one of them runs a query (plpgsql `PERFORM`, a SQL function with a subquery), that query is a nested statement, and `pgcolumnar_executor_end` flushed every write buffer of the current subtransaction. That included the buffer the row was half-way into. `reset_stripe` reset the stripe context under `PgColumnarWriteRow`, which went on writing through the freed chunk group. A release build died with signal 11 on the second row (the first is safe because a flush of an empty buffer is a no-op). An assert build spun at 100% CPU and ignored cancel. With a comparison proc, the nested flush re-entered the flush and wrote the row group twice (duplicate `column_chunk_pkey`). Diagnosed with tagged `elog(LOG)` probes: `reset_stripe` ran with the append in progress, called from `PgColumnarFlushPendingWritesOfSubXact`. A hash function whose query ran inside an `EXCEPTION` block (a child subtransaction, which that flush skips) did not crash.
+
+The fix marks a buffer busy while a row goes in or the buffer is flushed (`busyUnder`, the subtransaction the change began in). Every flush from outside the change skips a busy buffer, and the change's own statement flushes it at its end. A support function that writes to the table its own write is buffering is refused with SQLSTATE 55000 rather than allowed to interleave a second row with the half-written one.
+
+Heap is the oracle, with a hash (or btree) index on the column, so heap calls the SAME function at the same point of its insert. That is the heap behaviour a bloom filter has to match: PostgreSQL already calls an opclass's support function from inside a write, safely. Five types: `perform` (plpgsql `PERFORM 1`), `subq` (a SQL function with a subquery), `self` (reads the very columnar table being written, schema-qualified because `VACUUM FULL` runs index support functions under a `pg_catalog` search_path), `exc` (catches an error in an `EXCEPTION` block, then runs `PERFORM 1`) and `cmp` (a btree comparison proc running `PERFORM 1`). Each runs ten arms in order on the columnar table and its heap twin: two single-row INSERTs, a 20-row INSERT, `merge_small_groups`, an INSERT crossing chunk-group and row-group flushes, COPY, UPDATE, a DELETE then `compact_rewrite`, `VACUUM FULL`, and a read back by equality. Each arm checks that both statements succeed, that the rows match, and that the server log gained no "terminated by signal" and no `TRAP:`. The maintenance verbs divide by zero unless they rewrote a row group, so an arm that did nothing fails rather than passing vacuously. A sixth type, `wait`, sleeps in its hash: a `statement_timeout` of 1 s must cancel a 10 s write from inside it, and the table must be usable after.
+
+Every statement runs under a watchdog that SIGKILLs its backend after 30 s and waits out the crash restart, so a red run on an assert build reports instead of hanging.
+
+Red on main (3268934d) with these tests:
+
+| build | shell checks red | twin tests red |
+| --- | --- | --- |
+| PG 18.7 release | 92 of 158 (signal 11, duplicate `column_chunk_pkey`) | 45 of 55 |
+| PG 18.7 cassert | 97 of 158, 17 statements spinning past the watchdog, the cancel arm among them | 45 of 55 |
+
+Removal proof, PG 18.7 release, one part of the fix removed in each:
+
+| mutant | what it removes | caught by |
+| --- | --- | --- |
+| SUBXACT | the busy skip in `PgColumnarFlushPendingWritesOfSubXact` | 75 shell checks, 45 twin tests, every type |
+| SCANFLUSH | the busy skip in `PgColumnarFlushWriteStateForRelation` | 16 shell checks, 10 twin tests: the `self` arms (the nested read of the table being written) and both `seen` checks |
+| FLUSHGUARD | the busy mark around `flush_row_group` | 8 shell checks, 6 twin tests, all `cmp` (stack depth exceeded, duplicate `column_chunk_pkey`) |
+| DISCARD | `>=` turned into `<=` in the subtransaction-abort clear | 19 shell checks, 9 twin tests, all `exc` |
+| DISCARDNONE | the subtransaction-abort clear altogether | nothing |
+| NOROWREFUSE | the 55000 refusal in `PgColumnarWriteRow` | 1 shell check, 1 twin test: the `write` refusal (`write_state_enter` raises XX000 `re-entered` instead) |
+
+DISCARDNONE surviving is expected. The clear matters only when an error escapes a kept flush (#1360) of an enclosing subtransaction's buffer, which leaves the buffer alive with the mark set. No arm here reaches that, and its effect would be a flush deferred to commit rather than a wrong row.
+
+A support function that writes to the table whose row it is hashing is refused with SQLSTATE 55000, as `docs/limitations.md` says. The `write` arm pins it: a VOLATILE hash function that inserts one marker row into its own table is refused on columnar and leaves the table empty, while heap, through a hash index on the same type, takes the write (6 rows). The same insert inside an `EXCEPTION` block runs in a subtransaction with a buffer of its own, and there columnar succeeds with the same rows as heap. A premise checks both functions are VOLATILE, because PostgreSQL refuses an INSERT in a non-volatile function with 0A000 on heap too. Added in review (#2489).
+
+A read inside the change does not see the rows the change's own statement has buffered: its scan-start flush is skipped. That is visible only from inside a support function. The `seen` arm pins it against heap, whose hash index calls the same function after each row is in: during a 6-row INSERT the function's `count(*)` reads `0,0,0,0,0,0` on columnar and `1,2,3,4,5,6` on heap, and a premise checks both inserts succeed and the function ran once a row on each side. `docs/limitations.md` states the limit. Added in review; under SCANFLUSH the columnar insert fails with `write buffer ... re-entered` and both `seen` checks are red, in both harnesses.
+
+Ledger: 158 rows, all on 15;16;17;18;19, 93 dated 2026-12-14 and 65 `never`. The dated rows went red on main or under one of the four caught mutants. The `never` rows are the single-row arms, which pass on main as well (one row never flushes mid-row), the crash checks of arms whose statement survived, the four bloom premises, and the cancel arm's check that the table is usable afterwards. The premises went red on main, where the crash left no bloom, but the gate refuses a dated premise, so they stay `never`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_arm_matches_heap` | one case per type and arm, fifty in all: both statements succeed, the columnar rows match the heap twin's, and the server log gained no signal termination and no TRAP |
+| `test_the_column_carries_bloom_filters` | premise, per hash type: the columnar table's column has bloom filters, so the arms reached the bloom hash |
+| `test_a_statement_timeout_cancels_the_write` | a 1 s `statement_timeout` cancels a write whose hash sleeps, within 10 s, and the table takes a row and reads it back afterwards, with no crash |
+| `test_a_read_inside_the_write_misses_the_buffered_rows` | the documented limit: a hash function's read of the table being written sees none of its statement's buffered rows, where heap's sees every row so far; with a premise that both inserts succeed and the function ran once a row on each side |
+| `test_a_support_function_that_writes_to_its_own_table` | the 55000 refusal of a hash function that inserts into its own columnar table, the empty table after it, heap taking the same write, and the same write succeeding inside an `EXCEPTION` block with heap's rows; premise: both functions are VOLATILE |
+
+## 448. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path
 
 The twin of `test/extension_function_search_path.sh`, with the same 33 check names. PostgreSQL recommends that the functions of an extension script pin `search_path`, so that an operator or function name in a body means the `pg_catalog` one whatever the caller's `search_path` holds. Every SQL-callable function of the extension but the three row loaders now carries `SET search_path = pg_catalog, pg_temp`, and so does the SQL that `ALTER TABLE ... SET`, `ALTER TABLE ... RESET` and `CREATE TABLE ... PARTITION OF` run through SPI (`src/columnar_reloptions.c`), the SQL `CREATE PUBLICATION` and `ALTER PUBLICATION` run through SPI to read a publication's members (`src/columnar_tableam.c`) and the SQL of the maintenance daemon's worker (`src/columnar_autovacuum.c`). The tests check that same-named objects in the caller's search_path are not used.
 
