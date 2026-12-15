@@ -22,6 +22,12 @@
 # exists; and an ordinary projection on the same table still works, after the
 # refusals.
 #
+# A declaration naming a virtual column that an earlier build recorded, carried
+# by a dump, is skipped by rebuild_projections() with a WARNING, and the other
+# declarations are still built. It used to raise 0A000 and build nothing for any
+# table. drop_projection then removes the skipped declaration, which has no
+# storage behind it; it used to refuse with 42704.
+#
 # On PostgreSQL 15 to 17 there are no virtual generated columns, so every
 # virtual arm is recorded as a SKIP under its own name.
 #
@@ -88,7 +94,15 @@ if [ "$PGC_MAJOR" -lt 18 ]; then
 		"virtual generated: a virtual column as the only sort key is refused (0A000)" \
 		"virtual generated: a virtual column among several sort keys is refused (0A000)" \
 		"virtual generated: no projection is left after the refusals" \
-		"virtual generated: no declaration is left after the refusals"; do
+		"virtual generated: no declaration is left after the refusals" \
+		"premise: the stale declaration and the other one are both unbuilt" \
+		"stale declaration: rebuild_projections() returns normally" \
+		"stale declaration: rebuild_projections() rebuilds the other declaration" \
+		"stale declaration: the other table's projection is rebuilt and readable" \
+		"stale declaration: the WARNING names the table and projection" \
+		"stale declaration: the HINT says to drop it with drop_projection" \
+		"stale declaration: drop_projection removes the stale declaration" \
+		"stale declaration: no declaration is left for it afterwards"; do
 		check_skip "$name" \
 			"SKIP  $name (VIRTUAL generated columns arrived in PostgreSQL 18; this server is $PGC_MAJOR)" \
 			"needs VIRTUAL generated columns, PG18+"
@@ -124,6 +138,59 @@ else
 	check "virtual generated: no declaration is left after the refusals" \
 		"$(q "SELECT count(*) FROM pgcolumnar.projection_declaration
 		      WHERE rel = 'pvg'::regclass AND name LIKE 'pv\_%';")" \
+		"0"
+
+	# ---- a stale declaration, as a restore from a pre-fix dump leaves it -----
+	# A build before #2494 recorded a declaration naming a virtual column, and
+	# pg_dump carries pgcolumnar.projection_declaration (#266) but not the
+	# projection's storage. After pg_restore the declaration is there and the
+	# projection is not, and the documented next step is rebuild_projections(),
+	# which then raised 0A000 and rebuilt nothing for ANY table. The declaration
+	# rows are inserted directly here: that is exactly the state the restore
+	# leaves, and this build's add_projection can no longer write the stale one.
+	# pvr_bad sorts before pvr_good, so the stale one is met first.
+	psql_run "CREATE TABLE pvr_bad (a int, v bigint GENERATED ALWAYS AS (a * 3) VIRTUAL) USING pgcolumnar;
+CREATE TABLE pvr_good (a int, k int) USING pgcolumnar;
+INSERT INTO pvr_bad (a) SELECT g FROM generate_series(1, 200) g;
+INSERT INTO pvr_good SELECT g, g % 7 FROM generate_series(1, 200) g;
+INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VALUES
+	('pvr_bad', 'pv_stale', ARRAY['a','v'], ARRAY['a']),
+	('pvr_good', 'pr_ok', ARRAY['a','k'], ARRAY['k']);" >/dev/null
+
+	check "premise: the stale declaration and the other one are both unbuilt" \
+		"$(q "SELECT (SELECT count(*) FROM pgcolumnar.projection p
+		               WHERE p.name IN ('pv_stale', 'pr_ok')) || '/' ||
+		              (SELECT count(*) FROM pgcolumnar.projection_declaration d
+		               WHERE d.name IN ('pv_stale', 'pr_ok'));")" \
+		"0/2"
+
+	rb_out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" -At -v VERBOSITY=verbose \
+		-c "SELECT pgcolumnar.rebuild_projections();" 2>&1)"
+	rb_state="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$rb_out" | head -1)"
+	rb_value="$(grep -E '^[0-9]+$' <<<"$rb_out" | head -1)"
+	rb_warn="$(sed -n 's/^WARNING:[[:space:]]*[0-9A-Z]\{5\}:[[:space:]]*//p' <<<"$rb_out" | head -1)"
+	rb_hint="$(sed -n 's/^HINT:[[:space:]]*//p' <<<"$rb_out" | head -1)"
+
+	check "stale declaration: rebuild_projections() returns normally" \
+		"${rb_state:-00000}" "00000"
+	check "stale declaration: rebuild_projections() rebuilds the other declaration" \
+		"${rb_value:-<none>}" "1"
+	check_text "stale declaration: the other table's projection is rebuilt and readable" \
+		"$(counted_hash "SELECT r FROM pgcolumnar.read_projection('pvr_good', 'pr_ok') r")" \
+		"$(counted_hash "SELECT a || '|' || k AS r FROM pvr_good")"
+	check_text "stale declaration: the WARNING names the table and projection" \
+		"$rb_warn" \
+		'could not rebuild projection "pv_stale" on pvr_bad: column "v" is a virtual generated column'
+	check_text "stale declaration: the HINT says to drop it with drop_projection" \
+		"$rb_hint" \
+		"Drop it with pgcolumnar.drop_projection('pvr_bad', 'pv_stale')."
+
+	check "stale declaration: drop_projection removes the stale declaration" \
+		"$(state_of "$(attempt "SELECT pgcolumnar.drop_projection('pvr_bad', 'pv_stale');")")" \
+		"00000"
+	check "stale declaration: no declaration is left for it afterwards" \
+		"$(q "SELECT count(*) FROM pgcolumnar.projection_declaration WHERE name = 'pv_stale';")" \
 		"0"
 fi
 

@@ -3139,3 +3139,76 @@ COMMENT ON FOREIGN DATA WRAPPER pgcolumnar_iceberg
 
 COMMENT ON FOREIGN DATA WRAPPER pgcolumnar_iceberg_catalog
 	IS 'name an Iceberg REST catalog: a SERVER holds catalog_uri, a USER MAPPING holds the bearer token; the iceberg_rest_* functions accept a server name in place of a catalog URI (#656)';
+
+-- rebuild_projections skips a declaration naming a virtual generated column
+-- with a WARNING instead of raising (#2494). add_projection now refuses one, and
+-- an alpha4 database can hold such a declaration, as can a dump of it. The body
+-- is the base script's, byte for byte, so a fresh install and an upgraded one
+-- stay identical. CREATE OR REPLACE keeps the function's comment and grants.
+CREATE OR REPLACE FUNCTION pgcolumnar.rebuild_projections(rel regclass DEFAULT NULL)
+	RETURNS integer
+	LANGUAGE plpgsql
+	AS $$
+DECLARE
+	d          record;
+	rebuilt    integer := 0;
+	virt       name;
+BEGIN
+	/*
+	 * Forget a declaration whose relation is gone (#304). The drop hook removes
+	 * these, so a current build does not make them. A database created by a
+	 * build that did not clean up on drop still holds them, and one such row
+	 * used to abort this function for every other table in the database: the
+	 * guard below resolves pd.rel, and resolving a dropped relation raises.
+	 * Deleting them here makes an affected database repair itself.
+	 */
+	DELETE FROM pgcolumnar.projection_declaration pd
+	 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pd.rel);
+
+	FOR d IN
+		SELECT pd.rel, pd.name, pd.columns, pd.sort_key
+		  FROM pgcolumnar.projection_declaration pd
+		 WHERE (rebuild_projections.rel IS NULL OR pd.rel = rebuild_projections.rel)
+		   AND NOT EXISTS (
+			   SELECT 1
+				 FROM pgcolumnar.projection p
+				WHERE p.storage_id = pgcolumnar.get_storage_id(pd.rel)
+				  AND p.name = pd.name
+				  AND p.projection_id > 0)
+		 ORDER BY pd.rel::text, pd.name
+	LOOP
+		/*
+		 * Skip a declaration naming a virtual generated column (#2494), with a
+		 * WARNING, and go on to the rest. add_projection refuses one with 0A000,
+		 * and a build before that recorded such declarations, which a dump then
+		 * carries: raising here rebuilt nothing for any table after the restore.
+		 * Asked of pg_attribute first rather than caught as 0A000, so no other
+		 * feature_not_supported error is swallowed. On PostgreSQL 15 to 17 no
+		 * column has attgenerated 'v', so this never matches there.
+		 */
+		SELECT a.attname INTO virt
+		  FROM pg_catalog.pg_attribute a
+		 WHERE a.attrelid = d.rel
+		   AND a.attnum > 0
+		   AND NOT a.attisdropped
+		   AND a.attgenerated = 'v'
+		   AND a.attname::text = ANY (d.columns || d.sort_key)
+		 ORDER BY a.attnum
+		 LIMIT 1;
+		IF FOUND THEN
+			RAISE WARNING USING
+				ERRCODE = 'feature_not_supported',
+				MESSAGE = pg_catalog.format(
+					'could not rebuild projection "%s" on %s: column "%s" is a virtual generated column',
+					d.name, d.rel, virt),
+				DETAIL = 'pgcolumnar stores no data for a virtual generated column, so add_projection refuses one.',
+				HINT = pg_catalog.format('Drop it with pgcolumnar.drop_projection(%L, %L).',
+										 d.rel::text, d.name);
+			CONTINUE;
+		END IF;
+		PERFORM pgcolumnar.add_projection(d.rel, d.name::text, d.columns, d.sort_key);
+		rebuilt := rebuilt + 1;
+	END LOOP;
+	RETURN rebuilt;
+END;
+$$;

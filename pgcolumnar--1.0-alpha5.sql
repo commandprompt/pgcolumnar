@@ -919,6 +919,7 @@ CREATE FUNCTION pgcolumnar.rebuild_projections(rel regclass DEFAULT NULL)
 DECLARE
 	d          record;
 	rebuilt    integer := 0;
+	virt       name;
 BEGIN
 	/*
 	 * Forget a declaration whose relation is gone (#304). The drop hook removes
@@ -943,6 +944,35 @@ BEGIN
 				  AND p.projection_id > 0)
 		 ORDER BY pd.rel::text, pd.name
 	LOOP
+		/*
+		 * Skip a declaration naming a virtual generated column (#2494), with a
+		 * WARNING, and go on to the rest. add_projection refuses one with 0A000,
+		 * and a build before that recorded such declarations, which a dump then
+		 * carries: raising here rebuilt nothing for any table after the restore.
+		 * Asked of pg_attribute first rather than caught as 0A000, so no other
+		 * feature_not_supported error is swallowed. On PostgreSQL 15 to 17 no
+		 * column has attgenerated 'v', so this never matches there.
+		 */
+		SELECT a.attname INTO virt
+		  FROM pg_catalog.pg_attribute a
+		 WHERE a.attrelid = d.rel
+		   AND a.attnum > 0
+		   AND NOT a.attisdropped
+		   AND a.attgenerated = 'v'
+		   AND a.attname::text = ANY (d.columns || d.sort_key)
+		 ORDER BY a.attnum
+		 LIMIT 1;
+		IF FOUND THEN
+			RAISE WARNING USING
+				ERRCODE = 'feature_not_supported',
+				MESSAGE = pg_catalog.format(
+					'could not rebuild projection "%s" on %s: column "%s" is a virtual generated column',
+					d.name, d.rel, virt),
+				DETAIL = 'pgcolumnar stores no data for a virtual generated column, so add_projection refuses one.',
+				HINT = pg_catalog.format('Drop it with pgcolumnar.drop_projection(%L, %L).',
+										 d.rel::text, d.name);
+			CONTINUE;
+		END IF;
 		PERFORM pgcolumnar.add_projection(d.rel, d.name::text, d.columns, d.sort_key);
 		rebuilt := rebuilt + 1;
 	END LOOP;

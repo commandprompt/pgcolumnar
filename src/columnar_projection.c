@@ -594,8 +594,8 @@ PgColumnarRerecordProjectionsAfterRewrite(Oid relid)
 	 * add_projection, not "correct the declaration": there is no operation that
 	 * edits a declaration in place, and the two obvious alternatives were measured
 	 * to fail here. rebuild_projections() re-runs the same stale declaration and
-	 * raises the same missing-column error, and drop_projection() refuses with
-	 * 42704 because the projection row is exactly what is absent. add_projection()
+	 * raises the same missing-column error, and drop_projection() only forgets
+	 * the declaration (#2494), which gives the projection up. add_projection()
 	 * with the same name replaces the declaration and materialises it: measured,
 	 * it restored all 200 rows on a table whose declaration named a dropped column.
 	 */
@@ -818,6 +818,32 @@ pgcolumnar_drop_projection(PG_FUNCTION_ARGS)
 			targetId = p->projectionId;
 			targetStorageId = p->projStorageId;
 			break;
+		}
+	}
+
+	/*
+	 * Declared but never materialized: forget the declaration and succeed
+	 * (#2494). A restore leaves every projection in this state until
+	 * rebuild_projections() runs, and that function skips a declaration naming
+	 * a virtual generated column with a WARNING telling the user to drop it
+	 * here. Refusing with 42704 left that declaration with no way out but a
+	 * DELETE on the catalog.
+	 */
+	if (targetId < 0)
+	{
+		ListCell   *dc;
+
+		foreach(dc, PgColumnarListProjectionDeclarations(relid))
+		{
+			PgColumnarProjectionDeclaration *d =
+				(PgColumnarProjectionDeclaration *) lfirst(dc);
+
+			if (strcmp(d->name, projname) == 0)
+			{
+				PgColumnarDeleteProjectionDeclaration(relid, projname);
+				table_close(rel, NoLock);
+				PG_RETURN_VOID();
+			}
 		}
 	}
 

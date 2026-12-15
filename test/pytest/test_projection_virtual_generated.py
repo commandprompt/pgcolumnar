@@ -14,6 +14,10 @@ only a check of `sort_key` gives 0A000 there; without it the subset check gives 
 **SQLSTATE from `exc.sqlstate`, and the message from `diag.message_primary`**, both
 typed fields, where the shell parses `VERBOSITY verbose` output.
 
+A declaration naming a virtual column, as a restore from a pre-fix dump leaves it, is
+skipped by rebuild_projections() with a WARNING while the others are built, and
+drop_projection then removes it.
+
 STORED generated columns and an ordinary projection on the same table are the controls
 on every major. The virtual arms decline as UNSUPPORTED_MAJOR on 15 to 17, each by its
 own name.
@@ -66,6 +70,26 @@ def _counted_hash(dsn, sql):
     return query_error(f"no counted hash: {n} / {h}") if _failed(n) or _failed(h) else f"{n}:{h}"
 
 
+def _rebuild(dsn):
+    """-> (sqlstate, returned value, first WARNING's message, its hint) of one
+    rebuild_projections() call. Notices are collected off the connection, typed, and
+    copied inside the handler: psycopg's Diagnostic is only valid during the call."""
+    notices = []
+    state, value = "00000", ""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.add_notice_handler(lambda n: notices.append(
+                (n.severity_nonlocalized, n.message_primary, n.message_hint)))
+            row = conn.execute("SELECT pgcolumnar.rebuild_projections()").fetchone()
+            value = str(row[0]) if row else ""
+    except psycopg.Error as exc:
+        state = exc.sqlstate or "err"
+    warn = [n for n in notices if n[0] == "WARNING"]
+    return (state, value or "<none>",
+            (warn[0][1] or "") if warn else "",
+            (warn[0][2] or "") if warn else "")
+
+
 @pytest.fixture(scope="module")
 def pvg(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -109,6 +133,33 @@ def pvg(pgc_cluster):
             r["left decl"] = _value(dsn, "SELECT count(*) FROM pgcolumnar.projection_declaration "
                                          "WHERE rel = 'pvg'::regclass AND name LIKE 'pv\\_%'")
 
+            # A stale declaration, as a restore from a pre-fix dump leaves it: a
+            # build before #2494 recorded a declaration naming a virtual column,
+            # and pg_dump carries the declarations (#266) but not the storage.
+            # Inserted directly, because that is the state the restore leaves and
+            # this build's add_projection can no longer write the stale one.
+            # pvr_bad sorts before pvr_good, so the stale one is met first.
+            _run(dsn, """
+                CREATE TABLE pvr_bad (a int, v bigint GENERATED ALWAYS AS (a * 3) VIRTUAL) USING pgcolumnar;
+                CREATE TABLE pvr_good (a int, k int) USING pgcolumnar;
+                INSERT INTO pvr_bad (a) SELECT g FROM generate_series(1, 200) g;
+                INSERT INTO pvr_good SELECT g, g % 7 FROM generate_series(1, 200) g;
+                INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VALUES
+                    ('pvr_bad', 'pv_stale', ARRAY['a','v'], ARRAY['a']),
+                    ('pvr_good', 'pr_ok', ARRAY['a','k'], ARRAY['k']);
+            """)
+            r["stale premise"] = _value(
+                dsn, "SELECT (SELECT count(*) FROM pgcolumnar.projection p "
+                     "WHERE p.name IN ('pv_stale', 'pr_ok')) || '/' || "
+                     "(SELECT count(*) FROM pgcolumnar.projection_declaration d "
+                     "WHERE d.name IN ('pv_stale', 'pr_ok'))")
+            r["rb state"], r["rb value"], r["rb warn"], r["rb hint"] = _rebuild(dsn)
+            r["rb good"] = _counted_hash(dsn, "SELECT r FROM pgcolumnar.read_projection('pvr_good', 'pr_ok') r")
+            r["rb good want"] = _counted_hash(dsn, "SELECT a || '|' || k AS r FROM pvr_good")
+            r["rb drop"] = _attempt(dsn, "SELECT pgcolumnar.drop_projection('pvr_bad', 'pv_stale')")[0]
+            r["rb left"] = _value(dsn, "SELECT count(*) FROM pgcolumnar.projection_declaration "
+                                       "WHERE name = 'pv_stale'")
+
         # After the refusals, so a refusal that left the table in a bad state shows.
         r["po"] = _attempt(dsn, "SELECT pgcolumnar.add_projection('pvg', 'po', ARRAY['a','k'], ARRAY['k'])")[0]
         _run(dsn, "INSERT INTO pvg (a, k) SELECT g, g % 5 FROM generate_series(801, 900) g")
@@ -148,6 +199,16 @@ VIRTUAL_CHECKS = [
     ("virtual generated: a virtual column among several sort keys is refused (0A000)", "sort2", "0A000"),
     ("virtual generated: no projection is left after the refusals", "left proj", "0"),
     ("virtual generated: no declaration is left after the refusals", "left decl", "0"),
+    ("premise: the stale declaration and the other one are both unbuilt", "stale premise", "0/2"),
+    ("stale declaration: rebuild_projections() returns normally", "rb state", "00000"),
+    ("stale declaration: rebuild_projections() rebuilds the other declaration", "rb value", "1"),
+    ("stale declaration: the other table's projection is rebuilt and readable", "rb good", None),
+    ("stale declaration: the WARNING names the table and projection", "rb warn",
+     'could not rebuild projection "pv_stale" on pvr_bad: column "v" is a virtual generated column'),
+    ("stale declaration: the HINT says to drop it with drop_projection", "rb hint",
+     "Drop it with pgcolumnar.drop_projection('pvr_bad', 'pv_stale')."),
+    ("stale declaration: drop_projection removes the stale declaration", "rb drop", "00000"),
+    ("stale declaration: no declaration is left for it afterwards", "rb left", "0"),
 ]
 
 
@@ -163,4 +224,6 @@ def test_virtual_generated_refusal(pvg, expect, name, key, want):
                           f"VIRTUAL generated columns arrived in PostgreSQL 18; this server is {m}",
                           name=name)
         return
+    if want is None:
+        want = pvg[key + " want"]
     expect.text(str(pvg[key]), want, name)

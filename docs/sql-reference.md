@@ -712,6 +712,9 @@ SELECT pgcolumnar.add_projection(
 Drops a projection and frees its storage. It also removes the declaration, so a
 later rebuild does not create the projection again.
 
+A projection that is declared but has no storage, as after a restore, is dropped too.
+Only its declaration is removed (#2494).
+
 It takes a SHARE ROW EXCLUSIVE lock on `rel` and holds it until the transaction
 ends (#2215). Writes from other sessions wait for that transaction, so none of
 them writes into the storage being freed. Reads do not wait. As after
@@ -760,6 +763,11 @@ Do not run this function for that. It re-runs the same declaration and raises th
 same missing-column error. Call `pgcolumnar.add_projection()` again instead, with
 the same projection name and columns the table has, which is what the `HINT` on
 that WARNING tells you.
+
+A declaration that names a virtual generated column is skipped with a WARNING (#2494).
+Builds before #2494 could record one, and a dump of such a database carries it.
+The other declarations are still built.
+Drop the skipped one with `pgcolumnar.drop_projection`, as the WARNING's `HINT` says.
 
 ```sql
 SELECT pgcolumnar.rebuild_projections();

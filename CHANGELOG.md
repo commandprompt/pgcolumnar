@@ -1175,7 +1175,13 @@ true until the next version shipped.
   pgColumnar stores no data for a virtual column, so the projection held `NULL`
   for it in every row and a virtual sort key ordered nothing. PostgreSQL 18
   refuses an index on one the same way. `STORED` generated columns are still
-  accepted. `test/projection_virtual_generated.sh` and
+  accepted. `rebuild_projections()` skips a declaration naming a virtual
+  column, which an earlier build could record and a dump carries, with a
+  WARNING whose HINT says to drop it, and builds the others. It used to raise
+  `0A000` and build nothing for any table after the restore.
+  `drop_projection` now drops a projection that is declared but has no
+  storage, by removing its declaration; it used to refuse with `42704`.
+  `test/projection_virtual_generated.sh` and
   `test_projection_virtual_generated.py`.
 - A database upgraded to `1.0-alpha5` from `1.0-dev` or `1.0-alpha` now has the
   comments on the `pgcolumnar_iceberg` and `pgcolumnar_iceberg_catalog`

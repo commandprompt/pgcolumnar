@@ -3282,4 +3282,7 @@ guard_tests 967
 # #2494 (OffgridwithJD), onto fb917169: 10442 + 12 (test_projection_virtual_generated.py: the STORED
 # generated and ordinary-projection controls, two each, and eight virtual arms parametrised over one
 # test: the premise, four 0A000 refusals, the message and the two empty-catalog checks) = 10454.
-cluster_tests 10454
+# #2494 review (OffgridwithJD): 10454 + 8 (test_projection_virtual_generated.py: the stale-declaration
+# premise and seven arms for rebuild_projections skipping a virtual-column declaration and drop_projection
+# removing it) = 10462.
+cluster_tests 10462
