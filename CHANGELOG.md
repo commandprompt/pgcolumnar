@@ -1170,6 +1170,15 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- Another backend's columnar temp table can now be dropped (#2497). The drop
+  read the table's metapage for its storage id, and PostgreSQL refuses to read
+  another backend's temp relation. So a temp table that a crash orphaned
+  failed autovacuum every naptime, before it reached any other table of that
+  database. A superuser's `DROP TABLE` or `DROP SCHEMA pg_temp_N CASCADE`
+  failed the same way, for an orphan and for a live session's table. So did
+  the next backend given that temp namespace, which could create no temp
+  table. Such a drop now finds the storage ids in `pgcolumnar.storage` by
+  relation oid and deletes their catalog rows as before.
 - A column whose type's hash or btree comparison function runs a query no
   longer crashes the writer (#2486). The writer calls those functions while it
   buffers a row (the hash for the bloom filter, the comparison for the chunk's
