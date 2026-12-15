@@ -3275,4 +3275,7 @@ guard_tests 967
 # #2487 (OffgridwithJD), merged onto 6bc6526b (#2485): 10338 + 44 (test_autovacuum_sort_key.py: the
 # scan-order digest premise, the two daemon premises, the daemon-on check and ten tests parametrised
 # over the four arms comma, quote, multi and hilbert) = 10382.
-cluster_tests 10382
+# #2486 (OffgridwithJD), merged onto ed0396d0 (#2488): 10382 + 57 (test_hash_fn_query.py: fifty type-and-arm
+# cases, four bloom premises, the cancel test, the documented read-visibility limit and the own-table
+# write refusal) = 10439.
+cluster_tests 10439

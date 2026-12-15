@@ -396,6 +396,19 @@ struct PgColumnarWriteState
 	 * later row its own row group.
 	 */
 	bool		eagerFlush;
+
+	/*
+	 * #2486: set while the buffer is half-way through a change -- a row being
+	 * appended, or the buffer being flushed -- to the subtransaction current
+	 * when the change began; invalid otherwise. Both run the column types' own
+	 * support functions (the hash for the bloom, the comparison for min/max), and
+	 * one of those may run a query. That query's ExecutorEnd, or a read of this
+	 * table inside it, would flush this buffer from under the change: the flush
+	 * reset the stripe context PgColumnarWriteRow was still writing into, and a
+	 * nested flush wrote the row group a second time. A busy buffer is left to
+	 * the flush that follows the change instead (see write_state_enter).
+	 */
+	SubTransactionId busyUnder;
 	TupleDesc	tupdesc;			/* copy owned by writeContext */
 	int			natts;
 
@@ -1318,6 +1331,52 @@ PgColumnarWriteRowCid(PgColumnarWriteState *writeState, Relation rel,
  *		value of more than half that in a column whose zone map keeps a minimum
  *		and a maximum. Reads each varlena's header only, so it allocates nothing.
  */
+/*
+ * write_state_enter / write_state_leave
+ *		Bracket a change to the buffer during which a column type's support
+ *		function may run (#2486). Every flush from outside the change skips a
+ *		busy buffer and leaves it to the flush after the change: the statement's
+ *		own end, the row-group limit, or commit. A read of the table inside the
+ *		change therefore does not see the rows the statement has buffered so far
+ *		(heap's would, through an index on the type; docs/limitations.md says so
+ *		and hash_fn_query pins it). They are all there once the statement ends.
+ *
+ *		Four other flushes do not check the mark: PgColumnarGetWriteState,
+ *		PgColumnarWriteStateAfterAppend, PgColumnarResetProjectionWritersForRelation
+ *		and PgColumnarFlushAllPendingWrites. The last runs only at pre-commit, and
+ *		the others only through a write or DDL, none of which a change runs. If one
+ *		is ever reached inside a change, write_state_enter in the flush it makes
+ *		raises an error rather than writing through a half-built row.
+ *
+ *		No PG_TRY: an error out of the change aborts the subtransaction it began
+ *		in, or one above it. The buffer is either that subtransaction's, and is
+ *		dropped with it, or an enclosing one's written by a kept flush (#1360),
+ *		and PgColumnarWriteStateDiscardSubXact clears the mark when that
+ *		subtransaction aborts. A subtransaction begun and aborted INSIDE the
+ *		change (a plpgsql EXCEPTION block in the hash function) is younger than
+ *		the mark, which stays.
+ */
+static inline bool
+write_state_busy(PgColumnarWriteState *ws)
+{
+	return ws->busyUnder != InvalidSubTransactionId;
+}
+
+static void
+write_state_enter(PgColumnarWriteState *ws)
+{
+	/* every caller checks first; this turns a missed one into an error, not a crash */
+	if (write_state_busy(ws))
+		elog(ERROR, "pgcolumnar write buffer of relation %u re-entered", ws->relid);
+	ws->busyUnder = GetCurrentSubTransactionId();
+}
+
+static void
+write_state_leave(PgColumnarWriteState *ws)
+{
+	ws->busyUnder = InvalidSubTransactionId;
+}
+
 static void
 check_row_fits(PgColumnarWriteState *writeState, Relation rel,
 			   Datum *values, bool *nulls)
@@ -1392,6 +1451,18 @@ PgColumnarWriteRow(PgColumnarWriteState *writeState, Relation rel,
 	int			c;
 
 	/*
+	 * A write into this table from a support function its own write is
+	 * running (#2486): the row in progress is half in the buffer, so a second
+	 * one cannot go in beside it.
+	 */
+	if (write_state_busy(writeState))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot write to table \"%s\" from a function called while a row of it is being written",
+						RelationGetRelationName(rel)),
+				 errhint("A hash or comparison function of one of the table's column types writes to the table.")));
+
+	/*
 	 * Refuse a row the flush could not hold before anything else (#2178): no
 	 * earlier row group is flushed, no row number is reserved and no value is
 	 * detoasted or buffered for it, so a savepoint rollback leaves nothing.
@@ -1408,6 +1479,7 @@ PgColumnarWriteRow(PgColumnarWriteState *writeState, Relation rel,
 	if (writeState->stripeRowCount > 0 &&
 		writeState->stripeValueBytes + rowBytes > PGC_WRITE_GROUP_BYTES_MAX)
 		pgcolumnar_flush_row_group(writeState);
+	write_state_enter(writeState);
 	group = writeState->currentGroup;
 
 	/*
@@ -1651,6 +1723,7 @@ PgColumnarWriteRow(PgColumnarWriteState *writeState, Relation rel,
 	 */
 	writeState->xid = GetCurrentTransactionIdIfAny();
 	writeState->stripeValueBytes += rowBytes;
+	write_state_leave(writeState);
 
 	if (writeState->stripeRowCount >= (uint64) writeState->stripeRowLimit)
 		pgcolumnar_flush_row_group(writeState);
@@ -4097,6 +4170,7 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 	 */
 	if (rowCount == 0)
 		return;
+	write_state_enter(writeState);
 
 	if (!ActiveSnapshotSet())
 	{
@@ -4458,6 +4532,7 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 
 	if (!keep)
 		reset_stripe(writeState);
+	write_state_leave(writeState);
 
 	if (pushedSnapshot)
 		PopActiveSnapshot();
@@ -5023,6 +5098,7 @@ flush_ws_projections_ext(PgColumnarWriteState *ws, bool keep)
 			any = true;
 	if (!any)
 		return;
+	write_state_enter(ws);
 
 	/*
 	 * AN ACTIVE SNAPSHOT FOR THE CATALOG READS (#2092). The flush reads the
@@ -5043,6 +5119,7 @@ flush_ws_projections_ext(PgColumnarWriteState *ws, bool keep)
 	foreach(lc, ws->projWriters)
 		flush_proj_writer((PgColumnarProjWriter *) lfirst(lc), rel, keep);
 	table_close(rel, RowExclusiveLock);
+	write_state_leave(ws);
 
 	if (pushedSnapshot)
 		PopActiveSnapshot();
@@ -5110,6 +5187,9 @@ PgColumnarFlushWriteStateForRelation(Oid relid)
 		if (writeState->relid != relid)
 			continue;
 		if (writeState->flushedUnder != InvalidSubTransactionId)
+			continue;
+		/* #2486: a read inside the buffer's own change; see write_state_enter */
+		if (write_state_busy(writeState))
 			continue;
 		if (keep && writeState->stripeRowCount == 0 &&
 			!ws_has_projection_rows(writeState))
@@ -5219,6 +5299,13 @@ PgColumnarFlushPendingWritesOfSubXact(SubTransactionId subid)
 
 		if (writeState->subid != subid)
 			continue;
+
+		/*
+		 * #2486: a statement a support function ran, ending inside this
+		 * buffer's own change. The change's statement flushes it at its end.
+		 */
+		if (write_state_busy(writeState))
+			continue;
 		pgcolumnar_flush_row_group(writeState);
 		flush_ws_projections(writeState);
 		writeState->eagerFlush = false;
@@ -5269,6 +5356,13 @@ PgColumnarWriteStateDiscardSubXact(SubTransactionId subid)
 		 */
 		if (writeState->flushedUnder == subid)
 			writeState->flushedUnder = InvalidSubTransactionId;
+
+		/*
+		 * A change begun in this subtransaction or a younger one was unwound
+		 * by the abort (#2486). One begun in an older one is still running.
+		 */
+		if (write_state_busy(writeState) && writeState->busyUnder >= subid)
+			write_state_leave(writeState);
 		kept = lappend(kept, writeState);
 	}
 	MemoryContextSwitchTo(oldContext);
