@@ -1815,6 +1815,7 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 	Datum	   *liveValues;
 	bool	   *liveNulls;
 	PgColumnarParquetWriteOptions defaults;
+	PgColumnarVirtualGen * volatile vgen = NULL;
 
 	if (opts == NULL)
 	{
@@ -1867,6 +1868,7 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 	liveNulls = palloc(sizeof(bool) * Max(ntop, 1));
 
 	readState = PgColumnarBeginRead(rel, snapshot, NULL, NULL, 0, NULL);
+	vgen = PgColumnarVirtualGenBegin(rel);
 	/*
 	 * NULL restrictGroups means no restriction (the whole table). A non-NULL
 	 * list restricts to exactly those groups, so an empty list (nRestrictGroups
@@ -1884,6 +1886,8 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 		if (got)
 		{
 			CHECK_FOR_INTERRUPTS();
+
+			PgColumnarVirtualGenEval(vgen, values, nulls);
 
 			for (i = 0; i < ntop; i++)
 			{
@@ -1923,6 +1927,8 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 		if (!got)
 			break;
 	}
+	PgColumnarVirtualGenEnd(vgen);
+	vgen = NULL;
 	PgColumnarEndRead(readState);
 
 	/* ---- FileMetaData footer ---- */
@@ -1991,6 +1997,7 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 	}
 	PG_CATCH();
 	{
+		PgColumnarVirtualGenEnd(vgen);
 		PgColumnarSinkAbortAndRethrow(snk);	/* never returns (#1741) */
 	}
 	PG_END_TRY();

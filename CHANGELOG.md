@@ -1170,6 +1170,17 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `export_parquet`, `parallel_export_parquet` and `export_arrow` now compute
+  PostgreSQL 18+ `VIRTUAL` generated columns on export instead of silently
+  writing `NULL` (#2491). pgColumnar stores no column chunks for virtual
+  generated columns (`attgenerated = 'v'`), so direct-storage exporters that
+  read via `PgColumnarReadNextRow` previously wrote all-`NULL` values and
+  all-`NULL` Parquet column statistics for every virtual column. Both export
+  paths now evaluate virtual generation expressions per row through PostgreSQL's
+  executor (`PgColumnarVirtualGenBegin`/`Eval`/`End`), matching `SELECT` across
+  single-table, parallel, partitioned (including reordered leaves), dropped-column
+  and `ADD COLUMN ... DEFAULT` tables, with clean abort on expression errors.
+  `test/export_virtual_generated.sh` and `test_export_virtual_generated.py`.
 - A column whose type's hash or btree comparison function runs a query no
   longer crashes the writer (#2486). The writer calls those functions while it
   buffers a row (the hash for the bloom filter, the comparison for the chunk's

@@ -2696,6 +2696,21 @@ export_sink	export_sink	measured arrow size supports a mid-batch injection point
 export_sink	export_sink	no temp debris after successful exports	15;16;17;18;19	2026-10-21	the sink's finish never renames the temp file to the final name
 export_sink	export_sink	parquet export succeeds through the sink	15;16;17;18;19	never	-
 export_sink	export_sink	parquet round-trip hash-matches the source	15;16;17;18;19	2026-10-21	the sink's finish never renames the temp file to the final name
+export_virtual_generated	export_virtual_generated	premise: virtual columns have no stored chunks while base columns do	15;16;17;18;19	never	-
+export_virtual_generated	export_virtual_generated	stored generated: export_arrow matches SELECT	15;16;17;18;19	never	-
+export_virtual_generated	export_virtual_generated	stored generated: export_parquet matches SELECT	15;16;17;18;19	never	-
+export_virtual_generated	export_virtual_generated	stored generated: parallel_export_parquet matches SELECT	15;16;17;18;19	never	-
+export_virtual_generated	export_virtual_generated	virtual generated: export_arrow (file) matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: export_arrow writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: export_arrow (stream) matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: export_arrow writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: export_arrow leaves no file on expression error	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: failing virtual expression is never evaluated so file is written
+export_virtual_generated	export_virtual_generated	virtual generated: export_arrow raises on failing expression (22012)	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: failing virtual expression is never evaluated (returns ok instead of 22012)
+export_virtual_generated	export_virtual_generated	virtual generated: export_parquet leaves no file on expression error	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: failing virtual expression is never evaluated so file is written
+export_virtual_generated	export_virtual_generated	virtual generated: export_parquet matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: export_parquet writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: export_parquet raises on failing expression (22012)	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: failing virtual expression is never evaluated (returns ok instead of 22012)
+export_virtual_generated	export_virtual_generated	virtual generated: export_parquet writes accurate column statistics	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: all-NULL Parquet column stats make FDW filter return 0 rows
+export_virtual_generated	export_virtual_generated	virtual generated: parallel_export_parquet (partitioned, reordered leaf) matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: parallel_export_parquet writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: parallel_export_parquet (single table) matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: parallel_export_parquet writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: session recovers after SAVEPOINT rollback of expression error	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: subsequent export_parquet writes NULL for every virtual column
 fdw_plan_privilege	fdw_plan_privilege	a privileged planner estimates the Iceberg table from its manifests	15;16;17;18;19	never	-
 fdw_plan_privilege	fdw_plan_privilege	a privileged planner estimates the Parquet table from the file's size	15;16;17;18;19	never	-
 fdw_plan_privilege	fdw_plan_privilege	an unprivileged planner gets the flat Parquet estimate	15;16;17;18;19	2026-10-14	the Parquet planner stats the file for any role (no pg_read_server_files gate)

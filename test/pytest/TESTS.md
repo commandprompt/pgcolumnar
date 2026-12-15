@@ -493,6 +493,7 @@ behaviour, the source of that number is named.
 - [445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options](#445-test_owner_optionspy-a-tables-owner-may-set-and-reset-its-own-pgcolumnar-options)
 - [446. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key](#446-test_autovacuum_sort_keypy-the-maintenance-daemon-reclusters-on-exactly-the-declared-key)
 - [447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query](#447-test_hash_fn_querypy-a-column-type-whose-hash-or-comparison-function-runs-a-query)
+- [448. test_export_virtual_generated.py: Parquet and Arrow export compute PostgreSQL 18+ VIRTUAL generated columns](#448-test_export_virtual_generatedpy-parquet-and-arrow-export-compute-postgresql-18-virtual-generated-columns)
 
 ## 1. How to read a test in here
 
@@ -19621,3 +19622,26 @@ Ledger: 158 rows, all on 15;16;17;18;19, 93 dated 2026-12-14 and 65 `never`. The
 | `test_a_statement_timeout_cancels_the_write` | a 1 s `statement_timeout` cancels a write whose hash sleeps, within 10 s, and the table takes a row and reads it back afterwards, with no crash |
 | `test_a_read_inside_the_write_misses_the_buffered_rows` | the documented limit: a hash function's read of the table being written sees none of its statement's buffered rows, where heap's sees every row so far; with a premise that both inserts succeed and the function ran once a row on each side |
 | `test_a_support_function_that_writes_to_its_own_table` | the 55000 refusal of a hash function that inserts into its own columnar table, the empty table after it, heap taking the same write, and the same write succeeding inside an `EXCEPTION` block with heap's rows; premise: both functions are VOLATILE |
+
+## 448. test_export_virtual_generated.py: Parquet and Arrow export compute PostgreSQL 18+ VIRTUAL generated columns
+
+The twin of `test/export_virtual_generated.sh`, with the same 15 check names (#2491). On PostgreSQL 18+, `GENERATED ALWAYS AS (...)` defaults to `VIRTUAL` (`attgenerated = 'v'`). pgColumnar writes no column chunks for virtual generated columns (`src/columnar_write_state.c`), relying on PostgreSQL's rewriter to expand them on `SELECT`. Direct-storage exporters (`export_parquet`, `parallel_export_parquet` and `export_arrow`) bypass the rewriter and read straight from `PgColumnarReadNextRow`, which leaves virtual column slots NULL. Previously every exported Parquet and Arrow file silently carried all-NULL values (and all-NULL Parquet column statistics) for every virtual generated column.
+
+The fix adds `PgColumnarVirtualGenBegin`, `PgColumnarVirtualGenEval` and `PgColumnarVirtualGenEnd` (`src/columnar_index.c`, compiled under `PG_VERSION_NUM >= 180000`, returning `NULL` when a table has no virtual generated columns) and evaluates each virtual generated column via `build_generation_expression` + `ExecPrepareExpr` + `ExecEvalExprSwitchContext` per row in `PgColumnarWriteParquetFileWith` (`src/columnar_parquet.c`) and `pgcolumnar_export_arrow` (`src/columnar_arrow.c`), with cleanup on both normal exit and `PG_CATCH`.
+
+Red on main (`a2dd2c58`) on PostgreSQL 18.7:
+
+| harness | red checks |
+| --- | --- |
+| `test/export_virtual_generated.sh` | 11 of 15 (all 11 virtual export/stats/error arms fail; 3 stored controls and 1 virtual-no-chunk premise pass) |
+| `test/pytest/test_export_virtual_generated.py` | 11 of 15 (same 11 virtual arms fail) |
+
+Ledger: 15 rows on `15;16;17;18;19` (11 dated `2026-12-15` observed red on main `a2dd2c58`, 4 `never`: the 3 `STORED` controls and the 1 virtual-no-chunk premise).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_stored_generated_export_control` | cross-major (15–19) control: `export_parquet`, `parallel_export_parquet` and `export_arrow` export `STORED` generated columns matching `SELECT` |
+| `test_virtual_generated_export` | PostgreSQL 18+: premise that virtual columns store no chunks while base columns do; `export_parquet` (values and FDW-filtered column statistics), `parallel_export_parquet` (single table across multiple row groups and partitioned with a reordered attached leaf), `export_arrow` (`stream` and `file`), `22012` propagation on a failing virtual expression, and `SAVEPOINT` recovery |
+| `test_virtual_generated_export_error_leaves_no_file` | PostgreSQL 18+: failing virtual expression during `export_parquet` or `export_arrow` leaves no output file behind |

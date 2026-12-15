@@ -1342,6 +1342,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	int		   *live;
 	Datum	   *liveValues;
 	bool	   *liveNulls;
+	PgColumnarVirtualGen * volatile vgen = NULL;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR,
@@ -1509,6 +1510,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 
 	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
 	readState = PgColumnarBeginRead(rel, snapshot, NULL, NULL, 0, NULL);
+	vgen = PgColumnarVirtualGenBegin(rel);
 
 	while (PgColumnarReadNextRow(readState, values, nulls, &rowNumber))
 	{
@@ -1516,6 +1518,8 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 		int64		rowBytes = 0;
 
 		CHECK_FOR_INTERRUPTS();
+
+		PgColumnarVirtualGenEval(vgen, values, nulls);
 
 		for (i = 0; i < ncols; i++)
 		{
@@ -1552,6 +1556,8 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 			batchRows = 0;
 		}
 	}
+	PgColumnarVirtualGenEnd(vgen);
+	vgen = NULL;
 	PgColumnarEndRead(readState);
 
 	if (batchRows > 0)
@@ -1583,6 +1589,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	}
 	PG_CATCH();
 	{
+		PgColumnarVirtualGenEnd(vgen);
 		PgColumnarSinkAbortAndRethrow(snk);	/* never returns (#1741) */
 	}
 	PG_END_TRY();

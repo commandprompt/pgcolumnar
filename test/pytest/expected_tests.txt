@@ -3278,4 +3278,7 @@ guard_tests 967
 # #2486 (OffgridwithJD), merged onto ed0396d0 (#2488): 10382 + 57 (test_hash_fn_query.py: fifty type-and-arm
 # cases, four bloom premises, the cancel test, the documented read-visibility limit and the own-table
 # write refusal) = 10439.
-cluster_tests 10439
+# #2491 (jdatcmd): 10439 + 15 (test_export_virtual_generated.py: 3 stored-generated controls,
+# 1 virtual-no-chunk premise, 6 virtual export arms across Parquet/parallel Parquet/Arrow,
+# 4 failing-expression error/no-file arms, and 1 SAVEPOINT recovery arm) = 10454.
+cluster_tests 10454
