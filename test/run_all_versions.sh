@@ -392,6 +392,7 @@ SUITES=(
 	storage_row_repair
 	system_columns
 	tablesample
+	temp_table_orphan
 	temporal
 	tid_range_scan
 	tier_partition
