@@ -6942,7 +6942,26 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 		/* DROP already holds AccessExclusiveLock on the relation */
 		rel = relation_open(objectId, NoLock);
 
-		if (rel->rd_tableam == &pgcolumnar_am_methods)
+		/*
+		 * Another backend's temp table (#2497): an orphan a crash left, which
+		 * autovacuum or the next owner of its temp namespace drops, or a live
+		 * session's table a superuser drops. Its pages live in that backend's
+		 * local buffers, and PostgreSQL refuses to read them here, so the
+		 * metapage cannot name the storage id. pgcolumnar.storage can, by
+		 * relation_oid: it names the base storage and each projection's, and
+		 * a rewrite repoints it before its statement ends. Raising instead
+		 * failed the drop, and an orphan then stopped autovacuum for the whole
+		 * database. A temp table is never unlogged, so there is no reset
+		 * storage to forget.
+		 */
+		if (rel->rd_tableam == &pgcolumnar_am_methods && RELATION_IS_OTHER_TEMP(rel))
+		{
+			ListCell   *lc;
+
+			foreach(lc, PgColumnarStorageIdsOfRelation(objectId))
+				pgcolumnar_delete_storage_tree(*(uint64 *) lfirst(lc));
+		}
+		else if (rel->rd_tableam == &pgcolumnar_am_methods)
 		{
 			PgColumnarMetapage meta;
 			uint64		storageId;

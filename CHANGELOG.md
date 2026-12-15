@@ -1170,6 +1170,15 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- Another backend's columnar temp table can now be dropped (#2497). The drop
+  read the table's metapage for its storage id, and PostgreSQL refuses to read
+  another backend's temp relation. So a temp table that a crash orphaned
+  failed autovacuum every naptime, before it reached any other table of that
+  database. A superuser's `DROP TABLE` or `DROP SCHEMA pg_temp_N CASCADE`
+  failed the same way, for an orphan and for a live session's table. So did
+  the next backend given that temp namespace, which could create no temp
+  table. Such a drop now finds the storage ids in `pgcolumnar.storage` by
+  relation oid and deletes their catalog rows as before.
 - A database upgraded to `1.0-alpha5` from `1.0-dev` or `1.0-alpha` now has the
   comments on the `pgcolumnar_iceberg` and `pgcolumnar_iceberg_catalog`
   foreign-data wrappers that a fresh install has (#2492). The alpha4 to alpha5
