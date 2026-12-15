@@ -3278,5 +3278,6 @@ guard_tests 967
 # #2486 (OffgridwithJD), merged onto ed0396d0 (#2488): 10382 + 57 (test_hash_fn_query.py: fifty type-and-arm
 # cases, four bloom premises, the cancel test, the documented read-visibility limit and the own-table
 # write refusal) = 10439.
-# #2476 (OffgridwithJD), merged onto a2dd2c58 (#2489): 10439 + 79 (test_acl_recheck_after_lock.py: the REVOKE, policy, server-USAGE and partition races with their heap and core controls) = 10518.
-cluster_tests 10518
+# restated by jdatcmd onto a2dd2c58: 10439 + 3 (this branch's tests) = 10442.
+# #2476 test_acl_recheck_after_lock.py (OffgridwithJD), merged onto fb917169 (#2490): 10442 + 79 = 10521.
+cluster_tests 10521
