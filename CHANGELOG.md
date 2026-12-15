@@ -1186,6 +1186,14 @@ true until the next version shipped.
   function's read of the table being written does not see the rows its own
   statement has buffered, where heap's would through an index on the type.
   `test/hash_fn_query.sh` and `test_hash_fn_query.py`.
+- The maintenance daemon reclusters a table on exactly its declared sort key,
+  whatever characters the column names hold (#2487). It joined the key into
+  one string on commas and split it again, so a column whose name holds a
+  comma was read as two: a table keyed on `"c,d"` was reclustered on the
+  columns `c` and `d`, and recorded as sorted on `{c,d}`. The daemon now hands
+  `recluster` and `recluster_hilbert` the key array's own quoted text form,
+  cast back to `name[]`. `test/autovacuum_sort_key.sh` and
+  `test_autovacuum_sort_key.py`.
 - A table's owner can now set and reset its pgcolumnar options without being a
   superuser (#2477). Before, every route refused them with `42501`, because
   `pgcolumnar.options` has no `GRANT`. That covered `ALTER TABLE ... SET` and
