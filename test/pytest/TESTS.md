@@ -7987,13 +7987,41 @@ The pytest twin of `test/maintenance_crash.sh` (#1341), every check by the shell
 
 ## 124. test_serializable.py: SERIALIZABLE refuses a write skew on a columnar table
 
-The pytest twin of `test/serializable.sh` (#1341), every check by the shell's name. Two serializable transactions each read what the other is about to change, then each write; SSI must refuse the second with 40001 ("read/write dependencies") and the invariant must hold, on a columnar table as on heap. Each error is tagged with its step: columnar raises at the second write, which waits for the first commit, and heap at the second COMMIT, so the checks hold the refusal, not the step. At REPEATABLE READ the same interleavings must commit both transactions, on both tables, so a 40001 from anything but SSI cannot pass. Four shapes: two doctors taken off call in one row group and in two, and someone put on call in an empty ward after a scan of the whole table and after an index scan. The protection comes from heap SSI on pgColumnar's catalog tables, and an arm pins the SIRead locks a serializable read takes on `row_group` and `delete_vector`. The second write runs in a thread, because on columnar a write to a row group another session is changing waits for that session to commit.
+The pytest twin of `test/serializable.sh` (#1341), every check by the shell's name. Two serializable transactions each read what the other is about to change, then each write; SSI must refuse the second with 40001 ("read/write dependencies") and the invariant must hold, on a columnar table as on heap. Each error is tagged with its step: columnar raises at the second write, which waits for the first commit, and heap at the second COMMIT, so the checks hold the refusal, not the step. At REPEATABLE READ the same interleavings must commit both transactions, on both tables, so a 40001 from anything but SSI cannot pass. Four shapes: two doctors taken off call in one row group and in two, and someone put on call in an empty ward after a scan of the whole table and after an index scan. The second write runs in a thread, because on columnar a write to a row group another session is changing waits for that session to commit.
+
+The same doctors are then deleted rather than updated (#2498). The shapes:
+- in one row group;
+- with the first committing before the second deletes;
+- with a delete vector already in the group;
+- an UPDATE against a DELETE, in each order;
+- a DELETE against an INSERT;
+- in two row groups;
+- read through an index.
+
+Before #2498 a skew of two DELETEs in one row group committed both transactions. The second delete updates the first one's newer `delete_vector` row in place, and the first reader never read that version.
+
+The protection has two parts, and an arm pins each:
+- a serializable read takes a relation-level SIRead lock on the columnar table, by a scan, through an index and by ctid. Every write checks it;
+- the read also takes SIRead locks on the `row_group` and `delete_vector` catalog tables.
+
+**Removal proof for #2498, PG 18, both harnesses:**
+
+| mutant | what fails |
+| --- | --- |
+| no lock in `PgColumnarBeginReadWithStorage` | the lock arm, and the four one-row-group delete arms |
+| no lock in the index fetch | the lock arm, and the index arm |
+| no lock in the row-version fetch | the lock arm |
+| no conflict check in `pgcolumnar_tuple_delete` | the four one-row-group delete arms, and the index arm |
+| main's two source files | the lock arm, the four one-row-group delete arms, and the index arm |
+| no conflict check in `pgcolumnar_tuple_update`, or in the two insert paths | nothing |
+
+The last row survives because an update or insert always adds a new row group. Its `row_group` catalog insert conflicts with the other reader's catalog lock, so heap SSI on the catalog catches it even without the check. The checks stay, as heap has them.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_serializable_refuses_a_write_skew` | the catalog SIRead locks, the four write skews refused by SSI with 40001 against heap, and the REPEATABLE READ controls |
+| `test_serializable_refuses_a_write_skew` | the catalog and relation SIRead locks, the update, insert and delete write skews refused by SSI with 40001 against heap, and the REPEATABLE READ controls |
 
 ## 125. test_rls_direct_storage.py: the direct-storage paths refuse a caller a policy restricts
 

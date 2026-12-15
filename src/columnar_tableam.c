@@ -35,6 +35,7 @@
 #include "catalog/storage_xlog.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
+#include "storage/predicate.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "commands/trigger.h"
@@ -1709,6 +1710,25 @@ pgcolumnar_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
  * insert callbacks
  * ------------------------------------------------------------------------- */
 
+/*
+ * pgcolumnar_serializable_conflict_in
+ *		Report a write to a columnar table to SSI (#2498).
+ *
+ * A serializable read of a columnar table takes a predicate lock on the whole
+ * relation (PgColumnarBeginReadWithStorage, and the index and row-version
+ * fetches), as heap's sequential scan does. Each write checks it here, as
+ * heap_insert, heap_delete and heap_update do with their own checks. Without
+ * this the only protection was heap SSI on columnar's catalog. That missed a
+ * write skew of two DELETEs in one row group: the second delete updates the
+ * first one's newer delete_vector row in place, which the first reader never read.
+ * A no-op outside SERIALIZABLE.
+ */
+static inline void
+pgcolumnar_serializable_conflict_in(Relation rel)
+{
+	CheckForSerializableConflictIn(rel, NULL, InvalidBlockNumber);
+}
+
 static void
 pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 					  COLUMNAR_TABLE_OPTIONS options,
@@ -1717,6 +1737,7 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	PgColumnarWriteState *writeState = PgColumnarGetWriteState(rel);
 	uint64		rowNumber;
 
+	pgcolumnar_serializable_conflict_in(rel);	/* #2498 */
 	slot_getallattrs(slot);
 
 	/*
@@ -1769,6 +1790,7 @@ pgcolumnar_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	PgColumnarWriteState *writeState = PgColumnarGetWriteState(rel);
 	int			i;
 
+	pgcolumnar_serializable_conflict_in(rel);	/* #2498 */
 	(void) GetCurrentTransactionId();	/* as heap_multi_insert does: see tuple_insert */
 	for (i = 0; i < nslots; i++)
 	{
@@ -2866,6 +2888,9 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	if (all_dead != NULL)
 		*all_dead = false;
 
+	/* a serializable read locks the relation, as a scan does (#2498) */
+	PredicateLockRelation(rel, snapshot);
+
 	ExecClearTuple(slot);
 
 	/*
@@ -2961,6 +2986,9 @@ pgcolumnar_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 								 Snapshot snapshot, TupleTableSlot *slot)
 {
 	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
+
+	/* a serializable read locks the relation, as a scan does (#2498) */
+	PredicateLockRelation(rel, snapshot);
 
 	ExecClearTuple(slot);
 
@@ -3398,6 +3426,8 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		PgColumnarUpdateMemoMoveDelete(PgColumnarStorageId(rel), rowNumber, cid);
 	}
 
+	/* after the waits, before the write, as heap_delete does (#2498) */
+	pgcolumnar_serializable_conflict_in(rel);
 	PgColumnarMarkRowDeleted(rel, rowNumber, cid);
 	return TM_Ok;
 }
@@ -3447,6 +3477,9 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	 * come before the flush that serializes the old row, so a loser waited on
 	 * the winner's key and failed with 23505. Serialize the old row first.
 	 */
+	/* after the waits, before the write, as heap_update does (#2498) */
+	pgcolumnar_serializable_conflict_in(rel);
+
 	hasUnique = PgColumnarHasUniqueIndex(rel);
 	if (hasUnique)
 		PgColumnarSerializeRowNow(rel, oldRowNumber);

@@ -1184,6 +1184,13 @@ true until the next version shipped.
   `native_upgrade_converge` and `extension_upgrade`, and their pytest twins, now
   compare each foreign-data wrapper's comment, owner and ACL as well as its
   handler and validator.
+- At `SERIALIZABLE`, a write skew made of two `DELETE`s in one row group was not
+  detected, and both transactions committed (#2498). Heap fails one with 40001.
+  The same was true when one transaction updated and the other deleted. A
+  serializable read of a columnar table now takes a predicate lock on the whole
+  table, as a heap sequential scan does. Every insert, update and delete checks
+  it. Through an index this is coarser than heap, so a few more transactions can
+  fail with 40001; retry resolves it.
 - A column whose type's hash or btree comparison function runs a query no
   longer crashes the writer (#2486). The writer calls those functions while it
   buffers a row (the hash for the bloom filter, the comparison for the chunk's
