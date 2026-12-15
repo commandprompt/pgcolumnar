@@ -2818,6 +2818,7 @@ PgColumnarRowLockRecordWrite(uint64 storageId, uint64 rowNumber,
 	int16		typlen;
 	bool		typbyval;
 	char		typalign;
+	ArrayType  *arr;
 	HeapTuple	tuple;
 	int			i;
 
@@ -2828,11 +2829,13 @@ PgColumnarRowLockRecordWrite(uint64 storageId, uint64 rowNumber,
 	memset(nulls, false, sizeof(nulls));
 	values[Anum_row_lock_record_storage_id - 1] = Int64GetDatum((int64) storageId);
 	values[Anum_row_lock_record_row_number - 1] = Int64GetDatum((int64) rowNumber);
-	values[Anum_row_lock_record_holders - 1] =
-		PointerGetDatum(construct_array(elems, n, XID8OID, typlen, typbyval, typalign));
+	arr = construct_array(elems, n, XID8OID, typlen, typbyval, typalign);
+	values[Anum_row_lock_record_holders - 1] = PointerGetDatum(arr);
 	tuple = heap_form_tuple(RelationGetDescr(rel), values, nulls);
 	CatalogTupleInsert(rel, tuple);
 	heap_freetuple(tuple);
+	pfree(arr);
+	pfree(elems);
 	table_close(rel, RowExclusiveLock);
 }
 
@@ -2879,6 +2882,7 @@ PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,
 			*xids = palloc(sizeof(TransactionId) * Max(n, 1));
 			for (i = 0; i < n; i++)
 				(*xids)[count++] = XidFromFullTransactionId(DatumGetFullTransactionId(elems[i]));
+			pfree(elems);
 		}
 	}
 	systable_endscan(scan);

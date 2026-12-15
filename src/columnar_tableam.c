@@ -3087,10 +3087,15 @@ pgcolumnar_update_changes_key(Relation rel, uint64 oldRowNumber,
 	Bitmapset  *cols = pgcolumnar_key_columns(rel);
 	Datum	   *values;
 	bool	   *isnull;
+	bool		allocated = false;
+	bool		changed = false;
 	int			m = -1;
 
 	if (bms_is_empty(cols))
+	{
+		bms_free(cols);
 		return false;
+	}
 
 	if (pgcolumnar_key_cache.valid &&
 		pgcolumnar_key_cache.relid == RelationGetRelid(rel) &&
@@ -3105,9 +3110,15 @@ pgcolumnar_update_changes_key(Relation rel, uint64 oldRowNumber,
 	{
 		values = palloc0(sizeof(Datum) * desc->natts);
 		isnull = palloc0(sizeof(bool) * desc->natts);
+		allocated = true;
 		if (!PgColumnarReadRowByNumberCols(rel, SnapshotAny, oldRowNumber,
 										   values, isnull, cols))
+		{
+			pfree(values);
+			pfree(isnull);
+			bms_free(cols);
 			return true;
+		}
 	}
 
 	slot_getallattrs(slot);
@@ -3116,13 +3127,25 @@ pgcolumnar_update_changes_key(Relation rel, uint64 oldRowNumber,
 		Form_pg_attribute att = TupleDescAttr(desc, m);
 
 		if (isnull[m] != slot->tts_isnull[m])
-			return true;
+		{
+			changed = true;
+			break;
+		}
 		if (!isnull[m] &&
 			!datum_image_eq(values[m], slot->tts_values[m], att->attbyval,
 							att->attlen))
-			return true;
+		{
+			changed = true;
+			break;
+		}
 	}
-	return false;
+	if (allocated)
+	{
+		pfree(values);
+		pfree(isnull);
+	}
+	bms_free(cols);
+	return changed;
 }
 
 static bool
@@ -3653,24 +3676,34 @@ pgcolumnar_records_may_exist(uint64 storageId, Snapshot snapshot)
  *		carried to it that is still in progress (section 6, "the tester"). There
  *		is no walk: each UPDATE carried the holders forward, so a hot row costs
  *		what a cold one does.
+ *
+ *		Reads row_lock_record under GetLatestSnapshot() (#2474 review): ON
+ *		CONFLICT DO UPDATE can update a conflicting row whose creating non-key
+ *		UPDATE (and its carried record) committed after the statement's
+ *		snapshot, so the caller's snapshot would miss the record.
  */
 static void
 pgcolumnar_wait_carried(Relation rel, uint64 storageId, uint64 rowNumber,
 						Snapshot snapshot, ItemPointer tid, XLTW_Oper oper)
 {
-	TransactionId *xids;
-	int			n;
+	TransactionId *xids = NULL;
+	int			n = 0;
 	int			i;
+	Snapshot	latest;
 
-	if (snapshot == NULL)
-		snapshot = GetActiveSnapshot();
-	if (!pgcolumnar_records_may_exist(storageId, snapshot))
-		return;
-	n = PgColumnarRowLockRecordRead(storageId, rowNumber, snapshot, &xids);
+	(void) snapshot;
+	PushActiveSnapshot(GetLatestSnapshot());
+	latest = GetActiveSnapshot();
+	if (pgcolumnar_records_may_exist(storageId, latest))
+		n = PgColumnarRowLockRecordRead(storageId, rowNumber, latest, &xids);
+	PopActiveSnapshot();
+
 	for (i = 0; i < n; i++)
 		if (!TransactionIdIsCurrentTransactionId(xids[i]) &&
 			TransactionIdIsInProgress(xids[i]))
 			XactLockTableWait(xids[i], rel, tid, oper);
+	if (xids != NULL)
+		pfree(xids);
 }
 
 /*
@@ -3680,28 +3713,41 @@ pgcolumnar_wait_carried(Relation rel, uint64 storageId, uint64 rowNumber,
  *		"the carried record"). Either a holder's tag came before this capture,
  *		so it is here, or its read came after the writer's mark, so it follows
  *		the forward pointer. Returns how many, in *xids.
+ *
+ *		Reads row_lock_record under GetLatestSnapshot() (#2474 review) for the
+ *		same reason as pgcolumnar_wait_carried: a non-key ON CONFLICT DO UPDATE
+ *		must not drop holders carried by a concurrent UPDATE that committed
+ *		after the statement's snapshot.
  */
 static int
 pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
 						   Snapshot snapshot, TransactionId **xids)
 {
-	TransactionId *carried;
+	TransactionId *carried = NULL;
+	Snapshot	latest;
 	int			n;
 	int			m = 0;
 	int			i;
 	int			j;
 
+	(void) snapshot;
 	*xids = NULL;
 	if (!PgColumnarRowLockRecordPresent())
 		return 0;
 	n = PgColumnarRowTagHolders(rel, oldRowNumber, xids);
 	PgColumnarRowLockHold();	/* a locker here must follow the pointer */
-	if (snapshot == NULL)
-		snapshot = GetActiveSnapshot();
-	if (pgcolumnar_records_may_exist(storageId, snapshot))
-		m = PgColumnarRowLockRecordRead(storageId, oldRowNumber, snapshot, &carried);
+
+	PushActiveSnapshot(GetLatestSnapshot());
+	latest = GetActiveSnapshot();
+	if (pgcolumnar_records_may_exist(storageId, latest))
+		m = PgColumnarRowLockRecordRead(storageId, oldRowNumber, latest, &carried);
+	PopActiveSnapshot();
 	if (m == 0)
+	{
+		if (carried != NULL)
+			pfree(carried);
 		return n;
+	}
 
 	*xids = *xids == NULL ? palloc(sizeof(TransactionId) * m)
 		: repalloc(*xids, sizeof(TransactionId) * (n + m));
@@ -3717,6 +3763,7 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
 		if (!dup)
 			(*xids)[n++] = carried[i];
 	}
+	pfree(carried);
 	return n;
 }
 
@@ -4053,6 +4100,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	if (nholders > 0)
 		PgColumnarRowLockRecordWrite(PgColumnarStorageId(rel), rowNumber,
 									 holders, nholders);
+	if (holders != NULL)
+		pfree(holders);
 
 	/*
 	 * The new version is a new row number. Projections store that number as
@@ -4192,14 +4241,21 @@ pgcolumnar_open_mark(Relation rel, uint64 storageId, uint64 row,
 	return true;
 }
 
+typedef struct FollowTaken
+{
+	uint64		row;
+	uint8		fresh;
+} FollowTaken;
+
 /*
  * pgcolumnar_follow_release
- *		SKIP LOCKED: a skipped row must not stay locked, so the tags the follow
- *		took fresh on later versions go too (#2095 step 4 recheck, finding 2).
- *		Any other result keeps them, to the end of the transaction.
+ *		SKIP LOCKED: a skipped row must not stay locked, so the tags (and any
+ *		newly acquired escalation gates) the follow took fresh on later versions
+ *		go too (#2095 step 4 recheck, finding 2; #2474 review). Any other result
+ *		keeps them, to the end of the transaction.
  */
 static void
-pgcolumnar_follow_release(Relation rel, const uint64 *taken, int ntaken,
+pgcolumnar_follow_release(Relation rel, const FollowTaken *taken, int ntaken,
 						  LockTupleMode mode, TM_Result r)
 {
 	int			i;
@@ -4207,7 +4263,7 @@ pgcolumnar_follow_release(Relation rel, const uint64 *taken, int ntaken,
 	if (r != TM_WouldBlock)
 		return;
 	for (i = 0; i < ntaken; i++)
-		PgColumnarRowTagRelease(rel, taken[i], mode);
+		PgColumnarRowTagRelease(rel, taken[i].row, mode, taken[i].fresh);
 }
 
 /*
@@ -4362,7 +4418,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						  TM_FailureData *tmfd, TupleTableSlot *slot)
 {
 	int			hops;
-	uint64	   *taken = NULL;	/* rows whose tag this call took fresh */
+	FollowTaken *taken = NULL;	/* rows whose tag/gates this call took fresh */
 	int			ntaken = 0;
 	int			maxtaken = 0;
 	TM_Result	result;
@@ -4370,7 +4426,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 	for (hops = 0; hops < 100000; hops++)
 	{
 		TM_Result	r;
-		bool		fresh;
+		uint8		fresh;
 		TransactionId xwait;
 		uint8		kind;
 
@@ -4408,15 +4464,17 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		 * (#2461), so it joins the list only once the pin is held.
 		 */
 		r = PgColumnarRowGroupPin(rel, forward, mode, wait_policy, &fresh);
-		if (fresh)
+		if (fresh != 0)
 		{
 			if (ntaken == maxtaken)
 			{
 				maxtaken = Max(8, maxtaken * 2);
-				taken = taken == NULL ? palloc(sizeof(uint64) * maxtaken)
-					: repalloc(taken, sizeof(uint64) * maxtaken);
+				taken = taken == NULL ? palloc(sizeof(FollowTaken) * maxtaken)
+					: repalloc(taken, sizeof(FollowTaken) * maxtaken);
 			}
-			taken[ntaken++] = forward;
+			taken[ntaken].row = forward;
+			taken[ntaken].fresh = fresh;
+			ntaken++;
 		}
 		if (r != TM_Ok)
 		{
@@ -4466,6 +4524,8 @@ reread:
 		tmfd->xmax = xwait;
 		if (wait_policy == LockWaitBlock)
 		{
+			bool		releaseTag = ((fresh & PGCOLUMNAR_ROW_FRESH_TAG) != 0);
+
 			/*
 			 * #2461: the writer tests this version's tag after it publishes its
 			 * mark, so wait holding no tag of it taken fresh in this call, then
@@ -4477,18 +4537,22 @@ reread:
 			 * wait ends, and only then fails with 40001. Heap fails it at once
 			 * (measured, review N2: the "documented:" arm in row_lock_pin).
 			 */
-			if (fresh)
+			if (releaseTag)
 			{
-				Assert(ntaken > 0 && taken[ntaken - 1] == row);
+				Assert(ntaken > 0 && taken[ntaken - 1].row == row);
 				ntaken--;
-				PgColumnarRowTagRelease(rel, row, mode);
+				PgColumnarRowTagRelease(rel, row, mode, PGCOLUMNAR_ROW_FRESH_TAG);
 			}
 			XactLockTableWait(xwait, rel, NULL, XLTW_None);
-			if (fresh)
+			if (releaseTag)
 			{
 				(void) PgColumnarRowTagLock(rel, row, mode, LockWaitBlock, &fresh);
-				if (fresh)
-					taken[ntaken++] = row;
+				if (fresh != 0)
+				{
+					taken[ntaken].row = row;
+					taken[ntaken].fresh = fresh;
+					ntaken++;
+				}
 			}
 
 			/*
@@ -4595,7 +4659,7 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	uint64		storageId = PgColumnarStorageId(rel);
 	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 	TM_Result	result;
-	bool		fresh;
+	uint8		fresh;
 	bool		live;
 	bool		follow = false;
 	TransactionId followWriter = InvalidTransactionId;	/* B2 */
@@ -4642,8 +4706,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if (result != TM_Ok)
 	{
 		/* SKIP LOCKED: a skipped row must not stay locked */
-		if (fresh)
-			PgColumnarRowTagRelease(rel, rowNumber, mode);
+		if (fresh != 0)
+			PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
 		return result;
 	}
 
@@ -4698,8 +4762,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		if (TransactionIdIsCurrentTransactionId(xwait))
 		{
 			/* a mark the checks above missed: no command id is known */
-			if (fresh)
-				PgColumnarRowTagRelease(rel, rowNumber, mode);
+			if (fresh != 0)
+				PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
 			tmfd->xmax = xwait;
 			if (!pgcolumnar_own_mark(rel, storageId, rowNumber, &tmfd->cmax))
 				tmfd->cmax = InvalidCommandId;
@@ -4722,16 +4786,18 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		tmfd->xmax = xwait;
 		if (wait_policy == LockWaitBlock)
 		{
+			bool		releaseTag = ((fresh & PGCOLUMNAR_ROW_FRESH_TAG) != 0);
+
 			/*
 			 * #2461: the writer tests the tag after it publishes its mark. Wait
 			 * holding no tag taken fresh in this call, or the writer waits on
 			 * it while this waits on the writer: 40P01, where heap has none.
 			 * Then take it again; the loop reads the marks again after it.
 			 */
-			if (fresh)
-				PgColumnarRowTagRelease(rel, rowNumber, mode);
+			if (releaseTag)
+				PgColumnarRowTagRelease(rel, rowNumber, mode, PGCOLUMNAR_ROW_FRESH_TAG);
 			XactLockTableWait(xwait, rel, tid, XLTW_Lock);
-			if (fresh)
+			if (releaseTag)
 				(void) PgColumnarRowTagLock(rel, rowNumber, mode, LockWaitBlock,
 											&fresh);
 		}
@@ -4749,8 +4815,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 						 errmsg("could not obtain lock on row in relation \"%s\"",
 								RelationGetRelationName(rel))));
 			/* SKIP LOCKED: a skipped row must not stay locked */
-			if (fresh)
-				PgColumnarRowTagRelease(rel, rowNumber, mode);
+			if (fresh != 0)
+				PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
 			return TM_WouldBlock;
 		}
 
@@ -4814,8 +4880,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		if (result != TM_Ok)
 		{
 			/* SKIP LOCKED: a skipped row must not stay locked */
-			if (result == TM_WouldBlock && fresh)
-				PgColumnarRowTagRelease(rel, rowNumber, mode);
+			if (result == TM_WouldBlock && fresh != 0)
+				PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
 			return result;
 		}
 	}

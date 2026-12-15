@@ -13213,13 +13213,18 @@ row_lock_pin	row_lock_pin	a child INSERT whose foreign-key check follows a non-k
 row_lock_pin	row_lock_pin	a child INSERT whose foreign-key check paused before the follow tags the new version fails with 23503 when a committed DELETE removed that version meanwhile	15;16;17;18;19	2026-12-09	columnar_tableam.c: the follow grants a version with no open writer without reading it at the latest snapshot (FOLLOWNOLIVE, D2)
 row_lock_pin	row_lock_pin	a child INSERT whose foreign-key check paused before the follow tags the new version fails with 40001 when a committed UPDATE changed that version's key meanwhile	15;16;17;18;19	2026-12-09	columnar_tableam.c: the follow grants a version with no open writer without reading it at the latest snapshot (FOLLOWNOLIVE, D2)
 row_lock_pin	row_lock_pin	a child INSERT whose foreign-key check paused before the follow tags the new version succeeds when a committed non-key UPDATE replaced that version meanwhile	15;16;17;18;19	2026-12-09	columnar_tableam.c before DEF-2: a committed non-key UPDATE of the followed version gives TM_Updated, so 40001
+row_lock_pin	row_lock_pin	a key-changing ON CONFLICT DO UPDATE that waited for a non-key UPDATE still waits for an open child INSERT's carried FOR KEY SHARE and leaves no orphan	15;16;17;18;19	2026-12-14	columnar_tableam.c: pgcolumnar_wait_carried reads row_lock_record under caller snapshot instead of GetLatestSnapshot (#2474 review)
+row_lock_pin	row_lock_pin	a non-key ON CONFLICT DO UPDATE that waited for a non-key UPDATE carries an open child INSERT's FOR KEY SHARE forward so a DELETE waits and leaves no orphan	15;16;17;18;19	2026-12-14	columnar_tableam.c: pgcolumnar_capture_holders reads row_lock_record under caller snapshot instead of GetLatestSnapshot (#2474 review)
+row_lock_pin	row_lock_pin	a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table	15;16;17;18;19	2026-12-14	columnar_row_lock.c: PgColumnarRowTagLock checks only exact lockmode in LockHeldByMe instead of mode or stronger (#2474 review)
 row_lock_pin	row_lock_pin	a writer paused between its publish and its tag test waits for the rewrite, not for a FOR UPDATE that came later and waits for the rewrite's pin	15;16;17;18;19	2026-12-09	columnar_row_lock.c: the locker keeps the tag it took fresh across its pin wait (KEEPTAGPIN)
+row_lock_pin	row_lock_pin	an escalated SKIP LOCKED that skips a busy row on another table releases its newly taken gates so a free row on that table stays lockable NOWAIT	15;16;17;18;19	2026-12-14	columnar_row_lock.c: escalated SKIP LOCKED keeps newly acquired ROW_GATE_ESCALATORS and mode gate when skipping a busy row (#2474 review)
 row_lock_pin	row_lock_pin	an escalating FOR KEY SHARE goes on while a FOR UPDATE passer waits at another mode's gate: the waiting passer holds no gate	15;16;17;18;19	2026-12-10	columnar_row_lock.c: a waiting passer holds the gates before the one it waits at (PASSWAITHOLD), or escalators take their gate in AccessExclusive (ESCEXCL)
 row_lock_pin	row_lock_pin	an escalating FOR SHARE refused only by a passer queued at its gate waits in the queue, and the deadlock detector lets it on	15;16;17;18;19	2026-12-10	columnar_row_lock.c: an escalator refused by the queue alone keeps trying outside it (SPINFOREVER)
 row_lock_pin	row_lock_pin	an escalator waiting at its gate for a locker that waits on it is a deadlock: one gets 40P01, and neither hangs	15;16;17;18;19	2026-12-10	columnar_row_lock.c: an escalator waits for the escalators' gate outside the lock manager (ESCSPINH)
 row_lock_pin	row_lock_pin	compact_rewrite skips the row group of a row whose carried record names a running FOR KEY SHARE, a DELETE of that row waits for it, and once it ends the rewrite moves the row	15;16;17;18;19	2026-12-09	columnar_vacuum.c: the rewrite ignores a live carried record (NORECORDSKIP), or keeps a record whose holders ended (RECORDPINSFOREVER)
 row_lock_pin	row_lock_pin	documented: a REPEATABLE READ writer of a version the follow moved on past, still holding its tag, waits on that tag before it fails with 40001	15;16;17;18;19	never	-
 row_lock_pin	row_lock_pin	documented: a child INSERT whose foreign-key check pauses between its tag and its pin while compact_rewrite moves the parent row gets 40001 at READ COMMITTED	15;16;17;18;19	never	-
+row_lock_pin	row_lock_pin	expire keeps the row group of a moved row whose carried record names an open child INSERT's FOR KEY SHARE, and retires it once the holder commits	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_expire does not check PgColumnarRowLockRecordLiveRows (#2474 review)
 row_lock_pin	row_lock_pin	expire keeps the row group of a row held FOR KEY SHARE past its retention, and retires the other old group	15;16;17;18;19	2026-12-09	columnar_vacuum.c: expire takes no pin (NOEXPIREPIN), and on main it retires the locked row
 row_lock_pin	row_lock_pin	heap control: a 78-row FOR KEY SHARE goes on beside a 1500-row FOR SHARE and a FOR UPDATE of another row	15;16;17;18;19	never	heap control
 row_lock_pin	row_lock_pin	heap control: a 78-row FOR SHARE goes on beside a FOR SHARE holder that waits for it and a FOR UPDATE of another row	15;16;17;18;19	never	heap control
@@ -13229,6 +13234,10 @@ row_lock_pin	row_lock_pin	heap control: a FOR UPDATE NOWAIT of a free row gets i
 row_lock_pin	row_lock_pin	heap control: a FOR UPDATE NOWAIT of a row a 1500-row FOR KEY SHARE holds gets 55P03	15;16;17;18;19	never	heap control
 row_lock_pin	row_lock_pin	heap control: a FOR UPDATE that waited on a table lock that then rolled back is granted, and a non-key UPDATE of the row waits for it	15;16;17;18;19	never	-
 row_lock_pin	row_lock_pin	heap control: a FOR UPDATE that waited on an open DELETE that then rolled back is granted, and a non-key UPDATE of the row waits for it	15;16;17;18;19	never	-
+row_lock_pin	row_lock_pin	heap control: a SKIP LOCKED that skips a busy row after 1022 locks on another table leaves a free row on that table lockable NOWAIT	15;16;17;18;19	never	heap control
+row_lock_pin	row_lock_pin	heap control: a key-changing ON CONFLICT DO UPDATE that waited for a non-key UPDATE still waits for an open child INSERT's FOR KEY SHARE and leaves no orphan	15;16;17;18;19	never	heap control
+row_lock_pin	row_lock_pin	heap control: a non-key ON CONFLICT DO UPDATE that waited for a non-key UPDATE keeps an open child INSERT's FOR KEY SHARE so a DELETE waits and leaves no orphan	15;16;17;18;19	never	heap control
+row_lock_pin	row_lock_pin	heap control: a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while another session locks 1500 other rows FOR UPDATE	15;16;17;18;19	never	heap control
 row_lock_pin	row_lock_pin	heap control: past the budget, b's FOR NO KEY UPDATE of a row a holds FOR SHARE waits for a	15;16;17;18;19	never	heap control
 row_lock_pin	row_lock_pin	heap control: past the budget, b's FOR SHARE of a row a holds FOR KEY SHARE does not wait for a	15;16;17;18;19	never	heap control
 row_lock_pin	row_lock_pin	heap control: past the budget, b's FOR SHARE of a row a holds FOR SHARE does not wait for a	15;16;17;18;19	never	heap control
@@ -15718,6 +15727,38 @@ wal_envelope	wal_envelope	the delay is cleared after the truncate	15;16;17;18;19
 wal_envelope	wal_envelope	the one btree record is XLOG_BTREE_REUSE_PAGE, in PgColumnarLogReuseConflict, with no block registered	15;16;17;18;19	2026-12-07	columnar_storage.c: a second btree XLogInsert in PgColumnarLogReuseConflict;columnar_storage.c: the btree record type XLOG_BTREE_DELETE, not XLOG_BTREE_REUSE_PAGE;columnar_storage.c: the conflict record written under RM_HEAP2_ID;the code before #2440: two direct XLogInserts and no PgColumnarLogReuseConflict
 wal_envelope	wal_envelope	the record is written inside the critical section	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the critical section entered after the record;the truncate record written under RM_XLOG_ID
 wal_envelope	wal_envelope	the truncate record covers the main fork only	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the truncate record's flags set to SMGR_TRUNCATE_ALL
+wide_table_projection	wide_table_projection	a column past the populated ones, entirely NULL :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	a column past the populated ones, entirely NULL :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	after deleting every seventh row, the survivors still decode :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	after deleting every seventh row, the survivors still decode :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	after the delete, a qual on a column the target list never selects :: columnar==heap	15;16;17;18;19	2026-12-11	columnar_reader.c: the filtered path drops the cursor walk for a deleted row, so pgcolumnar_native_next_row leaves the wanted columns unadvanced
+wide_table_projection	wide_table_projection	after the delete, a qual on a column the target list never selects :: on==off	15;16;17;18;19	2026-12-11	columnar_reader.c: the filtered path drops the cursor walk for a deleted row, so pgcolumnar_native_next_row leaves the wanted columns unadvanced
+wide_table_projection	wide_table_projection	an ADD COLUMN default survives the bulk fill :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	an ADD COLUMN default survives the bulk fill :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	an unprunable qual, so the filter runs per row :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	an unprunable qual, so the filter runs per row :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	and about what the heap of the same width costs for the same data	15;16;17;18;19	2026-12-11	main before #2478: the row producer bounded by the relation, not the projection (src/columnar_reader.c at 238eeb69)
+wide_table_projection	wide_table_projection	every populated column at once :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	every populated column at once :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	one column, aggregated :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	one column, aggregated :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	one column, hashed in order :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	one column, hashed in order :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	ordered by a projected column :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	ordered by a projected column :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	premise: the heap scan was measured	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	premise: the narrow scan was measured	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	premise: the wide scan was measured	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	qual on a column the target list never selects :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	qual on a column the target list never selects :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	qual on one column, a different one selected :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	qual on one column, a different one selected :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	reading one column of a 400-column table costs about what it costs in a 4-column one	15;16;17;18;19	2026-12-11	main before #2478: the row producer bounded by the relation, not the projection (src/columnar_reader.c at 238eeb69)
+wide_table_projection	wide_table_projection	the added column alone, projected by itself :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	the added column alone, projected by itself :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	two of the three populated columns :: columnar==heap	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	two of the three populated columns :: on==off	15;16;17;18;19	never	-
+wide_table_projection	wide_table_projection	whole-row reference, which forces the all-columns path :: columnar==heap	15;16;17;18;19	never	-
 write_fsst_compressed	write_fsst_compressed	FSST is not chosen for text the codec compresses better alone	15;16;17;18;19	2026-10-19	FSST kept however the codec scores it, and the post-codec encoding choice (#1132) off by default
 write_fsst_compressed	write_fsst_compressed	FSST is not chosen where it cost 5.8x the write time for a larger file	15;16;17;18;19	2026-10-19	FSST kept however the codec scores it, and the post-codec encoding choice (#1132) off by default
 write_fsst_compressed	write_fsst_compressed	FSST is still chosen where it genuinely wins after compression	15;16;17;18;19	2026-10-19	FSST always dropped (if (true) on the keep/drop decision);a reused HELPS verdict read as HURTS
