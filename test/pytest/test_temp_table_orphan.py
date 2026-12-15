@@ -12,7 +12,8 @@ namespace, which empties it before its first temp table.
 The hook now finds such a relation's storage ids in pgcolumnar.storage by relation_oid.
 Each arm checks that the drop succeeds, as heap's does, and that no catalog row is left for
 the table's storage ids or its oid. The tables carry an index, six row groups, deleted rows
-and an options row.
+and an options row. The orphan autovacuum drops has a projection too, so the drop must
+delete two storage ids.
 
 A PRIVATE CLUSTER, crashed twice with pg_ctl -m immediate, with autovacuum on a one-second
 naptime for one phase. The holding sessions are open connections, which is all a temp
@@ -205,10 +206,19 @@ def _scenario(pgc_cluster, r):
         restart()
         dsn = c.dsn("tto_av")
         _try(dsn, "CREATE TABLE bloat (id int) WITH (autovacuum_vacuum_threshold = 0, autovacuum_vacuum_scale_factor = 0)")
-        held.append(_hold(dsn, _rich("c1") + ["CREATE TEMP TABLE hc (id int)"]))
+        # c1 has a projection too, so its rows hang off two storage ids, and the drop must
+        # delete both: the lookup returns them in no fixed order (#2497 review)
+        rc = _rich("c1")
+        rc = rc[:2] + ["SELECT pgcolumnar.add_projection('c1', 'c1_by_v', ARRAY['v', 'id'], ARRAY['v'])"] + rc[2:]
+        held.append(_hold(dsn, rc + ["CREATE TEMP TABLE hc (id int)"]))
         c1, hc = _num(_relid(dsn, "c1")), _num(_relid(dsn, "hc"))
         c1_ids = _ids(dsn, c1)
-        r["c1 rich"] = _one(dsn, f"SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = ANY('{c1_ids}')")
+        r["c1 rich"] = _one(dsn, f"SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = ANY('{c1_ids}')"
+                                 " AND storage_id NOT IN (SELECT proj_storage_id FROM pgcolumnar.projection WHERE proj_storage_id <> storage_id)")
+        r["c1 proj"] = _one(dsn, f"SELECT (SELECT count(*) FROM pgcolumnar.storage WHERE relation_oid = {c1}) || '|' ||"
+                                 " (SELECT count(*) > 1 FROM pgcolumnar.row_group WHERE storage_id IN"
+                                 " (SELECT proj_storage_id FROM pgcolumnar.projection"
+                                 f" WHERE storage_id = ANY('{c1_ids}') AND proj_storage_id <> storage_id))")
         crash()
         _try(dsn, "INSERT INTO bloat SELECT generate_series(1, 10000)")
         _try(dsn, "DELETE FROM bloat")
@@ -312,6 +322,8 @@ def test_a_later_backend_given_the_orphans_namespace(tto, expect):
 def test_autovacuum_drops_the_orphans(tto, expect):
     if _runnable(tto, expect):
         expect.text(tto["c1 rich"], "6", "premise: c1 has six row groups")
+        expect.text(tto["c1 proj"], "2|true",
+                    "premise: c1 has a projection with row groups, so pgcolumnar.storage holds two rows for it")
         expect.text(tto["av heap"], "gone", "control: autovacuum drops an orphaned heap temp table")
         expect.text(tto["av c1"], "gone", "autovacuum drops an orphaned columnar temp table")
 

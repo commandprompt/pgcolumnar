@@ -18,7 +18,8 @@
 # by relation_oid, and deletes their rows as before. So each arm checks two
 # things: the drop succeeds, as heap's does, and no catalog row is left for the
 # table's storage ids or its oid. The tables carry real metadata: an index,
-# several row groups, deleted rows and an options row.
+# several row groups, deleted rows and an options row. The orphan autovacuum
+# drops has a projection too, so the drop must delete two storage ids.
 #
 # THE CLUSTER IS A PRIVATE ONE, because it is crashed with pg_ctl -m immediate,
 # twice, and runs autovacuum with a one-second naptime for one phase.
@@ -210,12 +211,20 @@ tstop
 tstart
 DB=tto_av
 TQ "CREATE TABLE bloat (id int) WITH (autovacuum_vacuum_threshold = 0, autovacuum_vacuum_scale_factor = 0)" >/dev/null
+# c1 has a projection too, so its rows hang off two storage ids, and the drop
+# must delete both: the lookup returns them in no fixed order (#2497 review).
 mapfile -t RC < <(rich c1)
+RC=("${RC[@]:0:2}" "SELECT pgcolumnar.add_projection('c1', 'c1_by_v', ARRAY['v', 'id'], ARRAY['v'])" "${RC[@]:2}")
 hold 603 "${RC[@]}" "CREATE TEMP TABLE hc (id int)"
 C1="$(relid c1)"; HC="$(relid hc)"
 C1_IDS="$(ids "$C1")"
 check "premise: c1 has six row groups" \
-	"$(TQ "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = ANY('$C1_IDS')")" "6"
+	"$(TQ "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = ANY('$C1_IDS')
+		AND storage_id NOT IN (SELECT proj_storage_id FROM pgcolumnar.projection WHERE proj_storage_id <> storage_id)")" "6"
+check "premise: c1 has a projection with row groups, so pgcolumnar.storage holds two rows for it" \
+	"$(TQ "SELECT (SELECT count(*) FROM pgcolumnar.storage WHERE relation_oid = ${C1:-0}) || '|' ||
+		(SELECT count(*) > 1 FROM pgcolumnar.row_group WHERE storage_id IN
+			(SELECT proj_storage_id FROM pgcolumnar.projection WHERE storage_id = ANY('$C1_IDS') AND proj_storage_id <> storage_id))")" "2|true"
 tcrash
 tstart
 TQ "INSERT INTO bloat SELECT generate_series(1, 10000)" >/dev/null
