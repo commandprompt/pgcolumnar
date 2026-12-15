@@ -35,6 +35,7 @@
 #include "utils/rangetypes.h"
 #include "port/atomics.h"
 #include "port/pg_bitutils.h"
+#include "storage/predicate.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
@@ -751,6 +752,13 @@ PgColumnarBeginReadWithStorage(Relation rel, Snapshot snapshot,
 	 * id, is judged by the base relation's rewrite too.
 	 */
 	PgColumnarCheckRewriteSnapshot(rel, snapshot);
+
+	/*
+	 * A serializable read locks the whole relation for SSI, as heap's sequential
+	 * scan does, and each write checks it (#2498). PredicateLockRelation is a
+	 * no-op for a non-MVCC snapshot or outside SERIALIZABLE.
+	 */
+	PredicateLockRelation(rel, snapshot);
 
 	/*
 	 * Resolve each column's missing value once, for stripes that predate an
