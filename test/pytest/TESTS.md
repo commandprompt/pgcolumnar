@@ -19840,7 +19840,7 @@ Ledger: 28 rows, all on 15;16;17;18;19, 12 dated 2026-12-14 (the catalog arm and
 
 ## 452. test_projection_virtual_generated.py: add_projection refuses a PostgreSQL 18+ virtual generated column
 
-The twin of `test/projection_virtual_generated.sh`, with the same 23 check names (#2494). pgColumnar stores no data for a virtual generated column (`attgenerated = 'v'`). A query on the table is right, because the rewriter expands the column into its expression. A projection is read directly, though. `add_projection` accepted a virtual column, in `columns` or as the sort key, and the projection then held NULL for it in every row. A virtual sort key ordered nothing.
+The twin of `test/projection_virtual_generated.sh`, with the same 43 check names (#2494, #2503). pgColumnar stores no data for a virtual generated column (`attgenerated = 'v'`). A query on the table is right, because the rewriter expands the column into its expression. A projection is read directly, though. `add_projection` accepted a virtual column, in `columns` or as the sort key, and the projection then held NULL for it in every row. A virtual sort key ordered nothing.
 
 The fix refuses one in `add_projection` with 0A000, naming the column, as PostgreSQL 18 refuses an index on one. The check runs before the sort-key subset check. The two sort-key arms put the virtual column in `sort_key` and not in `columns`, so only a check of `sort_key` gives 0A000 there; without it the subset check gives 22023.
 
@@ -19863,6 +19863,32 @@ Red on main (fb917169), and the two removal mutants, on PG 18.7 cassert and PG 1
 
 Ledger: 23 rows on 15;16;17;18;19, 16 dated and 7 `never`: the four controls and the three premises.
 
+**The same stale declaration, met by a rewrite or a crash reset (#2503).** Two other paths build a projection straight from its declaration, without `add_projection`:
+- the repair after a table rewrite;
+- the first write after the crash reset of an unlogged table.
+
+Both built the stale declaration, with NULL for the virtual column, after `rebuild_projections()` had warned that it could not. Each now skips it with the same WARNING, SQLSTATE and HINT. The declaration stays, so `drop_projection` still removes it.
+
+The rewrite arm uses `pvw`, with a stale declaration, one with `v` only in its sort key, and a good one. `ALTER TABLE pvw ALTER COLUMN k TYPE bigint` is the rewrite. The crash arm uses an unlogged `pvu`, with a stale declaration and a good projection. It stops the server with `-m immediate` on a private cluster, then writes to the table. The good declaration holds a STORED generated column, so a skip of every generated column fails its control. A query of `v` is compared with a heap table with the same rows.
+
+Red on #2499's head (ba786683), and the mutants, on PG 18.7 cassert:
+
+| run | shell checks red | twin tests red |
+| --- | --- | --- |
+| ba786683 | 9 of 40: the five rewrite arms and the four crash-reset arms | 9 of 40 |
+| the skip removed from the rewrite repair | 5 of 40: the five rewrite arms | 5 of 40 |
+| the skip removed from the crash reset | 4 of 40: the four crash-reset arms | 4 of 40 |
+| any generated column skipped, STORED included | 4 of 40: both good-declaration controls, the crash-reset WARNING and HINT | 4 of 40 |
+| every declaration on a table with a virtual column skipped | 4 of 40: the same four | 4 of 40 |
+| `sort_key` not checked | 1 of 40: the sort-key-only arm | 1 of 40 |
+| merged onto #2499's 4daf523a, the arms expecting the schema-qualified `public.pvw` and `public.pvu`, with the C still printing through `regclassout` (PG 18.7 cassert) | 5 of 43: both WARNINGs, both HINTs, the sort-key-only arm | 5 of 43 |
+
+The sort-key-only declaration is in the rewrite arm alone. `add_projection` never records a sort key outside `columns`. Materialising one raises 22023, which the rewrite catches and the crash-reset write does not.
+
+Since #2483 pinned `rebuild_projections()`'s `search_path`, it names the table schema-qualified. The C path printed it through `regclassout` under the caller's `search_path`, so the same WARNING named `public.pvr_bad` from one path and `pvw` from the other. It now prints `quote_qualified_identifier` of the schema and table, so both paths agree, and the HINT works from any `search_path` (#2499 review).
+
+Ledger for #2503: 20 rows on 15;16;17;18;19, 11 dated and 9 `never`: the five premises and four controls.
+
 ### Every test
 
 | test | what it holds |
@@ -19872,3 +19898,5 @@ Ledger: 23 rows on 15;16;17;18;19, 16 dated and 7 `never`: the four controls and
 | `test_ordinary_projection_is_accepted` | an ordinary projection on the same table is accepted, after the refusals on 18+ |
 | `test_ordinary_projection_holds_the_tables_values` | that projection's rows equal the table's |
 | `test_virtual_generated_refusal` | PostgreSQL 18+, nineteen cases: premise that `v` is virtual; 0A000 for a virtual column in `columns`, in both, as the only sort key and among several; the message naming the column; no projection row and no declaration row left after the refusals; and for the stale declarations, a premise that `pv_stale` and the good one are unbuilt, a premise that `pv_sk` is unbuilt and names `v` only in `sort_key`, `rebuild_projections()` returning 1 without error, the other projection readable, the WARNING and HINT text for `pv_stale`, the WARNING for `pv_sk`, `drop_projection` removing `pv_stale`, and `pv_sk` still declared afterwards |
+| `test_rewrite_skips_a_virtual_declaration` | PostgreSQL 18+, ten cases (#2503): premises that both stale declarations and the good one are unbuilt and that the `ALTER` rewrote the table; after it, the stale declaration kept with no projection, the WARNING text, its 0A000 and HINT, and a sort-key-only declaration skipped with its own WARNING; controls that the good projection holds the table's rows, a query of `v` matches heap, and `drop_projection` removes the stale declaration |
+| `test_crash_reset_skips_a_virtual_declaration` | PostgreSQL 18+, ten cases on a private cluster (#2503): premises that the stale declaration is unbuilt before the crash, the crash emptied the unlogged table, and the first write succeeds; after that write, the same four arms and three controls as the rewrite |

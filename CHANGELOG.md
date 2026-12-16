@@ -1203,6 +1203,9 @@ true until the next version shipped.
   column, which an earlier build could record and a dump carries, with a
   WARNING whose HINT says to drop it, and builds the others. It used to raise
   `0A000` and build nothing for any table after the restore.
+  The repair after a table rewrite, and the first write after an unlogged
+  table's crash reset, built such a declaration silently, with `NULL` for the
+  virtual column. Both now skip it with the same WARNING (#2503).
   `drop_projection` now drops a projection that is declared but has no
   storage, by removing its declaration; it used to refuse with `42704`.
   `test/projection_virtual_generated.sh` and

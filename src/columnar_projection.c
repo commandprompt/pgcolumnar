@@ -159,6 +159,8 @@ record_base_projection(Relation rel, uint64 storageId, List *existing)
  * inside an unrelated ALTER TABLE ... ALTER COLUMN id TYPE bigint and the type
  * change rolled back.
  */
+static bool declaration_names_column(ArrayType *arr, const char *attname);
+
 static bool
 declaration_resolves(Oid relid, ArrayType *names)
 {
@@ -335,6 +337,61 @@ refuse_virtual_generated(Relation rel, ArrayType *names)
 					 errhint("Use a STORED generated column instead.")));
 	}
 #endif
+}
+
+/*
+ * skip_virtual_declaration
+ *		Whether a declaration names a virtual generated column, and if so a
+ *		WARNING that it was skipped (#2503).
+ *
+ * add_projection refuses one (#2494), but a declaration an earlier build
+ * recorded, which a dump then carries, can still name one. The repair after a
+ * rewrite and the crash reset of an unlogged table build straight from the
+ * declaration, so each asks this first. Built, the projection held NULL for the
+ * column in every row. The test and the WARNING are rebuild_projections()'s:
+ * the first such column in attnum order, and the same SQLSTATE, text and HINT.
+ * The declaration is kept, so drop_projection can still remove it.
+ */
+static bool
+skip_virtual_declaration(Relation rel, PgColumnarProjectionDeclaration *d)
+{
+#if PG_VERSION_NUM >= 180000
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	int			i;
+
+	for (i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+		const char *attname = NameStr(att->attname);
+		char	   *relname;
+
+		if (att->attisdropped ||
+			att->attgenerated != ATTRIBUTE_GENERATED_VIRTUAL)
+			continue;
+		if (!declaration_names_column(d->columns, attname) &&
+			!declaration_names_column(d->sortKey, attname))
+			continue;
+
+		/*
+		 * Schema-qualified, as rebuild_projections() prints it under its pinned
+		 * search_path (#2483): the same WARNING and HINT name the table one way
+		 * whichever path skipped the declaration, and the HINT works from any
+		 * search_path (#2499 review).
+		 */
+		relname = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(rel)),
+											 RelationGetRelationName(rel));
+		ereport(WARNING,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("could not rebuild projection \"%s\" on %s: column \"%s\" is a virtual generated column",
+						d->name, relname, attname),
+				 errdetail("pgcolumnar stores no data for a virtual generated column, so add_projection refuses one."),
+				 errhint("Drop it with pgcolumnar.drop_projection(%s, %s).",
+						 quote_literal_cstr(relname),
+						 quote_literal_cstr(d->name))));
+		return true;
+	}
+#endif
+	return false;
 }
 
 /*
@@ -576,6 +633,10 @@ PgColumnarRerecordProjectionsAfterRewrite(Oid relid)
 		if (present)
 			continue;
 
+		/* not one naming a virtual generated column (#2503) */
+		if (skip_virtual_declaration(rel, d))
+			continue;
+
 		/*
 		 * A declaration naming a column this relation no longer has cannot be
 		 * materialised, and must not take the statement that triggered this
@@ -678,7 +739,9 @@ PgColumnarRerecordProjectionsAfterRewrite(Oid relid)
  * PgColumnarRerecordProjectionsAfterRewrite: its ShareLock would wait on the
  * ROW EXCLUSIVE lock of a writer queued behind the caller. A declaration that
  * no longer resolves is skipped with the same WARNING that function gives, and
- * stays for pgcolumnar.rebuild_projections(). Any other error is the writer's.
+ * stays for pgcolumnar.rebuild_projections(). One naming a virtual generated
+ * column is skipped as that function skips it (#2503). Any other error is the
+ * writer's.
  */
 void
 PgColumnarMaterializeDeclaredProjections(Relation rel)
@@ -701,6 +764,9 @@ PgColumnarMaterializeDeclaredProjections(Relation rel)
 				present = true;
 		}
 		if (present)
+			continue;
+		/* not one naming a virtual generated column (#2503) */
+		if (skip_virtual_declaration(rel, d))
 			continue;
 		if (!declaration_resolves(relid, d->columns) ||
 			!declaration_resolves(relid, d->sortKey))
