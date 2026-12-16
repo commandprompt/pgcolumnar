@@ -19421,7 +19421,7 @@ Red on main on PG 18, in both harnesses: the ten arms fail and the other nine ch
 
 A privilege fix, test-first (#2053). An online rewrite puts each moved row back into every index itself (`PgColumnarIndexInsertRow`), so it evaluates the owner's index expressions and partial-index predicates. They ran as the caller. The maintenance daemon calls `compact_rewrite` and `recluster` as the bootstrap superuser, so an unprivileged owner's function ran as a superuser. Core's `cluster_rel` and `index_build` switch to the owner with `SECURITY_RESTRICTED_OPERATION` on every supported major (CVE-2022-1552), and the verbs now do the same. `merge_small_groups` (#2254, which landed after this fix was written) re-inserts the rows of every run it merges by the same route, so it had the same hole and switches too.
 
-`pgc_mallory` owns the table and is nothing else, and lacks `USAGE ON SCHEMA pgcolumnar`. Her function `seen()` is one index's expression and another's predicate. It raises a NOTICE naming `current_user`, whether setting `role` is refused (which is how a security-restricted operation shows from SQL), and the `search_path` it runs under. The setting is always rolled back. A superuser runs each verb in one transaction. Every notice must read `user=pgc_mallory restricted=yes`. Its `search_path` must be `pg_catalog, pg_temp` from PostgreSQL 17, where the switch calls `RestrictSearchPath()` as core's `index_build` does, and the caller's own path on 15 and 16, which have no such call. Afterwards `current_user` and `search_path` must be the caller's again. A premise per verb: the function ran at least once, and `pgc_mallory` lacks `USAGE` on schema `pgcolumnar`.
+`pgc_mallory` owns the table and is nothing else, and lacks `USAGE ON SCHEMA pgcolumnar`. Her function `seen()` is one index's expression and another's predicate. It raises a NOTICE naming `current_user`, whether setting `role` is refused (which is how a security-restricted operation shows from SQL), and the `search_path` it runs under. The setting is always rolled back. A superuser runs each verb in one transaction. Every notice must read `user=pgc_mallory restricted=yes`. Its `search_path` must be `pg_catalog, pg_temp` on every version, a premise first showing that the caller's path differs. Each verb's SQL function pins that path (#2483), and from PostgreSQL 17 the switch also calls `RestrictSearchPath()` as core's `index_build` does. Before #2511 this check expected the caller's path on 15 and 16, so the pin turned the nightly run red there. Afterwards `current_user` and `search_path` must be the caller's again. A premise per verb: the function ran at least once, and `pgc_mallory` lacks `USAGE` on schema `pgcolumnar`.
 
 `merge_small_groups` merges only runs of small, all-visible groups, so its arm has its own fixture: 600 separately committed single-row INSERTs at `stripe_row_limit` 1000, settled (no older snapshot in the database) and vacuumed, as `test_row_group_merge.py` builds them, with the same two indexes. A second premise holds that it retired at least one group, so a merge that did nothing cannot pass.
 
@@ -19440,7 +19440,7 @@ Removal proof on PG 18: each mutant fails at least one test.
 | switch to the caller instead of the owner | the four rewrite verbs |
 | caller's user id not restored | the four rewrite verbs |
 | GUC nest level not restored (`search_path` stays restricted) | the four rewrite verbs |
-| no `RestrictSearchPath()` (PG 17 and 18) | the four rewrite verbs |
+| no `RestrictSearchPath()` (PG 17 and 18) | the four rewrite verbs, before #2483; since then the pin covers it, see the #2511 table below |
 
 **The shell twin** is `test/maintenance_runs_as_owner.sh` (#2056 review): the same 153 checks under the same names (`compare_to_bash.py`: 0 missing). Its race arm is the same lock interleaving: the holder session keeps `ALTER TABLE m OWNER TO` the superuser uncommitted until the poll has seen mallory's `SET ROLE` session waiting for `m`'s relation lock. Every name is unique, because the ledger gate refuses a key that covers two checks: the USAGE premise names its verb (`premise: pgc_mallory lacks USAGE on schema pgcolumnar before <verb>`), and the superuser premise of the savepoint and no-op tests says which (`... is a superuser before the savepoint rollback`, `... before the no-op pass`). These were renamed in this file to match.
 
@@ -19454,7 +19454,7 @@ Removal proof for the twin pair on PG 18, shell suite / pytest file (pytest stop
 | switch to the caller instead of the owner | 4: owner arms | 4 |
 | caller's user id not restored | 16: four `current user again`, and four no-op arms each for `current_user`, `SET ROLE`, `RESET role` | 8 (plus 8 teardown errors) |
 | GUC nest level not restored | 8: four `search_path is back` and four `search_path is back after no-op` | 8 |
-| no `RestrictSearchPath()` | 4: restricted-path arms | 4 |
+| no `RestrictSearchPath()` | 4: restricted-path arms (before #2483; since then 0, see #2511 below) | 4 |
 | `restore_caller` only when the verb rewrote or retired a group | 16: the four no-op arms of each online rewrite | 4 |
 
 Ledger: 153 rows, 48 dated by the mutants above, 105 `never`. The `never` rows are the premises, the controls (`vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert` in the superuser test, which core's `index_build` switches), the `caller role unchanged after refusal` arms, and the savepoint arms: subtransaction abort, not the extension, puts back the user id, the security context and the GUC nest level, so no change to the extension can redden them.
@@ -19479,6 +19479,16 @@ Removal proof on PG 18, one mutant per recheck site (the call deleted) and one t
 | the recheck refuses every caller who is not a superuser (over-applying) | 10: the nine owner controls and `expire`'s rows removed | 9: the owner control for each entry point |
 
 Ledger: 48 new rows, 20 dated, 28 `never`. The 20 dated rows are the nine race arms and `expire`'s kept rows (main and the per-site mutants) and the nine owner controls and `expire`'s removed rows (the over-applying mutant). The 28 `never` rows are the premises and the non-owner controls, which the pre-lock check and the recheck both refuse, so removing either one leaves them green.
+
+**The pinned path on every version (#2511).** #2483 pinned each verb's SQL function to `search_path = pg_catalog, pg_temp`. The restricted-path check still expected the caller's path on 15 and 16, so it failed in the nightly run. The check is renamed `<verb>: every evaluation ran under the pinned search_path pg_catalog, pg_temp`, and expects that path on every version. A new premise per verb, `premise: the caller's search_path before <verb> is not the pin`, shows the check can tell the two paths apart. Removal proof, the same counts in both harnesses:
+
+| mutant | PG 15 and 16 | PG 17 and 18 |
+| --- | --- | --- |
+| main's expectation (the caller's path before 17) | 8: every verb's path arm | not run |
+| no `SET search_path` on the nine verb functions in `pgcolumnar--1.0-alpha5.sql` | 8: every verb's path arm | 0 on 17: `RestrictSearchPath()` and core's index builds still restrict it |
+| that, and no `RestrictSearchPath()` in `switch_to_owner` | not run | 4: the path arms of the four online rewrites |
+
+Ledger: the 8 renamed rows are dated by the first mutant, and the 4 online rewrites also by the second. The 8 new premise rows are `never`.
 
 ### Every test
 

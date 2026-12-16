@@ -191,13 +191,14 @@ def _run_as_superuser(conn, call):
 
 
 def _expected_index_path(major, caller_path):
-    """The search_path the owner's index code runs under.
+    """The search_path the owner's index code runs under: the pin, on every version.
 
-    From PostgreSQL 17 the switch calls RestrictSearchPath(), as core's index_build
-    and cluster_rel do (src/columnar_vacuum.c, `#if PG_VERSION_NUM >= 170000`);
-    15 and 16 have no such call, so the code sees the caller's path.
+    Each verb's SQL function pins search_path to pg_catalog, pg_temp (#2483), and
+    from PostgreSQL 17 the switch also calls RestrictSearchPath(), as core's
+    index_build and cluster_rel do (src/columnar_vacuum.c). The caller's path
+    differs from the pin, so a missing pin on 15 or 16 shows here (#2511).
     """
-    return "pg_catalog, pg_temp" if major >= 17 else caller_path
+    return "pg_catalog, pg_temp"
 
 
 def _check_caller_unrestricted(cur, expect, caller, fn, where):
@@ -230,8 +231,10 @@ def test_a_superuser_runs_the_owners_index_code_as_the_owner(pgc_conn, expect, c
     expect.at_least(len(seen), 1, f"premise: {fn} evaluated mallory's index code")
     expect.text(" ".join(sorted({who for who, _ in seen})), f"user={ROLE} restricted=yes",
                 f"{fn}: every evaluation ran as the owner, security-restricted")
+    expect.text("yes" if path != "pg_catalog, pg_temp" else f"no [{path}]", "yes",
+                f"premise: the caller's search_path before {fn} is not the pin")
     expect.text(" | ".join(sorted({p for _, p in seen})), _expected_index_path(major, path),
-                f"{fn}: every evaluation ran under the restricted search_path from 17 (the caller's before)")
+                f"{fn}: every evaluation ran under the pinned search_path pg_catalog, pg_temp")
 
 
 @pytest.mark.parametrize("call", VERBS, ids=lambda c: c.split("(")[0])
