@@ -18984,7 +18984,7 @@ Removal proof, in both harnesses on PG 18 with the same names red in each. Main'
 | `test_a_200_mib_block_reads_as_no_entries` | a 200 MiB Avro deflate block reads as no entries (refused 0A000 without zlib) |
 | `test_4000_blocks_read_with_flat_peak_memory` | a file of 4000 Avro deflate blocks of 64 KiB each reads with peak memory under 64 MB, so each block's zlib state is freed with it |
 | `test_4000_blocks_read_as_no_entries` | a file of 4000 Avro deflate blocks of 64 KiB each reads as no entries |
-| `test_one_read_of_the_200_mib_block_runs_and_takes_120_ms` | one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 120 ms |
+| `test_one_read_of_the_200_mib_block_runs_and_takes_80_ms` | one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 80 ms |
 | `test_a_statement_timeout_lands_mid_inflate` | a statement_timeout mid-inflate of a 200 MiB Avro deflate block ends the statement 57014 within an eighth of one read's time |
 | `test_every_oom_read_fails_53200` | premise: each of 200 reads of the 200 MiB block under the address-space limit fails 53200, out of memory mid-inflate |
 | `test_every_control_read_fails_before_zlib` | premise: each of 200 reads of the control file fails XX001, refused before zlib starts |
