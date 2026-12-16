@@ -19487,6 +19487,7 @@ Ledger: 48 new rows, 20 dated, 28 `never`. The 20 dated rows are the nine race a
 | main's expectation (the caller's path before 17) | 8: every verb's path arm | not run |
 | no `SET search_path` on the nine verb functions in `pgcolumnar--1.0-alpha5.sql` | 8: every verb's path arm | 0 on 17: `RestrictSearchPath()` and core's index builds still restrict it |
 | that, and no `RestrictSearchPath()` in `switch_to_owner` | not run | 4: the path arms of the four online rewrites |
+| no `SET search_path` on one verb's function, once per verb | 1 on 15: that verb's path arm and no other, for each of the eight | not run |
 
 Ledger: the 8 renamed rows are dated by the first mutant, and the 4 online rewrites also by the second. The 8 new premise rows are `never`.
 
