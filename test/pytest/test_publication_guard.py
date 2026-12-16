@@ -379,7 +379,7 @@ def test_pubg_all_tables_accepted_with_two_warnings(pg, expect):
 
 def test_pubg_all_tables_names_columnar_tables(pg, expect):
     if not _declined(pg, expect):
-        expect.text(msg(pg["p_all"], 1), covers("p_all", "col_t, ih_col, pp_col, s_mix.col_s"),
+        expect.text(msg(pg["p_all"], 1), covers("p_all", "public.col_t, public.ih_col, public.pp_col, s_mix.col_s"),
                     "the FOR ALL TABLES warning names every pgcolumnar table it covers")
 
 

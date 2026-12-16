@@ -496,6 +496,7 @@ behaviour, the source of that number is named.
 - [448. test_temp_table_orphan.py: another backend's columnar temp table can be dropped](#448-test_temp_table_orphanpy-another-backends-columnar-temp-table-can-be-dropped)
 - [449. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit](#449-test_on_commit_delete_rowspy-a-temp-table-on-commit-delete-rows-empties-at-every-commit)
 - [450. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock](#450-test_acl_recheck_after_lockpy-privileges-and-row-level-security-are-judged-after-the-table-lock)
+- [451. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path](#451-test_extension_function_search_pathpy-every-extension-function-and-the-sql-the-extension-runs-from-c-pin-search_path)
 
 ## 1. How to read a test in here
 
@@ -19786,3 +19787,50 @@ Sites not changed, and why. `create_rollup` checks SELECT on each leaf with `has
 | `test_core_copy_from_behind_a_share_lock_enforces_a_policy` | the same, the holder upgrading to commit a policy once `COPY FROM` waits: fails `0A000`, no row |
 | `test_a_revoke_on_the_parent_during_a_partition_lock_wait_is_enforced` | 5: `parallel_export_parquet`, `rollup_source_groups`, `rollup_source_retired`, `rollup_source_leaves` and core `SELECT` on the partitioned `p`, queued on the leaf `p_1`'s lock behind an uncommitted `REVOKE SELECT ON p` and finished after it (premises), `rollup_source_retired` has a retired group (premise); each fails `42501`, the export writing no file |
 | `test_a_partitioned_source_reader_is_served_and_a_revoked_one_refused` | the controls, 4: holding SELECT on `p` the call succeeds (the export writes a file per leaf); after a `REVOKE` committed first it fails `42501` |
+
+## 451. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path
+
+The twin of `test/extension_function_search_path.sh`, with the same 33 check names. PostgreSQL recommends that the functions of an extension script pin `search_path`, so that an operator or function name in a body means the `pg_catalog` one whatever the caller's `search_path` holds. Every SQL-callable function of the extension but the three row loaders now carries `SET search_path = pg_catalog, pg_temp`, and so does the SQL that `ALTER TABLE ... SET`, `ALTER TABLE ... RESET` and `CREATE TABLE ... PARTITION OF` run through SPI (`src/columnar_reloptions.c`), the SQL `CREATE PUBLICATION` and `ALTER PUBLICATION` run through SPI to read a publication's members (`src/columnar_tableam.c`) and the SQL of the maintenance daemon's worker (`src/columnar_autovacuum.c`). The tests check that same-named objects in the caller's search_path are not used.
+
+**THE PROBES.** An ordinary role, `r_plain`, owns a schema `probe` that is on the private database's `search_path`, after `public`. In it are exact-match operators and functions for argument types where `pg_catalog` has only an inexact match: `>` (real, integer), `=` (oid, regclass), `=` (regclass, oid), `=` (regclass, regclass), `*` (numeric, double precision), `format(text, text, text)`, `pg_sleep(real)` and `quote_ident(name)`. Each one inserts its name into `probe.probe_log` and returns exactly what the `pg_catalog` operator or function returns, so nothing behaves differently; a body that resolved a name through the caller's `search_path` leaves a row. Two premises keep the arms from passing vacuously: every probe, called directly, records itself and answers as `pg_catalog` would.
+
+Each arm empties `probe_log`, runs one operation and asserts it is still empty, beside a check that the operation did its normal work: `vacuum_full`, `set_options`, `reset_options`, `analyze` (PG18+), `rebuild_projections`, `alter_table_set_access_method` (and its `text` call form), `ALTER TABLE SET`, `ALTER TABLE RESET`, `CREATE TABLE ... PARTITION OF` a parent with options (PG17+), 46 calls of every other function that works on local data, and one pass of the maintenance daemon over a table it must compact. The catalog arm asserts that every function the extension owns, other than the aggregate, the ones typed `internal` or as a handler and the three row loaders, has `search_path=pg_catalog, pg_temp` in `proconfig`, so a function added without the pin is red. The control: core's `VACUUM FULL`, `ALTER TABLE SET` and `ANALYZE` on a heap table leave `probe_log` empty.
+
+**PUBLICATIONS.** `CREATE PUBLICATION` and `ALTER PUBLICATION ... ADD` read the publication's members through SPI, before and after the statement, to warn about the pgcolumnar tables it brings in. That SQL compares `relam` with an integer literal, so these arms add a probe `=` (oid, integer) for their own run and drop it after. A premise checks it answers as `pg_catalog` would and records itself; for each statement a premise checks the member check ran (its warning names the pgcolumnar tables), and the arm checks `probe_log` stays empty. `pub_s` starts with a member, a heap table in a schema of its own, so the read before the `ALTER` has a row to compare: on an empty publication that read compares nothing, and its mutant survived. Found in review after the first push: on that head both arms are red in both harnesses on PG 18, recording `=(oid,integer)`. Mutants, PG 18.7, both harnesses: the member read before the `ALTER` without the pin reddens the `ALTER PUBLICATION` arm alone; the coverage query after the statement without the pin reddens both.
+
+**THE ROW LOADERS** `import_arrow`, `import_parquet` and `parallel_copy` keep the caller's `search_path`: they store rows as `COPY FROM` does and fire the target's triggers, whose bodies resolve names through the caller's `search_path` as they would under `COPY`. With the pin, `import_triggers` and `row_triggers` failed with 42P01 on a trigger that writes to an unqualified table. One arm holds that: `import_parquet` into a table whose AFTER ROW trigger inserts into an unqualified table logs one row per imported row.
+
+Red on main (e13369d1), both harnesses, every major:
+
+| major | shell red | twin red | red checks |
+| --- | --- | --- | --- |
+| 15, 16 | 9 of 24 (4 skipped) | 9 of 28 (4 declined) | catalog, vacuum_full, set_options, reset_options, rebuild_projections, alter_table_set_access_method, ALTER TABLE SET, ALTER TABLE RESET, daemon |
+| 17 | 10 of 26 (2 skipped) | 10 of 28 (2 declined) | the nine, and PARTITION OF |
+| 18, 18 cassert, 19 | 11 of 28 | 11 of 28 | the ten, and analyze |
+
+With the fix every check passes on 15 to 19 and 18 cassert in both harnesses. Under main the probes recorded: `vacuum_full` `>(real,integer)` and `pg_sleep(real)`; `set_options` and `ALTER TABLE SET` `=(oid,regclass)`; `reset_options` and `rebuild_projections` `=(oid,regclass)` and `=(regclass,regclass)`; `analyze` `*(numeric,double precision)` and `=(oid,regclass)`; `alter_table_set_access_method` `format(text,text,text)`; `ALTER TABLE RESET` and `PARTITION OF` `=(regclass,regclass)`; the daemon `=(regclass,oid)` and `quote_ident(name)`.
+
+Mutants, PG 18.7, both harnesses:
+
+| mutant | red |
+| --- | --- |
+| `vacuum_full` without its SET clause | `vacuum_full: nothing in the caller's search_path is used`, and the catalog arm |
+| `set_options` without its SET clause | `set_options: nothing in the caller's search_path is used`, and the catalog arm. `ALTER TABLE SET` stays green: the C side's own pin covers the body |
+| `pgcolumnar_pin_search_path` sets nothing | `ALTER TABLE RESET` and `PARTITION OF` |
+| the daemon worker without its search_path | `maintenance daemon: nothing in the database's search_path is used` |
+| an added function with no SET clause | the catalog arm |
+| `import_parquet` with `SET search_path = pg_catalog, pg_temp` | `row loaders: import_parquet fires the table's trigger under the caller's search_path` |
+
+Ledger: 28 rows, all on 15;16;17;18;19, 12 dated 2026-12-14 (the catalog arm and the ten probe arms, red on main, and the row-loader arm, red under its mutant) and 16 `never` (the premises, the result checks, the sweep, the control and the daemon's compaction). `entry_point_privilege`'s `the relation-by-other-means class is the three that are known` becomes `... is the two that are known`: `alter_table_set_access_method` takes `regclass` now, so the catalog sees it as relation-taking, and it moves to `NO_BAR_NEEDED` (core's ownership check on its `ALTER TABLE` is its bar). `analyze_function`'s refusal message names the table with its schema, as a function under `pg_catalog, pg_temp` prints a `regclass`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_each_probe_answers_as_pg_catalog_would` | premise: each probe returns what the `pg_catalog` operator or function would |
+| `test_each_probe_records_itself` | premise: each probe, called under the caller's `search_path`, records its name |
+| `test_the_catalog_arm_reads_the_extensions_functions` | premise: the catalog arm reads at least 85 of the extension's functions |
+| `test_every_extension_function_pins_search_path` | every extension function but the row loaders and those typed `internal` or as a handler has `search_path=pg_catalog, pg_temp` in `proconfig` |
+| `test_an_operation_uses_nothing_in_the_callers_search_path` | one case per arm: `vacuum_full`, `set_options`, `reset_options`, `rebuild_projections`, `alter_table_set_access_method`, `ALTER TABLE SET` and `RESET`, the sweep of every other function, the core control, `CREATE PUBLICATION` and `ALTER PUBLICATION ... ADD` (each with its probe and member-check premises) and the daemon pass leave `probe_log` empty, each beside its normal result, and `import_parquet` fires a trigger that writes to an unqualified table |
+| `test_analyze_uses_nothing_in_the_callers_search_path` | `analyze` leaves `probe_log` empty and writes statistics for every column; declines below PG18 |
+| `test_partition_of_uses_nothing_in_the_callers_search_path` | `CREATE TABLE ... PARTITION OF` leaves `probe_log` empty and the partition takes the parent's options; declines below PG17 |

@@ -1168,6 +1168,30 @@ true until the next version shipped.
   new block used bare `python`, which is not on PATH in the container and would
   have failed for the reader the section is written for.
   Reported by @OffgridwithJD.
+- Every SQL-callable function of the extension now pins `search_path` to
+  `pg_catalog, pg_temp`, as PostgreSQL recommends for the functions of an
+  extension script, and so does the SQL the extension runs through SPI for
+  `ALTER TABLE ... SET`, `ALTER TABLE ... RESET`, `CREATE TABLE ... PARTITION OF`,
+  the publication member check of `CREATE PUBLICATION` and `ALTER PUBLICATION`,
+  and the maintenance daemon's worker. Fourteen functions had the pin before;
+  the rest now have it too, except the `approx_count_distinct` support
+  functions and the three handlers, which take or return `internal` or a
+  handler type, and the three row loaders, `import_arrow`, `import_parquet`
+  and `parallel_copy`, which store rows as `COPY FROM` does and fire the
+  target's triggers, whose bodies resolve names through the caller's
+  `search_path` as they would under `COPY`. `pgcolumnar.alter_table_set_access_method` takes `regclass`
+  instead of `text`, so the table name is resolved through the caller's
+  `search_path` at the call; a `text` argument still works through its implicit
+  cast. `pgcolumnar.analyze` excludes the most common values with
+  `array_position` rather than `<> ALL`. A message that names a table from
+  inside one of these functions, and the publication warning's list of covered
+  pgcolumnar tables, now name it with its schema, as a `regclass` prints under
+  `pg_catalog, pg_temp`. The 1.0-alpha4 to 1.0-alpha5 upgrade
+  script sets the pin on the functions earlier scripts created and re-creates
+  `alter_table_set_access_method`, so an upgraded catalog stays identical to a
+  fresh one. `test/extension_function_search_path.sh` and
+  `test_extension_function_search_path.py` check that same-named objects in the
+  caller's search_path are not used.
 
 ### Fixed
 - Functions that check a privilege or row-level security on a table now check

@@ -112,6 +112,7 @@ SUITES=(
 	entry_point_privilege
 	estimate_deleted
 	export_sink
+	extension_function_search_path
 	fdw_plan_privilege
 	fk_crosscheck
 	fk_referencing

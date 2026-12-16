@@ -544,6 +544,15 @@ pgcolumnar_av_worker_main(Datum arg)
 					PGC_SUSET, PGC_S_OVERRIDE);
 
 	/*
+	 * search_path pg_catalog, pg_temp, as core's autovacuum and the extension's
+	 * own functions have it. The worker runs SQL of its own (the table list
+	 * and the verbs it calls), and that SQL must not resolve a name through a
+	 * schema the database's default search_path happens to name.
+	 */
+	SetConfigOption("search_path", "pg_catalog, pg_temp",
+					PGC_SUSET, PGC_S_OVERRIDE);
+
+	/*
 	 * Snapshot the columnar-table list once, in its own transaction, with
 	 * whether each declares a retention. Both halves must be set, as
 	 * PgColumnarReadTtl reads it: a half declaration is no retention, and
