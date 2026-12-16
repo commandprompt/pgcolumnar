@@ -1190,6 +1190,22 @@ true until the next version shipped.
   and `rollup_source_retired` checked the parent and then waited for each
   partition's lock. Each checks again once those locks are held.
   `test/acl_recheck_after_lock.sh` and `test_acl_recheck_after_lock.py`.
+- A columnar temp table created `ON COMMIT DELETE ROWS` no longer fails every
+  COMMIT after a write with XX000 `tuple already updated by self` (#2496). The
+  failed COMMIT used to roll back the transaction's other writes too. The
+  truncate that empties the table at commit now makes the transaction's own
+  pre-commit catalog writes visible before it deletes the table's catalog rows.
+  An index on such a table is rebuilt empty at the same point, and that rebuild
+  now reads under a registered snapshot: an assert build stopped there.
+- Another backend's columnar temp table can now be dropped (#2497). The drop
+  read the table's metapage for its storage id, and PostgreSQL refuses to read
+  another backend's temp relation. So a temp table that a crash orphaned
+  failed autovacuum every naptime, before it reached any other table of that
+  database. A superuser's `DROP TABLE` or `DROP SCHEMA pg_temp_N CASCADE`
+  failed the same way, for an orphan and for a live session's table. So did
+  the next backend given that temp namespace, which could create no temp
+  table. Such a drop now finds the storage ids in `pgcolumnar.storage` by
+  relation oid and deletes their catalog rows as before.
 - A database upgraded to `1.0-alpha5` from `1.0-dev` or `1.0-alpha` now has the
   comments on the `pgcolumnar_iceberg` and `pgcolumnar_iceberg_catalog`
   foreign-data wrappers that a fresh install has (#2492). The alpha4 to alpha5

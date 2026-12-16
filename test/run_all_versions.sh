@@ -295,6 +295,7 @@ SUITES=(
 	objstore_tls_read
 	objstore_userinfo
 	objstore_web_identity
+	on_commit_delete_rows
 	owner_options
 	parallel
 	parallel_am_scan
@@ -392,6 +393,7 @@ SUITES=(
 	storage_row_repair
 	system_columns
 	tablesample
+	temp_table_orphan
 	temporal
 	tid_range_scan
 	tier_partition

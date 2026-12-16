@@ -493,7 +493,9 @@ behaviour, the source of that number is named.
 - [445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options](#445-test_owner_optionspy-a-tables-owner-may-set-and-reset-its-own-pgcolumnar-options)
 - [446. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key](#446-test_autovacuum_sort_keypy-the-maintenance-daemon-reclusters-on-exactly-the-declared-key)
 - [447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query](#447-test_hash_fn_querypy-a-column-type-whose-hash-or-comparison-function-runs-a-query)
-- [448. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock](#448-test_acl_recheck_after_lockpy-privileges-and-row-level-security-are-judged-after-the-table-lock)
+- [448. test_temp_table_orphan.py: another backend's columnar temp table can be dropped](#448-test_temp_table_orphanpy-another-backends-columnar-temp-table-can-be-dropped)
+- [449. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit](#449-test_on_commit_delete_rowspy-a-temp-table-on-commit-delete-rows-empties-at-every-commit)
+- [450. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock](#450-test_acl_recheck_after_lockpy-privileges-and-row-level-security-are-judged-after-the-table-lock)
 
 ## 1. How to read a test in here
 
@@ -19653,7 +19655,82 @@ Ledger: 158 rows, all on 15;16;17;18;19, 93 dated 2026-12-14 and 65 `never`. The
 | `test_a_read_inside_the_write_misses_the_buffered_rows` | the documented limit: a hash function's read of the table being written sees none of its statement's buffered rows, where heap's sees every row so far; with a premise that both inserts succeed and the function ran once a row on each side |
 | `test_a_support_function_that_writes_to_its_own_table` | the 55000 refusal of a hash function that inserts into its own columnar table, the empty table after it, heap taking the same write, and the same write succeeding inside an `EXCEPTION` block with heap's rows; premise: both functions are VOLATILE |
 
-## 448. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock
+## 448. test_temp_table_orphan.py: another backend's columnar temp table can be dropped
+
+The twin of `test/temp_table_orphan.sh`, with the same 25 check names (#2497). The drop hook read the relation's metapage for the storage id that keys its `pgcolumnar.*` rows. PostgreSQL refuses to read another backend's temp relation through the buffer manager, so the drop failed with "cannot access temporary tables of other sessions". A temp table that a crash orphaned then failed autovacuum every naptime, before it reached any other table of that database. A superuser's `DROP TABLE pg_temp_N.t` and `DROP SCHEMA pg_temp_N CASCADE` failed the same way, for an orphan and for a live session's table. So did the next backend given that temp namespace, which empties it before its first temp table. The hook now finds such a relation's storage ids in `pgcolumnar.storage` by `relation_oid`, and deletes their rows as before.
+
+A private cluster, crashed twice with `pg_ctl -m immediate`. Each columnar temp table carries an index, six row groups, deleted rows and an options row, which premises assert. The orphan autovacuum drops also has a projection, so its rows hang off two storage ids, and a premise asserts that `pgcolumnar.storage` holds two rows for it. The lookup is a sequential scan, so the drop must delete every id it returns, in any order (added in review). Every drop arm is paired with a check that no catalog row is left: `tto_meta_left` counts the rows of every `pgcolumnar` catalog keyed by the table's storage ids or its oid. Heap temp tables are the controls. The namespace-reuse arm opens short sessions until one is given the orphan's namespace: PG 15 and 16 give the lowest free backend id, and from PG 17 a freed slot goes to the back of the free list. The autovacuum and live-session phases each run in a database of their own, so the earlier phases' orphans cannot decide them on a build that cannot drop one.
+
+Red on main (fb917169), both harnesses, PG 15.20 release and PG 18.7 cassert, measured before the projection premise was added: 15 of 24 shell checks, and 11 of 13 tests. Autovacuum's heap control is red too: the worker errors on the columnar orphan before it drops the heap one. Green on PG 15, 16, 17, 18, 19 and 18.7 cassert, 25 of 25 and 13 of 13, with no `TRAP:` and no "terminated by signal" in the server log.
+
+Removal proof, PG 18.7 cassert, both harnesses:
+
+| mutant | what it does | red |
+| --- | --- | --- |
+| nobranch | the hook's `RELATION_IS_OTHER_TEMP` branch disabled, which is main's code path | 15 shell checks, 11 tests: the same as main |
+| noclean | the branch kept, but it deletes no catalog rows | 4 shell checks, 4 tests: the four no-catalog-row arms |
+| lastonly | only the last storage id the lookup returns is deleted | 1 shell check, 1 test: the no-catalog-row arm of the orphan autovacuum drops. It deleted only the projection's storage and left the base |
+| firstonly | only the first storage id is deleted | nothing: the lookup returned the base storage first, and deleting the base storage tree deletes its projections' rows too |
+
+Ledger: 25 rows, all on 15;16;17;18;19, 15 dated 2026-12-15 and 10 `never`. The `never` rows are the seven premises, the two heap DROP controls and the log's TRAP check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_crash_leaves_orphans_with_real_metadata` | premises: two temp namespaces, a1's six row groups, deleted rows, options row and index, and the crash leaving the three columnar temp tables behind |
+| `test_drop_table_of_an_orphaned_heap_temp_table` | control: a superuser drops an orphaned heap temp table |
+| `test_drop_table_of_an_orphaned_columnar_temp_table` | a superuser drops an orphaned columnar temp table, and it is gone with its index |
+| `test_the_dropped_orphan_leaves_no_catalog_row` | no `pgcolumnar` row is left for that table's storage ids or oid |
+| `test_drop_schema_of_an_orphaned_temp_namespace` | `DROP SCHEMA pg_temp_N CASCADE` of a namespace holding a columnar orphan succeeds |
+| `test_the_orphan_dropped_with_its_schema_leaves_no_catalog_row` | and leaves no `pgcolumnar` row |
+| `test_a_later_backend_given_the_orphans_namespace` | every new session creates a temp table, one is given the orphan's namespace, and the orphan there is gone with no row left |
+| `test_autovacuum_drops_the_orphans` | premises: c1's six row groups, and its projection's storage row and row groups; autovacuum drops the heap orphan (control) and the columnar orphan |
+| `test_the_orphan_autovacuum_dropped_leaves_no_catalog_row` | no `pgcolumnar` row is left for the orphan autovacuum dropped |
+| `test_autovacuum_goes_on_to_the_other_tables` | autovacuum vacuums a heap table with 10000 dead rows in the same database |
+| `test_a_superuser_drops_a_live_sessions_temp_tables` | premise: d1's six row groups; a superuser drops a live session's heap (control) and columnar temp table |
+| `test_the_live_sessions_dropped_table_leaves_no_catalog_row` | no `pgcolumnar` row is left for the live session's dropped table |
+| `test_the_server_log` | the log has no "cannot access temporary tables of other sessions", no `TRAP:` and no "terminated by signal" |
+
+## 449. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit
+
+The twin of `test/on_commit_delete_rows.sh`, with the same 23 check names (#2496). Core empties such a table in `PreCommit_on_commit_actions`, by `heap_truncate`, which calls our nontransactional truncate. Our `XACT_EVENT_PRE_COMMIT` callback runs just before it. The extent pre-commit there deletes and re-inserts `column_extent` rows, with no `CommandCounterIncrement` after them. The truncate's scan still saw the rows deleted in the current command, and deleting them again failed with XX000 `tuple already updated by self`. Every COMMIT after a write failed and rolled back the transaction's other writes.
+
+The fix is a `CommandCounterIncrement` at the top of `pgcolumnar_relation_nontransactional_truncate`, which covers every pre-commit writer at once. With it, the table's indexes are rebuilt empty at pre-commit, where no snapshot is active. The serial index build read under the unregistered transaction snapshot, and a PG 18 assert build trapped in a catalog scan. It now registers the snapshot, as heap's build does.
+
+Each arm runs in one session, on a pgcolumnar table and on a heap twin. It reports the rows it read and the SQLSTATE of every error, or `connlost` for a lost connection. Both sides must equal the stated answer. Arms: an autocommit INSERT; a transaction that also writes another temp table; a unique index, re-inserting the same key after the commit; savepoints rolled back and released; 5000 rows in five row groups over seven types, with and without a btree opclass; an UPDATE and a DELETE before the commit; one table across three transactions. The controls are an ON COMMIT DROP table and a plain temp table. A columnar-only session counts the table's rows in every pgcolumnar catalog with a `storage_id` column, inside each transaction (a premise) and after each commit, and every such row in the database before and after.
+
+Red on main (82e29239) with these tests:
+
+| build | shell checks red | twin tests red |
+| --- | --- | --- |
+| PG 18.7 cassert | 8 of 22 (XX000 at every COMMIT) | 8 of 13 |
+| PG 15.20 release | 8 of 22 | 8 of 13 |
+
+Green with the fix on PG 15, 16, 17, 18 (cassert) and 19: 22 of 22 shell checks and 13 of 13 twin tests on each, with no TRAP and no backend terminated by signal. The resource-leak check, added in review, is green on PG 18.7 cassert: 23 of 23 and 14 of 14.
+
+Removal proof:
+
+| mutant | what it removes | caught by |
+| --- | --- | --- |
+| NOCCI | the `CommandCounterIncrement` in the truncate | 8 shell checks and 8 twin tests on PG 18.7 cassert and on PG 15.20, the same as main |
+| NOREG | the snapshot registration in the serial index build | on PG 18.7 cassert, 2 shell checks and 3 twin tests: the index arm and the crash check (TRAP). The twin's third is a later arm, whose new session reused the crashed backend's temp schema and was refused 0A000. It survives on PG 19 release, which has no assertions |
+| NOUNREG | the `UnregisterSnapshot` after the serial index build's read | on PG 18.7 cassert, 1 shell check and 1 twin test: the server log gained 7 `resource was not closed` warnings |
+
+Ledger: 23 rows, all on 15;16;17;18;19, 10 dated 2026-12-15 and 13 `never`. The `never` rows are the heap controls, the two controls that pass on main, the premise, and the database-wide count. That count passes on main too, because the failed COMMIT rolls back the rows it would have leaked.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_on_commit_arm_matches_heap` | one case per arm, nine in all: the heap twin and the columnar table both read the stated rows with the stated errors (none) |
+| `test_catalog_rows_exist_inside_each_transaction` | premise: inside each of three transactions the table has rows in the pgcolumnar catalogs, so the count can see them |
+| `test_no_catalog_rows_left_after_each_commit` | after each of three commits the table has no pgcolumnar catalog rows left, and no statement failed |
+| `test_no_catalog_rows_leak_into_the_database` | the database holds no more pgcolumnar catalog rows after the three commits than before |
+| `test_on_commit_no_crash` | the server log gained no backend terminated by signal and no TRAP |
+| `test_on_commit_no_resource_leak` | the server log gained no `resource was not closed` warning, which a snapshot left registered prints |
+
+## 450. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock
 
 The twin of `test/acl_recheck_after_lock.sh`, with the same 188 check names (#2476). The privilege version of #2472. `column_extent`, `get_storage_id`, `read_projection`, `reconstruct_via_projection`, `export_parquet`, `export_arrow`, `parallel_export_parquet`, `import_parquet` and `import_arrow` checked SELECT or INSERT, and whether row-level security applies to the caller, before `table_open` or `relation_open`, which can wait, and never again after it. `stats`, `sort_status`, `rollup_source_groups` and `rollup_source_retired` call `require_caller_select`, which took no lock at all, and then wait in `get_storage_id`. `export_parquet` also checked USAGE on the server it was given before the lock. A `REVOKE`, a `REVOKE USAGE ON FOREIGN SERVER`, or `ENABLE ROW LEVEL SECURITY` plus a policy that committed during the wait was never seen. Each now takes `LockRelationOid`, in the mode its later open uses, before any of its checks: taking the lock accepts the invalidations that committed while it waited.
 

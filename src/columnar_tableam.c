@@ -2110,9 +2110,25 @@ PgColumnarPrepareUnloggedWrite(Relation rel)
 static void
 pgcolumnar_relation_nontransactional_truncate(Relation rel)
 {
-	uint64		storageId = PgColumnarStorageId(rel);
-	List	   *projs = PgColumnarListProjections(storageId);
+	uint64		storageId;
+	List	   *projs;
 	ListCell   *lc;
+
+	/*
+	 * Make this transaction's own catalog writes visible first (#2496). An ON
+	 * COMMIT DELETE ROWS table is truncated here from PreCommit_on_commit_actions,
+	 * which runs right after our XACT_EVENT_PRE_COMMIT callback. That callback
+	 * writes catalog rows with no CommandCounterIncrement after them: the extent
+	 * pre-commit deletes and re-inserts column_extent rows. A row deleted in the
+	 * current command is still visible to the delete's scan, and deleting it
+	 * again failed with "tuple already updated by self", so every COMMIT after a
+	 * write failed. A row inserted in the current command would be invisible,
+	 * and so left behind. Doing it here covers every pre-commit writer.
+	 */
+	CommandCounterIncrement();
+
+	storageId = PgColumnarStorageId(rel);
+	projs = PgColumnarListProjections(storageId);
 
 	PgColumnarDeleteMetadata(storageId);
 
@@ -3796,10 +3812,17 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	}
 	else
 	{
+		/*
+		 * Registered, as heapam_index_build_range_scan registers its own. A
+		 * reader's catalog scans assert the snapshot is registered or active
+		 * (PG 18+). With no active snapshot, as when an ON COMMIT DELETE ROWS
+		 * table's indexes are rebuilt at pre-commit (#2496), the transaction
+		 * snapshot is neither, and an assert build died there.
+		 */
 		if (ActiveSnapshotSet())
-			readSnapshot = GetActiveSnapshot();
+			readSnapshot = RegisterSnapshot(GetActiveSnapshot());
 		else
-			readSnapshot = GetTransactionSnapshot();
+			readSnapshot = RegisterSnapshot(GetTransactionSnapshot());
 
 		readState = PgColumnarBeginRead(table_rel, readSnapshot, NULL,
 									  projected, 0, NULL);
@@ -3911,7 +3934,10 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	}
 
 	if (ownReadState)
+	{
 		PgColumnarEndRead(readState);
+		UnregisterSnapshot(readSnapshot);
+	}
 	ExecDropSingleTupleTableSlot(slot);
 	FreeExecutorState(estate);
 
@@ -6942,7 +6968,26 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 		/* DROP already holds AccessExclusiveLock on the relation */
 		rel = relation_open(objectId, NoLock);
 
-		if (rel->rd_tableam == &pgcolumnar_am_methods)
+		/*
+		 * Another backend's temp table (#2497): an orphan a crash left, which
+		 * autovacuum or the next owner of its temp namespace drops, or a live
+		 * session's table a superuser drops. Its pages live in that backend's
+		 * local buffers, and PostgreSQL refuses to read them here, so the
+		 * metapage cannot name the storage id. pgcolumnar.storage can, by
+		 * relation_oid: it names the base storage and each projection's, and
+		 * a rewrite repoints it before its statement ends. Raising instead
+		 * failed the drop, and an orphan then stopped autovacuum for the whole
+		 * database. A temp table is never unlogged, so there is no reset
+		 * storage to forget.
+		 */
+		if (rel->rd_tableam == &pgcolumnar_am_methods && RELATION_IS_OTHER_TEMP(rel))
+		{
+			ListCell   *lc;
+
+			foreach(lc, PgColumnarStorageIdsOfRelation(objectId))
+				pgcolumnar_delete_storage_tree(*(uint64 *) lfirst(lc));
+		}
+		else if (rel->rd_tableam == &pgcolumnar_am_methods)
 		{
 			PgColumnarMetapage meta;
 			uint64		storageId;
