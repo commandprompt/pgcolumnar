@@ -918,12 +918,16 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   running did not wait. It committed, and the first writer failed instead.
 - `SERIALIZABLE` works on columnar tables: a write skew between two serializable
   transactions fails one of them with `serialization_failure` (40001), as on a
-  heap. The access method takes no predicate locks of its own. The protection comes
-  from PostgreSQL's serializable isolation on pgColumnar's own catalog tables, which
-  every read of a columnar table consults and every write changes.
-  `test/serializable.sh` covers two shapes. In one, each transaction updates a row,
-  in the same row group or in different ones. In the other, each inserts a row after
-  a scan of the whole table or an index scan.
+  heap. A serializable read of a columnar table takes a predicate lock on the whole
+  table, as a heap sequential scan does. Every insert, update and delete checks
+  that lock (#2498). This holds for a read through an index too, where heap would lock
+  only the rows it read. Two serializable transactions that each read a columnar
+  table and then write to it can therefore fail with 40001 where heap would not.
+  This happens even when their rows don't overlap. Retry resolves it, as with any serialization failure.
+  `test/serializable.sh` covers three shapes. In one, each transaction updates a
+  row, in the same row group or in different ones. In another, each deletes a row,
+  or one updates and the other deletes. In the third, each inserts a row after a
+  scan of the whole table or an index scan.
 - At `REPEATABLE READ` and `SERIALIZABLE`, a rewrite verb can fail inside the
   transaction with `serialization_failure` (40001). The verbs are `vacuum`,
   `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`,
