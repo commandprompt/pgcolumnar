@@ -294,6 +294,7 @@ SUITES=(
 	objstore_tls_read
 	objstore_userinfo
 	objstore_web_identity
+	on_commit_delete_rows
 	owner_options
 	parallel
 	parallel_am_scan

@@ -2110,9 +2110,25 @@ PgColumnarPrepareUnloggedWrite(Relation rel)
 static void
 pgcolumnar_relation_nontransactional_truncate(Relation rel)
 {
-	uint64		storageId = PgColumnarStorageId(rel);
-	List	   *projs = PgColumnarListProjections(storageId);
+	uint64		storageId;
+	List	   *projs;
 	ListCell   *lc;
+
+	/*
+	 * Make this transaction's own catalog writes visible first (#2496). An ON
+	 * COMMIT DELETE ROWS table is truncated here from PreCommit_on_commit_actions,
+	 * which runs right after our XACT_EVENT_PRE_COMMIT callback. That callback
+	 * writes catalog rows with no CommandCounterIncrement after them: the extent
+	 * pre-commit deletes and re-inserts column_extent rows. A row deleted in the
+	 * current command is still visible to the delete's scan, and deleting it
+	 * again failed with "tuple already updated by self", so every COMMIT after a
+	 * write failed. A row inserted in the current command would be invisible,
+	 * and so left behind. Doing it here covers every pre-commit writer.
+	 */
+	CommandCounterIncrement();
+
+	storageId = PgColumnarStorageId(rel);
+	projs = PgColumnarListProjections(storageId);
 
 	PgColumnarDeleteMetadata(storageId);
 
@@ -3796,10 +3812,17 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	}
 	else
 	{
+		/*
+		 * Registered, as heapam_index_build_range_scan registers its own. A
+		 * reader's catalog scans assert the snapshot is registered or active
+		 * (PG 18+). With no active snapshot, as when an ON COMMIT DELETE ROWS
+		 * table's indexes are rebuilt at pre-commit (#2496), the transaction
+		 * snapshot is neither, and an assert build died there.
+		 */
 		if (ActiveSnapshotSet())
-			readSnapshot = GetActiveSnapshot();
+			readSnapshot = RegisterSnapshot(GetActiveSnapshot());
 		else
-			readSnapshot = GetTransactionSnapshot();
+			readSnapshot = RegisterSnapshot(GetTransactionSnapshot());
 
 		readState = PgColumnarBeginRead(table_rel, readSnapshot, NULL,
 									  projected, 0, NULL);
@@ -3911,7 +3934,10 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	}
 
 	if (ownReadState)
+	{
 		PgColumnarEndRead(readState);
+		UnregisterSnapshot(readSnapshot);
+	}
 	ExecDropSingleTupleTableSlot(slot);
 	FreeExecutorState(estate);
 
