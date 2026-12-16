@@ -19840,13 +19840,13 @@ Ledger: 28 rows, all on 15;16;17;18;19, 12 dated 2026-12-14 (the catalog arm and
 
 ## 452. test_projection_virtual_generated.py: add_projection refuses a PostgreSQL 18+ virtual generated column
 
-The twin of `test/projection_virtual_generated.sh`, with the same 20 check names (#2494). pgColumnar stores no data for a virtual generated column (`attgenerated = 'v'`). A query on the table is right, because the rewriter expands the column into its expression. A projection is read directly, though. `add_projection` accepted a virtual column, in `columns` or as the sort key, and the projection then held NULL for it in every row. A virtual sort key ordered nothing.
+The twin of `test/projection_virtual_generated.sh`, with the same 23 check names (#2494). pgColumnar stores no data for a virtual generated column (`attgenerated = 'v'`). A query on the table is right, because the rewriter expands the column into its expression. A projection is read directly, though. `add_projection` accepted a virtual column, in `columns` or as the sort key, and the projection then held NULL for it in every row. A virtual sort key ordered nothing.
 
 The fix refuses one in `add_projection` with 0A000, naming the column, as PostgreSQL 18 refuses an index on one. The check runs before the sort-key subset check. The two sort-key arms put the virtual column in `sort_key` and not in `columns`, so only a check of `sort_key` gives 0A000 there; without it the subset check gives 22023.
 
 Controls on every major: a STORED generated column is accepted and its projection holds the computed values, for rows written before and after it exists. An ordinary projection on the same table works after the refusals. The virtual arms decline as UNSUPPORTED_MAJOR on 15 to 17, each by its own name, and are listed in `expected_unrunnable.txt`.
 
-**A stale declaration, as a restore leaves it.** A build before #2494 could record a declaration naming a virtual column, and `pg_dump` carries the declarations but not the storage. After the restore, `rebuild_projections()` raised 0A000 and built nothing for any table. It now skips that declaration with a WARNING whose HINT says to drop it with `drop_projection`, and builds the rest. `drop_projection` now removes a declaration that has no storage, where it refused with 42704. The arms insert the two declaration rows directly, a stale one on `pvr_bad` and a good one on `pvr_good`, because that is the state a restore leaves and this build's `add_projection` cannot write the stale one.
+**A stale declaration, as a restore leaves it.** A build before #2494 could record a declaration naming a virtual column, and `pg_dump` carries the declarations but not the storage. After the restore, `rebuild_projections()` raised 0A000 and built nothing for any table. It now skips that declaration with a WARNING whose HINT says to drop it with `drop_projection`, and builds the rest. `drop_projection` now removes a declaration that has no storage, where it refused with 42704. The arms insert the declaration rows directly, because that is the state a restore leaves and this build's `add_projection` cannot write a stale one. `pvr_bad` has two stale declarations: `pv_stale` names `v` in `columns`, and `pv_sk` names it only in `sort_key`, so a skip that looked only at `columns` passes `pv_sk` to `add_projection`, whose 0A000 aborts the rebuild. `pvr_good` has a good one. `pv_sk` comes before `pv_stale` in both the primary key and heap order, so a `drop_projection` that removed the table's first declaration rather than the one named removes `pv_sk` and leaves `pv_stale`. Since #2483 pinned `rebuild_projections` to `search_path = pg_catalog, pg_temp`, the WARNING and HINT name the table with its schema, `public.pvr_bad`.
 
 Red on main (fb917169), and the two removal mutants, on PG 18.7 cassert and PG 19.0:
 
@@ -19858,8 +19858,10 @@ Red on main (fb917169), and the two removal mutants, on PG 18.7 cassert and PG 1
 | #2499 head 1c1dacf0, with the stale-declaration arms (PG 18.7 cassert and 19.0) | 7 of 20: every stale-declaration arm but the premise | 7 of 20 |
 | the skip in `rebuild_projections` removed (PG 18.7 cassert) | 5 of 20: returns, rebuilds, readable, WARNING, HINT | 5 of 20 |
 | the declaration-only branch in `drop_projection` removed (PG 18.7 cassert) | 2 of 20: the drop and the empty declaration check | 2 of 20 |
+| restate 3fbb2e95 with the two arms added for the #2499 review: the skip checks only `columns` (PG 18.7 cassert) | 6 of 23: returns, rebuilds, readable, both WARNINGs, HINT | 6 of 23 |
+| the same, `drop_projection` deletes the table's first declaration, not the one named (PG 18.7 cassert) | 2 of 23: the empty declaration check, and the other declaration left in place | 2 of 23 |
 
-Ledger: 20 rows on 15;16;17;18;19, 14 dated 2026-12-15 and 6 `never`: the four controls and the two premises.
+Ledger: 23 rows on 15;16;17;18;19, 16 dated and 7 `never`: the four controls and the three premises.
 
 ### Every test
 
@@ -19869,4 +19871,4 @@ Ledger: 20 rows on 15;16;17;18;19, 14 dated 2026-12-15 and 6 `never`: the four c
 | `test_stored_generated_projection_holds_the_computed_values` | that projection's rows equal the table's, rows written after it included |
 | `test_ordinary_projection_is_accepted` | an ordinary projection on the same table is accepted, after the refusals on 18+ |
 | `test_ordinary_projection_holds_the_tables_values` | that projection's rows equal the table's |
-| `test_virtual_generated_refusal` | PostgreSQL 18+, sixteen cases: premise that `v` is virtual; 0A000 for a virtual column in `columns`, in both, as the only sort key and among several; the message naming the column; no projection row and no declaration row left after the refusals; and for a stale declaration, a premise that both declarations are unbuilt, `rebuild_projections()` returning 1 without error, the other projection readable, the WARNING and HINT text, and `drop_projection` removing the stale declaration |
+| `test_virtual_generated_refusal` | PostgreSQL 18+, nineteen cases: premise that `v` is virtual; 0A000 for a virtual column in `columns`, in both, as the only sort key and among several; the message naming the column; no projection row and no declaration row left after the refusals; and for the stale declarations, a premise that `pv_stale` and the good one are unbuilt, a premise that `pv_sk` is unbuilt and names `v` only in `sort_key`, `rebuild_projections()` returning 1 without error, the other projection readable, the WARNING and HINT text for `pv_stale`, the WARNING for `pv_sk`, `drop_projection` removing `pv_stale`, and `pv_sk` still declared afterwards |

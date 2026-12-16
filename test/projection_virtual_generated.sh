@@ -96,12 +96,15 @@ if [ "$PGC_MAJOR" -lt 18 ]; then
 		"virtual generated: no projection is left after the refusals" \
 		"virtual generated: no declaration is left after the refusals" \
 		"premise: the stale declaration and the other one are both unbuilt" \
+		"premise: the sort-key-only stale declaration names v only in sort_key" \
 		"stale declaration: rebuild_projections() returns normally" \
 		"stale declaration: rebuild_projections() rebuilds the other declaration" \
 		"stale declaration: the other table's projection is rebuilt and readable" \
 		"stale declaration: the WARNING names the table and projection" \
 		"stale declaration: the HINT says to drop it with drop_projection" \
+		"stale declaration: the WARNING names the sort-key-only declaration" \
 		"stale declaration: drop_projection removes the stale declaration" \
+		"stale declaration: dropping one stale declaration leaves the table's other" \
 		"stale declaration: no declaration is left for it afterwards"; do
 		check_skip "$name" \
 			"SKIP  $name (VIRTUAL generated columns arrived in PostgreSQL 18; this server is $PGC_MAJOR)" \
@@ -148,12 +151,21 @@ else
 	# which then raised 0A000 and rebuilt nothing for ANY table. The declaration
 	# rows are inserted directly here: that is exactly the state the restore
 	# leaves, and this build's add_projection can no longer write the stale one.
-	# pvr_bad sorts before pvr_good, so the stale one is met first.
+	# pvr_bad sorts before pvr_good, so the stale ones are met first.
+	#
+	# pvr_bad has a second stale declaration, pv_sk, whose virtual column is
+	# in sort_key only: a skip that looked only at columns would pass it on
+	# to add_projection, whose 0A000 aborts the whole rebuild (#2499 review,
+	# B2). pv_sk sorts before pv_stale, so it is the first declaration of
+	# pvr_bad in the catalog's primary-key order and, inserted first, in
+	# heap order too: a drop_projection that removed whichever declaration
+	# of the table came first, not the one named, removes it (B3).
 	psql_run "CREATE TABLE pvr_bad (a int, v bigint GENERATED ALWAYS AS (a * 3) VIRTUAL) USING pgcolumnar;
 CREATE TABLE pvr_good (a int, k int) USING pgcolumnar;
 INSERT INTO pvr_bad (a) SELECT g FROM generate_series(1, 200) g;
 INSERT INTO pvr_good SELECT g, g % 7 FROM generate_series(1, 200) g;
 INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VALUES
+	('pvr_bad', 'pv_sk', ARRAY['a'], ARRAY['v']),
 	('pvr_bad', 'pv_stale', ARRAY['a','v'], ARRAY['a']),
 	('pvr_good', 'pr_ok', ARRAY['a','k'], ARRAY['k']);" >/dev/null
 
@@ -163,14 +175,21 @@ INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VAL
 		              (SELECT count(*) FROM pgcolumnar.projection_declaration d
 		               WHERE d.name IN ('pv_stale', 'pr_ok'));")" \
 		"0/2"
+	check "premise: the sort-key-only stale declaration names v only in sort_key" \
+		"$(q "SELECT (SELECT count(*) FROM pgcolumnar.projection p WHERE p.name = 'pv_sk')
+		             || '|' || ('v' = ANY (d.columns)) || '|' || ('v' = ANY (d.sort_key))
+		        FROM pgcolumnar.projection_declaration d WHERE d.name = 'pv_sk';")" \
+		"0|false|true"
 
 	rb_out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" \
 		-U postgres -d "$PGC_DB" -At -v VERBOSITY=verbose \
 		-c "SELECT pgcolumnar.rebuild_projections();" 2>&1)"
 	rb_state="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$rb_out" | head -1)"
 	rb_value="$(grep -E '^[0-9]+$' <<<"$rb_out" | head -1)"
-	rb_warn="$(sed -n 's/^WARNING:[[:space:]]*[0-9A-Z]\{5\}:[[:space:]]*//p' <<<"$rb_out" | head -1)"
-	rb_hint="$(sed -n 's/^HINT:[[:space:]]*//p' <<<"$rb_out" | head -1)"
+	rb_warns="$(sed -n 's/^WARNING:[[:space:]]*[0-9A-Z]\{5\}:[[:space:]]*//p' <<<"$rb_out")"
+	rb_warn="$(grep -F '"pv_stale"' <<<"$rb_warns" | head -1)"
+	rb_warn_sk="$(grep -F '"pv_sk"' <<<"$rb_warns" | head -1)"
+	rb_hint="$(sed -n 's/^HINT:[[:space:]]*//p' <<<"$rb_out" | grep -F "'pv_stale'" | head -1)"
 
 	check "stale declaration: rebuild_projections() returns normally" \
 		"${rb_state:-00000}" "00000"
@@ -181,10 +200,13 @@ INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VAL
 		"$(counted_hash "SELECT a || '|' || k AS r FROM pvr_good")"
 	check_text "stale declaration: the WARNING names the table and projection" \
 		"$rb_warn" \
-		'could not rebuild projection "pv_stale" on pvr_bad: column "v" is a virtual generated column'
+		'could not rebuild projection "pv_stale" on public.pvr_bad: column "v" is a virtual generated column'
 	check_text "stale declaration: the HINT says to drop it with drop_projection" \
 		"$rb_hint" \
-		"Drop it with pgcolumnar.drop_projection('pvr_bad', 'pv_stale')."
+		"Drop it with pgcolumnar.drop_projection('public.pvr_bad', 'pv_stale')."
+	check_text "stale declaration: the WARNING names the sort-key-only declaration" \
+		"$rb_warn_sk" \
+		'could not rebuild projection "pv_sk" on public.pvr_bad: column "v" is a virtual generated column'
 
 	check "stale declaration: drop_projection removes the stale declaration" \
 		"$(state_of "$(attempt "SELECT pgcolumnar.drop_projection('pvr_bad', 'pv_stale');")")" \
@@ -192,6 +214,10 @@ INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VAL
 	check "stale declaration: no declaration is left for it afterwards" \
 		"$(q "SELECT count(*) FROM pgcolumnar.projection_declaration WHERE name = 'pv_stale';")" \
 		"0"
+	check "stale declaration: dropping one stale declaration leaves the table's other" \
+		"$(q "SELECT count(*) FROM pgcolumnar.projection_declaration
+		      WHERE rel = 'pvr_bad'::regclass AND name = 'pv_sk';")" \
+		"1"
 fi
 
 # ---- ordinary projection on the same table (every major) -------------------

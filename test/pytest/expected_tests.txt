@@ -3285,4 +3285,5 @@ guard_tests 967
 # restated by jdatcmd onto f3c5376a: 10548 + 33 (this branch's tests) = 10581.
 # restated by jdatcmd onto 67bbfda5: 10581 + 0 (this branch's tests) = 10581.
 # restated by jdatcmd onto 98ae6783: 10581 + 20 (this branch's tests) = 10601.
-cluster_tests 10601
+# #2499 review (B2, B3): three stale-declaration arms in test_projection_virtual_generated.py, 10601 + 3 = 10604.
+cluster_tests 10604
