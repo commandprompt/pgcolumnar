@@ -3279,5 +3279,8 @@ guard_tests 967
 # cases, four bloom premises, the cancel test, the documented read-visibility limit and the own-table
 # write refusal) = 10439.
 # restated by jdatcmd onto a2dd2c58: 10439 + 3 (this branch's tests) = 10442.
-# pin search_path test_extension_function_search_path.py (OffgridwithJD), merged onto fb917169 (#2490): 10442 + 33 = 10475.
-cluster_tests 10475
+# restated by jdatcmd onto dea658b5: 10442 + 13 (this branch's tests) = 10455.
+# restated by jdatcmd onto 508b096e: 10455 + 14 (this branch's tests) = 10469.
+# restated by jdatcmd onto ad81b4b5: 10469 + 79 (this branch's tests) = 10548.
+# restated by jdatcmd onto f3c5376a: 10548 + 33 (this branch's tests) = 10581.
+cluster_tests 10581
