@@ -3164,9 +3164,25 @@ pgcolumnar_parallel_copy(PG_FUNCTION_ARGS)
 	 */
 	{
 		ListCell   *lc;
+		AclResult	aclresult;
 
 		foreach(lc, lockrels)
 			LockRelationOid(lfirst_oid(lc), RowExclusiveLock);
+
+		/*
+		 * INSERT and row-level security again, under the ROW EXCLUSIVE locks
+		 * (#2476). The checks above ran under ACCESS SHARE, which table_close
+		 * let go. A session holding SHARE lets ACCESS SHARE through and makes
+		 * the wait above, and a REVOKE, or a policy it upgraded its lock to
+		 * commit, that committed during the wait was not seen. Taking the locks
+		 * accepted what committed while they waited. The checks above stay, so
+		 * that a caller who may not write the target is refused before it
+		 * waits (#2229).
+		 */
+		aclresult = pg_class_aclcheck(relid, GetUserId(), ACL_INSERT);
+		if (aclresult != ACLCHECK_OK)
+			aclcheck_error(aclresult, OBJECT_TABLE, get_rel_name(relid));
+		PgColumnarRequireNoRowSecurity(relid);
 	}
 
 	/* lay out one DSM segment: control header + per-worker slot array */

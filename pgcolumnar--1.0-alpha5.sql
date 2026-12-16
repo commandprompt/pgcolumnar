@@ -2963,6 +2963,12 @@ BEGIN
 	   AND (c.relkind <> 'r' OR am.amname IS DISTINCT FROM 'pgcolumnar')
 	 ORDER BY t.level, t.relid::text
 	 LIMIT 1;
+	-- the caller's SELECT on the source again (#2476): pg_partition_tree above
+	-- locked every leaf, held to the end of the transaction, and could wait for
+	-- it, while the check above ran under the source's lock alone, so a REVOKE
+	-- that committed during the wait was not seen. Core's SELECT on a
+	-- partitioned table judges it after the leaf locks too
+	PERFORM pgcolumnar.require_caller_select(source);
 	IF bad = source THEN
 		RAISE EXCEPTION '% is not a columnar table, so a rollup cannot track it', source
 			USING ERRCODE = 'feature_not_supported',

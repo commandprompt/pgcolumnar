@@ -37,6 +37,7 @@
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/tuplestore.h"
+#include "storage/lmgr.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_add_projection);
 PG_FUNCTION_INFO_V1(pgcolumnar_drop_projection);
@@ -974,6 +975,13 @@ pgcolumnar_read_projection(PG_FUNCTION_ARGS)
 				 errmsg("set-valued function called in context that cannot accept a set")));
 
 	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
+
+	/*
 	 * SELECT on the BASE relation, checked before a single row is read (#562).
 	 *
 	 * These two returned any caller-supplied relation's contents with no
@@ -1186,6 +1194,13 @@ pgcolumnar_reconstruct_via_projection(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("set-valued function called in context that cannot accept a set")));
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
 
 	/*
 	 * SELECT on the BASE relation, checked before a single row is read (#562).

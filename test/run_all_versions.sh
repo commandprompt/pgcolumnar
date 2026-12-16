@@ -39,6 +39,7 @@ set -uo pipefail
 # One name per line means two pull requests adding two suites touch two different
 # lines and merge cleanly. Do not re-flow this into one line to save space.
 SUITES=(
+	acl_recheck_after_lock
 	advisory_lock_class
 	alter_am_cleanup
 	alter_column_type

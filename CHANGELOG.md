@@ -1170,6 +1170,26 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- Functions that check a privilege or row-level security on a table now check
+  it after they take the table's lock, not before (#2476). `column_extent`,
+  `get_storage_id`, `read_projection`, `reconstruct_via_projection`,
+  `export_parquet`, `export_arrow`, `parallel_export_parquet`, `import_parquet`
+  and `import_arrow` checked SELECT or INSERT, and whether a policy applied to
+  the caller, and then waited for the lock. A `REVOKE`, or `ENABLE ROW LEVEL
+  SECURITY` plus a policy, that committed during the wait was never seen, and
+  the call read or wrote the table anyway. `stats`, `sort_status`,
+  `rollup_source_groups` and `rollup_source_retired` checked SELECT with no lock
+  at all. `export_parquet` checked USAGE on its server before the lock too, so
+  a `REVOKE USAGE ON SERVER` that committed during the wait was missed as well.
+  Each refuses with SQLSTATE 42501 or 0A000 now, as PostgreSQL's `SELECT`,
+  `COPY` and `INSERT` do. A caller without the privilege now waits behind an
+  exclusive lock before it is refused, as a core `SELECT` does. Three calls
+  also waited after their checks (review of #2482): `parallel_copy` checked
+  under an `ACCESS SHARE` lock it then let go, and waited for `ROW EXCLUSIVE`;
+  on a partitioned table, `parallel_export_parquet`, `rollup_source_groups`
+  and `rollup_source_retired` checked the parent and then waited for each
+  partition's lock. Each checks again once those locks are held.
+  `test/acl_recheck_after_lock.sh` and `test_acl_recheck_after_lock.py`.
 - A columnar temp table created `ON COMMIT DELETE ROWS` no longer fails every
   COMMIT after a write with XX000 `tuple already updated by self` (#2496). The
   failed COMMIT used to roll back the transaction's other writes too. The
