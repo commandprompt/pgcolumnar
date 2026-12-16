@@ -1722,11 +1722,21 @@ pgcolumnar_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
  * write skew of two DELETEs in one row group: the second delete updates the
  * first one's newer delete_vector row in place, which the first reader never read.
  * A no-op outside SERIALIZABLE.
+ *
+ * A delete or update names its row: tid, and so the row's synthetic block. A
+ * fetch-free index-only read never reaches the index fetch, so it takes no
+ * relation lock. Core locks the page of each TID it returns instead
+ * (PredicateLockPage in nodeIndexonlyscan.c), and only a check that names the
+ * page sees that lock, as heap_delete's does. Today the catalog also catches
+ * that read: the first delete in an all-visible group inserts a delete_vector
+ * row onto the index page the read locked. An insert names no row, as in
+ * heap_insert.
  */
 static inline void
-pgcolumnar_serializable_conflict_in(Relation rel)
+pgcolumnar_serializable_conflict_in(Relation rel, ItemPointer tid)
 {
-	CheckForSerializableConflictIn(rel, NULL, InvalidBlockNumber);
+	CheckForSerializableConflictIn(rel, tid,
+								   tid ? ItemPointerGetBlockNumber(tid) : InvalidBlockNumber);
 }
 
 static void
@@ -1737,7 +1747,7 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	PgColumnarWriteState *writeState = PgColumnarGetWriteState(rel);
 	uint64		rowNumber;
 
-	pgcolumnar_serializable_conflict_in(rel);	/* #2498 */
+	pgcolumnar_serializable_conflict_in(rel, NULL);	/* #2498 */
 	slot_getallattrs(slot);
 
 	/*
@@ -1790,7 +1800,7 @@ pgcolumnar_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	PgColumnarWriteState *writeState = PgColumnarGetWriteState(rel);
 	int			i;
 
-	pgcolumnar_serializable_conflict_in(rel);	/* #2498 */
+	pgcolumnar_serializable_conflict_in(rel, NULL);	/* #2498 */
 	(void) GetCurrentTransactionId();	/* as heap_multi_insert does: see tuple_insert */
 	for (i = 0; i < nslots; i++)
 	{
@@ -3427,7 +3437,7 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 	}
 
 	/* after the waits, before the write, as heap_delete does (#2498) */
-	pgcolumnar_serializable_conflict_in(rel);
+	pgcolumnar_serializable_conflict_in(rel, tid);
 	PgColumnarMarkRowDeleted(rel, rowNumber, cid);
 	return TM_Ok;
 }
@@ -3478,7 +3488,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	 * the winner's key and failed with 23505. Serialize the old row first.
 	 */
 	/* after the waits, before the write, as heap_update does (#2498) */
-	pgcolumnar_serializable_conflict_in(rel);
+	pgcolumnar_serializable_conflict_in(rel, otid);
 
 	hasUnique = PgColumnarHasUniqueIndex(rel);
 	if (hasUnique)
