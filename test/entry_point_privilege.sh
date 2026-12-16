@@ -114,9 +114,6 @@ KNOWN_UNGUARDED=""
 # bucketing on a parameter NAME, and it still misses a function that takes text
 # and resolves a relation itself.
 #
-#   alter_table_set_access_method(t text, method text)
-#       plpgsql, and its first statement is `rel regclass := t::regclass`. It is
-#       relation-taking in every sense except the declaration.
 #   vacuum_full(schema name, sleep_time real, stripe_count int)
 #       schema-scoped: it loops over the tables in a schema, so its bar is
 #       whatever the per-table path it calls enforces, not a bar of its own. It
@@ -129,9 +126,10 @@ KNOWN_UNGUARDED=""
 #       with 42501 at creation. That is asserted in rollup.sh and
 #       test_rollup.py, not here.
 #
-# The first two are recorded here rather than resolved; neither is claimed
-# guarded.
-RELATION_BY_OTHER_MEANS="alter_table_set_access_method vacuum_full create_rollup"
+# vacuum_full is recorded here rather than resolved; it is not claimed guarded.
+# alter_table_set_access_method was the third: it took text and resolved it with
+# t::regclass. It takes regclass now, so the catalog sees it as relation-taking.
+RELATION_BY_OTHER_MEANS="vacuum_full create_rollup"
 RELATION_BY_OTHER_MEANS="$(echo $RELATION_BY_OTHER_MEANS)"
 
 # Relation-taking entry points that are NOT C functions. Their bar is not a
@@ -231,7 +229,7 @@ n_all="$(printf '%s\n' $allfns | grep -c .)"
 
 check_num "coverage: inputs == sum(buckets)" \
 	"$n_all" "$(( exempt_seen + rel_seen + other_seen + $(printf '%s\n' $unbucketed | grep -c .) ))"
-check_num "the relation-by-other-means class is the three that are known" "$other_seen" "3"
+check_num "the relation-by-other-means class is the two that are known" "$other_seen" "2"
 check "coverage: no entry point is unbucketed" \
 	"$([ -z "${unbucketed// /}" ] && echo none || echo "$unbucketed")" "none"
 
@@ -334,7 +332,10 @@ reserve_row_numbers_test:row_number_giveback
 #                                                   and collation, which pg_attribute shows
 #                                                   any role, and writes nothing (#1309);
 #                                                   set_options, its caller, is catalog-governed
-NO_BAR_NEEDED="partition_drop_candidates partition_drop_plan check_sketch_column"
+#   alter_table_set_access_method                   runs ALTER TABLE ... SET ACCESS METHOD
+#                                                   as its caller, so core's ownership
+#                                                   check on that statement is its bar
+NO_BAR_NEEDED="partition_drop_candidates partition_drop_plan check_sketch_column alter_table_set_access_method"
 bar_home() { awk -v f="$1" -F: '$1 == f { print $2 }' <<<"$BAR_ASSERTED_IN"; }
 unhomed="" badhome="" stalehome=""
 for fn in $relfns; do

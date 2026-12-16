@@ -14,7 +14,9 @@ AV_MAX_BLOCK are each refused with their SQLSTATE and a message naming the file,
 whole. CANCEL: a statement_timeout of seven tenths of one uncancelled read of a
 200 MiB block ends the statement 57014 within an eighth of that read's time past the
 timeout, the best of three; main waited out the block. The timeout lands well inside
-the buffer's last big doubling, so an interrupt check once per doubling fails too. THE LEAK: one backend, held
+the buffer's last big doubling, so an interrupt check once per doubling fails too. The
+read must take 80 ms or more, which keeps the bound well above the fix's flat 3 ms and
+well below a missed check's 0.23 of a read (#2507). THE LEAK: one backend, held
 under an address-space limit 170 MiB above its own size (set from here with
 resource.prlimit), reads the block 200 times, each failing 53200 mid-inflate, and its
 resident memory grows by under 2 MiB more than 200 reads of a file refused before zlib
@@ -330,14 +332,14 @@ def cancel(avd):
             break
         lat = ms - to if lat is None else min(lat, ms - to)
     print(f"-- statement_timeout {to} ms: ended {lat} ms past it, best of three; bound {bound} ms")
-    return {"premise": "yes" if t >= 120 else f"no ({t} ms)",
+    return {"premise": "yes" if t >= 80 else f"no ({t} ms)",
             "cancel": "yes" if isinstance(lat, int) and lat < bound
             else f"no ({lat} ms past a {to} ms timeout, bound {bound})"}
 
 
-def test_one_read_of_the_200_mib_block_runs_and_takes_120_ms(avd, cancel, expect):
+def test_one_read_of_the_200_mib_block_runs_and_takes_80_ms(avd, cancel, expect):
     expect.text(cancel["premise"], _zl(avd, "yes", "(read refused 0A000)"),
-                "one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 120 ms "
+                "one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 80 ms "
                 "(refused 0A000 without zlib)")
 
 

@@ -532,7 +532,9 @@ def test_a_named_column_that_does_not_exist_is_refused(pgc_conn, expect):
         got = "ok"
     except psycopg.Error as e:
         got = f"{e.sqlstate} {e.diag.message_primary}"
-    expect.text(got, 'P0001 pgcolumnar.analyze(): column "nosuch" does not exist in af_unk',
+    # The function's search_path is pg_catalog, pg_temp, so the table is named with its schema.
+    schema = pgc_conn.execute("SELECT current_schema()").fetchone()[0]
+    expect.text(got, f'P0001 pgcolumnar.analyze(): column "nosuch" does not exist in {schema}.af_unk',
                 "analyze() refuses a named column the table does not have, and names it")
     stats = "SELECT count(*) FROM pg_stats WHERE tablename = 'af_unk'"
     with pgc_conn.cursor() as cur:

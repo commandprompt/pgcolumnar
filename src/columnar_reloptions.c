@@ -189,6 +189,27 @@ pgcolumnar_option_columns(DefElem *def, const char *value, bool single)
 }
 
 /*
+ * Run the extension's SPI SQL under search_path pg_catalog, pg_temp, as the
+ * extension's functions are, and as core restricts it for maintenance code:
+ * these statements run inside the caller's DDL (the publication member check
+ * in columnar_tableam.c; this file's own option writes pin it through
+ * options_writer_begin), and must resolve every operator and name in
+ * pg_catalog, never through a schema on the caller's search_path.
+ * Returns the GUC nest level to pass to AtEOXact_GUC once the SQL is done; an
+ * error unwinds it with the transaction.
+ */
+int
+pgcolumnar_pin_search_path(void)
+{
+	int			nest = NewGUCNestLevel();
+
+	(void) set_config_option("search_path", "pg_catalog, pg_temp",
+							 PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
+	return nest;
+}
+
+/*
  * The relation whose options the statement now being finished may write
  * (#2477), or InvalidOid. Set only around this file's own SPI writes, which
  * run after core has checked ownership of that relation under its lock: ALTER

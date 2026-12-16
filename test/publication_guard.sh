@@ -186,7 +186,7 @@ R="$(notices "CREATE PUBLICATION p_all FOR ALL TABLES;")"
 check "FOR ALL TABLES is accepted with two warnings" \
 	"$(shape "$R")|$(q "SELECT puballtables::text FROM pg_publication WHERE pubname = 'p_all';")" "rc=0 2|true"
 check "the FOR ALL TABLES warning names every pgcolumnar table it covers" \
-	"$(msg "$R" 1)" "$(covers p_all "col_t, ih_col, pp_col, s_mix.col_s")"
+	"$(msg "$R" 1)" "$(covers p_all "public.col_t, public.ih_col, public.pp_col, s_mix.col_s")"
 check "the second warning says FOR ALL TABLES covers the pgcolumnar catalog tables" \
 	"$(msg "$R" 2)" "WARNING:  01000: publication \"p_all\" covers the $NCAT tables of the pgcolumnar catalog|DETAIL:  They hold pgcolumnar's internal metadata, so a subscriber receives internal records rather than rows of any table.|HINT:  To leave them out, list the published tables explicitly or with FOR TABLES IN SCHEMA."
 check "the catalog count is what the publication really carries" \

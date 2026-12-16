@@ -1168,6 +1168,30 @@ true until the next version shipped.
   new block used bare `python`, which is not on PATH in the container and would
   have failed for the reader the section is written for.
   Reported by @OffgridwithJD.
+- Every SQL-callable function of the extension now pins `search_path` to
+  `pg_catalog, pg_temp`, as PostgreSQL recommends for the functions of an
+  extension script, and so does the SQL the extension runs through SPI for
+  `ALTER TABLE ... SET`, `ALTER TABLE ... RESET`, `CREATE TABLE ... PARTITION OF`,
+  the publication member check of `CREATE PUBLICATION` and `ALTER PUBLICATION`,
+  and the maintenance daemon's worker. Fourteen functions had the pin before;
+  the rest now have it too, except the `approx_count_distinct` support
+  functions and the three handlers, which take or return `internal` or a
+  handler type, and the three row loaders, `import_arrow`, `import_parquet`
+  and `parallel_copy`, which store rows as `COPY FROM` does and fire the
+  target's triggers, whose bodies resolve names through the caller's
+  `search_path` as they would under `COPY`. `pgcolumnar.alter_table_set_access_method` takes `regclass`
+  instead of `text`, so the table name is resolved through the caller's
+  `search_path` at the call; a `text` argument still works through its implicit
+  cast. `pgcolumnar.analyze` excludes the most common values with
+  `array_position` rather than `<> ALL`. A message that names a table from
+  inside one of these functions, and the publication warning's list of covered
+  pgcolumnar tables, now name it with its schema, as a `regclass` prints under
+  `pg_catalog, pg_temp`. The 1.0-alpha4 to 1.0-alpha5 upgrade
+  script sets the pin on the functions earlier scripts created and re-creates
+  `alter_table_set_access_method`, so an upgraded catalog stays identical to a
+  fresh one. `test/extension_function_search_path.sh` and
+  `test_extension_function_search_path.py` check that same-named objects in the
+  caller's search_path are not used.
 
 ### Fixed
 - `pgcolumnar.add_projection` refuses a PostgreSQL 18+ `VIRTUAL` generated
@@ -1183,6 +1207,42 @@ true until the next version shipped.
   storage, by removing its declaration; it used to refuse with `42704`.
   `test/projection_virtual_generated.sh` and
   `test_projection_virtual_generated.py`.
+- Functions that check a privilege or row-level security on a table now check
+  it after they take the table's lock, not before (#2476). `column_extent`,
+  `get_storage_id`, `read_projection`, `reconstruct_via_projection`,
+  `export_parquet`, `export_arrow`, `parallel_export_parquet`, `import_parquet`
+  and `import_arrow` checked SELECT or INSERT, and whether a policy applied to
+  the caller, and then waited for the lock. A `REVOKE`, or `ENABLE ROW LEVEL
+  SECURITY` plus a policy, that committed during the wait was never seen, and
+  the call read or wrote the table anyway. `stats`, `sort_status`,
+  `rollup_source_groups` and `rollup_source_retired` checked SELECT with no lock
+  at all. `export_parquet` checked USAGE on its server before the lock too, so
+  a `REVOKE USAGE ON SERVER` that committed during the wait was missed as well.
+  Each refuses with SQLSTATE 42501 or 0A000 now, as PostgreSQL's `SELECT`,
+  `COPY` and `INSERT` do. A caller without the privilege now waits behind an
+  exclusive lock before it is refused, as a core `SELECT` does. Three calls
+  also waited after their checks (review of #2482): `parallel_copy` checked
+  under an `ACCESS SHARE` lock it then let go, and waited for `ROW EXCLUSIVE`;
+  on a partitioned table, `parallel_export_parquet`, `rollup_source_groups`
+  and `rollup_source_retired` checked the parent and then waited for each
+  partition's lock. Each checks again once those locks are held.
+  `test/acl_recheck_after_lock.sh` and `test_acl_recheck_after_lock.py`.
+- A columnar temp table created `ON COMMIT DELETE ROWS` no longer fails every
+  COMMIT after a write with XX000 `tuple already updated by self` (#2496). The
+  failed COMMIT used to roll back the transaction's other writes too. The
+  truncate that empties the table at commit now makes the transaction's own
+  pre-commit catalog writes visible before it deletes the table's catalog rows.
+  An index on such a table is rebuilt empty at the same point, and that rebuild
+  now reads under a registered snapshot: an assert build stopped there.
+- Another backend's columnar temp table can now be dropped (#2497). The drop
+  read the table's metapage for its storage id, and PostgreSQL refuses to read
+  another backend's temp relation. So a temp table that a crash orphaned
+  failed autovacuum every naptime, before it reached any other table of that
+  database. A superuser's `DROP TABLE` or `DROP SCHEMA pg_temp_N CASCADE`
+  failed the same way, for an orphan and for a live session's table. So did
+  the next backend given that temp namespace, which could create no temp
+  table. Such a drop now finds the storage ids in `pgcolumnar.storage` by
+  relation oid and deletes their catalog rows as before.
 - A database upgraded to `1.0-alpha5` from `1.0-dev` or `1.0-alpha` now has the
   comments on the `pgcolumnar_iceberg` and `pgcolumnar_iceberg_catalog`
   foreign-data wrappers that a fresh install has (#2492). The alpha4 to alpha5
@@ -1190,6 +1250,13 @@ true until the next version shipped.
   `native_upgrade_converge` and `extension_upgrade`, and their pytest twins, now
   compare each foreign-data wrapper's comment, owner and ACL as well as its
   handler and validator.
+- At `SERIALIZABLE`, a write skew made of two `DELETE`s in one row group was not
+  detected, and both transactions committed (#2498). Heap fails one with 40001.
+  The same was true when one transaction updated and the other deleted. A
+  serializable read of a columnar table now takes a predicate lock on the whole
+  table, as a heap sequential scan does. Every insert, update and delete checks
+  it. Through an index this is coarser than heap, so a few more transactions can
+  fail with 40001; retry resolves it.
 - A column whose type's hash or btree comparison function runs a query no
   longer crashes the writer (#2486). The writer calls those functions while it
   buffers a row (the hash for the bloom filter, the comparison for the chunk's

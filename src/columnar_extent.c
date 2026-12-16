@@ -524,6 +524,14 @@ pgcolumnar_column_extent(PG_FUNCTION_ARGS)
 	bool		hasValues;
 
 	InitMaterializedSRF(fcinfo, 0);
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * relation_open below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
+
 	ac = pg_class_aclcheck(relid, GetUserId(), ACL_SELECT);
 	if (ac != ACLCHECK_OK)
 		aclcheck_error(ac, OBJECT_TABLE, get_rel_name(relid));

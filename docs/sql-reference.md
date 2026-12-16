@@ -10,13 +10,18 @@ it.
 
 ## Table management
 
-### pgcolumnar.alter_table_set_access_method(t text, method text)
+### pgcolumnar.alter_table_set_access_method(t regclass, method text)
 
 Converts a table to another access method, for example from the default heap to
 `pgcolumnar` or back.
 
 It runs `ALTER TABLE ... SET ACCESS METHOD`, which rewrites the table in place
 and preserves its identity and dependents.
+
+`t` is a `regclass`, so an unqualified name is resolved through the caller's
+`search_path` when the function is called. A `text` value is accepted too, through
+its implicit cast to `regclass`. Like the extension's other functions, the body
+runs with `search_path` set to `pg_catalog, pg_temp`.
 
 <!-- doc-run: fixture
 CREATE TABLE events (id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz)
