@@ -372,9 +372,14 @@ skip_virtual_declaration(Relation rel, PgColumnarProjectionDeclaration *d)
 			!declaration_names_column(d->sortKey, attname))
 			continue;
 
-		/* rebuild_projections() prints the relation as regclass text */
-		relname = DatumGetCString(DirectFunctionCall1(regclassout,
-													  ObjectIdGetDatum(RelationGetRelid(rel))));
+		/*
+		 * Schema-qualified, as rebuild_projections() prints it under its pinned
+		 * search_path (#2483): the same WARNING and HINT name the table one way
+		 * whichever path skipped the declaration, and the HINT works from any
+		 * search_path (#2499 review).
+		 */
+		relname = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(rel)),
+											 RelationGetRelationName(rel));
 		ereport(WARNING,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("could not rebuild projection \"%s\" on %s: column \"%s\" is a virtual generated column",

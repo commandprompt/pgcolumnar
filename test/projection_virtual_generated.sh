@@ -323,11 +323,11 @@ INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VAL
 		"$(stale_stays pvw pw_stale)" "1/0"
 	check_text "rewrite: the WARNING names the table, projection and virtual column" \
 		"${rw_warn#*|}" \
-		'could not rebuild projection "pw_stale" on pvw: column "v" is a virtual generated column'
+		'could not rebuild projection "pw_stale" on public.pvw: column "v" is a virtual generated column'
 	check "rewrite: the WARNING is SQLSTATE 0A000" "${rw_warn%%|*}" "0A000"
 	check_text "rewrite: the HINT says to drop it with drop_projection" \
 		"$(sed -n 's/^HINT:[[:space:]]*\(Drop it with .*\)/\1/p' <<<"$rw_out" | head -1)" \
-		"Drop it with pgcolumnar.drop_projection('pvw', 'pw_stale')."
+		"Drop it with pgcolumnar.drop_projection('public.pvw', 'pw_stale')."
 	check_text "rewrite control: the good declaration is rebuilt and holds the table's rows" \
 		"$(counted_hash "SELECT r FROM pgcolumnar.read_projection('pvw', 'pw_ok') r")" \
 		"$(counted_hash "SELECT a || '|' || k || '|' || s AS r FROM pvw")"
@@ -342,7 +342,7 @@ INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VAL
 	# fails the write, and the rewrite catches that in a subtransaction.
 	check "rewrite: a declaration with v only in its sort key is skipped with the WARNING too" \
 		"$(stale_stays pvw pw_stale_sort)/$(
-			grep -qxF '0A000|could not rebuild projection "pw_stale_sort" on pvw: column "v" is a virtual generated column' \
+			grep -qxF '0A000|could not rebuild projection "pw_stale_sort" on public.pvw: column "v" is a virtual generated column' \
 				<<<"$(rebuild_warnings "$rw_out")" && echo warned || echo "not warned")" \
 		"1/0/warned"
 
@@ -382,11 +382,11 @@ INSERT INTO pgcolumnar.projection_declaration (rel, name, columns, sort_key) VAL
 		"$(stale_stays pvu pu_stale)" "1/0"
 	check_text "crash reset: the WARNING names the table, projection and virtual column" \
 		"${cr_warn#*|}" \
-		'could not rebuild projection "pu_stale" on pvu: column "v" is a virtual generated column'
+		'could not rebuild projection "pu_stale" on public.pvu: column "v" is a virtual generated column'
 	check "crash reset: the WARNING is SQLSTATE 0A000" "${cr_warn%%|*}" "0A000"
 	check_text "crash reset: the HINT says to drop it with drop_projection" \
 		"$(sed -n 's/^HINT:[[:space:]]*\(Drop it with .*\)/\1/p' <<<"$cr_out" | head -1)" \
-		"Drop it with pgcolumnar.drop_projection('pvu', 'pu_stale')."
+		"Drop it with pgcolumnar.drop_projection('public.pvu', 'pu_stale')."
 	check_text "crash reset control: the good declaration is rebuilt and holds the table's rows" \
 		"$(counted_hash "SELECT r FROM pgcolumnar.read_projection('pvu', 'pu_ok') r")" \
 		"$(counted_hash "SELECT a || '|' || k || '|' || s AS r FROM pvu")"

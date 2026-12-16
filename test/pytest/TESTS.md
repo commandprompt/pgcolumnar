@@ -19881,10 +19881,13 @@ Red on #2499's head (ba786683), and the mutants, on PG 18.7 cassert:
 | any generated column skipped, STORED included | 4 of 40: both good-declaration controls, the crash-reset WARNING and HINT | 4 of 40 |
 | every declaration on a table with a virtual column skipped | 4 of 40: the same four | 4 of 40 |
 | `sort_key` not checked | 1 of 40: the sort-key-only arm | 1 of 40 |
+| merged onto #2499's 4daf523a, the arms expecting the schema-qualified `public.pvw` and `public.pvu`, with the C still printing through `regclassout` (PG 18.7 cassert) | 5 of 43: both WARNINGs, both HINTs, the sort-key-only arm | 5 of 43 |
 
 The sort-key-only declaration is in the rewrite arm alone. `add_projection` never records a sort key outside `columns`. Materialising one raises 22023, which the rewrite catches and the crash-reset write does not.
 
-Ledger for #2503: 20 rows on 15;16;17;18;19, 11 dated 2026-12-15 and 9 `never`: the five premises and four controls.
+Since #2483 pinned `rebuild_projections()`'s `search_path`, it names the table schema-qualified. The C path printed it through `regclassout` under the caller's `search_path`, so the same WARNING named `public.pvr_bad` from one path and `pvw` from the other. It now prints `quote_qualified_identifier` of the schema and table, so both paths agree, and the HINT works from any `search_path` (#2499 review).
+
+Ledger for #2503: 20 rows on 15;16;17;18;19, 11 dated and 9 `never`: the five premises and four controls.
 
 ### Every test
 

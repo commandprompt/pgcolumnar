@@ -271,7 +271,7 @@ def pvg(pgc_cluster):
                      "WHERE rel = 'pvw'::regclass AND name = 'pw_stale_sort') || '/' || "
                      "(SELECT count(*) FROM pgcolumnar.projection "
                      "WHERE storage_id = pgcolumnar.get_storage_id('pvw') AND name = 'pw_stale_sort')")
-            want = '0A000|could not rebuild projection "pw_stale_sort" on pvw: column "v" is a virtual generated column'
+            want = '0A000|could not rebuild projection "pw_stale_sort" on public.pvw: column "v" is a virtual generated column'
             r["rw sort"] = f"{built}/{'warned' if want in out[4] else 'not warned'}"
 
         # After the refusals, so a refusal that left the table in a bad state shows.
@@ -352,10 +352,10 @@ REWRITE_CHECKS = [
     ("premise: the rewriting ALTER TABLE succeeds", "rw alter", "00000|bigint|rewritten"),
     ("rewrite: the stale declaration stays, with no projection built for it", "rw stays", "1/0"),
     ("rewrite: the WARNING names the table, projection and virtual column", "rw warn",
-     'could not rebuild projection "pw_stale" on pvw: column "v" is a virtual generated column'),
+     'could not rebuild projection "pw_stale" on public.pvw: column "v" is a virtual generated column'),
     ("rewrite: the WARNING is SQLSTATE 0A000", "rw warn state", "0A000"),
     ("rewrite: the HINT says to drop it with drop_projection", "rw hint",
-     "Drop it with pgcolumnar.drop_projection('pvw', 'pw_stale')."),
+     "Drop it with pgcolumnar.drop_projection('public.pvw', 'pw_stale')."),
     ("rewrite control: the good declaration is rebuilt and holds the table's rows", "rw good", None),
     ("rewrite control: a query of v gives the heap answer", "rw v", None),
     ("rewrite control: drop_projection removes the stale declaration", "rw drop", "00000|0"),
@@ -367,10 +367,10 @@ CRASH_CHECKS = [
     ("premise: the first write after the crash succeeds", "cr write", "00000"),
     ("crash reset: the stale declaration stays, with no projection built for it", "cr stays", "1/0"),
     ("crash reset: the WARNING names the table, projection and virtual column", "cr warn",
-     'could not rebuild projection "pu_stale" on pvu: column "v" is a virtual generated column'),
+     'could not rebuild projection "pu_stale" on public.pvu: column "v" is a virtual generated column'),
     ("crash reset: the WARNING is SQLSTATE 0A000", "cr warn state", "0A000"),
     ("crash reset: the HINT says to drop it with drop_projection", "cr hint",
-     "Drop it with pgcolumnar.drop_projection('pvu', 'pu_stale')."),
+     "Drop it with pgcolumnar.drop_projection('public.pvu', 'pu_stale')."),
     ("crash reset control: the good declaration is rebuilt and holds the table's rows", "cr good", None),
     ("crash reset control: a query of v gives the heap answer", "cr v", None),
     ("crash reset control: drop_projection removes the stale declaration", "cr drop", "00000|0"),
