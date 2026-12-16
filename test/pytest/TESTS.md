@@ -8018,6 +8018,8 @@ The protection has two parts, and an arm pins each:
 | main's two source files | the lock arm, the four one-row-group delete arms, and the index arm |
 | no conflict check in `pgcolumnar_tuple_update`, or in the two insert paths | nothing |
 
+A fetch-free index-only read takes no relation lock. Core locks the page of each TID it returns instead, and an arm pins that page lock. So a delete or update passes its row's TID and block to the check, as heap does. A mutant that passes neither survives every check. The first delete in an all-visible group inserts a `delete_vector` row onto the index page the read locked, so the catalog catches it.
+
 The last row survives because an update or insert always adds a new row group. Its `row_group` catalog insert conflicts with the other reader's catalog lock, so heap SSI on the catalog catches it even without the check. The checks stay, as heap has them.
 
 ### Every test

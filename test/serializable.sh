@@ -214,6 +214,22 @@ check "premise: a read by ctid of the doctors table is a TID scan that finds one
 check "a serializable read of a columnar table holds a relation-level SIRead lock on the table, by a scan, through an index and by ctid (#2498)" \
 	"$(sireadrel dd1_pgcolumnar "SELECT count(*) FROM dd1_pgcolumnar WHERE on_call AND id > 0;")/$(sireadrel ddi_pgcolumnar "${IDX//LOCAL /} SELECT count(*) FROM ddi_pgcolumnar WHERE on_call AND id <= 2;")/$(sireadrel dd1_pgcolumnar "SET LOCAL pgcolumnar.enable_custom_scan = off; SET LOCAL enable_seqscan = off; SELECT count(*) FROM dd1_pgcolumnar WHERE ctid = '$TID';")" \
 	"1/1/1"
+# A FETCH-FREE INDEX-ONLY READ never reaches the index fetch, so it takes no relation
+# lock. Core locks the page of each TID it returns instead (PredicateLockPage), and a
+# write's check must name the row's page to see it. Today the catalog catches this
+# read anyway: the first delete in an all-visible group inserts a delete_vector row
+# onto the index page the read locked. The arm pins the page lock itself.
+psql_run "CREATE TABLE dio_pgcolumnar (id int) USING pgcolumnar;
+          INSERT INTO dio_pgcolumnar SELECT g FROM generate_series(1, 8000) g;
+          CREATE INDEX dio_pgcolumnar_id ON dio_pgcolumnar (id);"
+psql_run "VACUUM ANALYZE dio_pgcolumnar;"	# alone: VACUUM refuses a transaction block
+IOS="SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;"
+check "premise: a read of a few ids is an index-only scan with no heap fetch" \
+	"$(q "$IOS EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM dio_pgcolumnar WHERE id BETWEEN 4000 AND 4002" | grep -E -c 'Index Only Scan using dio_pgcolumnar_id|Heap Fetches: 0')" "2"
+check "a serializable fetch-free index-only read of a columnar table holds a page-level SIRead lock on the table (#2498)" \
+	"$(q "BEGIN ISOLATION LEVEL SERIALIZABLE; ${IOS//SET /SET LOCAL } SELECT count(*) FROM dio_pgcolumnar WHERE id BETWEEN 4000 AND 4002;
+	      SELECT 'pages=' || count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND locktype = 'page'
+	         AND relation = 'dio_pgcolumnar'::regclass AND pid = pg_backend_pid(); COMMIT;" | sed -n 's/^pages=\([1-9][0-9]*\)$/held/p')" "held"
 DREAD="SELECT count(*) FROM %t WHERE on_call AND id > 0;"
 DINV="SELECT count(*) FROM %t WHERE on_call"
 check "two doctors in one row group each deleted: SSI refuses one of the two with 40001, and one stays on call, as on heap (#2498)" \
