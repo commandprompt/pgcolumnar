@@ -1194,6 +1194,19 @@ true until the next version shipped.
   caller's search_path are not used.
 
 ### Fixed
+- `pgcolumnar.add_projection` refuses a PostgreSQL 18+ `VIRTUAL` generated
+  column, in `columns` or `sort_key`, with `0A000`, naming the column (#2494).
+  pgColumnar stores no data for a virtual column, so the projection held `NULL`
+  for it in every row and a virtual sort key ordered nothing. PostgreSQL 18
+  refuses an index on one the same way. `STORED` generated columns are still
+  accepted. `rebuild_projections()` skips a declaration naming a virtual
+  column, which an earlier build could record and a dump carries, with a
+  WARNING whose HINT says to drop it, and builds the others. It used to raise
+  `0A000` and build nothing for any table after the restore.
+  `drop_projection` now drops a projection that is declared but has no
+  storage, by removing its declaration; it used to refuse with `42704`.
+  `test/projection_virtual_generated.sh` and
+  `test_projection_virtual_generated.py`.
 - Functions that check a privilege or row-level security on a table now check
   it after they take the table's lock, not before (#2476). `column_extent`,
   `get_storage_id`, `read_projection`, `reconstruct_via_projection`,

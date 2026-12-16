@@ -676,6 +676,8 @@ than the base table, the planner scans the projection instead. See
 Declares a projection on `rel` named `name`, storing `columns`, sorted on
 `sort_key`. When you add the projection, pgColumnar fills it with the rows that exist.
 
+A virtual generated column cannot be in `columns` or `sort_key`; it is refused with `0A000` (#2494).
+
 It takes a SHARE lock on `rel` and holds it until the transaction ends, as
 `CREATE INDEX` does (#2215). Writes from other sessions wait for that
 transaction, and it waits for theirs, so every row reaches the projection. Reads
@@ -714,6 +716,9 @@ SELECT pgcolumnar.add_projection(
 
 Drops a projection and frees its storage. It also removes the declaration, so a
 later rebuild does not create the projection again.
+
+A projection that is declared but has no storage, as after a restore, is dropped too.
+Only its declaration is removed (#2494).
 
 It takes a SHARE ROW EXCLUSIVE lock on `rel` and holds it until the transaction
 ends (#2215). Writes from other sessions wait for that transaction, so none of
@@ -763,6 +768,11 @@ Do not run this function for that. It re-runs the same declaration and raises th
 same missing-column error. Call `pgcolumnar.add_projection()` again instead, with
 the same projection name and columns the table has, which is what the `HINT` on
 that WARNING tells you.
+
+A declaration that names a virtual generated column is skipped with a WARNING (#2494).
+Builds before #2494 could record one, and a dump of such a database carries it.
+The other declarations are still built.
+Drop the skipped one with `pgcolumnar.drop_projection`, as the WARNING's `HINT` says.
 
 ```sql
 SELECT pgcolumnar.rebuild_projections();

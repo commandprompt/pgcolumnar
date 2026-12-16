@@ -350,6 +350,7 @@ SUITES=(
 	projection_scan_cost
 	projection_scan_io
 	projection_update
+	projection_virtual_generated
 	projections
 	publication_guard
 	pushdown_report
