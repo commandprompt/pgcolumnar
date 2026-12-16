@@ -174,8 +174,6 @@ def _run_as_superuser(conn, call):
     # One transaction, so the identity read after the verb is the one the verb
     # left behind: a commit does not reset it, only an abort does.
     with conn.transaction(), conn.cursor() as cur:
-        cur.execute("SELECT current_setting('server_version_num')::int / 10000")
-        major = cur.fetchone()[0]
         cur.execute("SELECT current_user, rolsuper FROM pg_roles WHERE rolname = current_user")
         caller, caller_is_super = cur.fetchone()
         cur.execute("SELECT current_setting('search_path')")
@@ -187,18 +185,15 @@ def _run_as_superuser(conn, call):
     # "user=... restricted=... path=<search_path>": the path may hold spaces and
     # commas, so it is split off at its tag, not on whitespace.
     seen = [n.split(" ", 1)[1].split(" path=", 1) for n in notices if n.startswith(TAG + " ")]
-    return caller, caller_is_super, (after, path_after), seen, path, major, returned
+    return caller, caller_is_super, (after, path_after), seen, path, returned
 
 
-def _expected_index_path(major, caller_path):
-    """The search_path the owner's index code runs under: the pin, on every version.
-
-    Each verb's SQL function pins search_path to pg_catalog, pg_temp (#2483), and
-    from PostgreSQL 17 the switch also calls RestrictSearchPath(), as core's
-    index_build and cluster_rel do (src/columnar_vacuum.c). The caller's path
-    differs from the pin, so a missing pin on 15 or 16 shows here (#2511).
-    """
-    return "pg_catalog, pg_temp"
+# The search_path the owner's index code runs under: the pin, on every version.
+# Each verb's SQL function pins search_path to pg_catalog, pg_temp (#2483), and
+# from PostgreSQL 17 the switch also calls RestrictSearchPath(), as core's
+# index_build and cluster_rel do (src/columnar_vacuum.c). The premise before the
+# check shows the caller's path differs, so a missing pin on 15 or 16 shows (#2511).
+PINNED_PATH = "pg_catalog, pg_temp"
 
 
 def _check_caller_unrestricted(cur, expect, caller, fn, where):
@@ -221,7 +216,7 @@ def test_a_superuser_runs_the_owners_index_code_as_the_owner(pgc_conn, expect, c
     ).fetchone()[0]
     expect.text(repr(has_pgc_usage), "False",
                 f"premise: {ROLE} lacks USAGE on schema pgcolumnar before {fn}")
-    caller, caller_is_super, (after, path_after), seen, path, major, returned = \
+    caller, caller_is_super, (after, path_after), seen, path, returned = \
         _run_as_superuser(pgc_conn, call)
     expect.text(repr(caller_is_super), "True", f"premise: the caller of {fn} is a superuser")
     if fn in SMALL_GROUP_VERBS:
@@ -231,9 +226,9 @@ def test_a_superuser_runs_the_owners_index_code_as_the_owner(pgc_conn, expect, c
     expect.at_least(len(seen), 1, f"premise: {fn} evaluated mallory's index code")
     expect.text(" ".join(sorted({who for who, _ in seen})), f"user={ROLE} restricted=yes",
                 f"{fn}: every evaluation ran as the owner, security-restricted")
-    expect.text("yes" if path != "pg_catalog, pg_temp" else f"no [{path}]", "yes",
+    expect.text("yes" if path != PINNED_PATH else f"no [{path}]", "yes",
                 f"premise: the caller's search_path before {fn} is not the pin")
-    expect.text(" | ".join(sorted({p for _, p in seen})), _expected_index_path(major, path),
+    expect.text(" | ".join(sorted({p for _, p in seen})), PINNED_PATH,
                 f"{fn}: every evaluation ran under the pinned search_path pg_catalog, pg_temp")
 
 
