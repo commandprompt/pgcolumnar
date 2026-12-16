@@ -1191,7 +1191,15 @@ true until the next version shipped.
   `alter_table_set_access_method`, so an upgraded catalog stays identical to a
   fresh one. `test/extension_function_search_path.sh` and
   `test_extension_function_search_path.py` check that same-named objects in the
-  caller's search_path are not used.
+  caller's search_path are not used. On PostgreSQL 15 and 16, eight verbs now
+  run index expressions and partial-index predicates under the pin, not the
+  caller's path. PostgreSQL 17 does the same for its own maintenance. The verbs
+  are `vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`,
+  `compact_rewrite`, `recluster`, `recluster_hilbert` and `merge_small_groups`.
+  So such a function must name objects outside `pg_catalog` with their schema
+  on every version. `maintenance_runs_as_owner` expected the
+  caller's path on 15 and 16 and failed in the nightly run; it now expects the
+  pin on every version (#2511).
 
 ### Fixed
 - `pgcolumnar.add_projection` refuses a PostgreSQL 18+ `VIRTUAL` generated
@@ -1581,8 +1589,11 @@ true until the next version shipped.
   superuser, and a superuser may call any of them on any table. So a table owner with no other
   privilege could put a function in an index and have it run as a superuser.
   Each verb now switches to the owner after its ownership check, as PostgreSQL's
-  `CLUSTER` and index builds do. From PostgreSQL 17 it also restricts
-  `search_path`. The caller's identity and settings come back when it returns.
+  `CLUSTER` and index builds do. The index code runs with `search_path` set to
+  `pg_catalog, pg_temp` on every supported version, because each verb's function
+  pins it (see the `search_path` entry under Changed). From PostgreSQL 17 the
+  switch also restricts it. The caller's identity and settings come back when it
+  returns.
   `merge_small_groups` (#2254) re-inserts the rows it merges by the same route
   and had the same hole; it switches too.
   `vacuum`, `vacuum_sorted` and `cluster` rebuild indexes through PostgreSQL,
