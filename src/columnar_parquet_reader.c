@@ -89,6 +89,7 @@
 #include "utils/tuplestore.h"
 #include "utils/typcache.h"
 #include "utils/uuid.h"
+#include "storage/lmgr.h"
 
 #ifdef PGC_HAVE_ZSTD
 #include <zstd.h>
@@ -8029,6 +8030,13 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 				 errmsg("must be superuser or a member of the pg_read_server_files role to read a server file")));
 
 	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again, after the paths are resolved.
+	 */
+	LockRelationOid(relid, RowExclusiveLock);
+
+	/*
 	 * INSERT on the target, before any file is opened (#559). The server-file
 	 * role above governs reading a file; it says nothing about writing this
 	 * relation, so without this a pg_read_server_files member could insert into
@@ -8045,7 +8053,7 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 	/* RLS after the ACL check, matching core's ordering (#563). */
 	PgColumnarRequireNoRowSecurity(relid);
 
-	/* resolve the path (file, directory, or glob) before taking the lock. The
+	/* resolve the path (file, directory, or glob) before table_open. The
 	 * function API has no server object, so a remote listing uses the ambient
 	 * environment (cfg NULL), like the object opens on this path. */
 	files = pq_resolve_paths(path, NULL);

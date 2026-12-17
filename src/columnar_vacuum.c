@@ -117,7 +117,17 @@ Datum
 pgcolumnar_require_caller_select(PG_FUNCTION_ARGS)
 {
 	Oid			relid = PG_GETARG_OID(0);
-	AclResult	ac = pg_class_aclcheck(relid, GetOuterUserId(), ACL_SELECT);
+	AclResult	ac;
+
+	/*
+	 * The lock before the check (#2476), the lock every caller's later
+	 * get_storage_id takes. Without it the check ran unlocked, the caller then
+	 * waited in get_storage_id, and a REVOKE that committed during that wait
+	 * was never seen. Taking it accepts what committed while it waited. Held
+	 * to the end of the transaction, as a SELECT holds it.
+	 */
+	LockRelationOid(relid, AccessShareLock);
+	ac = pg_class_aclcheck(relid, GetOuterUserId(), ACL_SELECT);
 
 	if (ac != ACLCHECK_OK)
 		aclcheck_error(ac, OBJECT_TABLE, get_rel_name(relid));
@@ -152,7 +162,9 @@ pgcolumnar_require_caller_select(PG_FUNCTION_ARGS)
  * owner too, which is why declaring this surface owner-only would narrow the
  * hole rather than close it.
  *
- * Call this AFTER the relation ACL check, not before it.
+ * Call this AFTER the relation ACL check, not before it, and after the
+ * relation lock: a policy that commits while the lock waits is otherwise
+ * never seen (#2476).
  *
  * An earlier version of this argued the opposite, that an RLS check below the
  * ACL check "is never reached by the only caller that needs it". That reasoning
@@ -2275,6 +2287,14 @@ pgcolumnar_relation_storageid(PG_FUNCTION_ARGS)
 	Oid			relid = PG_GETARG_OID(0);
 	Relation	rel;
 	uint64		storageId;
+
+	/*
+	 * The lock before the check (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE that commits during the wait is seen.
+	 * try_relation_open below takes it again; a dropped relid still fails in
+	 * the ACL check, as before.
+	 */
+	LockRelationOid(relid, AccessShareLock);
 
 	/*
 	 * SELECT on the relation (#566). This returns an internal storage identifier

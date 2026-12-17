@@ -1722,11 +1722,21 @@ pgcolumnar_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
  * write skew of two DELETEs in one row group: the second delete updates the
  * first one's newer delete_vector row in place, which the first reader never read.
  * A no-op outside SERIALIZABLE.
+ *
+ * A delete or update names its row: tid, and so the row's synthetic block. A
+ * fetch-free index-only read never reaches the index fetch, so it takes no
+ * relation lock. Core locks the page of each TID it returns instead
+ * (PredicateLockPage in nodeIndexonlyscan.c), and only a check that names the
+ * page sees that lock, as heap_delete's does. Today the catalog also catches
+ * that read: the first delete in an all-visible group inserts a delete_vector
+ * row onto the index page the read locked. An insert names no row, as in
+ * heap_insert.
  */
 static inline void
-pgcolumnar_serializable_conflict_in(Relation rel)
+pgcolumnar_serializable_conflict_in(Relation rel, ItemPointer tid)
 {
-	CheckForSerializableConflictIn(rel, NULL, InvalidBlockNumber);
+	CheckForSerializableConflictIn(rel, tid,
+								   tid ? ItemPointerGetBlockNumber(tid) : InvalidBlockNumber);
 }
 
 static void
@@ -1737,7 +1747,7 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	PgColumnarWriteState *writeState = PgColumnarGetWriteState(rel);
 	uint64		rowNumber;
 
-	pgcolumnar_serializable_conflict_in(rel);	/* #2498 */
+	pgcolumnar_serializable_conflict_in(rel, NULL);	/* #2498 */
 	slot_getallattrs(slot);
 
 	/*
@@ -1790,7 +1800,7 @@ pgcolumnar_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	PgColumnarWriteState *writeState = PgColumnarGetWriteState(rel);
 	int			i;
 
-	pgcolumnar_serializable_conflict_in(rel);	/* #2498 */
+	pgcolumnar_serializable_conflict_in(rel, NULL);	/* #2498 */
 	(void) GetCurrentTransactionId();	/* as heap_multi_insert does: see tuple_insert */
 	for (i = 0; i < nslots; i++)
 	{
@@ -2110,9 +2120,25 @@ PgColumnarPrepareUnloggedWrite(Relation rel)
 static void
 pgcolumnar_relation_nontransactional_truncate(Relation rel)
 {
-	uint64		storageId = PgColumnarStorageId(rel);
-	List	   *projs = PgColumnarListProjections(storageId);
+	uint64		storageId;
+	List	   *projs;
 	ListCell   *lc;
+
+	/*
+	 * Make this transaction's own catalog writes visible first (#2496). An ON
+	 * COMMIT DELETE ROWS table is truncated here from PreCommit_on_commit_actions,
+	 * which runs right after our XACT_EVENT_PRE_COMMIT callback. That callback
+	 * writes catalog rows with no CommandCounterIncrement after them: the extent
+	 * pre-commit deletes and re-inserts column_extent rows. A row deleted in the
+	 * current command is still visible to the delete's scan, and deleting it
+	 * again failed with "tuple already updated by self", so every COMMIT after a
+	 * write failed. A row inserted in the current command would be invisible,
+	 * and so left behind. Doing it here covers every pre-commit writer.
+	 */
+	CommandCounterIncrement();
+
+	storageId = PgColumnarStorageId(rel);
+	projs = PgColumnarListProjections(storageId);
 
 	PgColumnarDeleteMetadata(storageId);
 
@@ -3411,7 +3437,7 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 	}
 
 	/* after the waits, before the write, as heap_delete does (#2498) */
-	pgcolumnar_serializable_conflict_in(rel);
+	pgcolumnar_serializable_conflict_in(rel, tid);
 	PgColumnarMarkRowDeleted(rel, rowNumber, cid);
 	return TM_Ok;
 }
@@ -3462,7 +3488,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	 * the winner's key and failed with 23505. Serialize the old row first.
 	 */
 	/* after the waits, before the write, as heap_update does (#2498) */
-	pgcolumnar_serializable_conflict_in(rel);
+	pgcolumnar_serializable_conflict_in(rel, otid);
 
 	hasUnique = PgColumnarHasUniqueIndex(rel);
 	if (hasUnique)
@@ -3796,10 +3822,17 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	}
 	else
 	{
+		/*
+		 * Registered, as heapam_index_build_range_scan registers its own. A
+		 * reader's catalog scans assert the snapshot is registered or active
+		 * (PG 18+). With no active snapshot, as when an ON COMMIT DELETE ROWS
+		 * table's indexes are rebuilt at pre-commit (#2496), the transaction
+		 * snapshot is neither, and an assert build died there.
+		 */
 		if (ActiveSnapshotSet())
-			readSnapshot = GetActiveSnapshot();
+			readSnapshot = RegisterSnapshot(GetActiveSnapshot());
 		else
-			readSnapshot = GetTransactionSnapshot();
+			readSnapshot = RegisterSnapshot(GetTransactionSnapshot());
 
 		readState = PgColumnarBeginRead(table_rel, readSnapshot, NULL,
 									  projected, 0, NULL);
@@ -3911,7 +3944,10 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	}
 
 	if (ownReadState)
+	{
 		PgColumnarEndRead(readState);
+		UnregisterSnapshot(readSnapshot);
+	}
 	ExecDropSingleTupleTableSlot(slot);
 	FreeExecutorState(estate);
 
@@ -6222,10 +6258,12 @@ pgcolumnar_publication_members(const char *pubname)
 {
 	MemoryContext callerCxt = CurrentMemoryContext;
 	char	   *result = "{}";
+	int			nest;
 
 	if (IsBinaryUpgrade || !OidIsValid(PgColumnarAmOid()))
 		return result;
 
+	nest = pgcolumnar_pin_search_path();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pgcolumnar: SPI_connect failed");
 	if (SPI_execute(psprintf("SELECT pg_catalog.array_agg(m.oid)::pg_catalog.text FROM (%s) m",
@@ -6238,6 +6276,7 @@ pgcolumnar_publication_members(const char *pubname)
 			result = MemoryContextStrdup(callerCxt, v);
 	}
 	SPI_finish();
+	AtEOXact_GUC(true, nest);
 	return result;
 }
 
@@ -6246,10 +6285,12 @@ static void
 pgcolumnar_warn_publication_coverage(const char *pubname, const char *before)
 {
 	uint64		i;
+	int			nest;
 
 	if (IsBinaryUpgrade || !OidIsValid(PgColumnarAmOid()))
 		return;
 
+	nest = pgcolumnar_pin_search_path();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pgcolumnar: SPI_connect failed");
 	if (SPI_execute(psprintf("SELECT z.kind, pg_catalog.count(*), "
@@ -6295,6 +6336,7 @@ pgcolumnar_warn_publication_coverage(const char *pubname, const char *before)
 							 "with FOR TABLES IN SCHEMA.")));
 	}
 	SPI_finish();
+	AtEOXact_GUC(true, nest);
 }
 
 static void
@@ -6942,7 +6984,26 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 		/* DROP already holds AccessExclusiveLock on the relation */
 		rel = relation_open(objectId, NoLock);
 
-		if (rel->rd_tableam == &pgcolumnar_am_methods)
+		/*
+		 * Another backend's temp table (#2497): an orphan a crash left, which
+		 * autovacuum or the next owner of its temp namespace drops, or a live
+		 * session's table a superuser drops. Its pages live in that backend's
+		 * local buffers, and PostgreSQL refuses to read them here, so the
+		 * metapage cannot name the storage id. pgcolumnar.storage can, by
+		 * relation_oid: it names the base storage and each projection's, and
+		 * a rewrite repoints it before its statement ends. Raising instead
+		 * failed the drop, and an orphan then stopped autovacuum for the whole
+		 * database. A temp table is never unlogged, so there is no reset
+		 * storage to forget.
+		 */
+		if (rel->rd_tableam == &pgcolumnar_am_methods && RELATION_IS_OTHER_TEMP(rel))
+		{
+			ListCell   *lc;
+
+			foreach(lc, PgColumnarStorageIdsOfRelation(objectId))
+				pgcolumnar_delete_storage_tree(*(uint64 *) lfirst(lc));
+		}
+		else if (rel->rd_tableam == &pgcolumnar_am_methods)
 		{
 			PgColumnarMetapage meta;
 			uint64		storageId;

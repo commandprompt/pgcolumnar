@@ -1009,7 +1009,7 @@ unk_out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U post
 	-v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "SELECT pgcolumnar.analyze('af_unk'::regclass, ARRAY['a', 'nosuch'])" 2>&1)"
 check_text "analyze() refuses a named column the table does not have, and names it" \
 	"$(sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p' <<<"$unk_out" | head -1)" \
-	"P0001 pgcolumnar.analyze(): column \"nosuch\" does not exist in af_unk"
+	"P0001 pgcolumnar.analyze(): column \"nosuch\" does not exist in public.af_unk"
 check_num "and writes no statistics, not even for the real column named beside it" \
 	"$(q "SELECT count(*) FROM pg_stats WHERE tablename = 'af_unk'")" "0"
 q "SELECT pgcolumnar.analyze('af_unk'::regclass, ARRAY['a'])" >/dev/null

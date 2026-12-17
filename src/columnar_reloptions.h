@@ -18,5 +18,6 @@ extern void PgColumnarOptionsAfter(PgColumnarOptionsWork *work);
 extern void PgColumnarOptionsAbort(PgColumnarOptionsWork *work);
 extern void PgColumnarOptionsReset(void);
 extern void PgColumnarNoteCreatedRelation(Oid relid);
+extern int	pgcolumnar_pin_search_path(void);
 
 #endif							/* COLUMNAR_RELOPTIONS_H */
