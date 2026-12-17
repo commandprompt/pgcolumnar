@@ -6918,8 +6918,9 @@ PgColumnarForgetColumnOrdering(uint64 storageId, int columnIndex)
  *		and each projection's, which name the base relation too.
  *
  * relation_oid has no index, so this is a sequential scan of the catalog. Its
- * one caller runs once per crash per unlogged table, under the table's reset
- * lock (PgColumnarPrepareUnloggedWrite), so the cost is paid where it is rare.
+ * callers are rare: once per crash per unlogged table, under the table's reset
+ * lock (PgColumnarPrepareUnloggedWrite), and the drop of another backend's temp
+ * table, whose metapage cannot be read (#2497, pgcolumnar_object_access).
  */
 List *
 PgColumnarStorageIdsOfRelation(Oid relid)

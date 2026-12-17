@@ -918,12 +918,16 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   running did not wait. It committed, and the first writer failed instead.
 - `SERIALIZABLE` works on columnar tables: a write skew between two serializable
   transactions fails one of them with `serialization_failure` (40001), as on a
-  heap. The access method takes no predicate locks of its own. The protection comes
-  from PostgreSQL's serializable isolation on pgColumnar's own catalog tables, which
-  every read of a columnar table consults and every write changes.
-  `test/serializable.sh` covers two shapes. In one, each transaction updates a row,
-  in the same row group or in different ones. In the other, each inserts a row after
-  a scan of the whole table or an index scan.
+  heap. A serializable read of a columnar table takes a predicate lock on the whole
+  table, as a heap sequential scan does. Every insert, update and delete checks
+  that lock (#2498). This holds for a read through an index too, where heap would lock
+  only the rows it read. Two serializable transactions that each read a columnar
+  table and then write to it can therefore fail with 40001 where heap would not.
+  This happens even when their rows don't overlap. Retry resolves it, as with any serialization failure.
+  `test/serializable.sh` covers three shapes. In one, each transaction updates a
+  row, in the same row group or in different ones. In another, each deletes a row,
+  or one updates and the other deletes. In the third, each inserts a row after a
+  scan of the whole table or an index scan.
 - At `REPEATABLE READ` and `SERIALIZABLE`, a rewrite verb can fail inside the
   transaction with `serialization_failure` (40001). The verbs are `vacuum`,
   `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`,
@@ -1594,6 +1598,46 @@ As on heap, a physical standby does not receive an unlogged table's rows and
 cannot read the table. `ALTER TABLE ... SET TABLESPACE` is still refused for a
 columnar table, unlogged or not (#2102).
 
+## Statements made only of storage options
+
+An `ALTER TABLE` that changes only pgcolumnar's storage options never reaches
+core. pgcolumnar stores those options in `pgcolumnar.options`, not in
+`pg_class.reloptions`, so it takes them out of the statement first. When nothing
+else is left, its utility hook ends the statement there. Examples of such
+options are `compression`, `stripe_row_limit` and `sort_by`.
+
+Three kinds of code then never see the statement:
+
+- **Event triggers:** `ddl_command_start` and `ddl_command_end` do not fire,
+  including an extension's own event triggers.
+- **Utility hooks loaded before pgcolumnar:** a library listed before
+  `pgcolumnar` in `shared_preload_libraries` is not called. Examples are
+  pg_stat_statements and pgaudit. Measured with pg_stat_statements on
+  PostgreSQL 18: listed first, it records only the statement that also set
+  `parallel_workers`; listed after pgcolumnar, it records both.
+- **Core's statement execution,** so core's own DDL processing never runs.
+  `log_statement = 'ddl'` still logs the statement, because core logs it when
+  it parses it, before any hook.
+
+A statement that also changes a core option, such as `parallel_workers`, still
+reaches core and every hook. `pgcolumnar.set_options` and
+`pgcolumnar.reset_options` are function calls, so no event trigger fires for
+them either.
+
+So an audit can miss changes to these options. Since #2477, a table's owner can
+make those changes, not only a superuser. To record them:
+
+- set `log_statement = 'ddl'`, which needs no particular load order. It logs an
+  `ALTER TABLE` sent by a client. It does not log a call to `set_options` or
+  `reset_options`, or an `ALTER TABLE` run inside a function. Measured on
+  PostgreSQL 18;
+- list pgaudit and other libraries with a utility hook after `pgcolumnar` in
+  `shared_preload_libraries`, so their hook runs first;
+- log calls to the two functions, for example with pgaudit's `function` class;
+- or read `pgcolumnar.options`, which always holds the current values.
+
+The `create_with_options` suite checks the event-trigger part.
+
 ## Replication and backup
 
 - Physical replication and physical backups (`pg_basebackup`, snapshots) include
@@ -1913,6 +1957,20 @@ Before #2071, a load failed once one column's values in one row group passed
 (1073741823 bytes)`. With the default limits, that was a column averaging more
 than about 7 KB per row. Lowering `stripe_row_limit` and `chunk_group_row_limit`
 is no longer needed for such rows.
+
+### A column type's support function that reads the table being written
+
+The writer calls a column type's own support functions while a row goes into
+the write buffer, and while the buffer is written out. These are the hash
+function for the per-chunk bloom filter, and the comparison function for the
+chunk's minimum and maximum. No flush may touch a buffer in the middle of such
+a change (#2486). So when one of those functions runs a query, that query reads
+the table without the rows its own statement has buffered so far. Heap
+differs. A hash index on the same type calls the same function after each row
+is in, and the function's query sees every row so far. Only a support function
+that reads the very table being written can observe this. The statement's rows
+are all there once it ends. A support function that writes to that table is
+refused with SQLSTATE 55000.
 
 ## Export size limits
 

@@ -60,7 +60,6 @@ q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
 
 ROLE=pgc_mallory
 TAG=pgc2053
-MAJOR="$(q "SELECT current_setting('server_version_num')::int / 10000;")"
 OUT="$PGC_WORKDIR/mro"
 mkdir -p "$OUT"
 VERBS=("compact_rewrite('m', 0.0)" "recluster('m', 'id')" "recluster_hilbert('m', 'id', 'v')"
@@ -180,9 +179,13 @@ COMMIT;"
 	check_text "$fn: the caller's search_path is back once it returns" "$(line path_after "$f")" "$path"
 	check "premise: $fn evaluated mallory's index code" "$(at_least_one "$(evaluations "$f")")" "yes"
 	check_text "$fn: every evaluation ran as the owner, security-restricted" "$(users "$f")" "user=$ROLE restricted=yes"
-	want="$path"; [ "$MAJOR" -ge 17 ] && want="pg_catalog, pg_temp"
-	check_text "$fn: every evaluation ran under the restricted search_path from 17 (the caller's before)" \
-		"$(paths "$f")" "$want"
+	check "premise: the caller's search_path before $fn is not the pin" \
+		"$([ "$path" != "pg_catalog, pg_temp" ] && echo yes || echo "no [$path]")" "yes"
+	# Every version: the verb's SQL function pins search_path (#2483), and from
+	# 17 switch_to_owner also calls RestrictSearchPath(). The premise above makes
+	# the caller's path differ, so a missing pin on 15 or 16 shows here (#2511).
+	check_text "$fn: every evaluation ran under the pinned search_path pg_catalog, pg_temp" \
+		"$(paths "$f")" "pg_catalog, pg_temp"
 done
 
 # ---- the ownership race: the owner is judged again after the lock ----------------
@@ -324,7 +327,7 @@ recheck_fixture() {	# recheck_fixture OWNER -- 3000 expired rows, retention, pro
 	psql_run "DROP TABLE IF EXISTS t;"
 	psql_run "CREATE TABLE t (id int, ts timestamptz) USING pgcolumnar;"
 	psql_run "INSERT INTO t SELECT g, now() - interval '10 days' FROM generate_series(1, $ROWS2472) g;"
-	# a superuser declares the retention: its owner cannot write pgcolumnar.options
+	# a superuser declares the retention, as before #2477 its owner could not
 	psql_run "SELECT pgcolumnar.set_options('t', ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
 	psql_run "SELECT pgcolumnar.add_projection('t', 'p', ARRAY['id']);" >/dev/null
 	psql_run "ALTER TABLE t OWNER TO $1;"

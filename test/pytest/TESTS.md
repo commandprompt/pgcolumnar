@@ -490,13 +490,21 @@ behaviour, the source of that number is named.
 - [442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw](#442-test_fk_crosscheckpy-a-foreign-key-action-at-repeatable-read-or-serializable-does-not-change-a-columnar-row-the-transaction-never-saw)
 - [443. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner](#443-test_maintenance_runs_as_ownerpy-a-maintenance-verb-runs-the-owners-index-code-as-the-owner)
 - [444. test_wide_table_projection.py: a scan costs what the projection is, not what the relation is](#444-test_wide_table_projectionpy-a-scan-costs-what-the-projection-is-not-what-the-relation-is)
-- [445. test_row_locking.py: row locks on a columnar table give heap's results](#445-test_row_lockingpy-row-locks-on-a-columnar-table-give-heaps-results)
-- [446. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#446-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
-- [447. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#447-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
-- [448. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#448-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
-- [449. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#449-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
-- [450. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#450-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
-- [451. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#451-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
+- [445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options](#445-test_owner_optionspy-a-tables-owner-may-set-and-reset-its-own-pgcolumnar-options)
+- [446. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key](#446-test_autovacuum_sort_keypy-the-maintenance-daemon-reclusters-on-exactly-the-declared-key)
+- [447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query](#447-test_hash_fn_querypy-a-column-type-whose-hash-or-comparison-function-runs-a-query)
+- [448. test_temp_table_orphan.py: another backend's columnar temp table can be dropped](#448-test_temp_table_orphanpy-another-backends-columnar-temp-table-can-be-dropped)
+- [449. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit](#449-test_on_commit_delete_rowspy-a-temp-table-on-commit-delete-rows-empties-at-every-commit)
+- [450. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock](#450-test_acl_recheck_after_lockpy-privileges-and-row-level-security-are-judged-after-the-table-lock)
+- [451. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path](#451-test_extension_function_search_pathpy-every-extension-function-and-the-sql-the-extension-runs-from-c-pin-search_path)
+- [452. test_projection_virtual_generated.py: add_projection refuses a PostgreSQL 18+ virtual generated column](#452-test_projection_virtual_generatedpy-add_projection-refuses-a-postgresql-18-virtual-generated-column)
+- [453. test_row_locking.py: row locks on a columnar table give heap's results](#453-test_row_lockingpy-row-locks-on-a-columnar-table-give-heaps-results)
+- [454. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#454-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
+- [455. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#455-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
+- [456. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#456-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
+- [457. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#457-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
+- [458. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#458-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
+- [459. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#459-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
 
 ## 1. How to read a test in here
 
@@ -7990,13 +7998,43 @@ The pytest twin of `test/maintenance_crash.sh` (#1341), every check by the shell
 
 ## 124. test_serializable.py: SERIALIZABLE refuses a write skew on a columnar table
 
-The pytest twin of `test/serializable.sh` (#1341), every check by the shell's name. Two serializable transactions each read what the other is about to change, then each write; SSI must refuse the second with 40001 ("read/write dependencies") and the invariant must hold, on a columnar table as on heap. Each error is tagged with its step: columnar raises at the second write, which waits for the first commit, and heap at the second COMMIT, so the checks hold the refusal, not the step. At REPEATABLE READ the same interleavings must commit both transactions, on both tables, so a 40001 from anything but SSI cannot pass. Four shapes: two doctors taken off call in one row group and in two, and someone put on call in an empty ward after a scan of the whole table and after an index scan. The protection comes from heap SSI on pgColumnar's catalog tables, and an arm pins the SIRead locks a serializable read takes on `row_group` and `delete_vector`. The second write runs in a thread, because on columnar a write to a row group another session is changing waits for that session to commit.
+The pytest twin of `test/serializable.sh` (#1341), every check by the shell's name. Two serializable transactions each read what the other is about to change, then each write; SSI must refuse the second with 40001 ("read/write dependencies") and the invariant must hold, on a columnar table as on heap. Each error is tagged with its step: columnar raises at the second write, which waits for the first commit, and heap at the second COMMIT, so the checks hold the refusal, not the step. At REPEATABLE READ the same interleavings must commit both transactions, on both tables, so a 40001 from anything but SSI cannot pass. Four shapes: two doctors taken off call in one row group and in two, and someone put on call in an empty ward after a scan of the whole table and after an index scan. The second write runs in a thread, because on columnar a write to a row group another session is changing waits for that session to commit.
+
+The same doctors are then deleted rather than updated (#2498). The shapes:
+- in one row group;
+- with the first committing before the second deletes;
+- with a delete vector already in the group;
+- an UPDATE against a DELETE, in each order;
+- a DELETE against an INSERT;
+- in two row groups;
+- read through an index.
+
+Before #2498 a skew of two DELETEs in one row group committed both transactions. The second delete updates the first one's newer `delete_vector` row in place, and the first reader never read that version.
+
+The protection has two parts, and an arm pins each:
+- a serializable read takes a relation-level SIRead lock on the columnar table, by a scan, through an index and by ctid. Every write checks it;
+- the read also takes SIRead locks on the `row_group` and `delete_vector` catalog tables.
+
+**Removal proof for #2498, PG 18, both harnesses:**
+
+| mutant | what fails |
+| --- | --- |
+| no lock in `PgColumnarBeginReadWithStorage` | the lock arm, and the four one-row-group delete arms |
+| no lock in the index fetch | the lock arm, and the index arm |
+| no lock in the row-version fetch | the lock arm |
+| no conflict check in `pgcolumnar_tuple_delete` | the four one-row-group delete arms, and the index arm |
+| main's two source files | the lock arm, the four one-row-group delete arms, and the index arm |
+| no conflict check in `pgcolumnar_tuple_update`, or in the two insert paths | nothing |
+
+A fetch-free index-only read takes no relation lock. Core locks the page of each TID it returns instead, and an arm pins that page lock. So a delete or update passes its row's TID and block to the check, as heap does. A mutant that passes neither survives every check. The first delete in an all-visible group inserts a `delete_vector` row onto the index page the read locked, so the catalog catches it.
+
+The last row survives because an update or insert always adds a new row group. Its `row_group` catalog insert conflicts with the other reader's catalog lock, so heap SSI on the catalog catches it even without the check. The checks stay, as heap has them.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_serializable_refuses_a_write_skew` | the catalog SIRead locks, the four write skews refused by SSI with 40001 against heap, and the REPEATABLE READ controls |
+| `test_serializable_refuses_a_write_skew` | the catalog and relation SIRead locks, the update, insert and delete write skews refused by SSI with 40001 against heap, and the REPEATABLE READ controls |
 
 ## 125. test_rls_direct_storage.py: the direct-storage paths refuse a caller a policy restricts
 
@@ -8380,7 +8418,7 @@ The pytest twin of `test/drop_cleanup.sh` (#1265, #1341, #432), every check by t
 
 ## 143. test_native_upgrade_converge.py: every release upgrades to a fresh catalog, and the window before it
 
-The pytest twin of `test/native_upgrade_converge.sh` (#1341), every check by the shell's name, so the pair is declared COMPLETE. `ALTER EXTENSION pgcolumnar UPDATE` must bring a database on any released version to a catalog identical to a fresh install of the current `default_version`: every function's definition, ACL and comment; every relation, column, type and foreign-data wrapper; and every column default, index, constraint, row-level-security flag and policy. The released starting points are the install scripts in `test/fixtures`. They are staged into the extension directory once for the module, under a lock that makes a second stager wait, and whatever was there is put back after. A backup already there means an earlier run died, so it holds the original and is kept.
+The pytest twin of `test/native_upgrade_converge.sh` (#1341), every check by the shell's name, so the pair is declared COMPLETE. `ALTER EXTENSION pgcolumnar UPDATE` must bring a database on any released version to a catalog identical to a fresh install of the current `default_version`: every function's definition, ACL and comment; every relation, column and type; every foreign-data wrapper's handler, validator, owner, ACL and comment; and every column default, index, constraint, row-level-security flag and policy. The released starting points are the install scripts in `test/fixtures`. They are staged into the extension directory once for the module, under a lock that makes a second stager wait, and whatever was there is put back after. A backup already there means an earlier run died, so it holds the original and is kept.
 
 Between installing a new library and running the update, a database runs the new library over its previous release's catalog (#1341 item 66). Reads and writes must work there. `DROP TABLE`, `TRUNCATE` and `pgcolumnar.vacuum()` need a catalog table the old one lacks, so they must be refused with 42P01, change nothing, and carry a hint naming the update. After the update all three succeed on the same rows.
 
@@ -8391,7 +8429,7 @@ Between installing a new library and running the update, a database runs the new
 | `test_a_run_after_one_that_died_keeps_the_original` | with a died run's state in a temporary directory, staging and restoring leave the prefix's own file, not the fixture |
 | `test_two_stagings_at_once_keep_the_original` | a second staging that starts inside the first, as another `pytest -n` worker's would, waits for it under the staging lock, and the prefix's own file survives both |
 | `test_the_staged_fixtures_are_the_committed_ones` | the control's `default_version`; no backup was already staged; every fixture was staged, and each staged script is the committed fixture |
-| `test_each_release_upgrades_to_a_fresh_catalog` | parametrized by the four fixtures: a fresh install of the target has more than 100 objects to compare, the upgrade applies, the extension is at the target, and its catalog equals the fresh install's |
+| `test_each_release_upgrades_to_a_fresh_catalog` | parametrized by the four fixtures: a fresh install of the target has more than 100 objects to compare and records a comment on all three foreign-data wrappers, the upgrade applies, the extension is at the target, and its catalog equals the fresh install's |
 | `test_the_upgrade_window` | at the previous catalog: rows written, deleted and read; the three operations refused with the hint and nothing changed; two DELETEs and an UPDATE in one row group work, with no crash (#2095 review, finding 2); a non-key UPDATE of a row held FOR KEY SHARE waits as a key UPDATE, where heap's commits, and a later DELETE waits for the FOR KEY SHARE (documented); FOR KEY SHARE on a row an open DELETE marked gets 55P03 with no crash (#2095 step 4 review, findings 3 and 6); after the update the rows are intact and all three succeed |
 | `test_the_alpha4_upgrade_widens_freed_xid_in_epoch_1` | a private cluster in epoch 1 (`pg_resetwal -e 1`) at 1.0-alpha4, with six 32-bit `free_space.freed_xid` rows; after the update each normal one is its full xid, one from just before the epoch boundary included, and 0, 1 and 2 are unchanged (#2445). Without the update's widening it stays 32 bits |
 | `test_the_fixture_sweep_found_fixtures` | the fixtures on disk, less the synthetic `1.0-alpha`, are not an empty list: an empty sweep would compare nothing and report clean |
@@ -10976,7 +11014,7 @@ The pytest twin of `test/recluster_extent.sh` (ported for #1341), every check by
 
 ### Every test
 
-Whether the insert ran during the rewrite is asked of the server before the insert begins. The run must claim at least one row and no more than the base. The projection arm first reads its projection back from the catalog, so a failed `add_projection` cannot turn it into a second arm without one.
+Whether the insert ran during the rewrite is asked of the server before the insert begins. The run must claim at least one row and no more than the base. The held-writer arm first checks that the writer's 5000 rows committed and that its recluster reported groups reclustered. Before #2475 it threw both away, so a failed recluster read as a wrong count. The projection arm first reads its projection back from the catalog, so a failed `add_projection` cannot turn it into a second arm without one.
 
 | test | what it holds |
 | --- | --- |
@@ -10990,6 +11028,8 @@ Whether the insert ran during the rewrite is asked of the server before the inse
 | `test_the_run_does_not_claim_rows_written_during_the_rewrite` | the run does not claim rows written during the rewrite |
 | `test_the_counts_still_cover_every_stored_row` | the counts still cover every stored row |
 | `test_the_concurrent_rows_are_reported_as_appended` | the concurrent rows are reported as appended |
+| `test_the_held_writer_rows_committed` | premise: the held writer's 5000 rows committed |
+| `test_the_recluster_beside_the_held_writer_reported_groups` | premise: the recluster beside the held writer reported groups reclustered |
 | `test_a_group_numbered_below_the_run_is_not_ordered` | a group numbered below the run is not counted as ordered |
 | `test_the_rows_below_the_run_are_appended` | the rows written below the run are reported as appended |
 | `test_the_id_drawn_below_counts_cover_every_row` | the id-drawn-below counts still cover every stored row |
@@ -15697,7 +15737,7 @@ THE CLAIM IS ABOUT TWO BUILDS, so this test uses both, and it runs only when it 
 
 ON A CLUSTER OF ITS OWN, AND THE PREFIX IS PUT BACK EXACTLY, by `pgc_cluster.snapshot_prefix` and `restore_prefix`, which `test_format_downgrade.py` uses too. The bitcode is part of the install. On an LLVM build, the PGDG packages CI uses, `make install` also writes `bitcode/pgcolumnar.index.bc` and `bitcode/pgcolumnar/**/*.bc`. A snapshot of the top-level `pgcolumnar*` files alone left the old build's bitcode in the prefix for every later file (#2036 review). So the bitcode directory is a root, and a `pgcolumnar*` directory is taken whole. Measured: afterwards the prefix holds this tree's install and no temporary file.
 
-The shell gate recorded through its own `chk` and `echo`, so the parity tool read no name from it. It now records through `lib.sh`, as `format_downgrade.sh` does, and grades 11 of 11 by name against this file.
+The shell gate recorded through its own `chk` and `echo`, so the parity tool read no name from it. It now records through `lib.sh`, as `format_downgrade.sh` does, and grades 12 of 12 by name against this file.
 
 Removal proof, PG18. Renaming `pgcolumnar_vacuum` in C and in the install script, with the upgrade scripts untouched, fails `ALTER EXTENSION UPDATE succeeds`. On the shell twin the same mutation fails seven arms, naming `could not find function "columnar_handler"`. Deleting the rollup tables' `GRANT` from the alpha4-to-alpha5 script fails `upgraded catalog is identical to a fresh install of the new default` on both. Moving `default_version` to a version with an install script but no update path fails `an update path leads from the old version to the new default`.
 
@@ -15705,7 +15745,7 @@ Removal proof, PG18. Renaming `pgcolumnar_vacuum` in C and in the install script
 
 | test | what it holds |
 | --- | --- |
-| `test_an_old_install_works_under_this_library` | the prefix holds this tree's install to put back; the old build compiles and stores its rows; an update path leads from the old version to the new default; `ALTER EXTENSION UPDATE` succeeds; the old table's rows read back and it takes an insert; a new columnar table can be created; the access method is still bound; `pgcolumnar.vacuum` runs; every C function's link name is in the `pgcolumnar` namespace; a fresh install of the new default stands up, and the upgraded catalog equals it object by object |
+| `test_an_old_install_works_under_this_library` | the prefix holds this tree's install to put back; the old build compiles and stores its rows; an update path leads from the old version to the new default; `ALTER EXTENSION UPDATE` succeeds; the old table's rows read back and it takes an insert; a new columnar table can be created; the access method is still bound; `pgcolumnar.vacuum` runs; every C function's link name is in the `pgcolumnar` namespace; a fresh install of the new default stands up and records a comment on all three foreign-data wrappers, and the upgraded catalog equals it object by object |
 | `test_the_install_swap_declines_beside_other_workers` | the decision that makes the swap decline beside other xdist workers, driven with the environments pytest-xdist sets: a serial run and a one-worker run proceed, a run beside three other workers declines, and a worker with no stated count is treated as not alone |
 | `test_the_prefix_is_put_back_exactly_with_its_bitcode` | the restore on a layout of an LLVM prefix: after an old install overwrites the tree's library, bitcode index and per-file bitcode, adds files and a directory, and loses one file, nothing it wrote is left, every file of the tree's install comes back with its bytes and mtime, no added directory is left, and another extension's files are untouched. Without the bitcode root, the old bitcode index and files are left |
 
@@ -16762,11 +16802,13 @@ One test per check, so a build without the feature reports every red by name. Al
 
 Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, with the same names red in both: on main (d7de997f) 63 checks are red. Five mutants of the fix: `PgColumnarOptionsBefore` never stripping a CREATE TABLE's options, 45 red; `pgcolumnar_inherit_options` returning before the copy, 8; `ALTER TABLE ... RESET` never clearing the row, 7; the drop hook skipping a partitioned table again, 1 (and audit's DROP arm); the rename follower skipping a partitioned parent, 2. A sixth, applying a partition's own WITH before the parent's defaults, is equivalent: the copy fills only NULL columns, so both orders write the same row, and nothing reddens. Green on PG 15 to 19.
 
+Event triggers: an `ALTER TABLE` made only of pgcolumnar options never reaches core, so no event trigger fires for it, as `docs/limitations.md` states. A `ddl_command_end` trigger logs one row each time it fires. A heap `SET (fillfactor)` and a statement that also sets `parallel_workers` each fire it once. An options-only `SET (compression)` fires it zero times. A mutant that sends the options-only statement on to core, NOSKIP, turns that arm red in both harnesses, on PG 18.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_check[<key>]` | one row of `CHECKS` per shell check, outside the PG 17 arms: the readers, the controls, each option given in `CREATE TABLE ... WITH` and its effect, the row WITH writes against set_options' row for the same values, `pg_class.reloptions` left alone and a core option beside them still reaching it, `default_table_access_method`, a temporary table, `IF NOT EXISTS`, `CREATE TABLE AS` still refused (pinned, out of scope), the refusals (heap table, misspelt name, a name twice, a non-integer, no value, nothing left behind), `ALTER TABLE ... SET`/`RESET` with their effect and with set_options and reset_options editing the same row, `RESET` with a value (42601), a non-owner (42501), `IF EXISTS`, a heap table, a matview, a partitioned parent without pgcolumnar, and the pg_dump round trip (no WITH clause in the dump, restore exit 0, every options row carried, a restored table still writing with its options) |
+| `test_check[<key>]` | one row of `CHECKS` per shell check, outside the PG 17 arms: the readers, the controls, each option given in `CREATE TABLE ... WITH` and its effect, the row WITH writes against set_options' row for the same values, `pg_class.reloptions` left alone and a core option beside them still reaching it, the event-trigger arms, `default_table_access_method`, a temporary table, `IF NOT EXISTS`, `CREATE TABLE AS` still refused (pinned, out of scope), the refusals (heap table, misspelt name, a name twice, a non-integer, no value, nothing left behind), `ALTER TABLE ... SET`/`RESET` with their effect and with set_options and reset_options editing the same row, `RESET` with a value (42601), a non-owner (42501), `IF EXISTS`, a heap table, a matview, a partitioned parent without pgcolumnar, and the pg_dump round trip (no WITH clause in the dump, restore exit 0, every options row carried, a restored table still writing with its options) |
 | `test_every_door_refuses_a_bad_value_as_set_options_does[<option>]` | per option: one bad value is refused by `CREATE TABLE ... WITH`, `ALTER TABLE ... SET` and `set_options` with the same SQLSTATE (22023, but P0001 for `sort_by`, as native_sort_by pins, and 42703 for `sketch_columns`) |
 | `test_the_server_major_is_known` | premise: the server major reads as a number, so the PG 17 floor can be applied |
 | `test_a_pgcolumnar_parents_defaults[<key>]` | PG 17 on: a pgcolumnar parent created `WITH (...)` records the defaults; `PARTITION OF` copies them, and 5000 rows then make 5 uncompressed row groups; a partition's own WITH wins; `ATTACH PARTITION` fills only what the table left unset; every partition `partition_create_ahead` makes gets them; a heap partition gets none; set_options, `ALTER TABLE ... SET`/`RESET` and reset_options work on the parent and do not reach existing partitions; a rename on the parent follows into its `ttl_column`, a drop clears the retention; a sub-partitioned parent gets them and passes them on; DROP removes every row of the tree |
@@ -18961,7 +19003,7 @@ Removal proof, in both harnesses on PG 18 with the same names red in each. Main'
 | `test_a_200_mib_block_reads_as_no_entries` | a 200 MiB Avro deflate block reads as no entries (refused 0A000 without zlib) |
 | `test_4000_blocks_read_with_flat_peak_memory` | a file of 4000 Avro deflate blocks of 64 KiB each reads with peak memory under 64 MB, so each block's zlib state is freed with it |
 | `test_4000_blocks_read_as_no_entries` | a file of 4000 Avro deflate blocks of 64 KiB each reads as no entries |
-| `test_one_read_of_the_200_mib_block_runs_and_takes_120_ms` | one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 120 ms |
+| `test_one_read_of_the_200_mib_block_runs_and_takes_80_ms` | one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 80 ms |
 | `test_a_statement_timeout_lands_mid_inflate` | a statement_timeout mid-inflate of a 200 MiB Avro deflate block ends the statement 57014 within an eighth of one read's time |
 | `test_every_oom_read_fails_53200` | premise: each of 200 reads of the 200 MiB block under the address-space limit fails 53200, out of memory mid-inflate |
 | `test_every_control_read_fails_before_zlib` | premise: each of 200 reads of the control file fails XX001, refused before zlib starts |
@@ -19395,7 +19437,7 @@ Red on main on PG 18, in both harnesses: the ten arms fail and the other nine ch
 
 A privilege fix, test-first (#2053). An online rewrite puts each moved row back into every index itself (`PgColumnarIndexInsertRow`), so it evaluates the owner's index expressions and partial-index predicates. They ran as the caller. The maintenance daemon calls `compact_rewrite` and `recluster` as the bootstrap superuser, so an unprivileged owner's function ran as a superuser. Core's `cluster_rel` and `index_build` switch to the owner with `SECURITY_RESTRICTED_OPERATION` on every supported major (CVE-2022-1552), and the verbs now do the same. `merge_small_groups` (#2254, which landed after this fix was written) re-inserts the rows of every run it merges by the same route, so it had the same hole and switches too.
 
-`pgc_mallory` owns the table and is nothing else, and lacks `USAGE ON SCHEMA pgcolumnar`. Her function `seen()` is one index's expression and another's predicate. It raises a NOTICE naming `current_user`, whether setting `role` is refused (which is how a security-restricted operation shows from SQL), and the `search_path` it runs under. The setting is always rolled back. A superuser runs each verb in one transaction. Every notice must read `user=pgc_mallory restricted=yes`. Its `search_path` must be `pg_catalog, pg_temp` from PostgreSQL 17, where the switch calls `RestrictSearchPath()` as core's `index_build` does, and the caller's own path on 15 and 16, which have no such call. Afterwards `current_user` and `search_path` must be the caller's again. A premise per verb: the function ran at least once, and `pgc_mallory` lacks `USAGE` on schema `pgcolumnar`.
+`pgc_mallory` owns the table and is nothing else, and lacks `USAGE ON SCHEMA pgcolumnar`. Her function `seen()` is one index's expression and another's predicate. It raises a NOTICE naming `current_user`, whether setting `role` is refused (which is how a security-restricted operation shows from SQL), and the `search_path` it runs under. The setting is always rolled back. A superuser runs each verb in one transaction. Every notice must read `user=pgc_mallory restricted=yes`. Its `search_path` must be `pg_catalog, pg_temp` on every version, a premise first showing that the caller's path differs. Each verb's SQL function pins that path (#2483), and from PostgreSQL 17 the switch also calls `RestrictSearchPath()` as core's `index_build` does. Before #2511 this check expected the caller's path on 15 and 16, so the pin turned the nightly run red there. Afterwards `current_user` and `search_path` must be the caller's again. A premise per verb: the function ran at least once, and `pgc_mallory` lacks `USAGE` on schema `pgcolumnar`.
 
 `merge_small_groups` merges only runs of small, all-visible groups, so its arm has its own fixture: 600 separately committed single-row INSERTs at `stripe_row_limit` 1000, settled (no older snapshot in the database) and vacuumed, as `test_row_group_merge.py` builds them, with the same two indexes. A second premise holds that it retired at least one group, so a merge that did nothing cannot pass.
 
@@ -19414,7 +19456,7 @@ Removal proof on PG 18: each mutant fails at least one test.
 | switch to the caller instead of the owner | the four rewrite verbs |
 | caller's user id not restored | the four rewrite verbs |
 | GUC nest level not restored (`search_path` stays restricted) | the four rewrite verbs |
-| no `RestrictSearchPath()` (PG 17 and 18) | the four rewrite verbs |
+| no `RestrictSearchPath()` (PG 17 and 18) | the four rewrite verbs, before #2483; since then the pin covers it, see the #2511 table below |
 
 **The shell twin** is `test/maintenance_runs_as_owner.sh` (#2056 review): the same 153 checks under the same names (`compare_to_bash.py`: 0 missing). Its race arm is the same lock interleaving: the holder session keeps `ALTER TABLE m OWNER TO` the superuser uncommitted until the poll has seen mallory's `SET ROLE` session waiting for `m`'s relation lock. Every name is unique, because the ledger gate refuses a key that covers two checks: the USAGE premise names its verb (`premise: pgc_mallory lacks USAGE on schema pgcolumnar before <verb>`), and the superuser premise of the savepoint and no-op tests says which (`... is a superuser before the savepoint rollback`, `... before the no-op pass`). These were renamed in this file to match.
 
@@ -19428,7 +19470,7 @@ Removal proof for the twin pair on PG 18, shell suite / pytest file (pytest stop
 | switch to the caller instead of the owner | 4: owner arms | 4 |
 | caller's user id not restored | 16: four `current user again`, and four no-op arms each for `current_user`, `SET ROLE`, `RESET role` | 8 (plus 8 teardown errors) |
 | GUC nest level not restored | 8: four `search_path is back` and four `search_path is back after no-op` | 8 |
-| no `RestrictSearchPath()` | 4: restricted-path arms | 4 |
+| no `RestrictSearchPath()` | 4: restricted-path arms (before #2483; since then 0, see #2511 below) | 4 |
 | `restore_caller` only when the verb rewrote or retired a group | 16: the four no-op arms of each online rewrite | 4 |
 
 Ledger: 153 rows, 48 dated by the mutants above, 105 `never`. The `never` rows are the premises, the controls (`vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert` in the superuser test, which core's `index_build` switches), the `caller role unchanged after refusal` arms, and the savepoint arms: subtransaction abort, not the extension, puts back the user id, the security context and the GUC nest level, so no change to the extension can redden them.
@@ -19453,6 +19495,17 @@ Removal proof on PG 18, one mutant per recheck site (the call deleted) and one t
 | the recheck refuses every caller who is not a superuser (over-applying) | 10: the nine owner controls and `expire`'s rows removed | 9: the owner control for each entry point |
 
 Ledger: 48 new rows, 20 dated, 28 `never`. The 20 dated rows are the nine race arms and `expire`'s kept rows (main and the per-site mutants) and the nine owner controls and `expire`'s removed rows (the over-applying mutant). The 28 `never` rows are the premises and the non-owner controls, which the pre-lock check and the recheck both refuse, so removing either one leaves them green.
+
+**The pinned path on every version (#2511).** #2483 pinned each verb's SQL function to `search_path = pg_catalog, pg_temp`. The restricted-path check still expected the caller's path on 15 and 16, so it failed in the nightly run. The check is renamed `<verb>: every evaluation ran under the pinned search_path pg_catalog, pg_temp`, and expects that path on every version. A new premise per verb, `premise: the caller's search_path before <verb> is not the pin`, shows the check can tell the two paths apart. Removal proof, the same counts in both harnesses:
+
+| mutant | PG 15 and 16 | PG 17 and 18 |
+| --- | --- | --- |
+| main's expectation (the caller's path before 17) | 8: every verb's path arm | not run |
+| no `SET search_path` on the nine verb functions in `pgcolumnar--1.0-alpha5.sql` | 8: every verb's path arm | 0 on 17: `RestrictSearchPath()` and core's index builds still restrict it |
+| that, and no `RestrictSearchPath()` in `switch_to_owner` | not run | 4: the path arms of the four online rewrites |
+| no `SET search_path` on one verb's function, once per verb | 1 on 15: that verb's path arm and no other, for each of the eight | not run |
+
+Ledger: the 8 renamed rows are dated by the first mutant, and the 4 online rewrites also by the second. The 8 new premise rows are `never`.
 
 ### Every test
 
@@ -19512,7 +19565,370 @@ Ledger: 32 rows, all on 15;16;17;18;19, 4 dated 2026-12-11 and 28 `never`. The s
 | `test_the_wide_relation_answers_what_the_narrow_one_and_the_heap_do` | one case per `run_case` the shell states, thirteen of them, each asserted twice -- projection on against off, and columnar against heap. Aggregates, hashes in id order, a qual on a column the target list never selects, a qual with a different column selected, an unprunable qual, an all-NULL column past the populated ones, an ORDER BY on a projected column, every populated column at once, the survivors after every seventh row is deleted, the same through a filter on an unselected column, and an ADD COLUMN default both beside other columns and projected alone |
 | `test_a_whole_row_reference_forces_the_all_columns_path` | a whole-row Var reports no projection, which routes the producer down the all-columns loop the change leaves verbatim, and it still answers what the heap does |
 
-## 445. test_row_locking.py: row locks on a columnar table give heap's results
+## 445. test_owner_options.py: a table's owner may set and reset its own pgcolumnar options
+
+The twin of `test/owner_options.sh`, with the same 55 check names (#2477). `pgcolumnar.options` carries no GRANT, and `set_options` and `reset_options` ran with the caller's rights. So a table's owner who is not a superuser got 42501 on their own table through every route. Two of the routes never reach `set_options`: `ALTER TABLE ... RESET` and `CREATE TABLE ... PARTITION OF` write the catalog from C over SPI, as the caller.
+
+The fix has three parts. The two functions are `SECURITY DEFINER` with `search_path` pinned, and call `require_options_owner` first. It judges `GetOuterUserId()` before taking `ShareUpdateExclusiveLock` and again after, as #2472 does. The C writes run as the catalog's owner with `search_path` pinned on every major. Core has already checked ownership for each of them, so a relation it authorized is not judged again by the outer role. That authorization names one relation and is cleared in `PG_FINALLY`, so it never outlives a write that fails (review B1). `ATTACH PARTITION` resolves its parent and child once, before core runs, and copies only into a child the statement attached. A later lookup by name could find another role's table, because the partition key can change `search_path` during the ATTACH.
+
+Every group has a heap control: the same role doing the same thing to a heap table through core. The planted-operator arm puts `public.=(regclass, regclass)` ahead of `pg_catalog` and asserts that it never runs as a superuser. Pinning `search_path` in the C writes is what stops it.
+
+Red on main (e13369d1) with the first 45 checks, PG 18.7: 16 of the shell's 45 and the same 16 of the twin's. On PG 15, 15 of each, since the `PARTITION OF` arm declines. With the fix: all 55 on PG 17 and 18, and 49 plus 6 skipped on PG 15, in both harnesses. The ATTACH arms were red on b41bfa44, the first push of #2485: the copy missed the attached table and landed on another role's.
+
+Removal proof, PG 18.7, one part of the fix removed in each mutant. Each turns red the same checks in both harnesses, and nothing else:
+
+| mutant | what it removes | red |
+| --- | --- | --- |
+| NOOWNER | the whole owner check | 11: the non-owner, caught-error, trigger, no-queue and race arms |
+| GETUSER | `GetOuterUserId`, judged as `GetUserId` (the definer) | 9: the same refusals |
+| PRELOCK | the check before the lock | 2: the no-queue arms |
+| POSTLOCK | the check after the lock | 2: the race arms |
+| NODEFINER | `SECURITY DEFINER` on both functions | 5: the owner's direct calls and their lock waits |
+| NOSWITCH | the C writes' switch to the catalog's owner | 7: RESET, `PARTITION OF`, ATTACH, the no-`USAGE` DDL routes, the planted operator |
+| NOAUTH | the relation core already authorized | 1: the definer-function arm |
+| NOCLEAR | the clear on the error path, so a failed write leaves its relation authorized | 1: the caught-error arm |
+| AUTHANY | the relid comparison, so the authorization passes any relation | 1: the trigger arm on another role's table |
+| NOREVOKE | the REVOKE in both scripts | 1: the PUBLIC EXECUTE check |
+| NOPIN | the C writes' pinned `search_path` | 1: the planted-operator arm |
+
+Ledger: 55 rows, all on 15;16;17;18;19, 27 dated 2026-12-14 and 28 `never`. The `never` rows are the premises, the heap controls, and the checks that hold before the fix as well as after. A superuser is allowed. A non-owner's `ALTER TABLE ... SET` is refused, and so is an owner without `USAGE` calling `set_options`.
+
+The upgrade script carries the same definitions. `test_extension_upgrade.py`'s check that the upgraded catalog is identical to a fresh install catches both upgrade mutants. UPGDEF drops `SECURITY DEFINER` from the script, and UPGREVOKE drops its REVOKE on `require_options_owner`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_an_owner_may_set_their_own_options` | one test per check, by the shell's name: the premises, the owner through `ALTER TABLE ... SET` and `RESET`, `set_options` (and its retention options), `reset_options`, `CREATE TABLE ... WITH` and `DROP TABLE`; an owner without `USAGE` on `pgcolumnar` through the DDL routes; a non-owner refused and a superuser allowed; another role calling the owner's `SECURITY DEFINER` function; a non-owner's direct call after that function caught an error inside its option write; a superuser's trigger on `pgcolumnar.options` during the owner's write, aimed at the owner's other table and at another role's; PUBLIC's lack of EXECUTE on `require_options_owner`; a non-owner refused at once on a locked table; the planted operator; and the ownership race on both functions, each with its heap control |
+| `test_a_partition_of_the_owners_parent` | the owner's `CREATE TABLE ... PARTITION OF` their own parent, which a superuser gave options, copies them; declines on PostgreSQL 15 and 16 |
+| `test_attach_partition_copies_only_to_the_attached_table` | the owner's `ATTACH PARTITION`, with a partition key that changes `search_path` during the statement, copies the parent's options to the table core attached and never to another role's table of the same name, with its heap control; declines on PostgreSQL 15 and 16 |
+
+## 446. test_autovacuum_sort_key.py: the maintenance daemon reclusters on exactly the declared key
+
+The twin of `test/autovacuum_sort_key.sh`, with the same 46 check names (#2487). The daemon read a table's key as `array_to_string(sort_key, ',')` and called recluster with `VARIADIC string_to_array(<that>, ',')::name[]`, so a column whose name holds a comma was split in two. A table keyed on the one column `"c,d"` was reclustered on the plain columns `c` and `d`, and recorded as sorted on `{c,d}`. The daemon now passes the array's own text form, quoted as a literal and cast back to `name[]`.
+
+Four arms, each a pair of twins built and decayed identically: `comma` (key `"c,d"`, beside plain columns `c` and `d`), `quote` (key `q"x`, which the split never broke and an unquoted array literal does), `multi` (`"c,d"` with the plain column `a`) and `hilbert` (the same key on the Hilbert curve, so the `recluster_hilbert` dispatch is covered). `av_<arm>` is left decayed for the daemon. `ref_<arm>` is the control: reclustered by an explicit `recluster` or `recluster_hilbert` call with the same key while the daemon is off. The daemon must fold av's tail, keep its declared key and curve, and lay it out row for row as the explicit call laid out ref. ref has no tail, and its layout is asserted unchanged across the window, so a daemon that reclustered both on the wrong key cannot make them agree.
+
+Red on main (3268934d), PG 18.7, both harnesses: 6 of 46 shell checks and 6 of 44 tests, the key and layout arms of `comma`, `multi` and `hilbert`. The daemon recorded `{c,d}` and `{c,d,a}`.
+
+Removal proof, PG 18.7, both harnesses, the same checks red in each:
+
+| mutant | what it does | red |
+| --- | --- | --- |
+| split | the key joined on `,` and split again by `string_to_array`, main's code | 6: the key and layout arms of comma, multi and hilbert |
+| unquoted | an array literal built from the joined names, without quoting | 8: those six, and quote's fold and layout arms (the literal `{q"x}` is malformed, so the recluster fails) |
+| novariadic | the key array passed without `VARIADIC` | 8: every arm's fold and layout checks |
+
+Ledger: 46 rows, all on 15;16;17;18;19, 11 dated 2026-12-14 and 35 `never`. The dated rows are the eleven arms above that some mutant reddened. The `never` rows are the premises (the three scan-order oracle premises among them), the controls, and quote's key arm, which no mutant reddens: a recluster that fails leaves the recorded key as it was.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_scan_order_digest_is_order_sensitive` | the three premises of the shell's `pgc_check_ordered_oracle`: the scan-order digest notices a reordering and agrees with itself, and the set digest does not notice one |
+| `test_the_maintenance_launcher_is_running_for_the_sort_key_daemon` | premise: the launcher is running |
+| `test_the_daemon_is_off_while_the_fixtures_are_built` | premise: the daemon is off until every pair is built |
+| `test_av_records_its_declared_key_and_curve` | per arm, premise: av records the declared key and curve before the daemon runs |
+| `test_the_daemon_will_find_av_due_a_recluster` | per arm, premise: `maintenance_due` says a recluster is due and a compaction is not, so the recluster is the daemon's only reason to touch av |
+| `test_an_explicit_recluster_on_the_same_key_runs` | per arm, control: the explicit call on ref raises nothing |
+| `test_the_explicit_recluster_folded_the_tail` | per arm, control: and it folded ref's tail |
+| `test_the_explicit_recluster_kept_the_declared_key` | per arm, control: and ref records the declared key and curve |
+| `test_av_is_not_laid_out_as_ref_before_the_daemon_runs` | per arm, premise: av and ref differ before the daemon, so the layout arm below cannot pass on a daemon that did nothing |
+| `test_the_daemon_is_now_on_for_the_sort_key_arms` | the reload turned the daemon on |
+| `test_the_daemon_reclustered_av` | per arm: the daemon folded av's tail |
+| `test_the_daemon_kept_the_declared_key` | per arm: av still records the declared key and curve |
+| `test_the_daemon_laid_av_out_as_the_explicit_recluster` | per arm: av's scan order equals ref's, row for row |
+| `test_the_daemon_left_ref_alone` | per arm, control: ref's scan order did not change across the daemon window |
+
+## 447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query
+
+The twin of `test/hash_fn_query.sh`, with the same 167 check names (#2486). The writer calls a column type's own support functions while it buffers a row: the hash proc for the per-chunk bloom filter and the btree comparison proc for the chunk's min/max. The flush calls the comparison too. When one of them runs a query (plpgsql `PERFORM`, a SQL function with a subquery), that query is a nested statement, and `pgcolumnar_executor_end` flushed every write buffer of the current subtransaction. That included the buffer the row was half-way into. `reset_stripe` reset the stripe context under `PgColumnarWriteRow`, which went on writing through the freed chunk group. A release build died with signal 11 on the second row (the first is safe because a flush of an empty buffer is a no-op). An assert build spun at 100% CPU and ignored cancel. With a comparison proc, the nested flush re-entered the flush and wrote the row group twice (duplicate `column_chunk_pkey`). Diagnosed with tagged `elog(LOG)` probes: `reset_stripe` ran with the append in progress, called from `PgColumnarFlushPendingWritesOfSubXact`. A hash function whose query ran inside an `EXCEPTION` block (a child subtransaction, which that flush skips) did not crash.
+
+The fix marks a buffer busy while a row goes in or the buffer is flushed (`busyUnder`, the subtransaction the change began in). Every flush from outside the change skips a busy buffer, and the change's own statement flushes it at its end. A support function that writes to the table its own write is buffering is refused with SQLSTATE 55000 rather than allowed to interleave a second row with the half-written one.
+
+Heap is the oracle, with a hash (or btree) index on the column, so heap calls the SAME function at the same point of its insert. That is the heap behaviour a bloom filter has to match: PostgreSQL already calls an opclass's support function from inside a write, safely. Five types: `perform` (plpgsql `PERFORM 1`), `subq` (a SQL function with a subquery), `self` (reads the very columnar table being written, schema-qualified because `VACUUM FULL` runs index support functions under a `pg_catalog` search_path), `exc` (catches an error in an `EXCEPTION` block, then runs `PERFORM 1`) and `cmp` (a btree comparison proc running `PERFORM 1`). Each runs ten arms in order on the columnar table and its heap twin: two single-row INSERTs, a 20-row INSERT, `merge_small_groups`, an INSERT crossing chunk-group and row-group flushes, COPY, UPDATE, a DELETE then `compact_rewrite`, `VACUUM FULL`, and a read back by equality. Each arm checks that both statements succeed, that the rows match, and that the server log gained no "terminated by signal" and no `TRAP:`. The maintenance verbs divide by zero unless they rewrote a row group, so an arm that did nothing fails rather than passing vacuously. A sixth type, `wait`, sleeps in its hash: a `statement_timeout` of 1 s must cancel a 10 s write from inside it, and the table must be usable after.
+
+Every statement runs under a watchdog that SIGKILLs its backend after 30 s and waits out the crash restart, so a red run on an assert build reports instead of hanging.
+
+Red on main (3268934d) with these tests:
+
+| build | shell checks red | twin tests red |
+| --- | --- | --- |
+| PG 18.7 release | 92 of 158 (signal 11, duplicate `column_chunk_pkey`) | 45 of 55 |
+| PG 18.7 cassert | 97 of 158, 17 statements spinning past the watchdog, the cancel arm among them | 45 of 55 |
+
+Removal proof, PG 18.7 release, one part of the fix removed in each:
+
+| mutant | what it removes | caught by |
+| --- | --- | --- |
+| SUBXACT | the busy skip in `PgColumnarFlushPendingWritesOfSubXact` | 75 shell checks, 45 twin tests, every type |
+| SCANFLUSH | the busy skip in `PgColumnarFlushWriteStateForRelation` | 16 shell checks, 10 twin tests: the `self` arms (the nested read of the table being written) and both `seen` checks |
+| FLUSHGUARD | the busy mark around `flush_row_group` | 8 shell checks, 6 twin tests, all `cmp` (stack depth exceeded, duplicate `column_chunk_pkey`) |
+| DISCARD | `>=` turned into `<=` in the subtransaction-abort clear | 19 shell checks, 9 twin tests, all `exc` |
+| DISCARDNONE | the subtransaction-abort clear altogether | nothing |
+| NOROWREFUSE | the 55000 refusal in `PgColumnarWriteRow` | 1 shell check, 1 twin test: the `write` refusal (`write_state_enter` raises XX000 `re-entered` instead) |
+
+DISCARDNONE surviving is expected. The clear matters only when an error escapes a kept flush (#1360) of an enclosing subtransaction's buffer, which leaves the buffer alive with the mark set. No arm here reaches that, and its effect would be a flush deferred to commit rather than a wrong row.
+
+A support function that writes to the table whose row it is hashing is refused with SQLSTATE 55000, as `docs/limitations.md` says. The `write` arm pins it: a VOLATILE hash function that inserts one marker row into its own table is refused on columnar and leaves the table empty, while heap, through a hash index on the same type, takes the write (6 rows). The same insert inside an `EXCEPTION` block runs in a subtransaction with a buffer of its own, and there columnar succeeds with the same rows as heap. A premise checks both functions are VOLATILE, because PostgreSQL refuses an INSERT in a non-volatile function with 0A000 on heap too. Added in review (#2489).
+
+A read inside the change does not see the rows the change's own statement has buffered: its scan-start flush is skipped. That is visible only from inside a support function. The `seen` arm pins it against heap, whose hash index calls the same function after each row is in: during a 6-row INSERT the function's `count(*)` reads `0,0,0,0,0,0` on columnar and `1,2,3,4,5,6` on heap, and a premise checks both inserts succeed and the function ran once a row on each side. `docs/limitations.md` states the limit. Added in review; under SCANFLUSH the columnar insert fails with `write buffer ... re-entered` and both `seen` checks are red, in both harnesses.
+
+Ledger: 158 rows, all on 15;16;17;18;19, 93 dated 2026-12-14 and 65 `never`. The dated rows went red on main or under one of the four caught mutants. The `never` rows are the single-row arms, which pass on main as well (one row never flushes mid-row), the crash checks of arms whose statement survived, the four bloom premises, and the cancel arm's check that the table is usable afterwards. The premises went red on main, where the crash left no bloom, but the gate refuses a dated premise, so they stay `never`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_arm_matches_heap` | one case per type and arm, fifty in all: both statements succeed, the columnar rows match the heap twin's, and the server log gained no signal termination and no TRAP |
+| `test_the_column_carries_bloom_filters` | premise, per hash type: the columnar table's column has bloom filters, so the arms reached the bloom hash |
+| `test_a_statement_timeout_cancels_the_write` | a 1 s `statement_timeout` cancels a write whose hash sleeps, within 10 s, and the table takes a row and reads it back afterwards, with no crash |
+| `test_a_read_inside_the_write_misses_the_buffered_rows` | the documented limit: a hash function's read of the table being written sees none of its statement's buffered rows, where heap's sees every row so far; with a premise that both inserts succeed and the function ran once a row on each side |
+| `test_a_support_function_that_writes_to_its_own_table` | the 55000 refusal of a hash function that inserts into its own columnar table, the empty table after it, heap taking the same write, and the same write succeeding inside an `EXCEPTION` block with heap's rows; premise: both functions are VOLATILE |
+
+## 448. test_temp_table_orphan.py: another backend's columnar temp table can be dropped
+
+The twin of `test/temp_table_orphan.sh`, with the same 25 check names (#2497). The drop hook read the relation's metapage for the storage id that keys its `pgcolumnar.*` rows. PostgreSQL refuses to read another backend's temp relation through the buffer manager, so the drop failed with "cannot access temporary tables of other sessions". A temp table that a crash orphaned then failed autovacuum every naptime, before it reached any other table of that database. A superuser's `DROP TABLE pg_temp_N.t` and `DROP SCHEMA pg_temp_N CASCADE` failed the same way, for an orphan and for a live session's table. So did the next backend given that temp namespace, which empties it before its first temp table. The hook now finds such a relation's storage ids in `pgcolumnar.storage` by `relation_oid`, and deletes their rows as before.
+
+A private cluster, crashed twice with `pg_ctl -m immediate`. Each columnar temp table carries an index, six row groups, deleted rows and an options row, which premises assert. The orphan autovacuum drops also has a projection, so its rows hang off two storage ids, and a premise asserts that `pgcolumnar.storage` holds two rows for it. The lookup is a sequential scan, so the drop must delete every id it returns, in any order (added in review). Every drop arm is paired with a check that no catalog row is left: `tto_meta_left` counts the rows of every `pgcolumnar` catalog keyed by the table's storage ids or its oid. Heap temp tables are the controls. The namespace-reuse arm opens short sessions until one is given the orphan's namespace: PG 15 and 16 give the lowest free backend id, and from PG 17 a freed slot goes to the back of the free list. The autovacuum and live-session phases each run in a database of their own, so the earlier phases' orphans cannot decide them on a build that cannot drop one.
+
+Red on main (fb917169), both harnesses, PG 15.20 release and PG 18.7 cassert, measured before the projection premise was added: 15 of 24 shell checks, and 11 of 13 tests. Autovacuum's heap control is red too: the worker errors on the columnar orphan before it drops the heap one. Green on PG 15, 16, 17, 18, 19 and 18.7 cassert, 25 of 25 and 13 of 13, with no `TRAP:` and no "terminated by signal" in the server log.
+
+Removal proof, PG 18.7 cassert, both harnesses:
+
+| mutant | what it does | red |
+| --- | --- | --- |
+| nobranch | the hook's `RELATION_IS_OTHER_TEMP` branch disabled, which is main's code path | 15 shell checks, 11 tests: the same as main |
+| noclean | the branch kept, but it deletes no catalog rows | 4 shell checks, 4 tests: the four no-catalog-row arms |
+| lastonly | only the last storage id the lookup returns is deleted | 1 shell check, 1 test: the no-catalog-row arm of the orphan autovacuum drops. It deleted only the projection's storage and left the base |
+| firstonly | only the first storage id is deleted | nothing: the lookup returned the base storage first, and deleting the base storage tree deletes its projections' rows too |
+
+Ledger: 25 rows, all on 15;16;17;18;19, 15 dated 2026-12-15 and 10 `never`. The `never` rows are the seven premises, the two heap DROP controls and the log's TRAP check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_crash_leaves_orphans_with_real_metadata` | premises: two temp namespaces, a1's six row groups, deleted rows, options row and index, and the crash leaving the three columnar temp tables behind |
+| `test_drop_table_of_an_orphaned_heap_temp_table` | control: a superuser drops an orphaned heap temp table |
+| `test_drop_table_of_an_orphaned_columnar_temp_table` | a superuser drops an orphaned columnar temp table, and it is gone with its index |
+| `test_the_dropped_orphan_leaves_no_catalog_row` | no `pgcolumnar` row is left for that table's storage ids or oid |
+| `test_drop_schema_of_an_orphaned_temp_namespace` | `DROP SCHEMA pg_temp_N CASCADE` of a namespace holding a columnar orphan succeeds |
+| `test_the_orphan_dropped_with_its_schema_leaves_no_catalog_row` | and leaves no `pgcolumnar` row |
+| `test_a_later_backend_given_the_orphans_namespace` | every new session creates a temp table, one is given the orphan's namespace, and the orphan there is gone with no row left |
+| `test_autovacuum_drops_the_orphans` | premises: c1's six row groups, and its projection's storage row and row groups; autovacuum drops the heap orphan (control) and the columnar orphan |
+| `test_the_orphan_autovacuum_dropped_leaves_no_catalog_row` | no `pgcolumnar` row is left for the orphan autovacuum dropped |
+| `test_autovacuum_goes_on_to_the_other_tables` | autovacuum vacuums a heap table with 10000 dead rows in the same database |
+| `test_a_superuser_drops_a_live_sessions_temp_tables` | premise: d1's six row groups; a superuser drops a live session's heap (control) and columnar temp table |
+| `test_the_live_sessions_dropped_table_leaves_no_catalog_row` | no `pgcolumnar` row is left for the live session's dropped table |
+| `test_the_server_log` | the log has no "cannot access temporary tables of other sessions", no `TRAP:` and no "terminated by signal" |
+
+## 449. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit
+
+The twin of `test/on_commit_delete_rows.sh`, with the same 23 check names (#2496). Core empties such a table in `PreCommit_on_commit_actions`, by `heap_truncate`, which calls our nontransactional truncate. Our `XACT_EVENT_PRE_COMMIT` callback runs just before it. The extent pre-commit there deletes and re-inserts `column_extent` rows, with no `CommandCounterIncrement` after them. The truncate's scan still saw the rows deleted in the current command, and deleting them again failed with XX000 `tuple already updated by self`. Every COMMIT after a write failed and rolled back the transaction's other writes.
+
+The fix is a `CommandCounterIncrement` at the top of `pgcolumnar_relation_nontransactional_truncate`, which covers every pre-commit writer at once. With it, the table's indexes are rebuilt empty at pre-commit, where no snapshot is active. The serial index build read under the unregistered transaction snapshot, and a PG 18 assert build trapped in a catalog scan. It now registers the snapshot, as heap's build does.
+
+Each arm runs in one session, on a pgcolumnar table and on a heap twin. It reports the rows it read and the SQLSTATE of every error, or `connlost` for a lost connection. Both sides must equal the stated answer. Arms: an autocommit INSERT; a transaction that also writes another temp table; a unique index, re-inserting the same key after the commit; savepoints rolled back and released; 5000 rows in five row groups over seven types, with and without a btree opclass; an UPDATE and a DELETE before the commit; one table across three transactions. The controls are an ON COMMIT DROP table and a plain temp table. A columnar-only session counts the table's rows in every pgcolumnar catalog with a `storage_id` column, inside each transaction (a premise) and after each commit, and every such row in the database before and after.
+
+Red on main (82e29239) with these tests:
+
+| build | shell checks red | twin tests red |
+| --- | --- | --- |
+| PG 18.7 cassert | 8 of 22 (XX000 at every COMMIT) | 8 of 13 |
+| PG 15.20 release | 8 of 22 | 8 of 13 |
+
+Green with the fix on PG 15, 16, 17, 18 (cassert) and 19: 22 of 22 shell checks and 13 of 13 twin tests on each, with no TRAP and no backend terminated by signal. The resource-leak check, added in review, is green on PG 18.7 cassert: 23 of 23 and 14 of 14.
+
+Removal proof:
+
+| mutant | what it removes | caught by |
+| --- | --- | --- |
+| NOCCI | the `CommandCounterIncrement` in the truncate | 8 shell checks and 8 twin tests on PG 18.7 cassert and on PG 15.20, the same as main |
+| NOREG | the snapshot registration in the serial index build | on PG 18.7 cassert, 2 shell checks and 3 twin tests: the index arm and the crash check (TRAP). The twin's third is a later arm, whose new session reused the crashed backend's temp schema and was refused 0A000. It survives on PG 19 release, which has no assertions |
+| NOUNREG | the `UnregisterSnapshot` after the serial index build's read | on PG 18.7 cassert, 1 shell check and 1 twin test: the server log gained 7 `resource was not closed` warnings |
+
+Ledger: 23 rows, all on 15;16;17;18;19, 10 dated 2026-12-15 and 13 `never`. The `never` rows are the heap controls, the two controls that pass on main, the premise, and the database-wide count. That count passes on main too, because the failed COMMIT rolls back the rows it would have leaked.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_on_commit_arm_matches_heap` | one case per arm, nine in all: the heap twin and the columnar table both read the stated rows with the stated errors (none) |
+| `test_catalog_rows_exist_inside_each_transaction` | premise: inside each of three transactions the table has rows in the pgcolumnar catalogs, so the count can see them |
+| `test_no_catalog_rows_left_after_each_commit` | after each of three commits the table has no pgcolumnar catalog rows left, and no statement failed |
+| `test_no_catalog_rows_leak_into_the_database` | the database holds no more pgcolumnar catalog rows after the three commits than before |
+| `test_on_commit_no_crash` | the server log gained no backend terminated by signal and no TRAP |
+| `test_on_commit_no_resource_leak` | the server log gained no `resource was not closed` warning, which a snapshot left registered prints |
+
+## 450. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock
+
+The twin of `test/acl_recheck_after_lock.sh`, with the same 188 check names (#2476). The privilege version of #2472. `column_extent`, `get_storage_id`, `read_projection`, `reconstruct_via_projection`, `export_parquet`, `export_arrow`, `parallel_export_parquet`, `import_parquet` and `import_arrow` checked SELECT or INSERT, and whether row-level security applies to the caller, before `table_open` or `relation_open`, which can wait, and never again after it. `stats`, `sort_status`, `rollup_source_groups` and `rollup_source_retired` call `require_caller_select`, which took no lock at all, and then wait in `get_storage_id`. `export_parquet` also checked USAGE on the server it was given before the lock. A `REVOKE`, a `REVOKE USAGE ON FOREIGN SERVER`, or `ENABLE ROW LEVEL SECURITY` plus a policy that committed during the wait was never seen. Each now takes `LockRelationOid`, in the mode its later open uses, before any of its checks: taking the lock accepts the invalidations that committed while it waited.
+
+Three calls also waited after their checks (review of #2482). `parallel_copy` checks INSERT and row-level security under `ACCESS SHARE`, lets it go, and then waits for `ROW EXCLUSIVE` on the target and its partitions: a holder of `SHARE`, which lets `ACCESS SHARE` through, commits a `REVOKE INSERT`, or upgrades to `ACCESS EXCLUSIVE` and commits a policy, during that wait. On a partitioned table, `parallel_export_parquet` checks the parent and then waits for each leaf in `pexport_leaf_partitions`, and `rollup_source_leaves` (under `rollup_source_groups` and `rollup_source_retired`) runs `require_caller_select` under the parent's lock and then waits for each leaf in `pg_partition_tree`: a holder of one leaf's `ACCESS EXCLUSIVE` commits a `REVOKE SELECT` on the parent. Each now checks again once those locks are held; `parallel_copy` keeps its first checks, so a caller who may not write is still refused before it waits (#2229). The controls are core `COPY FROM` behind the same `SHARE` lock (`42501`, and `0A000` for the policy) and core `SELECT` on the parent behind the same leaf lock (`42501`). A policy on the parent cannot race the leaf wait: `ENABLE ROW LEVEL SECURITY` and `CREATE POLICY` take `ACCESS EXCLUSIVE` on the parent, which the call holds `ACCESS SHARE` on throughout. `rollup_source_retired` with no retired group never lists the leaves (its join with an empty `retired_group` ends first), so `p_1` holds an expired group, as `t` does.
+
+The race is made with locks, never with sleeps for ordering. A superuser holds the change uncommitted (the `REVOKE` plus `LOCK TABLE ... ACCESS EXCLUSIVE`, or `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` and `CREATE POLICY`, which take `ACCESS EXCLUSIVE` themselves) until the reader's call is seen waiting for the table's lock in `pg_locks`, then commits. The call must refuse, `42501` after a `REVOKE` and `0A000` after a policy, with no file written and no row inserted. The reader `pgc_r2476` is a real login, not `SET ROLE`. Controls per entry point: a reader holding the privilege is served, and a `REVOKE` or a policy committed before the call is refused. The server arm exports to a local path: the USAGE check is the same for an `s3://` path. Core has no server check on `COPY TO` to race; the comparison is core's order, every privilege of a statement judged after its relation locks, which the core arms show on a heap for `SELECT`, `COPY TO`, `INSERT` and `COPY FROM`, and for a policy under `SELECT` and `INSERT`.
+
+Red on main (e13369d1) with these tests, on PG 15, 16, 17, 18, 19 and 18 cassert alike: shell 33 of 142 checks red, pytest 22 of 63 tests red. The 33 are the 13 REVOKE race arms, the 8 policy race arms, the server race arm, and the 11 `no file is written` and `no row lands` checks beside them. Every premise, control and core arm passes on main. Green with the fix: 142 of 142 and 63 of 63 on every one of the six builds.
+
+The review arms, red on c9ec42ba on PG 15, 16, 17, 18, 19 and 18 cassert alike: shell 9 of 188 checks red, pytest 6 of 79 tests red. The 9 are the four `parallel_copy` race checks (REVOKE and policy, each with its no-row check), the `parallel_export_parquet` partition race and its no-file check, and the partition race of `rollup_source_groups`, `rollup_source_retired` and `rollup_source_leaves`. Every premise, control and core arm passes on c9ec42ba. Green with the fix: 188 of 188 and 79 of 79 on every one of the six builds. One mutant per recheck, PG 18 release and PG 18 cassert (identical); every other check and test stayed green under each, and the union of the shell reds is exactly the 9:
+
+| mutant | shell checks red | pytest tests red |
+| --- | --- | --- |
+| no recheck after `parallel_copy`'s `ROW EXCLUSIVE` locks | 4: its REVOKE and policy race arms and their no-row checks | 2 |
+| no recheck after `pexport_leaf_partitions` | 2: its partition race arm and its no-file check | 1 |
+| no second `require_caller_select` in `rollup_source_leaves` | 3: the partition race arms of `rollup_source_groups`, `rollup_source_retired`, `rollup_source_leaves` | 3 |
+
+Removal proof on PG 18 release and PG 18 cassert (identical), one mutant per lock site, shell checks red / pytest tests red. Every other check and test stayed green under each, and the union of the shell reds is exactly the 33 red on main:
+
+| mutant | shell checks red | pytest tests red |
+| --- | --- | --- |
+| no lock in `pgcolumnar_column_extent` | 2: its REVOKE and policy race arms | 2 |
+| no lock in `pgcolumnar_relation_storageid` (`get_storage_id`) | 1: its REVOKE race arm | 1 |
+| no lock in `pgcolumnar_require_caller_select` | 4: the REVOKE race arms of `stats`, `sort_status`, `rollup_source_groups`, `rollup_source_retired` | 4 |
+| no lock in `pgcolumnar_read_projection` | 2: its REVOKE and policy race arms | 2 |
+| no lock in `pgcolumnar_reconstruct_via_projection` | 2: its REVOKE and policy race arms | 2 |
+| no lock in `pgcolumnar_export_parquet` | 6: its REVOKE, policy and server race arms and their three no-file checks | 3 |
+| no lock in `pgcolumnar_export_arrow` | 4: its two race arms and their no-file checks | 2 |
+| no lock in `pgcolumnar_parallel_export_parquet` | 4: its two race arms and their no-file checks | 2 |
+| no lock in `pgcolumnar_import_parquet` | 4: its two race arms and their no-row checks | 2 |
+| no lock in `pgcolumnar_import_arrow` | 4: its two race arms and their no-row checks | 2 |
+| `export_parquet`'s lock below the server block, not above it | 2: the server race arm and its no-file check | 1 |
+
+Ledger: 188 rows, all on 15;16;17;18;19, 42 dated 2026-12-14 (the 33 red on main and the 9 red on c9ec42ba, each also red under its own mutant above) and 146 `never`: the premises, the served and refused controls, which the lock does not change, and the core arms, which no change to the extension can redden.
+
+Sites not changed, and why. `create_rollup` checks SELECT on each leaf with `has_table_privilege` and no lock of its own, but it is not reachable: `rollup_source_leaves` lists the leaves with `pg_partition_tree`, which locks every leaf `AccessShareLock` (`find_all_inheritors`) before the check is evaluated. Measured on main and on the fix: a `REVOKE` on a leaf held with that leaf's `ACCESS EXCLUSIVE` lock, or with the parent's, queues `create_rollup` and is refused `42501`, and so is a `REVOKE` on a plain source held with its lock; a `REVOKE` committed during a later wait on an unrelated lock (`pgcolumnar.rollup`) creates the rollup, which is what a `REVOKE` committed just after it does, and `refresh_rollup` then refuses `42501`. The Iceberg REST server check (`rest_resolve_server`) is made by functions that take no relation, so no relation lock follows it.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_a_revoke_during_the_lock_wait_is_enforced` | one arm per entry point, 14 (`parallel_copy`'s holder takes `SHARE`, every other one `ACCESS EXCLUSIVE`): the reader queued on `t`'s lock behind the uncommitted `REVOKE` and finished after it committed (premises), `rollup_source_retired` has a retired group (premise); the call fails `42501`, an export writes no file and an import lands no row |
+| `test_a_policy_during_the_lock_wait_is_enforced` | one arm per entry point that refuses row-level security, 9: the same race (`parallel_copy`'s holder takes `SHARE` and upgrades to commit the policy once the call waits) with `ENABLE ROW LEVEL SECURITY` and a policy; the call fails `0A000`, with no file and no row |
+| `test_a_reader_who_holds_the_privilege_is_served` | the control, 14: no race, the reader granted, the call succeeds, an export writes its file and an import lands its 5 rows |
+| `test_a_reader_whose_privilege_was_revoked_is_refused` | the control, 14: the `REVOKE` committed before the call, which fails `42501` |
+| `test_a_reader_under_a_committed_policy_is_refused` | the control, 9: the policy committed before the call, which fails `0A000` |
+| `test_a_server_usage_revoke_during_the_lock_wait_is_enforced` | `export_parquet` to a `pgcolumnar_parquet` server: queued behind an uncommitted `REVOKE USAGE ON FOREIGN SERVER` plus `LOCK TABLE t` and finished after it committed (premises); the call fails `42501` and writes no file |
+| `test_a_server_usage_holder_is_served_and_a_revoked_one_refused` | the controls: holding USAGE, the export succeeds and writes its file; after a `REVOKE USAGE` committed first, it fails `42501` |
+| `test_core_enforces_a_revoke_during_the_lock_wait` | core on a heap, 4: `SELECT`, `COPY TO`, `INSERT` and `COPY FROM` raced the same way fail `42501`, with no file and no row |
+| `test_core_select_applies_a_policy_committed_during_the_lock_wait` | core `SELECT` raced against a policy returns only the policy's row (`10..10`) |
+| `test_core_insert_applies_a_policy_committed_during_the_lock_wait` | core `INSERT` raced against a policy fails `42501` and lands no row |
+| `test_core_copy_from_behind_a_share_lock_enforces_a_revoke` | core `COPY FROM` queued for `ROW EXCLUSIVE` behind a `SHARE` holder's uncommitted `REVOKE INSERT` fails `42501` and lands no row: `parallel_copy`'s race, on a heap |
+| `test_core_copy_from_behind_a_share_lock_enforces_a_policy` | the same, the holder upgrading to commit a policy once `COPY FROM` waits: fails `0A000`, no row |
+| `test_a_revoke_on_the_parent_during_a_partition_lock_wait_is_enforced` | 5: `parallel_export_parquet`, `rollup_source_groups`, `rollup_source_retired`, `rollup_source_leaves` and core `SELECT` on the partitioned `p`, queued on the leaf `p_1`'s lock behind an uncommitted `REVOKE SELECT ON p` and finished after it (premises), `rollup_source_retired` has a retired group (premise); each fails `42501`, the export writing no file |
+| `test_a_partitioned_source_reader_is_served_and_a_revoked_one_refused` | the controls, 4: holding SELECT on `p` the call succeeds (the export writes a file per leaf); after a `REVOKE` committed first it fails `42501` |
+
+## 451. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path
+
+The twin of `test/extension_function_search_path.sh`, with the same 33 check names. PostgreSQL recommends that the functions of an extension script pin `search_path`, so that an operator or function name in a body means the `pg_catalog` one whatever the caller's `search_path` holds. Every SQL-callable function of the extension but the three row loaders now carries `SET search_path = pg_catalog, pg_temp`, and so does the SQL that `ALTER TABLE ... SET`, `ALTER TABLE ... RESET` and `CREATE TABLE ... PARTITION OF` run through SPI (`src/columnar_reloptions.c`), the SQL `CREATE PUBLICATION` and `ALTER PUBLICATION` run through SPI to read a publication's members (`src/columnar_tableam.c`) and the SQL of the maintenance daemon's worker (`src/columnar_autovacuum.c`). The tests check that same-named objects in the caller's search_path are not used.
+
+**THE PROBES.** An ordinary role, `r_plain`, owns a schema `probe` that is on the private database's `search_path`, after `public`. In it are exact-match operators and functions for argument types where `pg_catalog` has only an inexact match: `>` (real, integer), `=` (oid, regclass), `=` (regclass, oid), `=` (regclass, regclass), `*` (numeric, double precision), `format(text, text, text)`, `pg_sleep(real)` and `quote_ident(name)`. Each one inserts its name into `probe.probe_log` and returns exactly what the `pg_catalog` operator or function returns, so nothing behaves differently; a body that resolved a name through the caller's `search_path` leaves a row. Two premises keep the arms from passing vacuously: every probe, called directly, records itself and answers as `pg_catalog` would.
+
+Each arm empties `probe_log`, runs one operation and asserts it is still empty, beside a check that the operation did its normal work: `vacuum_full`, `set_options`, `reset_options`, `analyze` (PG18+), `rebuild_projections`, `alter_table_set_access_method` (and its `text` call form), `ALTER TABLE SET`, `ALTER TABLE RESET`, `CREATE TABLE ... PARTITION OF` a parent with options (PG17+), 46 calls of every other function that works on local data, and one pass of the maintenance daemon over a table it must compact. The catalog arm asserts that every function the extension owns, other than the aggregate, the ones typed `internal` or as a handler and the three row loaders, has `search_path=pg_catalog, pg_temp` in `proconfig`, so a function added without the pin is red. The control: core's `VACUUM FULL`, `ALTER TABLE SET` and `ANALYZE` on a heap table leave `probe_log` empty.
+
+**PUBLICATIONS.** `CREATE PUBLICATION` and `ALTER PUBLICATION ... ADD` read the publication's members through SPI, before and after the statement, to warn about the pgcolumnar tables it brings in. That SQL compares `relam` with an integer literal, so these arms add a probe `=` (oid, integer) for their own run and drop it after. A premise checks it answers as `pg_catalog` would and records itself; for each statement a premise checks the member check ran (its warning names the pgcolumnar tables), and the arm checks `probe_log` stays empty. `pub_s` starts with a member, a heap table in a schema of its own, so the read before the `ALTER` has a row to compare: on an empty publication that read compares nothing, and its mutant survived. Found in review after the first push: on that head both arms are red in both harnesses on PG 18, recording `=(oid,integer)`. Mutants, PG 18.7, both harnesses: the member read before the `ALTER` without the pin reddens the `ALTER PUBLICATION` arm alone; the coverage query after the statement without the pin reddens both.
+
+**THE ROW LOADERS** `import_arrow`, `import_parquet` and `parallel_copy` keep the caller's `search_path`: they store rows as `COPY FROM` does and fire the target's triggers, whose bodies resolve names through the caller's `search_path` as they would under `COPY`. With the pin, `import_triggers` and `row_triggers` failed with 42P01 on a trigger that writes to an unqualified table. One arm holds that: `import_parquet` into a table whose AFTER ROW trigger inserts into an unqualified table logs one row per imported row.
+
+Red on main (e13369d1), both harnesses, every major:
+
+| major | shell red | twin red | red checks |
+| --- | --- | --- | --- |
+| 15, 16 | 9 of 24 (4 skipped) | 9 of 28 (4 declined) | catalog, vacuum_full, set_options, reset_options, rebuild_projections, alter_table_set_access_method, ALTER TABLE SET, ALTER TABLE RESET, daemon |
+| 17 | 10 of 26 (2 skipped) | 10 of 28 (2 declined) | the nine, and PARTITION OF |
+| 18, 18 cassert, 19 | 11 of 28 | 11 of 28 | the ten, and analyze |
+
+With the fix every check passes on 15 to 19 and 18 cassert in both harnesses. Under main the probes recorded: `vacuum_full` `>(real,integer)` and `pg_sleep(real)`; `set_options` and `ALTER TABLE SET` `=(oid,regclass)`; `reset_options` and `rebuild_projections` `=(oid,regclass)` and `=(regclass,regclass)`; `analyze` `*(numeric,double precision)` and `=(oid,regclass)`; `alter_table_set_access_method` `format(text,text,text)`; `ALTER TABLE RESET` and `PARTITION OF` `=(regclass,regclass)`; the daemon `=(regclass,oid)` and `quote_ident(name)`.
+
+Mutants, PG 18.7, both harnesses:
+
+| mutant | red |
+| --- | --- |
+| `vacuum_full` without its SET clause | `vacuum_full: nothing in the caller's search_path is used`, and the catalog arm |
+| `set_options` without its SET clause | `set_options: nothing in the caller's search_path is used`, and the catalog arm. `ALTER TABLE SET` stays green: the C side's own pin covers the body |
+| `pgcolumnar_pin_search_path` sets nothing | `ALTER TABLE RESET` and `PARTITION OF` |
+| the daemon worker without its search_path | `maintenance daemon: nothing in the database's search_path is used` |
+| an added function with no SET clause | the catalog arm |
+| `import_parquet` with `SET search_path = pg_catalog, pg_temp` | `row loaders: import_parquet fires the table's trigger under the caller's search_path` |
+
+Ledger: 28 rows, all on 15;16;17;18;19, 12 dated 2026-12-14 (the catalog arm and the ten probe arms, red on main, and the row-loader arm, red under its mutant) and 16 `never` (the premises, the result checks, the sweep, the control and the daemon's compaction). `entry_point_privilege`'s `the relation-by-other-means class is the three that are known` becomes `... is the two that are known`: `alter_table_set_access_method` takes `regclass` now, so the catalog sees it as relation-taking, and it moves to `NO_BAR_NEEDED` (core's ownership check on its `ALTER TABLE` is its bar). `analyze_function`'s refusal message names the table with its schema, as a function under `pg_catalog, pg_temp` prints a `regclass`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_each_probe_answers_as_pg_catalog_would` | premise: each probe returns what the `pg_catalog` operator or function would |
+| `test_each_probe_records_itself` | premise: each probe, called under the caller's `search_path`, records its name |
+| `test_the_catalog_arm_reads_the_extensions_functions` | premise: the catalog arm reads at least 85 of the extension's functions |
+| `test_every_extension_function_pins_search_path` | every extension function but the row loaders and those typed `internal` or as a handler has `search_path=pg_catalog, pg_temp` in `proconfig` |
+| `test_an_operation_uses_nothing_in_the_callers_search_path` | one case per arm: `vacuum_full`, `set_options`, `reset_options`, `rebuild_projections`, `alter_table_set_access_method`, `ALTER TABLE SET` and `RESET`, the sweep of every other function, the core control, `CREATE PUBLICATION` and `ALTER PUBLICATION ... ADD` (each with its probe and member-check premises) and the daemon pass leave `probe_log` empty, each beside its normal result, and `import_parquet` fires a trigger that writes to an unqualified table |
+| `test_analyze_uses_nothing_in_the_callers_search_path` | `analyze` leaves `probe_log` empty and writes statistics for every column; declines below PG18 |
+| `test_partition_of_uses_nothing_in_the_callers_search_path` | `CREATE TABLE ... PARTITION OF` leaves `probe_log` empty and the partition takes the parent's options; declines below PG17 |
+
+## 452. test_projection_virtual_generated.py: add_projection refuses a PostgreSQL 18+ virtual generated column
+
+The twin of `test/projection_virtual_generated.sh`, with the same 43 check names (#2494, #2503). pgColumnar stores no data for a virtual generated column (`attgenerated = 'v'`). A query on the table is right, because the rewriter expands the column into its expression. A projection is read directly, though. `add_projection` accepted a virtual column, in `columns` or as the sort key, and the projection then held NULL for it in every row. A virtual sort key ordered nothing.
+
+The fix refuses one in `add_projection` with 0A000, naming the column, as PostgreSQL 18 refuses an index on one. The check runs before the sort-key subset check. The two sort-key arms put the virtual column in `sort_key` and not in `columns`, so only a check of `sort_key` gives 0A000 there; without it the subset check gives 22023.
+
+Controls on every major: a STORED generated column is accepted and its projection holds the computed values, for rows written before and after it exists. An ordinary projection on the same table works after the refusals. The virtual arms decline as UNSUPPORTED_MAJOR on 15 to 17, each by its own name, and are listed in `expected_unrunnable.txt`.
+
+**A stale declaration, as a restore leaves it.** A build before #2494 could record a declaration naming a virtual column, and `pg_dump` carries the declarations but not the storage. After the restore, `rebuild_projections()` raised 0A000 and built nothing for any table. It now skips that declaration with a WARNING whose HINT says to drop it with `drop_projection`, and builds the rest. `drop_projection` now removes a declaration that has no storage, where it refused with 42704. The arms insert the declaration rows directly, because that is the state a restore leaves and this build's `add_projection` cannot write a stale one. `pvr_bad` has two stale declarations: `pv_stale` names `v` in `columns`, and `pv_sk` names it only in `sort_key`, so a skip that looked only at `columns` passes `pv_sk` to `add_projection`, whose 0A000 aborts the rebuild. `pvr_good` has a good one. `pv_sk` comes before `pv_stale` in both the primary key and heap order, so a `drop_projection` that removed the table's first declaration rather than the one named removes `pv_sk` and leaves `pv_stale`. Since #2483 pinned `rebuild_projections` to `search_path = pg_catalog, pg_temp`, the WARNING and HINT name the table with its schema, `public.pvr_bad`.
+
+Red on main (fb917169), and the two removal mutants, on PG 18.7 cassert and PG 19.0:
+
+| run | shell checks red | twin tests red |
+| --- | --- | --- |
+| main | 7 of 12 | 7 of 12 |
+| sort_key not checked | 2 of 12: the two sort-key arms (22023) | 2 of 12 |
+| columns not checked | 4 of 12: the columns arm, the message, both empty-catalog checks | 4 of 12 |
+| #2499 head 1c1dacf0, with the stale-declaration arms (PG 18.7 cassert and 19.0) | 7 of 20: every stale-declaration arm but the premise | 7 of 20 |
+| the skip in `rebuild_projections` removed (PG 18.7 cassert) | 5 of 20: returns, rebuilds, readable, WARNING, HINT | 5 of 20 |
+| the declaration-only branch in `drop_projection` removed (PG 18.7 cassert) | 2 of 20: the drop and the empty declaration check | 2 of 20 |
+| restate 3fbb2e95 with the two arms added for the #2499 review: the skip checks only `columns` (PG 18.7 cassert) | 6 of 23: returns, rebuilds, readable, both WARNINGs, HINT | 6 of 23 |
+| the same, `drop_projection` deletes the table's first declaration, not the one named (PG 18.7 cassert) | 2 of 23: the empty declaration check, and the other declaration left in place | 2 of 23 |
+
+Ledger: 23 rows on 15;16;17;18;19, 16 dated and 7 `never`: the four controls and the three premises.
+
+**The same stale declaration, met by a rewrite or a crash reset (#2503).** Two other paths build a projection straight from its declaration, without `add_projection`:
+- the repair after a table rewrite;
+- the first write after the crash reset of an unlogged table.
+
+Both built the stale declaration, with NULL for the virtual column, after `rebuild_projections()` had warned that it could not. Each now skips it with the same WARNING, SQLSTATE and HINT. The declaration stays, so `drop_projection` still removes it.
+
+The rewrite arm uses `pvw`, with a stale declaration, one with `v` only in its sort key, and a good one. `ALTER TABLE pvw ALTER COLUMN k TYPE bigint` is the rewrite. The crash arm uses an unlogged `pvu`, with a stale declaration and a good projection. It stops the server with `-m immediate` on a private cluster, then writes to the table. The good declaration holds a STORED generated column, so a skip of every generated column fails its control. A query of `v` is compared with a heap table with the same rows.
+
+Red on #2499's head (ba786683), and the mutants, on PG 18.7 cassert:
+
+| run | shell checks red | twin tests red |
+| --- | --- | --- |
+| ba786683 | 9 of 40: the five rewrite arms and the four crash-reset arms | 9 of 40 |
+| the skip removed from the rewrite repair | 5 of 40: the five rewrite arms | 5 of 40 |
+| the skip removed from the crash reset | 4 of 40: the four crash-reset arms | 4 of 40 |
+| any generated column skipped, STORED included | 4 of 40: both good-declaration controls, the crash-reset WARNING and HINT | 4 of 40 |
+| every declaration on a table with a virtual column skipped | 4 of 40: the same four | 4 of 40 |
+| `sort_key` not checked | 1 of 40: the sort-key-only arm | 1 of 40 |
+| merged onto #2499's 4daf523a, the arms expecting the schema-qualified `public.pvw` and `public.pvu`, with the C still printing through `regclassout` (PG 18.7 cassert) | 5 of 43: both WARNINGs, both HINTs, the sort-key-only arm | 5 of 43 |
+
+The sort-key-only declaration is in the rewrite arm alone. `add_projection` never records a sort key outside `columns`. Materialising one raises 22023, which the rewrite catches and the crash-reset write does not.
+
+Since #2483 pinned `rebuild_projections()`'s `search_path`, it names the table schema-qualified. The C path printed it through `regclassout` under the caller's `search_path`, so the same WARNING named `public.pvr_bad` from one path and `pvw` from the other. It now prints `quote_qualified_identifier` of the schema and table, so both paths agree, and the HINT works from any `search_path` (#2499 review).
+
+Ledger for #2503: 20 rows on 15;16;17;18;19, 11 dated and 9 `never`: the five premises and four controls.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_stored_generated_column_is_accepted` | `add_projection` accepts a STORED generated column, on every major |
+| `test_stored_generated_projection_holds_the_computed_values` | that projection's rows equal the table's, rows written after it included |
+| `test_ordinary_projection_is_accepted` | an ordinary projection on the same table is accepted, after the refusals on 18+ |
+| `test_ordinary_projection_holds_the_tables_values` | that projection's rows equal the table's |
+| `test_virtual_generated_refusal` | PostgreSQL 18+, nineteen cases: premise that `v` is virtual; 0A000 for a virtual column in `columns`, in both, as the only sort key and among several; the message naming the column; no projection row and no declaration row left after the refusals; and for the stale declarations, a premise that `pv_stale` and the good one are unbuilt, a premise that `pv_sk` is unbuilt and names `v` only in `sort_key`, `rebuild_projections()` returning 1 without error, the other projection readable, the WARNING and HINT text for `pv_stale`, the WARNING for `pv_sk`, `drop_projection` removing `pv_stale`, and `pv_sk` still declared afterwards |
+| `test_rewrite_skips_a_virtual_declaration` | PostgreSQL 18+, ten cases (#2503): premises that both stale declarations and the good one are unbuilt and that the `ALTER` rewrote the table; after it, the stale declaration kept with no projection, the WARNING text, its 0A000 and HINT, and a sort-key-only declaration skipped with its own WARNING; controls that the good projection holds the table's rows, a query of `v` matches heap, and `drop_projection` removes the stale declaration |
+| `test_crash_reset_skips_a_virtual_declaration` | PostgreSQL 18+, ten cases on a private cluster (#2503): premises that the stale declaration is unbuilt before the crash, the crash emptied the unlogged table, and the first write succeeds; after that write, the same four arms and three controls as the rewrite |
+
+## 453. test_row_locking.py: row locks on a columnar table give heap's results
 
 The twin of `test/row_locking.sh`, with the same 211 check names (#2095 batch 1 with #2094, #2096 and #2098, batch 4's steps 3 and 4, and #2094's acceptance arms). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
 
@@ -19556,7 +19972,7 @@ The acceptance arms of #2094 (OffgridwithJD, test-only): 21 arms, each with a he
 
 Removal proof, PG 18, both harnesses with the same names and the same values. On main `7803c04a` with these tests, the 18 arms with a conflicting update are red: 17 get 0A000. The MERGE-after-upsert arm gets 25P02, because its upsert failed earlier in the transaction. The three no-conflict arms, the 21 heap controls and the premise are green. The whole module went 112 passed and 99 failed in each harness. The `fkcasc` fixture now goes on when main refuses its foreign key, as the shell's `fresh()` does. Before that change, every pytest case errored on main. Four mutants of the branch's module. TLOCK0A000, every row lock refused, reddens the same 18. NOKEYOKNOLOCK, TM_Ok for FOR NO KEY UPDATE with no lock and no slot fill, reddens 17, all with XX000 except the 25P02 arm. NOKEYASKEY, a non-key lock taken as FOR UPDATE, reddens the two non-key arms beside FOR KEY SHARE. NOINVISIBLE, no TM_Invisible for the caller's own unseen row, reddens the writable CTE arm, which loops until 57014. KEYASNOKEY, a key lock taken as FOR NO KEY UPDATE, survives in the key-changing arm, which still waits. Green on PG 15, 16, 17, 18, 18 with assertions, and 19, 211 of 211 in each harness.
 
-## 446. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
+## 454. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
 The twin of `test/row_locking_conc.sh`, with the same 93 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
@@ -19654,7 +20070,7 @@ OffgridwithJD's recheck of step 4 added 3 more checks. Each was measured in both
 
 OffgridwithJD's approval of step 4 added 1 more check, the busy-hop arm. A SKIP LOCKED follow takes version 2's tag, then finds version 3's tag busy and skips. It must release version 2's tag. NOHOPREL, which skips that release, survived every earlier arm. Measured on `a8e11c55`, PG 18, in both harnesses with the same names: the arm passes, and NOHOPREL fails only this arm.
 
-## 447. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
+## 455. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
 
 The twin of `test/row_locking_apply.sh`, with the same 27 check names (#2095 batch 3). The apply worker locks each row it updates or deletes, and on main pgcolumnar refuses every row lock. So on main, a subscription that carries UPDATE or DELETE stops at its first one. It runs two private clusters: a heap publisher, and a subscriber with each table twice, as heap and as pgcolumnar in row groups of 1000. The heap tables share one subscription, and each columnar table has its own. So a columnar apply that stops cannot stall the heap controls, or the other columnar arms. A check compares an md5 of every row on the two sides.
 
@@ -19690,7 +20106,7 @@ Step 6 G4 (#2095), PG 18 and later: a remote UPDATE of a row the subscriber chan
 | `test_apply_conflict_origin` | the same on pgcolumnar, whose slot gives the local row's xmin, so its origin is read from its commit timestamp |
 | `test_apply_no_crash` | no backend on the subscriber was terminated by a signal |
 
-## 448. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock
+## 456. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock
 
 The twin of `test/row_lock_count.sh`, with the same 19 check names (#2095 step 4d and its review). A writer of a table that no transaction holds a row lock on skips the tag test, the wait for carried holders and the capture. It still writes its forward pointer and its `row_forward` rows. The count must never read 0 while a holder exists, and these arms pin each way it could. It runs on a private cluster with `pgcolumnar.row_lock_count_entries = 4` and prepared transactions, and restarts the server once.
 
@@ -19744,7 +20160,7 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 | `test_empty` | after every locker ended, nothing is counted and nothing overflows |
 | `test_count_no_crash` | no backend was terminated by a signal |
 
-## 449. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
+## 457. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
 The twin of `test/row_lock_pin.sh`, with the same 70 check names (#2095 step 5, #2461, the #2095 gate review, and the #2474 review). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
@@ -19937,7 +20353,7 @@ Mutants, on the heads named, the PG 18 build, both harnesses with the same names
 | `test_relock_weaker_vs_esc` | a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table |
 | `test_pin_no_crash` | no backend was terminated by a signal |
 
-## 450. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results
+## 458. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results
 
 The twin of `test/fk_columnar_parent.sh`, with the same 49 check names (#2096). The referential-integrity check reads the parent row with FOR KEY SHARE, and until row locks (#2095) a columnar table refused that lock, so a foreign key to one was refused at DDL. `test_fk_referencing.py` covers the basic routes and `test_row_locking.py` the waits and races between parent and child writers. These arms cover the rest of the constraint's life on a columnar parent: SET ACCESS METHOD on a referenced table and a round trip back to heap, ADD CONSTRAINT and NOT VALID / VALIDATE over clean and bad rows, ON UPDATE CASCADE, ON DELETE SET NULL and SET DEFAULT, RESTRICT, a NO ACTION key update, DEFERRABLE INITIALLY DEFERRED, a composite MATCH FULL key with a partial NULL, a UNIQUE key that is not the primary key, a self-referencing table, a columnar child with ON DELETE CASCADE, key and non-key updates in a 3000-row parent with a 1000-row bulk key update, and TRUNCATE with and without CASCADE.
 
@@ -19964,7 +20380,7 @@ Green on PG 15, 16, 17, 18, 18 with assertions, and 19: 49 of 49 in each harness
 | `test_fk_columnar_parent_premise_pgcolumnar` | in the columnar run every referenced table is columnar (red under the conversion refusal) |
 | `test_fk_columnar_parent_no_crash` | no backend was terminated by a signal |
 
-## 451. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results
+## 459. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results
 
 The twin of `test/before_row_triggers.sh`, with the same 26 check names (#2098). Before core runs a BEFORE ROW UPDATE or DELETE trigger it locks the row and reads its latest version (GetTupleForTrigger calls `table_tuple_lock`), and until row locks (#2095) that call refused with 0A000. `test_row_locking.py` covers the hard cases (a self-join that reaches a row twice, CMAXCURRENT, 27000, a key-changing trigger under FOR KEY SHARE). These arms cover the ordinary shapes: the issue's own repro, BEFORE DELETE alone, RETURN NULL for DELETE and for UPDATE, WHEN (OLD ...) and UPDATE OF, a trigger that moves the primary key (RETURNING, an index scan and a sequential scan agree, onto an existing key 23505), a cross-partition move driven by the trigger's NEW on a partitioned table with columnar partitions, a BEFORE trigger beside an AFTER statement trigger with OLD and NEW transition tables, and 20000 rows in four row groups.
 

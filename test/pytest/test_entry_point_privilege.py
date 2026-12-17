@@ -49,7 +49,7 @@ EXEMPT = {"columnar_handler", "parquet_fdw_handler", "parquet_fdw_validator", "i
 # name added here is a claim that something is ungated.
 KNOWN_UNGUARDED: set = set()
 # Act on a relation without declaring one as their first argument.
-RELATION_BY_OTHER_MEANS = {"alter_table_set_access_method", "vacuum_full", "create_rollup"}
+RELATION_BY_OTHER_MEANS = {"vacuum_full", "create_rollup"}
 # Not C: governed by the ACL on the catalog tables they read (#560).
 CATALOG_GOVERNED = {"analyze", "rebuild_projections", "reset_options", "set_options", "sort_status", "stats"}
 # Asserted behaviourally below, each with a call the owner can make.
@@ -64,6 +64,8 @@ GUARDED_BEHAVIOURAL = {
     "recluster_hilbert": "SELECT pgcolumnar.recluster_hilbert('ep_target', 'id')",
     "truncate": "SELECT pgcolumnar.truncate('ep_target')",
     "require_caller_select": "SELECT pgcolumnar.require_caller_select('ep_target')",
+    # #2477: set_options' and reset_options' owner check.
+    "require_options_owner": "SELECT pgcolumnar.require_options_owner('ep_target')",
 }
 # Where each other claimed-guarded entry point's bar is asserted (#1386): the pytest
 # file whose tests call it as a caller its bar should stop. A suite with no pytest twin
@@ -91,8 +93,11 @@ BAR_ASSERTED_IN = {
 # partition bounds already tell any role, and the plan's statements run as their caller.
 # check_sketch_column (#1309) reads only the named column's type and collation, which
 # pg_attribute shows any role, and writes nothing; set_options, its caller, is
-# catalog-governed.
-NO_BAR_NEEDED = {"partition_drop_candidates", "partition_drop_plan", "check_sketch_column"}
+# catalog-governed. alter_table_set_access_method runs ALTER TABLE ... SET ACCESS METHOD
+# as its caller, so core's ownership check on that statement is its bar; it took text
+# until it took regclass, which is what made it relation-taking by its declaration.
+NO_BAR_NEEDED = {"partition_drop_candidates", "partition_drop_plan", "check_sketch_column",
+                 "alter_table_set_access_method"}
 FILE_SIBLINGS = ("export_arrow", "export_parquet", "import_arrow", "import_parquet")
 
 
@@ -169,7 +174,7 @@ def test_every_relation_taking_entry_point_has_a_decided_bar(pgc_conn, pgc_clust
                 "every catalog-governed name is still a relation-taking entry point")
     expect.num(len(allfns), exempt_seen + rel_seen + other_seen + len(unbucketed),
                "coverage: inputs == sum(buckets)")
-    expect.num(other_seen, 3, "the relation-by-other-means class is the three that are known")
+    expect.num(other_seen, 2, "the relation-by-other-means class is the two that are known")
     expect.text(" ".join(unbucketed) or "none", "none", "coverage: no entry point is unbucketed")
     # EXEMPT is an escape hatch: a relation-taking name inside it leaves the
     # population and the coverage arm still balances.
@@ -228,11 +233,11 @@ def test_every_relation_taking_entry_point_has_a_decided_bar(pgc_conn, pgc_clust
     expect.text(str(_one(conn, f"SELECT bool_and(has_function_privilege('{ROLE}', p.oid, 'EXECUTE')) {in_ext}"
                                " AND p.proname IN ('read_projection','reconstruct_via_projection',"
                                "'vm_is_visible','vm_selftest','cluster_hilbert','recluster_hilbert',"
-                               "'truncate','require_caller_select')")), "True",
+                               "'truncate','require_caller_select','require_options_owner')")), "True",
                 "premise: t_ep now holds EXECUTE, so a refusal below can only be the C check")
 
     import psycopg
-    expect.num(len(GUARDED_BEHAVIOURAL), 9, "premise: the behavioural loop covers the nine guarded names")
+    expect.num(len(GUARDED_BEHAVIOURAL), 10, "premise: the behavioural loop covers the ten guarded names")
     # In declaration order, as the shell's loop runs: the projection readers before the
     # Hilbert rewrites.
     for fn, sql in GUARDED_BEHAVIOURAL.items():
