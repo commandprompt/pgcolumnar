@@ -10,13 +10,18 @@ it.
 
 ## Table management
 
-### pgcolumnar.alter_table_set_access_method(t text, method text)
+### pgcolumnar.alter_table_set_access_method(t regclass, method text)
 
 Converts a table to another access method, for example from the default heap to
 `pgcolumnar` or back.
 
 It runs `ALTER TABLE ... SET ACCESS METHOD`, which rewrites the table in place
 and preserves its identity and dependents.
+
+`t` is a `regclass`, so an unqualified name is resolved through the caller's
+`search_path` when the function is called. A `text` value is accepted too, through
+its implicit cast to `regclass`. Like the extension's other functions, the body
+runs with `search_path` set to `pg_catalog, pg_temp`.
 
 <!-- doc-run: fixture
 CREATE TABLE events (id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz)
@@ -671,6 +676,8 @@ than the base table, the planner scans the projection instead. See
 Declares a projection on `rel` named `name`, storing `columns`, sorted on
 `sort_key`. When you add the projection, pgColumnar fills it with the rows that exist.
 
+A virtual generated column cannot be in `columns` or `sort_key`; it is refused with `0A000` (#2494).
+
 It takes a SHARE lock on `rel` and holds it until the transaction ends, as
 `CREATE INDEX` does (#2215). Writes from other sessions wait for that
 transaction, and it waits for theirs, so every row reaches the projection. Reads
@@ -709,6 +716,9 @@ SELECT pgcolumnar.add_projection(
 
 Drops a projection and frees its storage. It also removes the declaration, so a
 later rebuild does not create the projection again.
+
+A projection that is declared but has no storage, as after a restore, is dropped too.
+Only its declaration is removed (#2494).
 
 It takes a SHARE ROW EXCLUSIVE lock on `rel` and holds it until the transaction
 ends (#2215). Writes from other sessions wait for that transaction, so none of
@@ -758,6 +768,12 @@ Do not run this function for that. It re-runs the same declaration and raises th
 same missing-column error. Call `pgcolumnar.add_projection()` again instead, with
 the same projection name and columns the table has, which is what the `HINT` on
 that WARNING tells you.
+
+A declaration that names a virtual generated column is skipped with a WARNING (#2494).
+Builds before #2494 could record one, and a dump of such a database carries it.
+The other declarations are still built.
+Drop the skipped one with `pgcolumnar.drop_projection`, as the WARNING's `HINT` says.
+A table rewrite and the first write after an unlogged table's crash reset skip it the same way (#2503).
 
 ```sql
 SELECT pgcolumnar.rebuild_projections();

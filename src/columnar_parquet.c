@@ -66,6 +66,7 @@
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
 #include "utils/uuid.h"
+#include "storage/lmgr.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_export_parquet);
 
@@ -2172,6 +2173,15 @@ pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 				 errmsg("server must not be null")));
+
+	/*
+	 * The lock before the checks (#2476), the server's USAGE among them. Taking
+	 * it accepts what committed while it waited, so a REVOKE on the table or on
+	 * the server, or a policy, that commits during the wait is seen. table_open
+	 * below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
+
 	if (PG_NARGS() > 2 && NameStr(*PG_GETARG_NAME(2))[0] != '\0')
 	{
 		ForeignServer *server;

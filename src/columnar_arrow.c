@@ -69,6 +69,7 @@
 #include "utils/typcache.h"
 #include "utils/tuplestore.h"
 #include "utils/uuid.h"
+#include "storage/lmgr.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_export_arrow);
 PG_FUNCTION_INFO_V1(pgcolumnar_import_arrow);
@@ -1382,6 +1383,13 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 					 errmsg("invalid export_arrow format \"%s\"", format),
 					 errhint("Use 'stream' or 'file'.")));
 	}
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
 
 	/*
 	 * SELECT on the source, before the file is opened (#559). The server-file
@@ -4669,6 +4677,13 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 
 	relid = PG_GETARG_OID(0);
 	path = text_to_cstring(PG_GETARG_TEXT_PP(1));
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, RowExclusiveLock);
 
 	/*
 	 * INSERT on the target, before the file is opened (#559). The server-file
