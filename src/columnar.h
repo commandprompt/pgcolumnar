@@ -26,6 +26,7 @@
 #include "nodes/pg_list.h"
 #include "nodes/extensible.h"
 #include "storage/bufpage.h"
+#include "storage/lock.h"
 #include "utils/rel.h"
 #include "utils/snapshot.h"
 

@@ -18,6 +18,7 @@ SQLSTATE, ok:<command tag> for a write, or ok:<last row> / ok for a SELECT. An e
 message is printed on a "note:" line and not compared. Statements give up after 30 s
 (57014). Fixture: 3000 rows in row groups of 1000. ON A PRIVATE DATABASE.
 """
+import re
 import threading
 import time
 
@@ -262,14 +263,29 @@ ARMS += [
 # 10. a row this transaction's own later command changed (#2425 G1). One session: a
 # volatile function in the statement, or a BEFORE ROW trigger, updates row 1 in a later
 # command, then the statement writes row 1. Heap reports TM_SelfModified with cmax the
-# later command, and the executor raises 27000. (name, expected, kind, a's SQL)
+# later command, and the executor raises 27000. The last two are the other side of the
+# same comparison (#2471 review, B2): nodeModifyTable.c compares tmfd.cmax with the
+# statement's own command id, and equal means a row this command already changed, which
+# the executor skips in silence. A join reaches row 1 twice, and its filter runs a nested
+# command (rf_bumped updates row 3000) before each visit, so the command counter has moved
+# on when the second visit finds the statement's own mark: cmax must still be the
+# statement's command. One write of row 1, and row 3000 bumped twice (0 + 100 + 100).
+# (name, expected, kind, a's SQL, the row read after)
+SELFROW = ("SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || (SELECT v FROM {t} WHERE id = 3000) "
+           "FROM {t} WHERE id = 1")
 SELF_ARMS = [
     ("READ COMMITTED UPDATE of a row a function in its SET updated in a later command fails with 27000",
-     "27000|1:0", "", "UPDATE {t} SET v = rf_bump('{t}', id) WHERE id = 1"),
+     "27000|1:0", "", "UPDATE {t} SET v = rf_bump('{t}', id) WHERE id = 1", ROW1),
     ("READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000",
-     "27000|1:0", "", "DELETE FROM {t} WHERE id = 1 AND rf_bumped('{t}', id)"),
+     "27000|1:0", "", "DELETE FROM {t} WHERE id = 1 AND rf_bumped('{t}', id)", ROW1),
     ("READ COMMITTED UPDATE of a row its BEFORE ROW trigger updated in a later command fails with 27000",
-     "27000|1:0", "bump", "UPDATE {t} SET v = 5 WHERE id = 1"),
+     "27000|1:0", "bump", "UPDATE {t} SET v = 5 WHERE id = 1", ROW1),
+    ("READ COMMITTED UPDATE that reaches its own command's change of a row again, after a nested command, skips it",
+     "ok:UPDATE 1|1:1:200", "",
+     "UPDATE {t} SET v = v + 1 FROM (VALUES (1), (2)) x(k) WHERE {t}.id = 1 AND rf_bumped('{t}', 3000)", SELFROW),
+    ("READ COMMITTED DELETE that reaches its own command's deletion of a row again, after a nested command, skips it",
+     "ok:DELETE 1|0:-1:200", "",
+     "DELETE FROM {t} USING (VALUES (1), (2)) x(k) WHERE {t}.id = 1 AND rf_bumped('{t}', 3000)", SELFROW),
 ]
 
 # 11. a writer that commits after the precheck (#2425 E4). On pgcolumnar the 'publish'
@@ -459,8 +475,8 @@ def _scenario(dsn, t, am, kind, bsql, asql, opt):
                 conn.close()
 
 
-def _self(dsn, t, am, kind, asql):
-    """-> "<a's outcome>|<row 1>", one session."""
+def _self(dsn, t, am, kind, asql, row):
+    """-> "<a's outcome>|<row>", one session."""
     _fresh(dsn, t, am, kind)
     with psycopg.connect(dsn, autocommit=True) as a:
         a.execute("SET statement_timeout = '30s'")
@@ -469,7 +485,7 @@ def _self(dsn, t, am, kind, asql):
         except psycopg.Error as exc:
             _note(f"{am} a", exc)
             out = _err(exc)
-    return f"{out}|{_read(dsn, ROW1.format(t=t))}"
+    return f"{out}|{_read(dsn, row.format(t=t))}"
 
 
 def _poll(watch, sql, pid, seconds):
@@ -552,6 +568,90 @@ def _race(dsn, t, am, publish):
                 conn.close()
 
 
+# 12. a followed lock holds nothing on the dead version (#2471 review, B1). b's non-key
+# UPDATE of row 1 commits while a's READ COMMITTED FOR UPDATE waits for it, so a's lock
+# follows to the new version. Heap holds nothing on the version it passed, and neither may
+# columnar: a gives back the row tag (class 114, objid the row number) and the group pin
+# (class 116, objid the group number) it took on the dead version. With a still open:
+# dead, a's locks on the dead version in pg_locks (heap: tuple locks on the old ctid;
+# pgcolumnar: the row tag on its row number and the group pin on its group, classid the
+# storage id's low 32 bits); nowait, a third session's FOR UPDATE NOWAIT of row 1; then
+# the rewrite: on pgcolumnar compact_rewrite(t, 0.0), which takes a group's pin only if it
+# is free and skips a busy group, and the dead version's group must be gone from the
+# catalog; on heap VACUUM (VERBOSE), whose report must say it removed the dead version:
+# "tuples: 1 removed", or, when a read already pruned it to a dead item, "1 dead item
+# identifiers" ("had ... removed", or "have ..." when VACUUM bypassed the index scan). A
+# row's item pointer encodes its row number as block * 291 + offset - 1.
+FH_LOCKS = ("READ COMMITTED FOR UPDATE that followed an UPDATE to its new version holds no lock on the dead "
+            "version, and holds the new one")
+FH_RETIRE = ("READ COMMITTED FOR UPDATE that followed an UPDATE to its new version leaves the dead version for a "
+             "rewrite to retire while it is still open")
+OLDPOS = ("SELECT ((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint, "
+          "(ctid::text::point)[0]::bigint, (ctid::text::point)[1]::bigint FROM {t} WHERE id = 1")
+DEAD_COLUMNAR = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' "
+                 "AND classid::bigint = %s %% 4294967296 "
+                 "AND ((objsubid = 114 AND objid::bigint = %s) OR (objsubid = 116 AND objid::bigint = %s))")
+DEAD_HEAP = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'tuple' "
+             "AND relation = %s::regclass AND page = %s AND tuple = %s")
+
+
+def _followheld(dsn, t, am):
+    """-> ("<a's wait>|<a>|dead:<n>|nowait:<c>", "<rewrite>|<row 1>")"""
+    _fresh(dsn, t, am)
+    a, b, c, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b, c):
+            conn.execute("SET statement_timeout = '30s'")
+        orow, opage, otup = watch.execute(OLDPOS.format(t=t)).fetchone()
+        sid = ogrp = None
+        if am == "pgcolumnar":
+            sid = watch.execute("SELECT pgcolumnar.get_storage_id(%s)", (t,)).fetchone()[0]
+            got = watch.execute("SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = %s "
+                                "AND %s >= first_row_number AND %s < first_row_number + row_count",
+                                (sid, orow, orow)).fetchone()
+            ogrp = got[0] if got else None
+        b.execute("BEGIN")
+        b.execute(U1.format(t=t))
+        a.execute("BEGIN")
+        got = {}
+        ta = _start(a, [f"{LK.format(t=t)} FOR UPDATE"], got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        b.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|not read", "not read"
+        if am == "pgcolumnar":
+            dead = watch.execute(DEAD_COLUMNAR, (a.info.backend_pid, sid, orow,
+                                                 -1 if ogrp is None else ogrp)).fetchone()[0]
+        else:
+            dead = watch.execute(DEAD_HEAP, (a.info.backend_pid, t, opage, otup)).fetchone()[0]
+        try:
+            c.execute(f"{LK.format(t=t)} FOR UPDATE NOWAIT")
+            nowait = "ok"
+        except psycopg.Error as exc:
+            nowait = _err(exc)
+        if am == "pgcolumnar":
+            c.execute("SELECT pgcolumnar.compact_rewrite(%s, 0.0)", (t,))
+            left = watch.execute("SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = %s "
+                                 "AND group_number = %s", (sid, -1 if ogrp is None else ogrp)).fetchone()[0]
+            ret = "no group" if ogrp is None else ("retired" if left == 0 else "kept")
+        else:
+            msgs = []
+            c.add_notice_handler(lambda d: msgs.append(d.message_primary or ""))
+            c.execute(f"VACUUM (VERBOSE) {t}")
+            ret = "retired" if any(re.search(r"tuples: 1 removed|have 1 dead item identifiers|"
+                                             r"had 1 dead item identifiers removed", m) for m in msgs) else "kept"
+        a.execute("COMMIT")
+        locks = f"{wait}|{got.get('a', 'no outcome')}|dead:{dead}|nowait:{nowait}"
+        return locks, f"{ret}|{_read(dsn, ROW1.format(t=t))}"
+    finally:
+        for conn, th in ((a, ta), (b, None), (c, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
 @pytest.fixture(scope="module")
 def rf(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -578,13 +678,16 @@ def rf(pgc_cluster):
             for am in ("heap", "pgcolumnar"):
                 r[(name, am)] = _scenario(dsn, f"rf{i}_{am[0]}", am, kind, bsql, asql, opt)
         n = len(ARMS)
-        for i, (name, _want, kind, asql) in enumerate(SELF_ARMS):
+        for i, (name, _want, kind, asql, row) in enumerate(SELF_ARMS):
             for am in ("heap", "pgcolumnar"):
-                r[(name, am)] = _self(dsn, f"rf{n + i}_{am[0]}", am, kind, asql)
+                r[(name, am)] = _self(dsn, f"rf{n + i}_{am[0]}", am, kind, asql, row)
         n += len(SELF_ARMS)
         for i, (name, publish) in enumerate(((RACE_WAIT, False), (RACE_PUBLISH, True))):
             for am in ("heap", "pgcolumnar"):
                 r[(name, am)] = _race(dsn, f"rf{n + i}_{am[0]}", am, publish)
+        n += 2
+        for am in ("heap", "pgcolumnar"):
+            r[(FH_LOCKS, am)], r[(FH_RETIRE, am)] = _followheld(dsn, f"rf{n}_{am[0]}", am)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -642,6 +745,22 @@ def test_rc_follow_race_publish_heap_control(rf, expect):
 def test_rc_follow_race_publish(rf, expect):
     expect.text(rf[(RACE_PUBLISH, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|1:11",
                 "READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits")
+
+
+def test_rc_follow_followed_lock_heap_control(rf, expect):
+    expect.text(rf[(FH_LOCKS, "heap")], "waits|ok:1|dead:0|nowait:55P03", f"heap control: {FH_LOCKS}")
+
+
+def test_rc_follow_followed_lock(rf, expect):
+    expect.text(rf[(FH_LOCKS, "pgcolumnar")], "waits|ok:1|dead:0|nowait:55P03", FH_LOCKS)
+
+
+def test_rc_follow_followed_retire_heap_control(rf, expect):
+    expect.text(rf[(FH_RETIRE, "heap")], "retired|1:1", f"heap control: {FH_RETIRE}")
+
+
+def test_rc_follow_followed_retire(rf, expect):
+    expect.text(rf[(FH_RETIRE, "pgcolumnar")], "retired|1:1", FH_RETIRE)
 
 
 def test_rc_follow_no_crash(rf, expect):
