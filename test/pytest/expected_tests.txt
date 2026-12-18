@@ -3296,4 +3296,5 @@ guard_tests 968
 # #2514 review B1: + 2 (test_chain_four_updates_heap and _columnar) = 11176.
 # #2518 (jdatcmd): 11176 + 12 (test_storage_id_cache.py) + 2 (test_unlogged.py: the storage id arm and its heap
 # control) = 11190.
-cluster_tests 11190
+# #2521 review: + 2 (test_savepoint_first_heap and test_savepoint_first) = 11192.
+cluster_tests 11192

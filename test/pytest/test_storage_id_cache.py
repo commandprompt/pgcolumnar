@@ -72,6 +72,23 @@ def _savepoint(a, am):
     return _rows(a, t)
 
 
+def _savepoint_first(a, b, am):
+    # b makes the table, so a's first use of it is inside the savepoint, after
+    # the TRUNCATE: its INSERT reads the new storage's id (#2521 review)
+    t = f"sicp_sf_{am[0]}"
+    _fresh(b, t, am)
+    with a.transaction():
+        try:
+            with a.transaction():
+                a.execute(f"TRUNCATE {t}")
+                a.execute(f"INSERT INTO {t} VALUES (1000, 1000)")
+                raise RuntimeError("roll back to the savepoint")
+        except RuntimeError:
+            pass
+        a.execute(f"DELETE FROM {t} WHERE id IN (11, 12)")
+    return _rows(b, t)
+
+
 def _reread(a, b, am):
     t = f"sicp_read_{am[0]}"
     _fresh(a, t, am)
@@ -97,6 +114,7 @@ def sic(pgc_cluster):
                 r[f"same {am}"] = _same(a, am)
                 r[f"other {am}"] = _other(a, b, am)
                 r[f"savepoint {am}"] = _savepoint(a, am)
+                r[f"savepoint_first {am}"] = _savepoint_first(a, b, am)
                 r[f"reread {am}"] = _reread(a, b, am)
             # the premise reads each id on a fresh connection, so no cache is asked
             b.execute("CREATE TABLE sicp_probe (id int) USING pgcolumnar")
@@ -154,6 +172,16 @@ def test_savepoint_heap(sic, expect):
 def test_savepoint(sic, expect):
     expect.text(sic["savepoint pgcolumnar"], "118|11,12",
                 "a DELETE after a TRUNCATE rolled back to a savepoint deletes the row from the old storage")
+
+
+def test_savepoint_first_heap(sic, expect):
+    expect.text(sic["savepoint_first heap"], "118|11,12",
+                "heap control: a DELETE after a savepoint rollback of the session's first TRUNCATE and INSERT deletes the rows")
+
+
+def test_savepoint_first(sic, expect):
+    expect.text(sic["savepoint_first pgcolumnar"], "118|11,12",
+                "a DELETE after a savepoint rollback of the session's first TRUNCATE and INSERT deletes the rows from the old storage")
 
 
 def test_reread_heap(sic, expect):

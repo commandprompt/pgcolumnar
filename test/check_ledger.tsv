@@ -14796,10 +14796,12 @@ stats_privilege	stats_privilege	the OWNER of the table can read its stats	15;16;
 storage_id_cache	storage_id_cache	a 1000-row DELETE reads the table's buffers fewer than 200 times, as the storage id is cached	15;16;17;18;19	2026-12-18	main's source before #2518, where each PgColumnarStorageId call reads the metapage (2008 reads)
 storage_id_cache	storage_id_cache	a DELETE after VACUUM FULL in the same session deletes the row from the new storage	15;16;17;18;19	2026-12-18	columnar_storage.c: a per-session storage id cache keyed by the relation's OID and never cleared (mutation, #2518)
 storage_id_cache	storage_id_cache	a DELETE after a TRUNCATE rolled back to a savepoint deletes the row from the old storage	15;16;17;18;19	never	-
+storage_id_cache	storage_id_cache	a DELETE after a savepoint rollback of the session's first TRUNCATE and INSERT deletes the rows from the old storage	15;16;17;18;19	2026-12-18	columnar_storage.c: a per-session storage id cache keyed by the relation's OID and never cleared (mutation, #2518)
 storage_id_cache	storage_id_cache	a DELETE after another session's VACUUM FULL deletes the row from the new storage	15;16;17;18;19	2026-12-18	columnar_storage.c: a per-session storage id cache keyed by the relation's OID and never cleared (mutation, #2518)
 storage_id_cache	storage_id_cache	a read after another session's TRUNCATE and INSERT sees the new storage's rows	15;16;17;18;19	2026-12-18	columnar_storage.c: a per-session storage id cache keyed by the relation's OID and never cleared (mutation, #2518)
 storage_id_cache	storage_id_cache	heap control: a DELETE after VACUUM FULL in the same session deletes the row	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	heap control: a DELETE after a TRUNCATE rolled back to a savepoint deletes the row	15;16;17;18;19	never	-
+storage_id_cache	storage_id_cache	heap control: a DELETE after a savepoint rollback of the session's first TRUNCATE and INSERT deletes the rows	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	heap control: a DELETE after another session's VACUUM FULL deletes the row	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	heap control: a read after another session's TRUNCATE and INSERT sees the new rows	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	no backend was terminated by a signal	15;16;17;18;19	never	-

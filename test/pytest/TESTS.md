@@ -20520,7 +20520,7 @@ Of these mutants, only TRIGLOCK0A000 reddens the PK-move, 23505, transition-tabl
 
 ## 462. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage
 
-The twin of `test/storage_id_cache.sh`, with the same 12 check names (#2518). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
+The twin of `test/storage_id_cache.sh`, with the same 14 check names (#2518, and two from the #2521 review). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
 
 Each arm holds one session open with a warm cache while the table gets a new storage. The three ways: VACUUM FULL in the same session, VACUUM FULL in another session, and a `TRUNCATE` rolled back to a savepoint. Its next `DELETE` must delete the row from the storage the table has now. A fourth arm reads after another session's `TRUNCATE` and `INSERT`. Each arm runs on a heap table as the control. The last arm shows the cache itself: `pg_stat_get_xact_blocks_fetched` counts a 1000-row `DELETE`'s buffer reads of the table. The arm for a reset unlogged table is in `test_unlogged.py` (section 379), which already stops the server.
 
@@ -20530,7 +20530,7 @@ Mutants of the cache, PG 18, both harnesses with the same names:
 
 | mutant | what it breaks | checks red |
 | --- | --- | --- |
-| STATIC | one cache per session, keyed by the relation's OID and never cleared | 3: the two VACUUM FULL arms and the read after `TRUNCATE`; and the unlogged arm in section 379 |
+| STATIC | one cache per session, keyed by the relation's OID and never cleared | 4: the two VACUUM FULL arms, the savepoint arm where the session first uses the table inside the savepoint, and the read after `TRUNCATE`; and the unlogged arm in section 379 |
 | UNLOGGED | unlogged tables are cached too | 1: the unlogged arm in section 379 (`XX000`) |
 | NOLOC | the entry is used without comparing the file it was read from | none: it relies on the invalidation alone, which frees the entry on every change of the file. The file comparison is a second guard, and no arm can reach a change of file without an invalidation |
 
@@ -20545,6 +20545,8 @@ Mutants of the cache, PG 18, both harnesses with the same names:
 | `test_other_session` | a `DELETE` after another session's VACUUM FULL deletes the row from the new storage |
 | `test_savepoint_heap` | heap control: a `DELETE` after a `TRUNCATE` rolled back to a savepoint deletes the row |
 | `test_savepoint` | a `DELETE` after a `TRUNCATE` rolled back to a savepoint deletes the row from the old storage |
+| `test_savepoint_first_heap` | heap control: a `DELETE` after a savepoint rollback of the session's first `TRUNCATE` and `INSERT` deletes the rows |
+| `test_savepoint_first` | the same on a columnar table. Another session makes the table, so this session's first read of the storage id is the `INSERT` after the `TRUNCATE`. A cache that kept that id past the rollback would send the `DELETE` to the truncated storage (#2521 review) |
 | `test_reread_heap` | heap control: a read after another session's `TRUNCATE` and `INSERT` sees the new rows |
 | `test_reread` | a read after another session's `TRUNCATE` and `INSERT` sees the new storage's rows |
 | `test_bulk_delete_deleted` | premise: the 1000-row `DELETE` deleted 1000 rows |
