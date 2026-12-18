@@ -1212,12 +1212,8 @@ committed update at `READ COMMITTED`. `currtid2()` returns the ID of the newest
 version too. At `REPEATABLE READ` both raise `40001` for a row another session
 changed.
 
-Two cases differ from heap, because no forward pointer is recorded:
+One case differs from heap, because no forward pointer is recorded:
 
-- An `UPDATE` that changes a key column records no forward pointer yet (#2425).
-  A key column is one in a unique index or primary key. A second positioned
-  `UPDATE` or `DELETE` after it changes nothing. Heap changes or deletes the new
-  version.
 - Another session, or the maintenance daemon, can rewrite the table while the
   cursor is open. `pgcolumnar.compact_rewrite` and `pgcolumnar.recluster` do not
   wait for an open cursor, and they move every row they rewrite without a
@@ -1226,7 +1222,7 @@ Two cases differ from heap, because no forward pointer is recorded:
   Heap's `VACUUM FULL` waits for the cursor instead. In the cursor's own session
   these verbs are refused while the cursor is open.
 
-At `READ COMMITTED` neither raises an error. Check the command's row count
+At `READ COMMITTED` it raises no error. Check the command's row count
 where it matters, especially for a cursor held open for a long time.
 
 ## System columns

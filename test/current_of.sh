@@ -16,9 +16,9 @@
 # that changed, and only that row.
 #
 # A positioned statement follows the row to its newest version, as heap does (#2513):
-# a non-key UPDATE records a forward pointer, and tuple_get_latest_tid walks them. A
-# key UPDATE records none yet (#2425 phase B), and an online rewrite moves rows
-# without one. Those differences are pinned below and listed in docs/limitations.md.
+# every UPDATE records a forward pointer (a key UPDATE too since #2425 phase B), and
+# tuple_get_latest_tid walks them. An online rewrite moves rows without one; that
+# difference is pinned below and listed in docs/limitations.md.
 #
 # Usage:  test/current_of.sh [PG_CONFIG]
 # Written fresh for pgColumnar.
@@ -639,12 +639,12 @@ check "premise: on heap, currtid2 called from the RETURNING list of the UPDATE t
 	"$(in_returning vh)" "t"
 check "on columnar, currtid2 called from the RETURNING list of the UPDATE that moved the row returns its new ctid, as heap does (#2513)" \
 	"$(in_returning vc)" "t"
-# A key UPDATE records no forward pointer yet (#2425 phase B), so the walk stops at
-# the old version, which the key UPDATE removed: the second UPDATE changes nothing.
+# A key UPDATE records its forward pointer too since #2425 phase B, so the walk goes on
+# to the new version and the second UPDATE changes it, as heap's does.
 check "premise: on heap, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version" \
 	"$(chain vh "" k u2)" "counts:1,1|row:40=2"
-check "documented: on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes nothing until #2425 phase B records its forward pointer; heap changes the new version" \
-	"$(chain vc "" k u2)" "counts:1,0|row:40=0"
+check "on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version, as heap does (#2425 phase B)" \
+	"$(chain vc "" k u2)" "counts:1,1|row:40=2"
 
 check_num "no backend was terminated by a signal during the cursors" \
 	"$(grep -c 'terminated by signal' "$PGC_LOGFILE")" "0"

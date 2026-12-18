@@ -2003,7 +2003,6 @@ create_with_options	create_with_options	vacuum_sorted() with no columns applies 
 create_with_options	create_with_options	with default_table_access_method = pgcolumnar, WITH needs no USING	15;16;17;18;19	2026-12-02	M0 main d7de997f: core refuses the names in WITH and SET and set_options refuses a partitioned parent (main);M1 PgColumnarOptionsBefore never strips a CREATE TABLE's options
 current_of	current_of	after the DELETE arms and their restore, columnar holds 3000 rows, each id once	15;16;17;18;19	never	-
 current_of	current_of	after the refused cursors, no columnar row was changed	15;16;17;18;19	never	-
-current_of	current_of	documented: on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes nothing until #2425 phase B records its forward pointer; heap changes the new version	15;16;17;18;19	never	-
 current_of	current_of	no backend was terminated by a signal during the cursors	15;16;17;18;19	never	-
 current_of	current_of	on c, UPDATE ... WHERE CURRENT OF after the last row is refused (24000)	15;16;17;18;19	never	-
 current_of	current_of	on c, UPDATE ... WHERE CURRENT OF before the first FETCH is refused (24000)	15;16;17;18;19	never	-
@@ -2019,6 +2018,7 @@ current_of	current_of	on columnar, a cursor reading two expressions, after 1234 
 current_of	current_of	on columnar, a plain Seq Scan, after 'FETCH 10 FROM x; FETCH BACKWARD 3 FROM x;', refuses the backward fetch (0A000)	15;16;17;18;19	never	-
 current_of	current_of	on columnar, a plain Seq Scan, after 'FETCH LAST FROM x;', refuses the backward fetch (0A000)	15;16;17;18;19	never	-
 current_of	current_of	on columnar, a positioned DELETE after a positioned UPDATE at one position deletes the new version, as heap does (#2513)	15;16;17;18;19	2026-12-18	main before #2513: pgcolumnar_tuple_get_latest_tid is a no-op;tuple_get_latest_tid returns before walking the forward pointers
+current_of	current_of	on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version, as heap does (#2425 phase B)	15;16;17;18;19	2026-12-18	columnar_tableam.c: pgcolumnar_tuple_update writes no forward pointer for a key UPDATE (NOKEYPTR)
 current_of	current_of	on columnar, a second UPDATE ... WHERE CURRENT OF after an UPDATE changes the new version, as heap does (#2513)	15;16;17;18;19	2026-12-18	main before #2513: pgcolumnar_tuple_get_latest_tid is a no-op;tuple_get_latest_tid returns before walking the forward pointers
 current_of	current_of	on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again, as heap does (#2513)	15;16;17;18;19	2026-12-18	main before #2513: pgcolumnar_tuple_get_latest_tid is a no-op;tuple_get_latest_tid returns before walking the forward pointers
 current_of	current_of	on columnar, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)	15;16;17;18;19	2026-12-09	columnar_customscan.c: PgColumnarSetRelPathlist adds the custom scan whatever the clauses (NOSKIP, main's code), so on PG 18 and 19 it wins on cost and CURRENT OF stays a filter core never evaluates (0A000). PG 15 to 17 cost the clause at disable_cost, so there it is green

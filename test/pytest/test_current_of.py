@@ -11,9 +11,9 @@ shape runs the same cursor on a heap table h and a columnar table c, and the row
 the cursor last returned must be the row that changed, and only it.
 
 A positioned statement follows the row to its newest version, as heap does (#2513):
-a non-key UPDATE records a forward pointer, and tuple_get_latest_tid walks them. A
-key UPDATE records none yet (#2425 phase B), and an online rewrite moves rows
-without one. Those differences are pinned below.
+every UPDATE records a forward pointer (a key UPDATE too since #2425 phase B), and
+tuple_get_latest_tid walks them. An online rewrite moves rows without one; that
+difference is pinned below.
 """
 import functools
 import re
@@ -911,17 +911,17 @@ def test_currtid2_in_returning_columnar(vt, expect):
                 "on columnar, currtid2 called from the RETURNING list of the UPDATE that moved the row returns its new ctid, as heap does (#2513)")
 
 
-# A key UPDATE records no forward pointer yet (#2425 phase B), so the walk stops at
-# the old version, which the key UPDATE removed: the second UPDATE changes nothing.
+# A key UPDATE records its forward pointer too since #2425 phase B, so the walk goes on
+# to the new version and the second UPDATE changes it, as heap's does.
 def test_chain_after_key_update_heap(vt, expect):
     expect.text(_chain(vt, "vh", "", "k", "u2"), "counts:1,1|row:40=2",
                 "premise: on heap, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version")
 
 
 def test_chain_after_key_update_columnar(vt, expect):
-    expect.text(_chain(vt, "vc", "", "k", "u2"), "counts:1,0|row:40=0",
-                "documented: on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes nothing "
-                "until #2425 phase B records its forward pointer; heap changes the new version")
+    expect.text(_chain(vt, "vc", "", "k", "u2"), "counts:1,1|row:40=2",
+                "on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version, "
+                "as heap does (#2425 phase B)")
 
 
 def test_no_backend_crashed_during_the_cursors(co, expect):
