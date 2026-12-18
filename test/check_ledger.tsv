@@ -14231,6 +14231,55 @@ row_triggers	row_triggers	and the trigger fired once per imported row	15;16;17;1
 row_triggers	row_triggers	insert then update in one transaction	15;16;17;18;19	2026-10-20	tuple_fetch_row_version no longer falls back to the write buffer, so a row not yet flushed cannot be fetched (#179);tuple_fetch_row_version reads only the write buffer, so a row already on disk cannot be fetched
 row_triggers	row_triggers	the imported rows landed	15;16;17;18;19	2026-10-20	tuple_fetch_row_version no longer falls back to the write buffer, so a row not yet flushed cannot be fetched (#179);tuple_fetch_row_version reads only the write buffer, so a row already on disk cannot be fetched
 row_triggers	row_triggers	the trigger saw the same row heap did	15;16;17;18;19	2026-10-20	tuple_fetch_row_version no longer falls back to the write buffer, so a row not yet flushed cannot be fetched (#179)
+rr_key_share	rr_key_share	at REPEATABLE READ, FOR KEY SHARE after another session's committed non-key UPDATE returns the old row	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at REPEATABLE READ, a DELETE of the parent started before that child INSERT commits waits, then fails 23503	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at REPEATABLE READ, a child INSERT after another session's committed non-key UPDATE of the parent commits	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at REPEATABLE READ, after that FOR KEY SHARE, another session's DELETE of the row waits for the locker and then deletes it	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at REPEATABLE READ, after that FOR KEY SHARE, another session's key UPDATE of the row waits for the locker and then updates it	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at REPEATABLE READ, after that FOR KEY SHARE, another session's non-key UPDATE of the row does not wait	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at REPEATABLE READ, after that child INSERT commits, another session's DELETE of the parent fails 23503	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at SERIALIZABLE, FOR KEY SHARE after another session's committed non-key UPDATE returns the old row	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at SERIALIZABLE, a DELETE of the parent started before that child INSERT commits waits, then fails 23503	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at SERIALIZABLE, a child INSERT after another session's committed non-key UPDATE of the parent commits	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at SERIALIZABLE, after that FOR KEY SHARE, another session's DELETE of the row waits for the locker and then deletes it	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at SERIALIZABLE, after that FOR KEY SHARE, another session's key UPDATE of the row waits for the locker and then updates it	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at SERIALIZABLE, after that FOR KEY SHARE, another session's non-key UPDATE of the row does not wait	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	at SERIALIZABLE, after that child INSERT commits, another session's DELETE of the parent fails 23503	15;16;17;18;19	2026-12-18	main fa08d1ec (#2526)
+rr_key_share	rr_key_share	control: at READ COMMITTED, FOR KEY SHARE after another session's committed non-key UPDATE returns the new row	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	control: at READ COMMITTED, a child INSERT after another session's committed non-key UPDATE of the parent commits	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	control: at REPEATABLE READ, FOR KEY SHARE after another session's committed DELETE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	control: at REPEATABLE READ, FOR KEY SHARE after another session's committed key UPDATE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	control: at REPEATABLE READ, FOR SHARE after another session's committed non-key UPDATE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	control: at REPEATABLE READ, a child INSERT after another session's committed key UPDATE of the parent raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	control: at SERIALIZABLE, FOR KEY SHARE after another session's committed DELETE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	control: at SERIALIZABLE, FOR KEY SHARE after another session's committed key UPDATE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	control: at SERIALIZABLE, FOR SHARE after another session's committed non-key UPDATE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	control: at SERIALIZABLE, a child INSERT after another session's committed key UPDATE of the parent raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at READ COMMITTED, FOR KEY SHARE after another session's committed non-key UPDATE returns the new row	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at READ COMMITTED, a child INSERT after another session's committed non-key UPDATE of the parent commits	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, FOR KEY SHARE after another session's committed DELETE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, FOR KEY SHARE after another session's committed key UPDATE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, FOR KEY SHARE after another session's committed non-key UPDATE returns the old row	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, FOR SHARE after another session's committed non-key UPDATE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, a DELETE of the parent started before that child INSERT commits waits, then fails 23503	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, a child INSERT after another session's committed key UPDATE of the parent raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, a child INSERT after another session's committed non-key UPDATE of the parent commits	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, after that FOR KEY SHARE, another session's DELETE of the row waits for the locker and then deletes it	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, after that FOR KEY SHARE, another session's key UPDATE of the row waits for the locker and then updates it	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, after that FOR KEY SHARE, another session's non-key UPDATE of the row does not wait	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at REPEATABLE READ, after that child INSERT commits, another session's DELETE of the parent fails 23503	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, FOR KEY SHARE after another session's committed DELETE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, FOR KEY SHARE after another session's committed key UPDATE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, FOR KEY SHARE after another session's committed non-key UPDATE returns the old row	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, FOR SHARE after another session's committed non-key UPDATE raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, a DELETE of the parent started before that child INSERT commits waits, then fails 23503	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, a child INSERT after another session's committed key UPDATE of the parent raises 40001	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, a child INSERT after another session's committed non-key UPDATE of the parent commits	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, after that FOR KEY SHARE, another session's DELETE of the row waits for the locker and then deletes it	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, after that FOR KEY SHARE, another session's key UPDATE of the row waits for the locker and then updates it	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, after that FOR KEY SHARE, another session's non-key UPDATE of the row does not wait	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	heap control: at SERIALIZABLE, after that child INSERT commits, another session's DELETE of the parent fails 23503	15;16;17;18;19	never	-
+rr_key_share	rr_key_share	no backend was terminated by a signal	15;16;17;18;19	never	-
 savepoint_flush	savepoint_flush	a savepoint's INSERT runs, and ROLLBACK TO it, on both tables	15;16;17;18;19	never	-
 savepoint_flush	savepoint_flush	after ROLLBACK TO, in the same transaction, every reader sees the rows as they were, as heap does	15;16;17;18;19	2026-10-15	every delete_vector read is under SnapshotAny, so marks an aborted savepoint flushed stay applied;the row-group list is read under SnapshotAny, so groups an aborted savepoint flushed stay listed (PgColumnarReadRowGroupList)
 savepoint_flush	savepoint_flush	after ROLLBACK TO, in the same transaction, no reader sees the savepoint's rows, as heap does	15;16;17;18;19	2026-10-15	the row-group list is read under SnapshotAny, so groups an aborted savepoint flushed stay listed (PgColumnarReadRowGroupList)

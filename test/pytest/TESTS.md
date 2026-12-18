@@ -508,6 +508,7 @@ behaviour, the source of that number is named.
 - [460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#460-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
 - [461. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#461-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
 - [462. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage](#462-test_storage_id_cachepy-each-session-caches-a-tables-storage-id-and-the-cache-follows-every-change-of-the-tables-storage)
+- [463. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results](#463-test_rr_key_sharepy-for-key-share-and-a-foreign-key-check-at-repeatable-read-after-a-concurrent-non-key-update-give-heaps-results)
 
 ## 1. How to read a test in here
 
@@ -20550,3 +20551,34 @@ Mutants of the cache, PG 18, both harnesses with the same names:
 | `test_bulk_delete_deleted` | premise: the 1000-row `DELETE` deleted 1000 rows |
 | `test_bulk_delete_reads_few_buffers` | a 1000-row `DELETE` reads the table's buffers fewer than 200 times |
 | `test_storage_id_cache_no_crash` | no backend was terminated by a signal |
+
+## 463. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results
+
+The twin of `test/rr_key_share.sh`, with the same 49 check names (#2526). Connection a takes its snapshot. Another connection then commits a non-key `UPDATE` of a row, and a runs `SELECT ... FOR KEY SHARE` on it, or a child `INSERT` whose foreign-key check locks it the same way. A key share lock does not conflict with a non-key `UPDATE`. So heap locks the version a's snapshot sees, returns it, and carries the lock to the row's new version (`heap_lock_updated_tuple`). Columnar raises `40001` at `REPEATABLE READ` and `SERIALIZABLE`.
+
+While a is still open, connection b runs a statement on a thread against the row's new version. A wait is a `Lock` wait event on b's backend in `pg_stat_activity`, polled at most 100 times. Heap makes b's `DELETE` and key `UPDATE` wait for a, and lets b's non-key `UPDATE` through. After a's child `INSERT`, b's `DELETE` of the parent fails `23503`, both when b starts after a commits and when b starts before and waits. When a's own statement fails, the arm does not run b and reports `-` for b's part, so it is red and not skipped.
+
+The controls raise `40001` on both tables: the concurrent change was a key `UPDATE` or a `DELETE`, or the lock is `FOR SHARE`. At `READ COMMITTED` both tables lock the new version and return it. Every expected value was measured on heap first, on PG 18.
+
+On main's code (`fa08d1ec`), PG 18 and PG 15, both harnesses: the seven columnar arms at each of `REPEATABLE READ` and `SERIALIZABLE` are red, 14 in all. Every heap control, every columnar control and the crash check pass, 35 in all.
+
+### Every test
+
+Each test runs on heap and on columnar at `REPEATABLE READ` and at `SERIALIZABLE`, except the `READ COMMITTED` pair and the crash check. A heap run's name starts `heap control: `, and a columnar control's starts `control: `.
+
+| test | what it holds |
+| --- | --- |
+| `test_key_share_returns_old_row` | `FOR KEY SHARE` after another session's committed non-key `UPDATE` returns the old row |
+| `test_child_insert_commits` | a child `INSERT` after another session's committed non-key `UPDATE` of the parent commits |
+| `test_delete_waits_for_locker` | after that `FOR KEY SHARE`, another session's `DELETE` of the row waits for the locker and then deletes it |
+| `test_key_update_waits_for_locker` | after that `FOR KEY SHARE`, another session's key `UPDATE` of the row waits for the locker and then updates it |
+| `test_non_key_update_does_not_wait` | after that `FOR KEY SHARE`, another session's non-key `UPDATE` of the row does not wait |
+| `test_parent_delete_after_child_commit_fails` | after that child `INSERT` commits, another session's `DELETE` of the parent fails `23503` |
+| `test_parent_delete_during_child_insert_waits_then_fails` | a `DELETE` of the parent started before that child `INSERT` commits waits, then fails `23503` |
+| `test_control_key_update_raises` | control: `FOR KEY SHARE` after another session's committed key `UPDATE` raises `40001` |
+| `test_control_delete_raises` | control: `FOR KEY SHARE` after another session's committed `DELETE` raises `40001` |
+| `test_control_for_share_raises` | control: `FOR SHARE` after another session's committed non-key `UPDATE` raises `40001` |
+| `test_control_child_after_key_update_raises` | control: a child `INSERT` after another session's committed key `UPDATE` of the parent raises `40001` |
+| `test_read_committed_key_share_new_row` | control: at `READ COMMITTED`, `FOR KEY SHARE` after another session's committed non-key `UPDATE` returns the new row |
+| `test_read_committed_child_insert_commits` | control: at `READ COMMITTED`, a child `INSERT` after another session's committed non-key `UPDATE` of the parent commits |
+| `test_rr_key_share_no_crash` | no backend was terminated by a signal |
