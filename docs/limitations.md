@@ -1147,6 +1147,12 @@ lock fails with `0A000`.
   `serialization_failure`, and the application retries it (#683). A row that a
   waited-for `DELETE` removed is skipped, as on heap. #2425 tracks following the
   new version.
+- **`FOR KEY SHARE` after a non-key `UPDATE` gets `40001` at REPEATABLE READ
+  and SERIALIZABLE.** Another session changed the row after the snapshot. Its
+  committed `UPDATE` changed no key column. Heap locks the version the snapshot
+  sees and returns it. Here the lock fails with `serialization_failure`. The
+  foreign-key check of a child `INSERT` takes this lock, so the `INSERT` fails
+  the same way (#2526). READ COMMITTED gives heap's results.
 - **`FOR KEY SHARE SKIP LOCKED` skips an open update-then-delete chain.**
   Another open transaction runs a non-key `UPDATE` on a row and then deletes it.
   `FOR KEY SHARE SKIP LOCKED` follows to the new version and skips the row.

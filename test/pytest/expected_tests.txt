@@ -3296,4 +3296,6 @@ guard_tests 968
 # #2514 review B1: + 2 (test_chain_four_updates_heap and _columnar) = 11176.
 # #2518 (jdatcmd): 11176 + 12 (test_storage_id_cache.py) + 2 (test_unlogged.py: the storage id arm and its heap
 # control) = 11190.
-cluster_tests 11190
+# #2526 (OffgridwithJD): 11190 + 49 (test_rr_key_share.py: eleven arms on heap and columnar at REPEATABLE READ and
+# SERIALIZABLE 44, the two READ COMMITTED controls on both 4, the crash check 1) = 11239.
+cluster_tests 11239
