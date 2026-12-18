@@ -3270,8 +3270,8 @@ pgcolumnar_tuple_tid_valid(TableScanDesc scan, ItemPointer tid)
 
 /*
  * pgcolumnar_next_version
- *		The row number a non-key UPDATE wrote row rowNumber's new version as, or
- *		0 when none did (#2095, section 6). The pointer is read as heap reads
+ *		The row number an UPDATE wrote row rowNumber's new version as, or 0
+ *		when none did (#2095, section 6; a key UPDATE's too since #2425 B). The pointer is read as heap reads
  *		t_ctid, whoever wrote it: under a dirty snapshot, so an aborted writer's
  *		pointer is gone and an open writer's is followed to a version the
  *		caller's snapshot then judges.
@@ -3320,10 +3320,9 @@ pgcolumnar_next_version(uint64 storageId, uint64 rowNumber)
  *		so a pointer that does not move forward ends the walk, as a bogus
  *		t_ctid ends heap's.
  *
- *		A key UPDATE records no pointer yet (#2425, phase B). Its old version
- *		ends the chain, and a second UPDATE ... WHERE CURRENT OF after it
- *		changes nothing. Pinned in test/current_of.sh and listed in
- *		docs/limitations.md.
+ *		A key UPDATE records its pointer too (#2425 phase B), so the walk goes
+ *		on past it, and a second UPDATE ... WHERE CURRENT OF after it changes
+ *		the new version, as heap's does. Pinned in test/current_of.sh.
  */
 #define PGCOLUMNAR_LATEST_TID_MAX_HOPS 100000
 
