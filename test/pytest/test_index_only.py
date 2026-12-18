@@ -1523,14 +1523,14 @@ def test_second_deleter_during_nested_read_first_deletes_1000(io, expect):
                 "a second deleter during the first's nested read: the first deleter deletes its 1000 rows, as on heap")
 
 
-def test_second_deleter_during_nested_read_second_fails_40001(io, expect):
-    expect.text(f"{io['cd b']}|{io['cd heap b']}", "ERROR:  40001|DELETE 500",
-                "a second deleter during the first's nested read: the second then fails with serialization_failure, where heap deletes the other 500")
+def test_second_deleter_during_nested_read_second_deletes_the_rest(io, expect):
+    expect.text(f"{io['cd b']}|{io['cd heap b']}", "DELETE 500|DELETE 500",
+                "a second deleter during the first's nested read: the second then deletes the other 500, as on heap")
 
 
 def test_second_deleter_during_nested_read_rows_left(io, expect):
-    expect.text(f"{io['cd left']}|{io['cd heap left']}", "19000|18500",
-                "a second deleter during the first's nested read: 19000 rows remain, where heap leaves 18500")
+    expect.text(f"{io['cd left']}|{io['cd heap left']}", "18500|18500",
+                "a second deleter during the first's nested read: 18500 rows remain, as on heap")
 
 
 def test_2268_premise_delete_during_pause_block_1_all_visible_before(io, expect):

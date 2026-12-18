@@ -787,9 +787,8 @@ check "a delete that fails after a nested read: every row is live by each scan a
 # first deleter A pauses inside a nested read on row 999, on advisory lock
 # 2241, which session H holds; by then its nested statement has written its
 # marks. B, at READ COMMITTED, deletes ids 500..1500 meanwhile. B waits for A,
-# as on heap. When A commits, B fails with serialization_failure, where heap
-# re-checks and deletes the other 500: the documented columnar rule
-# (docs/limitations.md, Concurrency). Pinned, so a change shows.
+# as on heap. When A commits, B re-checks and deletes the other 500, as heap does
+# (#2425; before, B failed with serialization_failure). Pinned, so a change shows.
 # ---------------------------------------------------------------------------
 echo "-- phase 10: a second deleter of the same rows during the first's nested read (#2169)"
 psql_run "CREATE FUNCTION cd_gate(t text, i int) RETURNS bool LANGUAGE plpgsql AS \$\$
@@ -846,8 +845,8 @@ cd_race cd pgcolumnar
 check "a second deleter during the first's nested read: the first deleter was paused inside its nested read" "$cd_paused" "yes"
 check "a second deleter during the first's nested read: the second deleter waits for the first, as on heap" "$cd_wait|$hc_wait" "Lock|Lock"
 check "a second deleter during the first's nested read: the first deleter deletes its 1000 rows, as on heap" "$cd_a|$hc_a" "DELETE 1000|DELETE 1000"
-check "a second deleter during the first's nested read: the second then fails with serialization_failure, where heap deletes the other 500" "$cd_b|$hc_b" "ERROR:  40001|DELETE 500"
-check "a second deleter during the first's nested read: 19000 rows remain, where heap leaves 18500" "$cd_left|$hc_left" "19000|18500"
+check "a second deleter during the first's nested read: the second then deletes the other 500, as on heap" "$cd_b|$hc_b" "DELETE 500|DELETE 500"
+check "a second deleter during the first's nested read: 18500 rows remain, as on heap" "$cd_left|$hc_left" "18500|18500"
 
 # ---------------------------------------------------------------------------
 # Phase 11 (#2268): VACUUM judges each row group again under the group's

@@ -71,8 +71,9 @@ rc=$!
 waited="$(waits_on_lock px_rowc)"
 psql_run "COMMIT PREPARED 'px_row';" >/dev/null
 wait "$rc"
-check "an UPDATE of a row a prepared transaction updated waits, then fails with 40001 after COMMIT PREPARED" \
-	"$waited|$(sqlstate_of "$PGC_WORKDIR/px_rowc.out")|$(q "SELECT count(*) || '/' || min(v) FROM px WHERE k = 7")" "yes|40001|1/prepared"
+rcs="$(sqlstate_of "$PGC_WORKDIR/px_rowc.out")"
+check "at READ COMMITTED, an UPDATE of a row a prepared transaction updated waits, then updates the new version after COMMIT PREPARED, as on heap" \
+	"$waited|${rcs:-ok}|$(q "SELECT count(*) || '/' || min(v) FROM px WHERE k = 7")" "yes|ok|1/other"
 
 # ---- a prepared insert across a crash -------------------------------------------------
 crash_cluster() {

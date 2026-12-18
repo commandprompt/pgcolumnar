@@ -507,6 +507,7 @@ behaviour, the source of that number is named.
 - [459. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#459-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
 - [460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#460-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
 - [461. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#461-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
+- [462. test_rc_follow.py: READ COMMITTED follows the update chain, as heap does ](#462-test_rc_followpy-read-committed-follows-the-update-chain-as-heap-does)
 
 ## 1. How to read a test in here
 
@@ -7978,7 +7979,7 @@ The pytest twin of `test/partition_rows.sh` (#1341, #1421), every check by the s
 
 ## 122. test_prepared_across_sessions.py: a prepared transaction, seen from other sessions and across a crash
 
-The pytest twin of `test/prepared_across_sessions.sh` (#1341), every check by the shell's name, on a private cluster because the last arm crashes the postmaster. While a transaction is prepared, another session does not see its insert and still sees the rows its DELETE removed. A second insert of a key it holds waits and gets 23505 after COMMIT PREPARED; an UPDATE of a row it updated waits and gets 40001, which needs #1421's fix (it got 23505 before, the table having a primary key). ROLLBACK PREPARED of a DELETE and of an UPDATE leaves every row as it was. A prepared insert survives an immediate stop, is still listed in `pg_prepared_xacts`, and after COMMIT PREPARED its rows equal a heap table's.
+The pytest twin of `test/prepared_across_sessions.sh` (#1341), every check by the shell's name, on a private cluster because the last arm crashes the postmaster. While a transaction is prepared, another session does not see its insert and still sees the rows its DELETE removed. A second insert of a key it holds waits and gets 23505 after COMMIT PREPARED; an UPDATE of a row it updated waits and, at READ COMMITTED, updates the new version after COMMIT PREPARED, as heap (#2425; it got 40001 before, and 23505 before #1421's fix, the table having a primary key). ROLLBACK PREPARED of a DELETE and of an UPDATE leaves every row as it was. A prepared insert survives an immediate stop, is still listed in `pg_prepared_xacts`, and after COMMIT PREPARED its rows equal a heap table's.
 
 ### Every test
 
@@ -8224,7 +8225,7 @@ The shapes: one key, with the lock off in T2 as the control that shows the bug; 
 
 ## 135. test_update_conc.py: two writers of one row serialize
 
-The pytest twin of `test/update_conc.sh` (#5, ported for #1341), every check by the shell's name. A columnar UPDATE marks the old row deleted and appends a new one, so without a lock on the row identity two transactions updating one row each kept their own new version, and the row was duplicated. `columnar_row_lock.c` takes a transaction-scoped advisory lock per row at the delete-vector flush, re-reads the latest committed state, and gives the loser a retryable 40001. A table with a unique index takes the lock during the UPDATE, so the unique check cannot answer 23505 first (#1421).
+The pytest twin of `test/update_conc.sh` (#5, ported for #1341), every check by the shell's name. A columnar UPDATE marks the old row deleted and appends a new one, so without a lock on the row identity two transactions updating one row each kept their own new version, and the row was duplicated. `columnar_row_lock.c` takes a transaction-scoped advisory lock per row at the delete-vector flush, re-reads the latest committed state, and gives the loser a retryable 40001 at REPEATABLE READ and SERIALIZABLE. At READ COMMITTED the loser re-applies its statement to the new version since #2425, as heap. A table with a unique index takes the lock during the UPDATE, so the unique check cannot answer 23505 first (#1421).
 
 Each concurrent case runs one interleaving on a heap table, the oracle, and on a columnar one: s1 writes and holds its transaction, s2's statement waits on a lock, which a poll of `pg_stat_activity` confirms, and s1 commits. At READ COMMITTED a heap re-applies s2's update where columnar fails it, so the columnar value is compared with the heap's only at REPEATABLE READ. A private database; each session runs at a 30s `lock_timeout`, as the shell's cluster does.
 
@@ -8232,16 +8233,16 @@ Each concurrent case runs one interleaving on a heap table, the oracle, and on a
 
 | test | what it holds |
 | --- | --- |
-| `test_update_vs_update_read_committed` | one row is left and the loser gets 40001; the heap composes both updates into one row |
+| `test_update_vs_update_read_committed` | one row is left and the loser re-applies its update on the new version with no error, as the heap does (#2425) |
 | `test_update_vs_update_repeatable_read` | count and values match the heap, and both losers get 40001 |
 | `test_update_vs_update_serializable` | the count matches the heap and the loser gets 40001, which held before the row lock too |
-| `test_update_vs_delete_read_committed` | the heap's DELETE removes the updated row; columnar's loser gets 40001 |
-| `test_delete_vs_update_read_committed` | the committed DELETE stands on both, and columnar's loser gets 40001 |
+| `test_update_vs_delete_read_committed` | the heap's DELETE removes the updated row; columnar's DELETE applies to the live row with no error too (#2425) |
+| `test_delete_vs_update_read_committed` | the committed DELETE stands on both, and columnar's loser updates nothing with no error (#2425) |
 | `test_a_row_updated_twice_by_one_statement` | `UPDATE ... FROM (VALUES (1), (1))` leaves one row on both |
-| `test_overlapping_multi_row_updates` | 41 overlapping rows: 200 rows remain, and the loser gets 40001 |
+| `test_overlapping_multi_row_updates` | 41 overlapping rows: 200 rows remain, and the loser re-applies on the new versions with no error (#2425) |
 | `test_serial_updates_control` | the same two updates without overlap leave one row with the last writer's value |
-| `test_a_covering_unique_index` | with a unique index the loser still gets 40001, not 23505; the heap composes |
-| `test_an_update_on_an_exclusion_constrained_table` | parametrized btree `(id WITH =)` and gist `&&`: with an exclusion constraint the loser still gets 40001, not 23P01 (#2063) |
+| `test_a_covering_unique_index` | with a unique index the loser composes with no error, not 23505, as the heap does (#2425) |
+| `test_an_update_on_an_exclusion_constrained_table` | parametrized btree `(id WITH =)` and gist `&&`: with an exclusion constraint the loser composes with no error, not 23P01 (#2063, #2425) |
 | `test_a_savepoint_rolled_back` | an UPDATE rolled back to a savepoint leaves the pre-savepoint value, as on the heap |
 | `test_a_statement_failing_inside_a_savepoint` | an UPDATE that fails partway inside a savepoint leaves nothing behind: its buffered mark and row are discarded |
 
@@ -10530,8 +10531,8 @@ Every test reads one value from a module fixture that builds a private database 
 | `test_second_deleter_during_nested_read_first_paused` | a second deleter during the first's nested read: the first deleter was paused inside its nested read (#2169) |
 | `test_second_deleter_during_nested_read_waits_for_first` | a second deleter during the first's nested read: the second deleter waits for the first, as on heap (#2169) |
 | `test_second_deleter_during_nested_read_first_deletes_1000` | a second deleter during the first's nested read: the first deleter deletes its 1000 rows, as on heap (#2169) |
-| `test_second_deleter_during_nested_read_second_fails_40001` | a second deleter during the first's nested read: the second then fails with serialization_failure, where heap deletes the other 500 (#2169) |
-| `test_second_deleter_during_nested_read_rows_left` | a second deleter during the first's nested read: 19000 rows remain, where heap leaves 18500 (#2169) |
+| `test_second_deleter_during_nested_read_second_deletes_the_rest` | a second deleter during the first's nested read: the second then deletes the other 500, as on heap (#2169, #2425) |
+| `test_second_deleter_during_nested_read_rows_left` | a second deleter during the first's nested read: 18500 rows remain, as on heap (#2169, #2425) |
 | `test_2268_premise_delete_during_pause_block_1_all_visible_before` | premise: a delete during vacuum's pause: block 1 all-visible before the writer starts (#2268) |
 | `test_2268_premise_delete_during_pause_vacuum_paused_before_set` | premise: a delete during vacuum's pause: vacuum paused before its set (#2268) |
 | `test_2268_premise_delete_during_pause_delete_committed_while_paused` | premise: a delete during vacuum's pause: the delete of 101 rows committed while vacuum was paused (#2268) |
@@ -10632,8 +10633,8 @@ One module fixture runs the thirteen scenarios in a private database; session 2'
 | `test_g_both_commit` | G both deleting-then-updating transactions commit |
 | `test_g_both_took_effect` | G both DELETEs and both UPDATEs took effect |
 | `test_h_premise_s2_waits_for_s1` | premise: H s2's UPDATE waits for s1's transaction while s1 is open, holding no group lock |
-| `test_h_same_row_update_fails_40001` | H once s1 commits, s2's UPDATE of the same row fails with serialization_failure |
-| `test_h_one_version_of_the_row` | H the row s1 updated has one version, and s2 changed nothing |
+| `test_h_same_row_update_follows` | H once s1 commits, s2's UPDATE skips the row s1's version took out of its WHERE and updates the other, with no error, as heap (#2425) |
+| `test_h_one_version_of_the_row` | H the row s1 updated has one version, s1's, and s2 updated only the other row |
 | `test_i_premise_no_storage_row` | premise: I t9 has no storage row before its first write |
 | `test_i_premise_second_waits` | premise: I the second first writer waits on the storage-row lock |
 | `test_i_second_first_writer_commits_at_rr` | I a second first writer at REPEATABLE READ commits once the first has, and the table has one storage row |
@@ -10645,7 +10646,7 @@ One module fixture runs the thirteen scenarios in a private database; session 2'
 | `test_k_rewrite_after_write_runs_alone` | K once s1 has rolled back, s2's {recluster, compact_rewrite} after its own INSERT commits, and the rows are kept (2 parametrized) |
 | `test_l_premise_s1_waits_holding_first_group` | premise: L s1's UPDATE holds its first group's lock and waits on the second's, which s3 holds |
 | `test_l_premise_s2_waits_for_s1` | premise: L s2's UPDATE of a row s1 is updating waits for s1, which since row locks (#2095) is its mark of the row, before the group lock |
-| `test_l_same_row_update_fails_40001` | L once s1 commits, s2's UPDATE of the same row fails with serialization_failure |
+| `test_l_same_row_update_follows` | L once s1 commits, s2's UPDATE of the same row finds s1's version out of its WHERE and updates nothing, with no error, as heap (#2425) |
 | `test_l_one_version_of_the_row` | L the row both updated has one version, s1's |
 | `test_m_premise_index_nested_loop` | premise: M s1's DELETE is an index nested loop driven by the VALUES list |
 | `test_m_waits_holding_no_group_lock` | M s1's DELETE, which visits the third group first, waits for the first group holding no group lock |
@@ -16304,8 +16305,8 @@ A column left out reads as null and nothing raises, so most tests read columns o
 | `test_needed_cols_update_set_reads_late_columns` | an UPDATE whose SET reads `last` and `added` leaves the rows heap leaves |
 | `test_needed_cols_triggers` | AFTER UPDATE and AFTER DELETE row triggers log `OLD::text`, `NEW::text` and `OLD.last`/`NEW.last` as heap's do |
 | `test_needed_cols_for_update_granted` | premise: `SELECT ... FOR UPDATE` through the index is granted, now that row locks work (#2095). Until then it was refused with 0A000, and the premise said so |
-| `test_needed_cols_concurrent_update` | a second UPDATE of a row another session changed waits for it (a lock wait seen in pg_stat_activity), then fails with 40001 under a 20 s lock_timeout |
-| `test_needed_cols_winner_row` | after it, every column of rows 55 to 65 hashes as on heap with only the winner's update applied |
+| `test_needed_cols_concurrent_update` | a second UPDATE of a row another session changed waits for it (a lock wait seen in pg_stat_activity), then at READ COMMITTED updates the new version, as heap (#2425), under a 20 s lock_timeout |
+| `test_needed_cols_winner_row` | after it, every column of rows 55 to 65 hashes as on heap with the winner's update and then the second writer's applied |
 | `test_needed_cols_no_crash` | no `terminated by signal` in the server log during the module |
 
 ## 373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized
@@ -18668,7 +18669,7 @@ Each peak is VmHWM from /proc for the backend of a connection opened for that on
 
 ## 421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks
 
-The twin of `test/row_lock_table.sh`, with the same 24 check names (#2371, #2376). Each flush took one row-identity bucket (advisory class 104) per flushed row and held it to commit, up to `pgcolumnar.row_lock_buckets` (1024) per storage. The bound applied per storage, so a statement over P partitions held up to 1024 x P buckets. At default settings, 14 partitions ran the server out of shared memory, and a heap table with the same rows held none. A transaction now takes at most `row_lock_buckets` buckets in all. Past that it takes one storage lock (class 112) in each storage it writes, held to commit. A same-row probe, an `UPDATE` on a table with a unique index, waits on that lock in `RowExclusiveLock` and releases it at once. The suite runs a private cluster at `max_locks_per_transaction = 24` and `max_prepared_transactions = 8`, with ten partitions of 3000 rows per table, and measures the lock table's capacity instead of assuming it. The heap controls must succeed, and so must the `DELETE` and `UPDATE` over ten columnar partitions, with and without a primary key. Each bulk statement must hold exactly 1024 buckets and 9 storage locks. The next transaction gets the whole bound again. A second session keeps room in the lock table while a bulk transaction is open. Five same-row arms check that a second `UPDATE` waits on the storage lock or the bucket, by class, and then fails with 40001, not 23505; one of them holds the storage lock in a prepared transaction until `COMMIT PREPARED`. In a sixth, the first transaction's statement is still running: it has updated the row and is parked on an advisory lock a third session holds, in a function the same `UPDATE` calls for its next row. Past the bound, its probe gave the row's bucket back, so only the storage lock its probe took covers the row until the statement flushes. A seventh pauses a probe between its two lock calls with `pgcolumnar.row_lock_hold_ms`. A transaction past the bound then updates the row and waits on the bucket, the probe waits on its storage lock, and the probe fails with 40P01. An eighth pins a cost of the storage lock: a transaction past the bound holds it, and another open writer of the partition waits on it, for a row the first never touched, until the first commits. Until #2390 the first also waited for that writer at the unique index, and the writer failed with 40P01. The two deadlock, and the writer gets 40P01.
+The twin of `test/row_lock_table.sh`, with the same 24 check names (#2371, #2376). Each flush took one row-identity bucket (advisory class 104) per flushed row and held it to commit, up to `pgcolumnar.row_lock_buckets` (1024) per storage. The bound applied per storage, so a statement over P partitions held up to 1024 x P buckets. At default settings, 14 partitions ran the server out of shared memory, and a heap table with the same rows held none. A transaction now takes at most `row_lock_buckets` buckets in all. Past that it takes one storage lock (class 112) in each storage it writes, held to commit. A same-row probe, an `UPDATE` on a table with a unique index, waits on that lock in `RowExclusiveLock` and releases it at once. The suite runs a private cluster at `max_locks_per_transaction = 24` and `max_prepared_transactions = 8`, with ten partitions of 3000 rows per table, and measures the lock table's capacity instead of assuming it. The heap controls must succeed, and so must the `DELETE` and `UPDATE` over ten columnar partitions, with and without a primary key. Each bulk statement must hold exactly 1024 buckets and 9 storage locks. The next transaction gets the whole bound again. A second session keeps room in the lock table while a bulk transaction is open. Five same-row arms check that a second `UPDATE` waits, and then never fails with 23505. Since #2425 it waits for the first transaction, as heap does, and at READ COMMITTED updates the new version; before, it waited on the storage lock or the bucket and failed with 40001. One of them holds the first transaction prepared until `COMMIT PREPARED`. In a sixth, the first transaction's statement is still running: it has updated the row and is parked on an advisory lock a third session holds, in a function the same `UPDATE` calls for its next row. Past the bound, its probe gave the row's bucket back, so only the storage lock its probe took covers the row until the statement flushes. A seventh pauses a probe between its two lock calls with `pgcolumnar.row_lock_hold_ms`. A transaction past the bound then updates the row and waits on the bucket, the probe waits on its storage lock, and the probe fails with 40P01. An eighth pins a cost of the storage lock: a transaction past the bound holds it, and another open writer of the partition waits on it, for a row the first never touched, until the first commits. Until #2390 the first also waited for that writer at the unique index, and the writer failed with 40P01. The two deadlock, and the writer gets 40P01.
 
 Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 19, each a `make clean` build, with the same names red in each. Main 5c7b5a23 reddens 13 of the 21 checks: the four columnar bulk statements and the three bound checks fail with 53200, so the committed check finds no row changed, the second session's room fails with 53200, and the four storage-lock arms see the second `UPDATE` wait on a bucket (class 104) instead. Mutants of `columnar_row_lock.c`, each red in both harnesses on PG 18, with the same names, counted over the 24 checks: dropping the bound (16 red), `<` to `<=` (3), escalating on every write (7, and 3 more in `advisory_lock_class.sh` and `concurrency.sh` when first measured), the probe skipping the storage-lock wait (7), escalation taking no storage lock (10), the probe releasing its bucket inside the bound too (1), a transaction past the bound skipping the bucket wait (2), the count never reset at a new transaction (4), no held-bucket check (1), and counting every bucket attempt instead of every grant (3). Skipping the count past the bound survives, and is equivalent: the count only decides whether the bound is reached, and past it it already is. On main 5c7b5a23 the three later arms are red too (16 of 24): the sixth sees the bucket wait (class 104), the seventh has no pause setting, and in the eighth the writer does not wait and both statements succeed. A probe past its own bound that takes no storage lock, deciding only that it is past, reddens all three (3 red): in the sixth the second `UPDATE` waits on the unique key (class 103) and fails with 23505. A probe that takes the storage lock before the bucket reddens the seventh (1 red): the second `UPDATE` waits on the unique key and fails with 23505.
 
@@ -18690,15 +18691,15 @@ Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 
 | `test_committed` | and committed, the bulk UPDATEs changed every row once |
 | `test_open` | premise: the DELETE over two columnar partitions is open |
 | `test_room_while_open` | while a DELETE over two columnar partitions is open, another session can still take all but 1536 of the lock table |
-| `test_storage_lock_update` | an UPDATE of a row that a transaction past the bound updated waits on its storage lock, then fails with 40001 |
-| `test_storage_lock_delete` | an UPDATE of a row that a transaction past the bound deleted and re-inserted waits on its storage lock, then fails with 40001 |
-| `test_bucket_past_bound` | a transaction past the bound still waits on the bucket of a row another transaction updated, then fails with 40001 |
-| `test_storage_lock_savepoint` | after a rolled-back savepoint, an UPDATE of a row updated past the bound still waits on its storage lock, then fails with 40001 |
-| `test_storage_lock_prepared` | a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until COMMIT PREPARED, then fails with 40001 |
-| `test_storage_lock_mid_statement` | an UPDATE of a row that a transaction past the bound updated, while that statement is still running, waits on its storage lock, then fails with 40001 |
+| `test_storage_lock_update` | an UPDATE of a row that a transaction past the bound updated waits for that transaction, then updates the new version (#2425) |
+| `test_storage_lock_delete` | an UPDATE of a row that a transaction past the bound deleted and re-inserted waits for that transaction, then updates nothing and never fails with 23505 |
+| `test_bucket_past_bound` | a transaction past the bound waits for another transaction that updated the row, then updates the new version (#2425) |
+| `test_storage_lock_savepoint` | after a rolled-back savepoint, an UPDATE of a row updated past the bound waits for that transaction, then updates the new version (#2425) |
+| `test_storage_lock_prepared` | an UPDATE of a row a prepared transaction past the bound updated waits until COMMIT PREPARED, then updates the new version (#2425) |
+| `test_storage_lock_mid_statement` | an UPDATE of a row that a transaction past the bound updated, while that statement is still running, waits for that transaction, then updates the new version (#2425) |
 | `test_probe_step_order` | a probe takes the row's bucket before the storage lock: a transaction past the bound that updates the row between them waits on the bucket, and the probe then deadlocks with it and fails with 40P01 |
 | `test_storage_lock_deadlock_pinned` | pinned: a transaction past the bound does not wait at the unique index for another open writer of the partition (#2390), so that writer's next UPDATE there, even of a row it never touched, waits on its storage lock until it commits, and neither fails |
-| `test_versions` | each contested row has one version, the first writer's |
+| `test_versions` | each contested row has one version: the second writer's where it followed the first's UPDATE (#2425) |
 | `test_no_signal` | no backend was terminated by a signal |
 
 ## 422. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them
@@ -18874,7 +18875,7 @@ Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `
 | `test_dirty_fetch_heap_control[arm22]` | heap control: an INSERT of key 5000 does not wait for an INSERT of it that already rolled back |
 | `test_dirty_fetch_heap_control[arm23]` | heap control: ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and inserts when it commits |
 | `test_dirty_fetch_heap_control[arm24]` | heap control: ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and does nothing when it rolls back |
-| `test_dirty_fetch_heap_control[arm25]` | heap control: an UPDATE of key 7 waits for an open UPDATE of key 7 and ends as documented when it commits |
+| `test_dirty_fetch_heap_control[arm25]` | heap control: an UPDATE of key 7 waits for an open UPDATE of key 7 and updates the new version when it commits |
 | `test_dirty_fetch_heap_control[arm26]` | heap control: an UPDATE of key 7 waits for an open UPDATE of key 7 and succeeds when it rolls back |
 | `test_dirty_fetch_heap_control[arm27]` | heap control: REPEATABLE READ: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
 | `test_dirty_fetch_heap_control[arm28]` | heap control: SERIALIZABLE: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
@@ -18908,7 +18909,7 @@ Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `
 | `test_dirty_fetch_pgcolumnar[arm22]` | an INSERT of key 5000 does not wait for an INSERT of it that already rolled back |
 | `test_dirty_fetch_pgcolumnar[arm23]` | ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and inserts when it commits |
 | `test_dirty_fetch_pgcolumnar[arm24]` | ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and does nothing when it rolls back |
-| `test_dirty_fetch_pgcolumnar[arm25]` | an UPDATE of key 7 waits for an open UPDATE of key 7 and ends as documented when it commits |
+| `test_dirty_fetch_pgcolumnar[arm25]` | an UPDATE of key 7 waits for an open UPDATE of key 7 and updates the new version when it commits |
 | `test_dirty_fetch_pgcolumnar[arm26]` | an UPDATE of key 7 waits for an open UPDATE of key 7 and succeeds when it rolls back |
 | `test_dirty_fetch_pgcolumnar[arm27]` | REPEATABLE READ: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
 | `test_dirty_fetch_pgcolumnar[arm28]` | SERIALIZABLE: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
@@ -20029,7 +20030,7 @@ Ledger: 15 rows on `15;16;17;18;19` (11 dated `2026-12-15` observed red on main 
 
 The twin of `test/row_locking.sh`, with the same 211 check names (#2095 batch 1 with #2094, #2096 and #2098, batch 4's steps 3 and 4, and #2094's acceptance arms). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
 
-The arms cover the 4x4 matrix with NOWAIT, and waits. They cover NOWAIT and SKIP LOCKED against lock holders and against in-progress writers, savepoints, and key and non-key updates. They cover ON CONFLICT DO UPDATE, BEFORE ROW triggers, and foreign keys that refer to the table. They cover K1 and K1' with a child insert and with a lock-only locker, and K1 per row. They cover rows moved to another partition, online rewrites, and a SKIP LOCKED queue. SKIP LOCKED over 2500 rows while 500 others are held must return all 2500. The queue alone cannot catch a hashed row number, because 1000 adjacent jobs never collide modulo 1024. Each rewrite arm also deletes rows from a second group, and expects that group rewritten, so a rewrite that does nothing fails. "documented" arms expect the agreed design's 40001 where heap re-reads a committed UPDATE through EvalPlanQual, following #683's contract.
+The arms cover the 4x4 matrix with NOWAIT, and waits. They cover NOWAIT and SKIP LOCKED against lock holders and against in-progress writers, savepoints, and key and non-key updates. They cover ON CONFLICT DO UPDATE, BEFORE ROW triggers, and foreign keys that refer to the table. They cover K1 and K1' with a child insert and with a lock-only locker, and K1 per row. They cover rows moved to another partition, online rewrites, and a SKIP LOCKED queue. SKIP LOCKED over 2500 rows while 500 others are held must return all 2500. The queue alone cannot catch a hashed row number, because 1000 adjacent jobs never collide modulo 1024. Each rewrite arm also deletes rows from a second group, and expects that group rewritten, so a rewrite that does nothing fails. "documented" arms expect the agreed design's 40001 where heap re-reads a row an online rewrite moved. Since #2425 a READ COMMITTED lock that waited for a committed user UPDATE follows it to the new version, as heap, and those arms expect heap's value.
 
 Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 60 pass and 58 fail. Each failing check has the same value in both. Every heap control passes, with the premise and the crash check. Every pgcolumnar check fails. Most fail with 0A000. Where the foreign key could not be created (#2096), they fail with 42P01, or with a missing child row when the arm swallows that error. On main the queue's workers drain no job. Each ledger row names its own reason. The code's own mutants come with the code.
 
@@ -20123,7 +20124,7 @@ Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The t
 | `test_r2_heap_control` | the overlapping R2 on heap: nobody waits, both commit |
 | `test_r2` | the same on pgcolumnar: A's second step waits for B, both commit |
 | `test_dirty_heap_control` | a READ COMMITTED FOR UPDATE whose snapshot predates the commit returns the new row, on heap |
-| `test_dirty` | the same on pgcolumnar: 40001, documented |
+| `test_dirty` | the same on pgcolumnar: the new row, as heap (#2425) |
 | `test_skiprel_heap_control` | a row SKIP LOCKED passed over while a writer held it is not left locked: NOWAIT takes it once the writer rolls back, on heap |
 | `test_skiprel` | the same on pgcolumnar |
 | `test_reclaim_gone` | a writer terminated mid-statement leaves no entries in use once it has gone |
@@ -20151,7 +20152,7 @@ Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The t
 | `test_busyhop` | a SKIP LOCKED that skips a row at a later version's busy tag leaves no tag on the versions it passed |
 | `test_ptrprune` | VACUUM keeps the pointer of a writer that committed while a locker was about to read it |
 | `test_flushwait_heap_control` | on heap, a DELETE of two rows waits at the first for an open DELETE of it, before it reaches the second |
-| `test_flushwait` | the same on pgcolumnar once the open DELETE's mark is flushed: the writer waits at the first row, then gets 40001 when that DELETE commits |
+| `test_flushwait` | the same on pgcolumnar once the open DELETE's mark is flushed: the writer waits at the first row, then deletes nothing there and goes on to the second, as heap (#2425) |
 | `test_flushwait2_heap_control` | on heap, a DELETE that marked row 1 and paused waits at row 2 for an open DELETE of it |
 | `test_flushwait2` | the same on pgcolumnar, where the open DELETE's mark was flushed while the first DELETE paused |
 
@@ -20319,7 +20320,7 @@ DEF-2 (the same review): a committed non-key UPDATE replaces the followed versio
 - One follow arm. The same, with a FOR KEY SHARE that follows an open non-key UPDATE to its new version, which the same writer then deletes. The follow finds the version deleted, so no row.
 - One re-read arm. The follow waits on a savepoint's delete of the new version. The savepoint rolls back and the writer deletes the version again. The locker pauses at the `locker` hold after it takes the tag again, so the second delete is published first. The locker must read the marks again and wait for that writer. Before the second delete, the arm reads the locker paused at its retake holding three tags (`hold:yes`). That way the delete can't slip in between the locker's wake-up and its retake: CI hit that race once on `6829625d` (`w:timeout L:57014`).
 - Three granted-after-wait pairs (review B1), each with a heap control. In each, the wait ends because the thing waited for rolls back, so the lock is granted. The tag taken again is then what makes a writer wait. A FOR UPDATE waits for an open `compact_rewrite`'s pin, which rolls back. On heap the same lock waits for an EXCLUSIVE table lock instead, since heap has no group pin. A non-key UPDATE then gets 55P03 under `lock_timeout`. A FOR UPDATE waits on an open DELETE, which rolls back, with the same check. A FOR KEY SHARE follows to a new version whose savepoint DELETE rolls back, and the writer commits. A key UPDATE and a DELETE of the new version then get 55P03, and a non-key UPDATE goes through: the lock is held in KEY SHARE, as heap's chain walk holds it.
-- One documented arm (review N2). After DEF-2 the follow can move on past a version that carries a committed non-key mark, and it keeps that version's tag across its next wait. A REPEATABLE READ writer whose snapshot still sees that version passes its publish: `pgcolumnar_wait_flushed_mark` does not fail it. It waits on the kept tag (class 114, measured) until the follow's wait ends, and only then fails with 40001. Heap fails it at once, so the result matches heap but the wait does not.
+- One arm from review N2. After DEF-2 the follow can move on past a version that carries a committed non-key mark, and it keeps that version's tag across its next wait. A REPEATABLE READ writer whose snapshot still sees that version used to pass its publish and wait on the kept tag (class 114) until the follow's wait ended, and only then fail with 40001. Since #2425 the writer's check before it writes finds the row not live and fails it at once with 40001, as heap does.
 
 Removal proof: the three pin-wait arms fail on `5fd0f52e` (`01aa0680` plus the arms), PG 18 release. All six fail on `208499fa` (plus the `test` hold), PG 18 release and cassert. Both harnesses with the same names and values, all six fail and the other 15 pass. The pin-wait pairs give `l:R w:L L:ok W:40P01` for the two DELETE pairs and `l:R w:L L:40001 W:40P01` for the UPDATE pair. The writer waited on the locker's tag. In the DELETE pairs the locker also returned the row as gone (`L:ok`, no row), though the row was live: the aborted writer's DELETE kind was kept (STALEKIND). The xid and follow arms give `L:ok:0 W:40P01`. The re-read arm gives `L:ok:0 bwait:1`: the locker was granted ahead of the second delete.
 
@@ -20412,7 +20413,7 @@ Mutants, on the heads named, the PG 18 build, both harnesses with the same names
 | `test_probe_xid` | a FOR UPDATE granted after an aborted DELETE makes a non-key UPDATE wait |
 | `test_follow_retake_heap` | heap control: a FOR KEY SHARE whose chain walk waited on an aborted savepoint DELETE holds the new version in KEY SHARE |
 | `test_follow_retake` | a FOR KEY SHARE whose follow waited on an aborted savepoint DELETE holds the new version in KEY SHARE |
-| `test_follow_held_tag` | documented: a REPEATABLE READ writer of a version the follow moved on past waits on its kept tag, then fails with 40001 |
+| `test_follow_held_tag` | a REPEATABLE READ writer of a version the follow moved on past fails with 40001 at once, as heap (#2425) |
 | `test_fk_pin` | documented, step 5b: a child INSERT's foreign-key check paused before its pin while a rewrite moves the parent row gets 40001 at READ COMMITTED |
 | `test_rc_vacuum` | a READ COMMITTED lock carried to a new version still makes a DELETE wait after VACUUM |
 | `test_gate_pass_heap` | heap control: a FOR UPDATE NOWAIT and a SKIP LOCKED of a free row both get it while another session deletes a different row |
@@ -20481,7 +20482,7 @@ Green on PG 15, 16, 17, 18, 18 with assertions, and 19: 49 of 49 in each harness
 
 The twin of `test/before_row_triggers.sh`, with the same 26 check names (#2098). Before core runs a BEFORE ROW UPDATE or DELETE trigger it locks the row and reads its latest version (GetTupleForTrigger calls `table_tuple_lock`), and until row locks (#2095) that call refused with 0A000. `test_row_locking.py` covers the hard cases (a self-join that reaches a row twice, CMAXCURRENT, 27000, a key-changing trigger under FOR KEY SHARE). These arms cover the ordinary shapes: the issue's own repro, BEFORE DELETE alone, RETURN NULL for DELETE and for UPDATE, WHEN (OLD ...) and UPDATE OF, a trigger that moves the primary key (RETURNING, an index scan and a sequential scan agree, onto an existing key 23505), a cross-partition move driven by the trigger's NEW on a partitioned table with columnar partitions, a BEFORE trigger beside an AFTER statement trigger with OLD and NEW transition tables, and 20000 rows in four row groups.
 
-Each arm runs twice with the same SQL, on heap tables (the control) and on columnar tables, as in section 449. The last arm is concurrent: b updates row 7 and stays open, a's UPDATE of row 7 waits (an ungranted lock in `pg_locks`, polled, never a sleep), and b commits. Heap re-reads the row and applies a's update to b's version; the columnar design raises 40001 (`docs/limitations.md`, #2425). That arm is marked `documented (#2425)` and expects 40001, so it turns red when #2425 lands.
+Each arm runs twice with the same SQL, on heap tables (the control) and on columnar tables, as in section 449. The last arm is concurrent: b updates row 7 and stays open, a's UPDATE of row 7 waits (an ungranted lock in `pg_locks`, polled, never a sleep), and b commits. Heap re-reads the row and applies a's update to b's version, and so does columnar since #2425 (before, it raised 40001 and the arm was marked `documented (#2425)`).
 
 Removal proof, PG 18, both harnesses with the same names and the same values. On main `7803c04a` with these tests, 12 checks are red and 14 green in each harness: the 11 columnar arms, each with 0A000 where the trigger's row lock is refused, and the documented arm, whose b fails with 0A000 before a can wait. The 11 heap controls, the concurrent heap control, the premise and the crash check are green.
 
@@ -20504,5 +20505,37 @@ Of these mutants, only TRIGLOCK0A000 reddens the PK-move, 23505, transition-tabl
 | `test_before_row_triggers_pgcolumnar` | one case per arm, on columnar tables: heap's result |
 | `test_before_row_triggers_premise_groups` | premise: on columnar, the 20000-row table spans at least four row groups |
 | `test_waited_heap_control` | at READ COMMITTED, an UPDATE with a BEFORE trigger that waited for a committed UPDATE of the row applies on the new version, on heap |
-| `test_waited_documented_2425` | documented (#2425): the same UPDATE gets 40001 on columnar, and the row keeps b's value |
+| `test_waited` | the same UPDATE on columnar applies on b's version, as heap (#2425) |
 | `test_before_row_triggers_no_crash` | no backend was terminated by a signal |
+
+## 462. test_rc_follow.py: READ COMMITTED follows the update chain, as heap does
+
+The twin of `test/rc_follow.sh`, with the same check names. **These are #2425's acceptance arms.** Every check expects heap's value and runs a heap control on the same steps. At READ COMMITTED heap's UPDATE, DELETE and `SELECT ... FOR <mode>` that waited for a writer which then committed an UPDATE follow the update chain to the last version, recheck the WHERE (EvalPlanQual) and act on it. #2425's first phase does the same for a user's non-key UPDATE, so those arms pass. Two groups stay red by design until its later phases: FOR KEY SHARE behind a key UPDATE away and back (a key UPDATE writes no forward pointer yet), and every arm behind an online rewrite (the rewrite map). The guards pass: REPEATABLE READ and SERIALIZABLE give 40001, a move to another partition gives 40001, a FOR UPDATE behind a committed DELETE returns nothing, and ON CONFLICT DO UPDATE applies to the new version.
+
+The arms: an UPDATE, a DELETE and the four lock modes behind a committed UPDATE (FOR KEY SHARE behind a key UPDATE away and back), through a partitioned table, and on a row in a one-row group; a chain of two committed UPDATEs; a chain ending in a committed DELETE, by two transactions and by one; a new version the WHERE no longer matches; a move to another partition; REPEATABLE READ and SERIALIZABLE; a waited-for DELETE; a row moved by an open `compact_rewrite`, `recluster` or `merge_small_groups` that then commits (jdatcmd's requirement on #2425), each arm checking the rewrite gave the row a new ctid; a BEFORE ROW UPDATE or DELETE trigger; and ON CONFLICT DO UPDATE whose SET reads the target's value. Heap's control for a rewrite is a non-key UPDATE of the same rows, since `VACUUM FULL` and `CLUSTER` cannot run beside an open statement. Every ordering is read from `pg_locks`. In the chain arms a's statement calls `rf_gate()`, which waits for an advisory lock a fourth session holds. So a takes its snapshot while b is open, and reaches the row only after c has written its version and stays open. Without the gate, heap's a and c raced for b's new version, and a won one run in twelve. An outcome compares the SQLSTATE only; the message is printed on a `note:` line, because columnar's 40001 says "columnar: could not serialize access due to concurrent update or delete of the same row".
+
+Three arms hold the own-mark check (#2425 review, G1): a statement whose volatile function in its SET or WHERE, or whose BEFORE ROW trigger, updated the row in a later command must fail with 27000, as heap does, and not 40001. Two more hold the other side of the same comparison (#2471 review, B2): an `UPDATE ... FROM` and a `DELETE ... USING` reach row 1 twice through a two-row join whose filter runs a nested command before each visit, so the second visit meets the statement's own change with the command counter moved on. The executor compares cmax with the statement's command and skips the row in silence when they are equal, as heap: one write of row 1, and the nested command's row bumped twice. Two arms hold the races after the writer's first check of the row, on tables with no unique index so nothing serializes the writers earlier: a's UPDATE pauses after its check (the `pgcolumnar.row_lock_count_hold` hold points `publish` and `test`) while b updates the row and commits. a must then update b's version, not fail, and a third writer c waiting on a's mark must update the last version after a commits. Heap's control pauses a with an advisory lock in its SET.
+
+Two checks hold that a followed lock keeps nothing on the version it passed (#2471 review, B1). a's READ COMMITTED `FOR UPDATE` waits for b's non-key UPDATE, which commits, so a's lock follows to the new version. With a still open, `pg_locks` must show a holding neither the row tag (advisory class 114, objid the row number) nor the group pin (class 116, objid the group number) of the dead version, and a third session's `FOR UPDATE NOWAIT` of the row must fail with 55P03. Then a `compact_rewrite` must retire the dead version's group while a is open, as it skips a group whose pin is held. Heap's control reads a's tuple locks on the old ctid, and a `VACUUM (VERBOSE)` that must report the dead version removed.
+
+No arm runs on a still-buffered row. A premise shows why: an INSERT writes its row group when its statement ends, even inside an open transaction, so no other session can wait on a buffered row.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_rc_follow_premise_groups` | premise: the fixture holds 3000 rows in three row groups of 1000 |
+| `test_rc_follow_premise_no_buffered_row` | premise: an INSERT writes its row group when its statement ends |
+| `test_rc_follow_heap_control` | one case per arm, on heap: heap's value, which is each arm's expected value |
+| `test_rc_follow_pgcolumnar` | one case per arm, on pgcolumnar, expecting heap's value: red by design for the follow arms until #2425 |
+| `test_rc_follow_self_heap_control` | one case per own-mark arm, on heap: 27000, or the silent skip of the statement's own change after a nested command |
+| `test_rc_follow_self_pgcolumnar` | one case per own-mark arm, on pgcolumnar: heap's value |
+| `test_rc_follow_race_wait_heap_control` | heap: a paused after its check, b's committed UPDATE, a third writer: a and c both update, in turn |
+| `test_rc_follow_race_wait` | the same on pgcolumnar: a finds b's committed mark after its check and updates b's version |
+| `test_rc_follow_race_publish_heap_control` | heap: a paused after its check while b's UPDATE is open, then commits: a updates b's version |
+| `test_rc_follow_race_publish` | the same on pgcolumnar: a finds b's open mark in the shared table after its publish |
+| `test_rc_follow_followed_lock_heap_control` | heap: a lock that followed a committed UPDATE holds no tuple lock on the old ctid, and holds the new version |
+| `test_rc_follow_followed_lock` | the same on pgcolumnar: no row tag or group pin on the dead version, read from `pg_locks` by lock class |
+| `test_rc_follow_followed_retire_heap_control` | heap: `VACUUM` removes the dead version while the lock is open |
+| `test_rc_follow_followed_retire` | the same on pgcolumnar: `compact_rewrite` retires the dead version's group while the lock is open |
+| `test_rc_follow_no_crash` | no backend was terminated by a signal |

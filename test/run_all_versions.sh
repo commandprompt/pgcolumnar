@@ -360,6 +360,7 @@ SUITES=(
 	pushdown_report
 	qual_order_selectivity
 	range_pruning
+	rc_follow
 	read_stream
 	reader_buffer_reuse
 	recluster_extent

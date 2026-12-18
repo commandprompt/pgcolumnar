@@ -1,0 +1,705 @@
+"""READ COMMITTED follows the update chain (#2425): acceptance arms. The pytest twin of
+`test/rc_follow.sh`, every check by the shell's name.
+
+At READ COMMITTED, heap's UPDATE, DELETE and SELECT ... FOR <mode> that waited for a
+writer which then committed an UPDATE of the row follow the update chain to its last
+version, recheck the WHERE against it (EvalPlanQual) and act on it. Every check here
+expects HEAP'S value and runs a heap control on the same steps. #2425's first phase
+follows a user's non-key UPDATE; FOR KEY SHARE behind a key UPDATE and the arms behind
+an online rewrite stay red by design until its later phases. The guards (REPEATABLE
+READ, SERIALIZABLE, a move to another partition, a WHERE the new version no longer
+matches, ON CONFLICT DO UPDATE) must keep passing.
+
+b opens a transaction and writes the row; c, when an arm has one, starts its own write
+and waits for b; a's statement runs on a thread while the main thread reads whether a
+has an ungranted lock ("waits") or finished first ("none"). b commits, c commits once
+its statement finished, and the check reads a's outcome and the row. An outcome is the
+SQLSTATE, ok:<command tag> for a write, or ok:<last row> / ok for a SELECT. An error's
+message is printed on a "note:" line and not compared. Statements give up after 30 s
+(57014). Fixture: 3000 rows in row groups of 1000. ON A PRIVATE DATABASE.
+"""
+import re
+import threading
+import time
+
+import psycopg
+import pytest
+
+DB = "pgc_rc_follow"
+ROW1 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 1"
+ROW5000 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 5000"
+PROW = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id IN (1, 9001)"
+RWROW = ("SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || CASE WHEN (SELECT count(DISTINCT c) FROM {t}_ct) = 2 "
+         "THEN 'moved' ELSE 'stayed' END FROM {t} WHERE id = KEY")
+LOCKS = "SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted"
+U1 = "UPDATE {t} SET v = 1 WHERE id = 1"
+AU = "UPDATE {t} SET v = v + 10 WHERE id = 1"
+AD = "DELETE FROM {t} WHERE id = 1"
+LK = "SELECT v FROM {t} WHERE id = 1"
+RR = ["BEGIN ISOLATION LEVEL REPEATABLE READ", "SELECT count(*) FROM {t}"]
+SR = ["BEGIN ISOLATION LEVEL SERIALIZABLE", "SELECT count(*) FROM {t}"]
+MOVE = "UPDATE {t} SET id = 9001 WHERE id = 1"
+AUG = "UPDATE {t} SET v = v + 10 WHERE id = 1 AND rf_gate()"
+LKG = "SELECT v FROM {t} WHERE id = 1 AND rf_gate() FOR UPDATE"
+FUNCS = """
+CREATE OR REPLACE FUNCTION rf_isheap(t regclass) RETURNS boolean LANGUAGE sql AS
+    $$ SELECT a.amname = 'heap' FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = t $$;
+CREATE OR REPLACE FUNCTION rf_rewrite(t regclass) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+    IF rf_isheap(t) THEN EXECUTE format('UPDATE %s SET v = v WHERE id BETWEEN 1 AND 1000', t); RETURN 0; END IF;
+    RETURN pgcolumnar.compact_rewrite(t, 0.0);
+END $$;
+CREATE OR REPLACE FUNCTION rf_recluster(t regclass) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+    IF rf_isheap(t) THEN EXECUTE format('UPDATE %s SET v = v WHERE id BETWEEN 1 AND 1000', t); RETURN 0; END IF;
+    RETURN pgcolumnar.recluster(t, 'v', 'id');
+END $$;
+CREATE OR REPLACE FUNCTION rf_merge(t regclass) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+    IF rf_isheap(t) THEN EXECUTE format('UPDATE %s SET v = v WHERE id >= 5000', t); RETURN 0; END IF;
+    RETURN pgcolumnar.merge_small_groups(t);
+END $$;
+CREATE OR REPLACE FUNCTION rf_gate() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(4242);
+    RETURN true;
+END $$;
+CREATE OR REPLACE FUNCTION rf_pass() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION rf_bump(t regclass, i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    EXECUTE format('UPDATE %s SET v = v + 100 WHERE id = %s', t, i);
+    RETURN 7;
+END $$;
+CREATE OR REPLACE FUNCTION rf_bumped(t regclass, i int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    RETURN rf_bump(t, i) = 7;
+END $$;
+CREATE OR REPLACE FUNCTION rf_bumptrig() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF pg_trigger_depth() < 2 THEN
+        EXECUTE format('UPDATE %s SET v = v + 100 WHERE id = %s', TG_RELID::regclass, NEW.id);
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION rf_pause() RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(4243);
+    RETURN 0;
+END $$;"""
+
+# (name, expected = heap's value, kind, b's SQL, a's SQL, options)
+# options: pre (a, before b), post (a, after), row, c (waits for b, commits after it)
+ARMS = [
+    # 1. a waiter behind a committed UPDATE gets the new version
+    ("READ COMMITTED UPDATE waiting for an UPDATE that commits updates the new version",
+     "waits|ok:UPDATE 1|1:11", "", U1, AU, {}),
+    ("READ COMMITTED DELETE waiting for an UPDATE that commits deletes the new version",
+     "waits|ok:DELETE 1|0:-1", "", U1, AD, {}),
+    ("READ COMMITTED FOR UPDATE waiting for an UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", U1, f"{LK} FOR UPDATE", {}),
+    ("READ COMMITTED FOR NO KEY UPDATE waiting for an UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", U1, f"{LK} FOR NO KEY UPDATE", {}),
+    ("READ COMMITTED FOR SHARE waiting for an UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", U1, f"{LK} FOR SHARE", {}),
+    # FOR KEY SHARE does not wait for a non-key UPDATE, so b changes the key away and back
+    ("READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", ["UPDATE {t} SET id = 9000, v = 1 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 9000"],
+     f"{LK} FOR KEY SHARE", {}),
+    ("READ COMMITTED UPDATE through a partitioned table waiting for an UPDATE within the partition that commits updates the new version",
+     "waits|ok:UPDATE 1|1:11", "part", U1, AU, {}),
+    ("READ COMMITTED UPDATE of a row in a one-row group waiting for an UPDATE that commits updates the new version",
+     "waits|ok:UPDATE 1|1:11", "", "UPDATE {t} SET v = 1 WHERE id = 5000", "UPDATE {t} SET v = v + 10 WHERE id = 5000",
+     {"pre": "INSERT INTO {t} VALUES (5000, 0)", "row": ROW5000}),
+    # 2. a chain of two committed updates: the last version. a's snapshot predates b's
+    # commit (rf_gate, see _scenario); c updates b's version and stays open, a waits for c.
+    ("READ COMMITTED UPDATE behind a chain of two committed UPDATEs updates the last version",
+     "waits|ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111", "", U1, AUG, {"c": "UPDATE {t} SET v = v + 100 WHERE id = 1"}),
+    ("READ COMMITTED FOR UPDATE behind a chain of two committed UPDATEs returns the last version",
+     "waits|ok:101|c:waits,ok:UPDATE 1|1:101", "", U1, LKG, {"c": "UPDATE {t} SET v = v + 100 WHERE id = 1"}),
+    # 3. a chain that ends in a committed DELETE: no row, no error
+    ("READ COMMITTED UPDATE behind an UPDATE and then a DELETE, both committed, updates nothing",
+     "waits|ok:UPDATE 0|c:waits,ok:DELETE 1|0:-1", "", U1, AUG, {"c": AD}),
+    ("READ COMMITTED FOR UPDATE behind an UPDATE and then a DELETE, both committed, returns nothing",
+     "waits|ok|c:waits,ok:DELETE 1|0:-1", "", U1, LKG, {"c": AD}),
+    ("READ COMMITTED UPDATE waiting for a transaction that updated the row and then deleted it updates nothing",
+     "waits|ok:UPDATE 0|0:-1", "", [U1, AD], AU, {}),
+    # 4. the new version no longer matches the WHERE: skipped
+    ("READ COMMITTED UPDATE waiting for an UPDATE that commits skips the new version its WHERE no longer matches",
+     "waits|ok:UPDATE 0|1:1", "", U1, "UPDATE {t} SET v = v + 10 WHERE id = 1 AND v = 0", {}),
+    ("READ COMMITTED DELETE waiting for an UPDATE that commits skips the new version its WHERE no longer matches",
+     "waits|ok:DELETE 0|1:1", "", U1, "DELETE FROM {t} WHERE id = 1 AND v = 0", {}),
+    ("READ COMMITTED FOR UPDATE waiting for an UPDATE that commits skips the new version its WHERE no longer matches",
+     "waits|ok|1:1", "", U1, "SELECT v FROM {t} WHERE id = 1 AND v = 0 FOR UPDATE", {}),
+    # 5. a move to another partition: 40001, as on heap
+    ("READ COMMITTED UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001",
+     "waits|40001|1:0", "part", MOVE, AU, {"row": PROW}),
+    ("READ COMMITTED DELETE waiting for an UPDATE that moved the row to another partition fails with 40001",
+     "waits|40001|1:0", "part", MOVE, AD, {"row": PROW}),
+    ("READ COMMITTED FOR UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001",
+     "waits|40001|1:0", "part", MOVE, f"{LK} FOR UPDATE", {"row": PROW}),
+    # 6. guards: REPEATABLE READ, SERIALIZABLE, and a waited-for DELETE
+    ("REPEATABLE READ UPDATE waiting for an UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", U1, AU, {"pre": RR, "post": "ROLLBACK"}),
+    ("REPEATABLE READ DELETE waiting for an UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", U1, AD, {"pre": RR, "post": "ROLLBACK"}),
+    ("REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", U1, f"{LK} FOR UPDATE", {"pre": RR, "post": "ROLLBACK"}),
+    ("SERIALIZABLE UPDATE waiting for an UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", U1, AU, {"pre": SR, "post": "ROLLBACK"}),
+    ("SERIALIZABLE DELETE waiting for an UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", U1, AD, {"pre": SR, "post": "ROLLBACK"}),
+    ("SERIALIZABLE FOR UPDATE waiting for an UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", U1, f"{LK} FOR UPDATE", {"pre": SR, "post": "ROLLBACK"}),
+    ("REPEATABLE READ UPDATE waiting for a DELETE that commits fails with 40001",
+     "waits|40001|0:-1", "", AD, AU, {"pre": RR, "post": "ROLLBACK"}),
+    ("READ COMMITTED UPDATE waiting for a DELETE that commits updates nothing",
+     "waits|ok:UPDATE 0|0:-1", "", AD, AU, {}),
+    ("READ COMMITTED DELETE waiting for a DELETE that commits deletes nothing",
+     "waits|ok:DELETE 0|0:-1", "", AD, AD, {}),
+    ("READ COMMITTED FOR UPDATE waiting for a DELETE that commits returns nothing",
+     "waits|ok|0:-1", "", AD, f"{LK} FOR UPDATE", {}),
+]
+
+# 7. a row an online rewrite moved (jdatcmd, #2425, 2026-12-09). b runs the rewrite and
+# stays open, so a's statement takes its snapshot before the rewrite commits. {t}_ct
+# holds the row's ctid before the rewrite and inside b after it; "moved" says the
+# rewrite gave it a new ctid. Heap's control is a non-key UPDATE of the same rows.
+RWPRE = ["DELETE FROM {t} WHERE id BETWEEN 2 AND 900", "CREATE TABLE {t}_ct AS SELECT ctid AS c FROM {t} WHERE id = 1"]
+MGPRE = ["INSERT INTO {t} SELECT g, 0 FROM generate_series(5000, 5299) g",
+         "INSERT INTO {t} SELECT g, 0 FROM generate_series(5300, 5599) g",
+         "INSERT INTO {t} SELECT g, 0 FROM generate_series(5600, 5899) g",
+         "VACUUM {t}", "CREATE TABLE {t}_ct AS SELECT ctid AS c FROM {t} WHERE id = 5000"]
+for _fn, _verb, _key, _pre in (("rewrite", "compact_rewrite", 1, RWPRE), ("recluster", "recluster", 1, RWPRE),
+                                ("merge", "merge_small_groups", 5000, MGPRE)):
+    _bs = [f"SELECT rf_{_fn}('{{t}}') >= 0", f"INSERT INTO {{t}}_ct SELECT ctid FROM {{t}} WHERE id = {_key}"]
+    _opt = {"pre": _pre, "row": RWROW.replace("KEY", str(_key))}
+    ARMS += [
+        (f"READ COMMITTED FOR UPDATE waiting for a {_verb} that moved the row returns the moved row once it commits",
+         "waits|ok:0|1:0:moved", "", _bs, f"SELECT v FROM {{t}} WHERE id = {_key} FOR UPDATE", _opt),
+        (f"READ COMMITTED UPDATE waiting for a {_verb} that moved the row updates the moved row once it commits",
+         "waits|ok:UPDATE 1|1:10:moved", "", _bs, f"UPDATE {{t}} SET v = v + 10 WHERE id = {_key}", _opt),
+        (f"READ COMMITTED DELETE waiting for a {_verb} that moved the row deletes the moved row once it commits",
+         "waits|ok:DELETE 1|0:-1:moved", "", _bs, f"DELETE FROM {{t}} WHERE id = {_key}", _opt),
+    ]
+
+ARMS += [
+    # 8. a BEFORE ROW trigger: EvalPlanQual through GetTupleForTrigger
+    ("READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for an UPDATE that commits, updates the new version",
+     "waits|ok:UPDATE 1|1:11", "trig", U1, AU, {}),
+    ("READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiting for an UPDATE that commits, deletes the new version",
+     "waits|ok:DELETE 1|0:-1", "trig", U1, AD, {}),
+    # 9. ON CONFLICT DO UPDATE; SET reads the target's v, so old (0 + 10) and new (1 + 10) differ
+    ("READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflicting row that commits updates the new version",
+     "waits|ok:INSERT 0 1|1:11", "", U1, "INSERT INTO {t} AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v", {}),
+]
+
+
+# 10. a row this transaction's own later command changed (#2425 G1). One session: a
+# volatile function in the statement, or a BEFORE ROW trigger, updates row 1 in a later
+# command, then the statement writes row 1. Heap reports TM_SelfModified with cmax the
+# later command, and the executor raises 27000. The last two are the other side of the
+# same comparison (#2471 review, B2): nodeModifyTable.c compares tmfd.cmax with the
+# statement's own command id, and equal means a row this command already changed, which
+# the executor skips in silence. A join reaches row 1 twice, and its filter runs a nested
+# command (rf_bumped updates row 3000) before each visit, so the command counter has moved
+# on when the second visit finds the statement's own mark: cmax must still be the
+# statement's command. One write of row 1, and row 3000 bumped twice (0 + 100 + 100).
+# (name, expected, kind, a's SQL, the row read after)
+SELFROW = ("SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || (SELECT v FROM {t} WHERE id = 3000) "
+           "FROM {t} WHERE id = 1")
+SELF_ARMS = [
+    ("READ COMMITTED UPDATE of a row a function in its SET updated in a later command fails with 27000",
+     "27000|1:0", "", "UPDATE {t} SET v = rf_bump('{t}', id) WHERE id = 1", ROW1),
+    ("READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000",
+     "27000|1:0", "", "DELETE FROM {t} WHERE id = 1 AND rf_bumped('{t}', id)", ROW1),
+    ("READ COMMITTED UPDATE of a row its BEFORE ROW trigger updated in a later command fails with 27000",
+     "27000|1:0", "bump", "UPDATE {t} SET v = 5 WHERE id = 1", ROW1),
+    ("READ COMMITTED UPDATE that reaches its own command's change of a row again, after a nested command, skips it",
+     "ok:UPDATE 1|1:1:200", "",
+     "UPDATE {t} SET v = v + 1 FROM (VALUES (1), (2)) x(k) WHERE {t}.id = 1 AND rf_bumped('{t}', 3000)", SELFROW),
+    ("READ COMMITTED DELETE that reaches its own command's deletion of a row again, after a nested command, skips it",
+     "ok:DELETE 1|0:-1:200", "",
+     "DELETE FROM {t} USING (VALUES (1), (2)) x(k) WHERE {t}.id = 1 AND rf_bumped('{t}', 3000)", SELFROW),
+]
+
+# 11. a writer that commits after the precheck (#2425 E4). On pgcolumnar the 'publish'
+# hold pauses a after its precheck found row 1 live, before it publishes its mark; on
+# heap rf_pause() in a's SET waits for g's advisory lock 4243, after a read row 1 and
+# before heap_update. Then b writes row 1 and commits, and a acts on b's version.
+RACE_WAIT = ("READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting "
+             "on it, updates b's version, and the third updates the last")
+RACE_PUBLISH = ("READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's "
+                "version once b commits")
+HOLDA = ["SET pgcolumnar.row_lock_hold_ms = 3000", "SET pgcolumnar.row_lock_count_hold = 'publish'"]
+UNHOLD = ["RESET pgcolumnar.row_lock_hold_ms", "RESET pgcolumnar.row_lock_count_hold"]
+AUP = "UPDATE {t} SET v = v + 10 + rf_pause() WHERE id = 1"
+PAUSED = ("SELECT count(*) FROM pg_stat_activity s WHERE s.pid = %s AND (s.wait_event_type = 'Extension' "
+          "OR EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = s.pid AND l.locktype = 'advisory' AND NOT l.granted))")
+ONXID = "SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'transactionid' AND NOT granted"
+
+
+def _list(sql):
+    return sql if isinstance(sql, list) else [sql]
+
+
+def _one(dsn, sql):
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        cur = conn.execute(sql)
+        row = cur.fetchone() if cur.description else None
+        return "" if row is None or row[0] is None else str(row[0])
+
+
+def _read(dsn, sql):
+    """_one, or empty when the read fails, as the shell's q()."""
+    try:
+        return _one(dsn, sql)
+    except psycopg.Error:
+        return ""
+
+
+def _quiet(dsn, sql):
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)
+    except psycopg.Error:
+        pass
+
+
+def _fresh(dsn, t, am, kind=""):
+    """3000 rows; kind part (partitioned at 2000), trig, bump or nopk, as the shell's fresh()."""
+    _quiet(dsn, f"DROP TABLE IF EXISTS {t}_ct")
+    _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        if kind == "part":
+            conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)")
+            conn.execute(f"CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM (0) TO (2000) USING {am}")
+            conn.execute(f"CREATE TABLE {t}_2 PARTITION OF {t} FOR VALUES FROM (2000) TO (20000) USING {am}")
+            if am == "pgcolumnar":
+                conn.execute(f"SELECT pgcolumnar.set_options('{t}_1', stripe_row_limit => 1000)")
+                conn.execute(f"SELECT pgcolumnar.set_options('{t}_2', stripe_row_limit => 1000)")
+        else:
+            pk = "" if kind == "nopk" else " PRIMARY KEY"
+            conn.execute(f"CREATE TABLE {t} (id int{pk}, v int) USING {am}")
+            if am == "pgcolumnar":
+                conn.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
+        if kind == "trig":
+            conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION rf_pass()")
+        if kind == "bump":
+            conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION rf_bumptrig()")
+
+
+def _outcome(cur):
+    """ok:<command tag> for a write, ok:<last row> or ok for a SELECT, as the shell's span()."""
+    if cur.description:
+        rows = cur.fetchall()
+        if rows and rows[-1][0] is not None and str(rows[-1][0]) != "":
+            return f"ok:{rows[-1][0]}"
+        return "ok"
+    return f"ok:{cur.statusmessage}"
+
+
+def _err(exc):
+    return exc.sqlstate or type(exc).__name__
+
+
+def _note(who, exc):
+    print(f"note: {who}: {_err(exc)} {exc.diag.message_primary}")
+
+
+def _watch(watch, pid, th, seconds=20):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not th.is_alive():
+            return "none"
+        if watch.execute(LOCKS, (pid,)).fetchone()[0] > 0:
+            return "waits"
+        time.sleep(0.05)
+    return "timeout"
+
+
+def _start(conn, stmts, got, key, who):
+    def go():
+        try:
+            cur = None
+            for st in stmts:
+                cur = conn.execute(st)
+            got[key] = _outcome(cur)
+        except psycopg.Error as exc:
+            _note(who, exc)
+            got[key] = _err(exc)
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    return th
+
+
+def _scenario(dsn, t, am, kind, bsql, asql, opt):
+    """-> "<a's wait>|<a's outcome>[|c:<c's wait>,<c's outcome>]|<row after all>"
+
+    With opt["c"], a chain, as the shell's scen(): g holds advisory lock 4242 and a's
+    statement calls rf_gate(), so it takes its snapshot while b is open and stops before
+    the row. c waits for b; b commits; c's statement finishes and c stays open; g lets
+    a go; the wait is read with c open; then c commits. Without the gate, heap's a and c
+    race for b's new version once b commits."""
+    _fresh(dsn, t, am, kind)
+    a = psycopg.connect(dsn, autocommit=True)
+    b = psycopg.connect(dsn, autocommit=True)
+    c = psycopg.connect(dsn, autocommit=True)
+    g = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    ta = tc = threading.Thread(target=lambda: None)
+    fmt = lambda sql: [s.format(t=t) for s in _list(sql)]  # noqa: E731
+    chain = bool(opt.get("c"))
+    try:
+        for conn in (a, b, c, g):
+            conn.execute("SET statement_timeout = '30s'")
+        for st in fmt(opt.get("pre", [])):
+            try:
+                a.execute(st)
+            except psycopg.Error:
+                pass
+        if chain:
+            g.execute("BEGIN")
+            g.execute("SELECT pg_advisory_xact_lock(4242)")
+        extra = ""
+        try:
+            b.execute("BEGIN")
+            for st in fmt(bsql):
+                b.execute(st)
+        except psycopg.Error as exc:
+            extra = f",b failed: {_err(exc)}"
+        got = {}
+        cw = ""
+        ta = _start(a, fmt(asql), got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        if chain:
+            c.execute("BEGIN")
+            tc = _start(c, fmt(opt["c"]), got, "c", f"{am} c")
+            cw = _watch(watch, c.info.backend_pid, tc)
+        try:
+            b.execute("COMMIT")
+        except psycopg.Error as exc:
+            extra = extra or f",b failed: {_err(exc)}"
+        if chain:
+            tc.join(60)
+            if tc.is_alive():
+                cw += ",c never finished"
+            if wait != "waits":
+                wait += ",a was not held by the gate"
+            g.execute("COMMIT")
+            wait = _watch(watch, a.info.backend_pid, ta)
+            if not tc.is_alive():
+                c.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|no outcome{extra}|not read"
+        out = got.get("a", "no outcome")
+        for st in _list(opt.get("post", [])):
+            try:
+                a.execute(st)
+            except psycopg.Error:
+                pass
+        if chain:
+            extra += f"|c:{cw},{got.get('c', 'no outcome')}"
+        return f"{wait}|{out}{extra}|{_read(dsn, opt.get('row', ROW1).format(t=t))}"
+    finally:
+        for conn, th in ((a, ta), (c, tc), (b, None), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+def _self(dsn, t, am, kind, asql, row):
+    """-> "<a's outcome>|<row>", one session."""
+    _fresh(dsn, t, am, kind)
+    with psycopg.connect(dsn, autocommit=True) as a:
+        a.execute("SET statement_timeout = '30s'")
+        try:
+            out = _outcome(a.execute(asql.format(t=t)))
+        except psycopg.Error as exc:
+            _note(f"{am} a", exc)
+            out = _err(exc)
+    return f"{out}|{_read(dsn, row.format(t=t))}"
+
+
+def _poll(watch, sql, pid, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if watch.execute(sql, (pid,)).fetchone()[0] > 0:
+            return "yes"
+        time.sleep(0.05)
+    return "timeout"
+
+
+def _race(dsn, t, am, publish):
+    """racewait (publish False) -> "a:<paused>,<a waits on a transaction>,<a>|c:<c's wait>,<c>|<row 1>"
+    racepublish (publish True) -> "a:<paused>,<a waits on a transaction>,<a>|<row 1>"
+
+    racewait: b's UPDATE ends, so its mark is in the catalog: a publishes, then waits for
+    b; c's UPDATE then waits too, on pgcolumnar for a, whose shared mark it sees; b
+    commits; a withdraws its mark and follows to b's version; c, once a commits, reads
+    row 1 again and follows to a's. racepublish: g holds FOR KEY SHARE on row 3000, so
+    b's UPDATE tests row 1's tag and, on pgcolumnar, pauses at the 'test' hold with its
+    mark still in the shared table; a's pause ends inside b's, so a's publish finds b's
+    mark and waits for b. No primary key: with one, a's unique serialization holds the
+    row's identity lock from before its publish, and b's UPDATE waits for a instead."""
+    _fresh(dsn, t, am, "nopk")
+    a, b, c, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(5))
+    ta = tb = tc = threading.Thread(target=lambda: None)
+    tc.start()
+    try:
+        for conn in (a, b, c, g):
+            conn.execute("SET statement_timeout = '30s'")
+        if publish:
+            g.execute("BEGIN")
+            g.execute(f"SELECT v FROM {t} WHERE id = 3000 FOR KEY SHARE")
+        if am == "heap":
+            if not publish:
+                g.execute("BEGIN")
+            g.execute("SELECT pg_advisory_xact_lock(4243)")
+        else:
+            for st in HOLDA:
+                a.execute(st)
+        got = {}
+        ta = _start(a, [AUP.format(t=t)], got, "a", f"{am} a")
+        pa = _poll(watch, PAUSED, a.info.backend_pid, 10)
+        if publish and am == "pgcolumnar":
+            b.execute("SET pgcolumnar.row_lock_hold_ms = 6000")
+            b.execute("SET pgcolumnar.row_lock_count_hold = 'test'")
+        b.execute("BEGIN")
+        tb = _start(b, [U1.format(t=t)], got, "b", f"{am} b")
+        if am == "heap":
+            tb.join(30)
+            g.execute("COMMIT")
+        elif publish:
+            if _poll(watch, PAUSED, b.info.backend_pid, 10) != "yes":
+                pa += ",b never paused"
+        else:
+            tb.join(30)
+        xa = _poll(watch, ONXID, a.info.backend_pid, 15)
+        cw = ""
+        if not publish:
+            tc = _start(c, [f"UPDATE {t} SET v = v + 100 WHERE id = 1"], got, "c", f"{am} c")
+            cw = _watch(watch, c.info.backend_pid, tc)
+        tb.join(30)
+        b.execute("COMMIT")
+        ta.join(60)
+        tc.join(60)
+        if ta.is_alive() or tc.is_alive():
+            return f"a:{pa},{xa},never finished|not read"
+        for st in UNHOLD:
+            a.execute(st)
+            b.execute(st)
+        if publish and am == "pgcolumnar":
+            g.execute("COMMIT")
+        row = _read(dsn, ROW1.format(t=t))
+        if publish:
+            return f"a:{pa},{xa},{got.get('a', 'no outcome')}|{row}"
+        return f"a:{pa},{xa},{got.get('a', 'no outcome')}|c:{cw},{got.get('c', 'no outcome')}|{row}"
+    finally:
+        for conn, th in ((a, ta), (b, tb), (c, tc), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+# 12. a followed lock holds nothing on the dead version (#2471 review, B1). b's non-key
+# UPDATE of row 1 commits while a's READ COMMITTED FOR UPDATE waits for it, so a's lock
+# follows to the new version. Heap holds nothing on the version it passed, and neither may
+# columnar: a gives back the row tag (class 114, objid the row number) and the group pin
+# (class 116, objid the group number) it took on the dead version. With a still open:
+# dead, a's locks on the dead version in pg_locks (heap: tuple locks on the old ctid;
+# pgcolumnar: the row tag on its row number and the group pin on its group, classid the
+# storage id's low 32 bits); nowait, a third session's FOR UPDATE NOWAIT of row 1; then
+# the rewrite: on pgcolumnar compact_rewrite(t, 0.0), which takes a group's pin only if it
+# is free and skips a busy group, and the dead version's group must be gone from the
+# catalog; on heap VACUUM (VERBOSE), whose report must say it removed the dead version:
+# "tuples: 1 removed", or, when a read already pruned it to a dead item, "1 dead item
+# identifiers" ("had ... removed", or "have ..." when VACUUM bypassed the index scan). A
+# row's item pointer encodes its row number as block * 291 + offset - 1.
+FH_LOCKS = ("READ COMMITTED FOR UPDATE that followed an UPDATE to its new version holds no lock on the dead "
+            "version, and holds the new one")
+FH_RETIRE = ("READ COMMITTED FOR UPDATE that followed an UPDATE to its new version leaves the dead version for a "
+             "rewrite to retire while it is still open")
+OLDPOS = ("SELECT ((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint, "
+          "(ctid::text::point)[0]::bigint, (ctid::text::point)[1]::bigint FROM {t} WHERE id = 1")
+DEAD_COLUMNAR = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' "
+                 "AND classid::bigint = %s %% 4294967296 "
+                 "AND ((objsubid = 114 AND objid::bigint = %s) OR (objsubid = 116 AND objid::bigint = %s))")
+DEAD_HEAP = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'tuple' "
+             "AND relation = %s::regclass AND page = %s AND tuple = %s")
+
+
+def _followheld(dsn, t, am):
+    """-> ("<a's wait>|<a>|dead:<n>|nowait:<c>", "<rewrite>|<row 1>")"""
+    _fresh(dsn, t, am)
+    a, b, c, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b, c):
+            conn.execute("SET statement_timeout = '30s'")
+        orow, opage, otup = watch.execute(OLDPOS.format(t=t)).fetchone()
+        sid = ogrp = None
+        if am == "pgcolumnar":
+            sid = watch.execute("SELECT pgcolumnar.get_storage_id(%s)", (t,)).fetchone()[0]
+            got = watch.execute("SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = %s "
+                                "AND %s >= first_row_number AND %s < first_row_number + row_count",
+                                (sid, orow, orow)).fetchone()
+            ogrp = got[0] if got else None
+        b.execute("BEGIN")
+        b.execute(U1.format(t=t))
+        a.execute("BEGIN")
+        got = {}
+        ta = _start(a, [f"{LK.format(t=t)} FOR UPDATE"], got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        b.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|not read", "not read"
+        if am == "pgcolumnar":
+            dead = watch.execute(DEAD_COLUMNAR, (a.info.backend_pid, sid, orow,
+                                                 -1 if ogrp is None else ogrp)).fetchone()[0]
+        else:
+            dead = watch.execute(DEAD_HEAP, (a.info.backend_pid, t, opage, otup)).fetchone()[0]
+        try:
+            c.execute(f"{LK.format(t=t)} FOR UPDATE NOWAIT")
+            nowait = "ok"
+        except psycopg.Error as exc:
+            nowait = _err(exc)
+        if am == "pgcolumnar":
+            c.execute("SELECT pgcolumnar.compact_rewrite(%s, 0.0)", (t,))
+            left = watch.execute("SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = %s "
+                                 "AND group_number = %s", (sid, -1 if ogrp is None else ogrp)).fetchone()[0]
+            ret = "no group" if ogrp is None else ("retired" if left == 0 else "kept")
+        else:
+            msgs = []
+            c.add_notice_handler(lambda d: msgs.append(d.message_primary or ""))
+            c.execute(f"VACUUM (VERBOSE) {t}")
+            ret = "retired" if any(re.search(r"tuples: 1 removed|have 1 dead item identifiers|"
+                                             r"had 1 dead item identifiers removed", m) for m in msgs) else "kept"
+        a.execute("COMMIT")
+        locks = f"{wait}|{got.get('a', 'no outcome')}|dead:{dead}|nowait:{nowait}"
+        return locks, f"{ret}|{_read(dsn, ROW1.format(t=t))}"
+    finally:
+        for conn, th in ((a, ta), (b, None), (c, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+@pytest.fixture(scope="module")
+def rf(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+        conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        conn.execute(f"CREATE DATABASE {DB}")
+    log = pgc_cluster.datadir / "server.log"
+    crashes = log.read_text(errors="replace").count("terminated by signal")
+    try:
+        dsn = pgc_cluster.dsn(dbname=DB)
+        _one(dsn, "CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(FUNCS)
+        r = {}
+        _fresh(dsn, "pre", "pgcolumnar")
+        groups = ("SELECT count(*) || ':' || string_agg(row_count::text, ',' ORDER BY group_number) "
+                  "FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('pre')")
+        r["groups"] = _one(dsn, groups)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("BEGIN")
+            conn.execute("INSERT INTO pre VALUES (5000, 0)")
+            r["buffered"] = str(conn.execute(groups).fetchone()[0])
+            conn.execute("ROLLBACK")
+        for i, (name, _want, kind, bsql, asql, opt) in enumerate(ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _scenario(dsn, f"rf{i}_{am[0]}", am, kind, bsql, asql, opt)
+        n = len(ARMS)
+        for i, (name, _want, kind, asql, row) in enumerate(SELF_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _self(dsn, f"rf{n + i}_{am[0]}", am, kind, asql, row)
+        n += len(SELF_ARMS)
+        for i, (name, publish) in enumerate(((RACE_WAIT, False), (RACE_PUBLISH, True))):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _race(dsn, f"rf{n + i}_{am[0]}", am, publish)
+        n += 2
+        for am in ("heap", "pgcolumnar"):
+            r[(FH_LOCKS, am)], r[(FH_RETIRE, am)] = _followheld(dsn, f"rf{n}_{am[0]}", am)
+        r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+            try:
+                conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+            except psycopg.Error as exc:
+                print(f"-- {DB} left behind: {str(exc).splitlines()[0]}")
+
+
+def test_rc_follow_premise_groups(rf, expect):
+    expect.text(rf["groups"], "3:1000,1000,1000", "premise: the fixture holds 3000 rows in three row groups of 1000")
+
+
+def test_rc_follow_premise_no_buffered_row(rf, expect):
+    expect.text(rf["buffered"], "4:1000,1000,1000,1",
+                "premise: an INSERT writes its row group when its statement ends, so no other session can wait on a still-buffered row")
+
+
+@pytest.mark.parametrize("arm", ARMS, ids=[f"arm{i:02d}" for i in range(len(ARMS))])
+def test_rc_follow_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")], arm[1], f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", ARMS, ids=[f"arm{i:02d}" for i in range(len(ARMS))])
+def test_rc_follow_pgcolumnar(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")], arm[1], arm[0])
+
+
+@pytest.mark.parametrize("arm", SELF_ARMS, ids=[f"self{i}" for i in range(len(SELF_ARMS))])
+def test_rc_follow_self_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")], arm[1], f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", SELF_ARMS, ids=[f"self{i}" for i in range(len(SELF_ARMS))])
+def test_rc_follow_self_pgcolumnar(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")], arm[1], arm[0])
+
+
+def test_rc_follow_race_wait_heap_control(rf, expect):
+    expect.text(rf[(RACE_WAIT, "heap")], "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111",
+                "heap control: READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last")
+
+
+def test_rc_follow_race_wait(rf, expect):
+    expect.text(rf[(RACE_WAIT, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111",
+                "READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last")
+
+
+def test_rc_follow_race_publish_heap_control(rf, expect):
+    expect.text(rf[(RACE_PUBLISH, "heap")], "a:yes,yes,ok:UPDATE 1|1:11",
+                "heap control: READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits")
+
+
+def test_rc_follow_race_publish(rf, expect):
+    expect.text(rf[(RACE_PUBLISH, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|1:11",
+                "READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits")
+
+
+def test_rc_follow_followed_lock_heap_control(rf, expect):
+    expect.text(rf[(FH_LOCKS, "heap")], "waits|ok:1|dead:0|nowait:55P03", f"heap control: {FH_LOCKS}")
+
+
+def test_rc_follow_followed_lock(rf, expect):
+    expect.text(rf[(FH_LOCKS, "pgcolumnar")], "waits|ok:1|dead:0|nowait:55P03", FH_LOCKS)
+
+
+def test_rc_follow_followed_retire_heap_control(rf, expect):
+    expect.text(rf[(FH_RETIRE, "heap")], "retired|1:1", f"heap control: {FH_RETIRE}")
+
+
+def test_rc_follow_followed_retire(rf, expect):
+    expect.text(rf[(FH_RETIRE, "pgcolumnar")], "retired|1:1", FH_RETIRE)
+
+
+def test_rc_follow_no_crash(rf, expect):
+    expect.text(str(rf["crashes"]), "0", "no backend was terminated by a signal")

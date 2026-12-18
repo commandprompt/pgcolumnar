@@ -15,5 +15,5 @@ compact_rewrite
 (1 row)
 
 step s1_delete: DELETE FROM iso WHERE id = 25;
-ERROR:  row group was compacted concurrently
+ERROR:  could not serialize access due to concurrent update
 step s1_commit: COMMIT;

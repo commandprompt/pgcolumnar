@@ -3294,4 +3294,8 @@ guard_tests 967
 # #2513 (OffgridwithJD): 11157 + 17 (test_current_of.py: ten chain tests, heap and columnar for five chains, the
 # flushed-pointer arm, currtid2 from RETURNING 2, the key-UPDATE pair 2, the REPEATABLE READ DELETE pair 2) = 11174.
 # #2514 review B1: + 2 (test_chain_four_updates_heap and _columnar) = 11176.
-cluster_tests 11176
+# test/2425-rc-follow-arms (OffgridwithJD), merged onto 95eeb252: 11157 + 85 (test_rc_follow.py) = 11242.
+# #2425 phase 1: 11242 + 10 (test_rc_follow.py: three own-mark arms and two race arms, each with heap's control) = 11252.
+# test/2425-rc-follow-arms merged onto 8d8373b6: 11176 + 85 + 10 (this branch's test_rc_follow.py) = 11271.
+# #2471 review B1, B2: 11271 + 8 (test_rc_follow.py: two own-command skip arms after a nested command, and the followed-lock and retire checks, each with heap's control) = 11279.
+cluster_tests 11279

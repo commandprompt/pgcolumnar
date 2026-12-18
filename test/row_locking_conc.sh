@@ -385,8 +385,8 @@ both1 "a FOR KEY SHARE (an FK insert) does not wait for a running statement that
 
 # dirty AM: B updates row 1 to 5 and commits 0.7 s later. A, at READ COMMITTED,
 # starts FOR UPDATE of row 1 meanwhile, and its filter sleeps 2 s, so its snapshot
-# predates B's commit. Heap follows the update and returns 5. The design (#683)
-# refuses with 40001; reading the old version would return 0.
+# predates B's commit. Heap follows the update and returns 5, and so does pgcolumnar
+# since #2425 (before, 40001, #683); reading the old version would return 0.
 dirty() {
 	local am="$1" t out
 	t="dr${N}_${am:0:1}"
@@ -399,10 +399,10 @@ dirty() {
 	if grep -q '^ERROR' <<<"$out"; then sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1
 	else echo "ok:$(tail -1 <<<"$out")"; fi
 }
-N=$((N + 1)); check "heap control: documented: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit gets 40001; heap returns the new row" \
+N=$((N + 1)); check "heap control: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit returns the new row, as on heap" \
 	"$(dirty heap)" "ok:5"
-N=$((N + 1)); check "documented: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit gets 40001; heap returns the new row" \
-	"$(dirty pgcolumnar)" "40001"
+N=$((N + 1)); check "a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit returns the new row, as on heap" \
+	"$(dirty pgcolumnar)" "ok:5"
 
 # subrb AM: one statement's nested UPDATE of row 1 fails itself (division by zero in
 # its RETURNING), so it never reaches its ExecutorEnd and its mark is never flushed
@@ -485,7 +485,7 @@ flushwait() {
 N=$((N + 1)); check "heap control: a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second" \
 	"$(flushwait heap)" "wait:transactionid|a:0|b:ok|0"
 N=$((N + 1)); check "a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second" \
-	"$(flushwait pgcolumnar)" "wait:transactionid|a:40001|b:ok|0"
+	"$(flushwait pgcolumnar)" "wait:transactionid|a:0|b:ok|0"
 
 # The same wait when the writer has already written the group in this statement. a marks
 # row 1 and pauses in a gate before row 2. b then deletes row 2, and its statement's flush
@@ -530,7 +530,7 @@ flushwait2() {
 N=$((N + 1)); check "heap control: a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile" \
 	"$(flushwait2 heap)" "wait:transactionid|a:1|0"
 N=$((N + 1)); check "a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile" \
-	"$(flushwait2 pgcolumnar)" "wait:transactionid|a:40001|1"
+	"$(flushwait2 pgcolumnar)" "wait:transactionid|a:1|0"
 
 # #2095 review, finding 3: the writer publishes its mark before it tests the row's
 # lockers (section 5). While W waits for b's FOR SHARE, its mark is already in use.

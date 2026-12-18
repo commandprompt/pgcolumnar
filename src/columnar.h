@@ -26,6 +26,7 @@
 #include "nodes/pg_list.h"
 #include "nodes/extensible.h"
 #include "storage/bufpage.h"
+#include "storage/lock.h"
 #include "utils/rel.h"
 #include "utils/snapshot.h"
 
@@ -1458,6 +1459,19 @@ extern void PgColumnarRowTagRelease(Relation rel, uint64 rowNumber,
 extern TM_Result PgColumnarRowGroupPin(Relation rel, uint64 rowNumber,
 									   LockTupleMode mode,
 									   LockWaitPolicy waitPolicy, uint8 *fresh);
+/* the one pin acquisition a call made, to give back (#2425) */
+typedef struct PgColumnarPinTaken
+{
+	bool		held;			/* the call took tag once more */
+	bool		counted;		/* ... newly, counted against the budget */
+	LOCKTAG		tag;
+} PgColumnarPinTaken;
+extern TM_Result PgColumnarRowGroupPinTaken(Relation rel, uint64 rowNumber,
+											LockTupleMode mode,
+											LockWaitPolicy waitPolicy, uint8 *fresh,
+											PgColumnarPinTaken *taken);
+extern void PgColumnarRowGroupPinGiveBack(PgColumnarPinTaken *taken);
+extern void PgColumnarRowGroupPinPass(uint64 storageId, uint64 groupNumber);
 extern bool PgColumnarRewriteTryStoragePin(uint64 storageId);
 extern bool PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber);

@@ -931,7 +931,7 @@ def test_flushwait_heap_control(rlc, expect):
 
 
 def test_flushwait(rlc, expect):
-    expect.text(rlc[("flushwait", "pgcolumnar")], "wait:transactionid|a:40001|b:ok|0",
+    expect.text(rlc[("flushwait", "pgcolumnar")], "wait:transactionid|a:0|b:ok|0",
                 "a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second")
 
 
@@ -941,7 +941,7 @@ def test_flushwait2_heap_control(rlc, expect):
 
 
 def test_flushwait2(rlc, expect):
-    expect.text(rlc[("flushwait2", "pgcolumnar")], "wait:transactionid|a:40001|1",
+    expect.text(rlc[("flushwait2", "pgcolumnar")], "wait:transactionid|a:1|0",
                 "a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile")
 
 
@@ -1213,9 +1213,9 @@ def test_escw(rlc, expect):
 
 def test_dirty_heap_control(rlc, expect):
     expect.text(rlc[("dirty", "heap")], "ok:5",
-                "heap control: documented: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit gets 40001; heap returns the new row")
+                "heap control: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit returns the new row, as on heap")
 
 
 def test_dirty(rlc, expect):
-    expect.text(rlc[("dirty", "pgcolumnar")], "40001",
-                "documented: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit gets 40001; heap returns the new row")
+    expect.text(rlc[("dirty", "pgcolumnar")], "ok:5",
+                "a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit returns the new row, as on heap")

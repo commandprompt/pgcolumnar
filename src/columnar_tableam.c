@@ -3873,6 +3873,259 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
 	return n;
 }
 
+static bool pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber,
+								CommandId *cid);
+
+/*
+ * #2425 E: A WRITER DECIDES BEFORE IT WRITES.
+ *
+ * heap_update and heap_delete look at the old tuple before they change
+ * anything, and report a version another transaction has replaced as
+ * TM_Updated, with tmfd->ctid its next version, or TM_Deleted. Under READ
+ * COMMITTED the executor then locks the last version with
+ * TUPLE_LOCK_FLAG_FIND_LAST_VERSION, rechecks its WHERE (EvalPlanQual) and
+ * writes that version (nodeModifyTable.c, ExecUpdate and ExecDelete). A
+ * columnar writer marked the row first and raised 40001 when the other writer
+ * committed. Now it checks first, in pgcolumnar_write_precheck:
+ *
+ *	G1. A row this transaction's own command marked is TM_SelfModified, with
+ *		cmax that command, as heap gives: the executor raises 27000 when the
+ *		command is a later one (a BEFORE trigger, a volatile function).
+ *	E1. Another transaction still writing the row: wait for it.
+ *	E2. The row's group pin, taken and given back: it waits out an online
+ *		rewrite still open, which holds the pin to its commit.
+ *	E3. A row the latest snapshot no longer shows live: its fate
+ *		(pgcolumnar_row_fate) gives TM_Deleted, or TM_Updated with the next
+ *		version, the moved-partitions marker, or the row's own tid when no next
+ *		version is known. PgColumnarTupleLockLive follows the same fate, and
+ *		raises 40001 itself where it knows no next version.
+ *
+ * A writer that commits after the precheck is met where the mark is
+ * published (pgcolumnar_publish_mark, pgcolumnar_wait_flushed_mark): the
+ * writer takes its mark back (PgColumnarUnmarkRowDeleted and
+ * PgColumnarRowMarkWithdraw) and returns the same result (E4). A backend that
+ * saw the withdrawn mark and waited on this transaction reads the row again
+ * when it wakes, as every wait here does.
+ */
+
+/*
+ * THE LIVENESS MEMO (E3's cost). A latest-snapshot read of the row's group
+ * and its delete_vector row per written row is a catalog read per row, which
+ * cost a 1M-row UPDATE several times its own time when step 6 measured it.
+ * The answer for one group changes only when a transaction ends, which raises
+ * the xact completion count GetLatestSnapshot reports (CopySnapshot zeroes it,
+ * so it is read from the latest snapshot itself, not a copy), or when this
+ * transaction marks rows, which the own-mark check G1 answers first. So the
+ * group's merged marks are kept with the count, this transaction, its
+ * subtransaction and the group's row range. A miss reads them again, after the
+ * pin pass E2. The subtransaction test is belt-and-braces: an aborted
+ * subtransaction's flushed marks vanish, but it took an xid to flush them, and
+ * the abort of a subtransaction with an xid raises the completion count too
+ * (XidCacheRemoveRunningXids, procarray.c, PG 15 to 19), so the count alone
+ * already invalidates the memo (#2471 review).
+ */
+static struct
+{
+	bool		valid;
+	LocalTransactionId lxid;
+	SubTransactionId subid;
+	uint64		completions;
+	uint64		storageId;
+	uint64		firstRow;
+	uint64		rowCount;
+	char	   *mask;
+	uint32		maskLen;
+	MemoryContext cx;
+}			write_live_memo;
+
+/*
+ * pgcolumnar_write_live
+ *		Is row live at the latest snapshot, for a writer about to change it?
+ *		This transaction's own rows count as live: its own marks are G1's.
+ */
+static bool
+pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
+{
+	Snapshot	latest = GetLatestSnapshot();
+	uint64		completions = latest->snapXactCompletionCount;
+	NativeRowGroupMetadata *rg;
+	Snapshot	catalog;
+	List	   *marks;
+	ListCell   *lc;
+	MemoryContext old;
+	uint32		len;
+
+	if (write_live_memo.valid && completions != 0 &&
+		write_live_memo.lxid == PGC_TAM_MY_LXID &&
+		write_live_memo.subid == GetCurrentSubTransactionId() &&
+		write_live_memo.completions == completions &&
+		write_live_memo.storageId == storageId &&
+		row >= write_live_memo.firstRow &&
+		row - write_live_memo.firstRow < write_live_memo.rowCount)
+		return !dv_row_deleted(write_live_memo.mask, write_live_memo.maskLen,
+							   row - write_live_memo.firstRow);
+
+	/* E2: the pin first, then the read (step 5's order, D2) */
+	PushActiveSnapshot(latest);
+	rg = PgColumnarLookupRowGroup(storageId,
+								  PgColumnarCatalogSnapshot(GetActiveSnapshot()), row);
+	PopActiveSnapshot();
+	if (rg == NULL)
+		return PgColumnarRowIsBuffered(rel, row);
+	PgColumnarRowGroupPinPass(storageId, rg->groupNumber);
+
+	latest = GetLatestSnapshot();
+	completions = latest->snapXactCompletionCount;
+	PushActiveSnapshot(latest);
+	catalog = PgColumnarCatalogSnapshot(GetActiveSnapshot());
+	rg = PgColumnarLookupRowGroup(storageId, catalog, row);
+	if (rg == NULL)
+	{
+		PopActiveSnapshot();
+		write_live_memo.valid = false;
+		return PgColumnarRowIsBuffered(rel, row);
+	}
+
+	if (write_live_memo.cx == NULL)
+		write_live_memo.cx = AllocSetContextCreate(TopMemoryContext,
+												   "columnar write liveness",
+												   ALLOCSET_SMALL_SIZES);
+	MemoryContextReset(write_live_memo.cx);
+	write_live_memo.valid = false;
+	len = (uint32) ((rg->rowCount + 7) / 8);
+	write_live_memo.mask = MemoryContextAllocZero(write_live_memo.cx, Max(len, 1));
+	write_live_memo.maskLen = len;
+	old = MemoryContextSwitchTo(write_live_memo.cx);
+	marks = PgColumnarReadDeleteVectorList(storageId, rg->groupNumber, catalog);
+	MemoryContextSwitchTo(old);
+	PopActiveSnapshot();
+	foreach(lc, marks)
+	{
+		DeleteVectorMetadata *dv = (DeleteVectorMetadata *) lfirst(lc);
+		uint32		i;
+
+		for (i = 0; i < len && i < dv->bitmapLen; i++)
+			write_live_memo.mask[i] |= dv->bitmap[i];
+	}
+	write_live_memo.lxid = PGC_TAM_MY_LXID;
+	write_live_memo.subid = GetCurrentSubTransactionId();
+	write_live_memo.completions = completions;
+	write_live_memo.storageId = storageId;
+	write_live_memo.firstRow = rg->firstRowNumber;
+	write_live_memo.rowCount = rg->rowCount;
+	write_live_memo.valid = completions != 0;
+	return !dv_row_deleted(write_live_memo.mask, len, row - rg->firstRowNumber);
+}
+
+/*
+ * pgcolumnar_row_fate
+ *		What became of a row that another, committed, transaction changed, read
+ *		at the latest snapshot: the kind of its mark (DELETE, MOVE, UPDATE,
+ *		NOKEY), and *next, the version a user's UPDATE wrote, or 0 when none is
+ *		known. No group at all (an online rewrite retired it) gives the kind
+ *		hint the caller has, or UNKNOWN.
+ */
+static uint8
+pgcolumnar_row_fate(uint64 storageId, uint64 row, uint8 hint, uint64 *next)
+{
+	NativeRowGroupMetadata *rg;
+	Snapshot	catalog;
+	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+
+	*next = 0;
+	PushActiveSnapshot(GetLatestSnapshot());
+	catalog = PgColumnarCatalogSnapshot(GetActiveSnapshot());
+	rg = PgColumnarLookupRowGroup(storageId, catalog, row);
+	if (rg != NULL)
+	{
+		kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
+											 row - rg->firstRowNumber, catalog);
+		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY || kind == PGCOLUMNAR_ROW_MARK_UPDATE)
+			*next = PgColumnarRowForwardRead(storageId, rg->groupNumber,
+											 (uint32) (row - rg->firstRowNumber),
+											 catalog);
+	}
+	PopActiveSnapshot();
+	if (kind == PGCOLUMNAR_ROW_MARK_UNKNOWN)
+		kind = hint;
+	return kind;
+}
+
+/*
+ * pgcolumnar_gone_write
+ *		E3: the result tuple_update or tuple_delete reports for a row another
+ *		transaction changed and committed, as heap fills tmfd before it changes
+ *		anything. xmax is the writer waited for, when there was one.
+ */
+static TM_Result
+pgcolumnar_gone_write(uint64 storageId, uint64 row, ItemPointer tid,
+					  TransactionId xmax, TM_FailureData *tmfd)
+{
+	uint64		next;
+	uint8		kind = pgcolumnar_row_fate(storageId, row,
+										   PGCOLUMNAR_ROW_MARK_UNKNOWN, &next);
+
+	ItemPointerCopy(tid, &tmfd->ctid);
+	tmfd->xmax = xmax;
+	tmfd->cmax = InvalidCommandId;
+	if (kind == PGCOLUMNAR_ROW_MARK_DELETE)
+		return TM_Deleted;
+	if (kind == PGCOLUMNAR_ROW_MARK_MOVE)
+		ItemPointerSetMovedPartitions(&tmfd->ctid);
+	else if (next != 0)
+		PgColumnarRowNumberToItemPointer(next, &tmfd->ctid);
+	return TM_Updated;
+}
+
+static TransactionId pgcolumnar_flushed_mark_writer(Relation rel, uint64 storageId,
+													uint64 rowNumber);
+
+/*
+ * pgcolumnar_write_precheck
+ *		G1 and E1-E3 above, for the row at tid. False: write it. True:
+ *		*result is the answer, and nothing was written.
+ */
+static bool
+pgcolumnar_write_precheck(Relation rel, ItemPointer tid, XLTW_Oper oper,
+						  TM_FailureData *tmfd, TM_Result *result)
+{
+	uint64		row = PgColumnarItemPointerToRowNumber(tid);
+	uint64		storageId = PgColumnarStorageId(rel);
+	TransactionId waited = InvalidTransactionId;
+	CommandId	markCid;
+
+	if (pgcolumnar_own_mark(rel, storageId, row, &markCid))
+	{
+		ItemPointerCopy(tid, &tmfd->ctid);
+		tmfd->xmax = GetCurrentTransactionId();
+		tmfd->cmax = markCid;
+		*result = TM_SelfModified;
+		return true;
+	}
+
+	for (;;)
+	{
+		TransactionId xwait = InvalidTransactionId;
+		uint8		kind;
+		uint64		forward;
+
+		if (!(PgColumnarRowMarkLookup(storageId, row, &xwait, &kind, &forward) &&
+			  !TransactionIdIsCurrentTransactionId(xwait) &&
+			  TransactionIdIsInProgress(xwait)))
+			xwait = pgcolumnar_flushed_mark_writer(rel, storageId, row);
+		if (!TransactionIdIsValid(xwait))
+			break;
+		/* the kind it published is not read: it may take its mark back (E4) */
+		XactLockTableWait(xwait, rel, tid, oper);
+		waited = xwait;
+	}
+
+	if (pgcolumnar_write_live(rel, storageId, row))
+		return false;
+	*result = pgcolumnar_gone_write(storageId, row, tid, waited, tmfd);
+	return true;
+}
+
 /*
  * pgcolumnar_wait_flushed_mark
  *		Wait for another transaction still in progress whose mark of the row is
@@ -3903,9 +4156,8 @@ static uint64 flushed_mark_group;
 static uint64 flushed_mark_count;
 static bool flushed_mark_free = false;
 
-static void
-pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
-							 ItemPointer tid, XLTW_Oper oper)
+static TransactionId
+pgcolumnar_flushed_mark_writer(Relation rel, uint64 storageId, uint64 rowNumber)
 {
 	int			natts;
 	Datum	   *values;
@@ -3919,14 +4171,14 @@ pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
 	{
 		if (flushed_mark_free && flushed_mark_storage == storageId &&
 			flushed_mark_group == group && flushed_mark_count == count)
-			return;
+			return InvalidTransactionId;
 		if (!PgColumnarChunkGroupBusy(storageId, group))
 		{
 			flushed_mark_storage = storageId;
 			flushed_mark_group = group;
 			flushed_mark_count = count;
 			flushed_mark_free = true;
-			return;
+			return InvalidTransactionId;
 		}
 	}
 
@@ -3939,12 +4191,28 @@ pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
 	pfree(nulls);
 	xwait = dirty.xmax;
 	if (!TransactionIdIsValid(xwait) || TransactionIdIsCurrentTransactionId(xwait))
-		return;
+		return InvalidTransactionId;
+	return xwait;
+}
+
+/*
+ * The wait itself. It returns the writer when it committed and the row is no
+ * longer live (E4: the caller takes its mark back and reports the row's fate),
+ * InvalidTransactionId otherwise.
+ */
+static TransactionId
+pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
+							 ItemPointer tid, XLTW_Oper oper)
+{
+	TransactionId xwait = pgcolumnar_flushed_mark_writer(rel, storageId, rowNumber);
+
+	if (!TransactionIdIsValid(xwait))
+		return InvalidTransactionId;
 	XactLockTableWait(xwait, rel, tid, oper);
-	if (TransactionIdDidCommit(xwait))
-		ereport(ERROR,
-				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-				 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+	if (TransactionIdDidCommit(xwait) &&
+		!pgcolumnar_write_live(rel, storageId, rowNumber))
+		return xwait;
+	return InvalidTransactionId;
 }
 
 /*
@@ -3955,18 +4223,20 @@ pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
  */
 static bool
 pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
-						ItemPointer tid, XLTW_Oper oper, bool *holders)
+						ItemPointer tid, XLTW_Oper oper, bool *holders,
+						TransactionId *gone)
 {
 	TransactionId owner;
 	uint64		storageId = PgColumnarStorageId(rel);
 
+	*gone = InvalidTransactionId;
 	PgColumnarRowCountBeforeWrite();
 	for (;;)
 	{
 		if (PgColumnarRowMarkPublish(storageId, rowNumber, kind,
 									 &owner, RelationGetRelid(rel), holders))
 		{
-			pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
+			*gone = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
 			return true;
 		}
 		if (!TransactionIdIsValid(owner))
@@ -3974,17 +4244,22 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 
 		/*
 		 * Another writer of this row is still running (#2095 review, finding
-		 * 1). Wait for it, as heap_update does. If it committed, the row has
-		 * a newer version this transaction cannot follow: 40001, as section 1
-		 * gives under READ COMMITTED (#683). If it aborted, publish again.
+		 * 1). Wait for it, as heap_update does. If it committed and the row
+		 * is gone, the caller takes its own mark back and reports the row's
+		 * fate (#2425, E4). If it aborted, or took its own mark back, the row
+		 * is live: publish again.
 		 */
 		XactLockTableWait(owner, rel, tid, oper);
-		if (TransactionIdDidCommit(owner))
-			ereport(ERROR,
-					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+		if (TransactionIdDidCommit(owner) &&
+			!pgcolumnar_write_live(rel, storageId, rowNumber))
+		{
+			*gone = owner;
+			return false;
+		}
 	}
-	pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
+	*gone = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
+	if (TransactionIdIsValid(*gone))
+		return false;			/* not flushed: the caller takes it back */
 	/* a mark in the catalog: the holders are not known, so test as before */
 	*holders = true;
 	PgColumnarFlushDeleteVectorForRelation(rel);
@@ -4015,6 +4290,10 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 	if (pgcolumnar_crosscheck_refuses(rel, tid, crosscheck, tmfd))
 		return TM_Updated;
 
+	/* #2425 E: a row another transaction changed is reported, not marked */
+	if (pgcolumnar_write_precheck(rel, tid, XLTW_Delete, tmfd, &conflict))
+		return conflict;
+
 	/*
 	 * A row moving to another partition is deleted here and inserted there, and
 	 * the insert reaches the destination's unique check before this delete is
@@ -4043,10 +4322,23 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 			? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE;
 #endif
 
+		TransactionId gone;
+		bool		published;
+
 		PgColumnarMarkRowDeleted(rel, rowNumber, cid, kind);
 
 		/* #2095: mark and publish first, then wait for the row's lockers (section 4) */
-		pgcolumnar_publish_mark(rel, rowNumber, kind, tid, XLTW_Delete, &holders);
+		published = pgcolumnar_publish_mark(rel, rowNumber, kind, tid, XLTW_Delete,
+											&holders, &gone);
+		if (TransactionIdIsValid(gone))
+		{
+			/* #2425 E4: a writer that committed after the precheck */
+			PgColumnarUnmarkRowDeleted(rel, rowNumber);
+			if (published)
+				PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), rowNumber);
+			return pgcolumnar_gone_write(PgColumnarStorageId(rel), rowNumber, tid,
+										 gone, tmfd);
+		}
 	}
 
 	/*
@@ -4090,6 +4382,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	bool		published;
 	bool		holders4d = true;
 	bool		hasUnique;
+	TransactionId gone;
 
 	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
@@ -4111,6 +4404,13 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	{
 		*lockmode = LockTupleExclusive;
 		return TM_Updated;
+	}
+
+	/* #2425 E: a row another transaction changed is reported, not marked */
+	if (pgcolumnar_write_precheck(rel, otid, XLTW_Update, tmfd, &conflict))
+	{
+		*lockmode = LockTupleExclusive;
+		return conflict;
 	}
 
 	/*
@@ -4145,7 +4445,17 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 
 	/* mark and publish first, then wait for the row's lockers (section 4) */
 	published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind, otid,
-											XLTW_Update, &holders4d);
+											XLTW_Update, &holders4d, &gone);
+	if (TransactionIdIsValid(gone))
+	{
+		/* #2425 E4: a writer that committed after the precheck */
+		PgColumnarUnmarkRowDeleted(rel, oldRowNumber);
+		if (published)
+			PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), oldRowNumber);
+		*lockmode = LockTupleExclusive;
+		return pgcolumnar_gone_write(PgColumnarStorageId(rel), oldRowNumber, otid,
+									 gone, tmfd);
+	}
 	if (holders4d)
 	{
 		/* a test pauses here, published but not yet tested (#2461) */
@@ -4766,16 +5076,18 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 						LockWaitPolicy wait_policy, uint8 flags,
 						TM_FailureData *tmfd)
 {
-	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
+	uint64		rowNumber;
 	uint64		storageId = PgColumnarStorageId(rel);
-	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+	uint8		kind;
 	TM_Result	result;
 	uint8		fresh;
 	bool		live;
-	bool		follow = false;
-	TransactionId followWriter = InvalidTransactionId;	/* B2 */
-	uint64		forward = 0;
+	bool		follow;
+	TransactionId followWriter;	/* B2 */
+	uint64		forward;
 	CommandId	markCid;
+	PgColumnarPinTaken pinTaken;
+	int			hops = 0;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
 	tmfd->xmax = InvalidTransactionId;
@@ -4785,6 +5097,18 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	/* without the shared table a locker would miss open writers (item 2) */
 	if (!PgColumnarRowMarkAvailable())
 		COLUMNAR_UNSUPPORTED("row locking without pgcolumnar in shared_preload_libraries");
+
+	/*
+	 * #2425 C: under TUPLE_LOCK_FLAG_FIND_LAST_VERSION a version another
+	 * transaction replaced is followed to its next version, which is locked
+	 * here from the top, as heapam_tuple_lock follows t_ctid.
+	 */
+next_version:
+	rowNumber = PgColumnarItemPointerToRowNumber(tid);
+	kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+	follow = false;
+	followWriter = InvalidTransactionId;
+	forward = 0;
 
 	/*
 	 * Step 6 item 3: a row this transaction changed is TM_SelfModified, with
@@ -4813,7 +5137,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	 * step 5: pin the row's group before the reads below (D2). A wait for the
 	 * pin gives back the tag taken fresh and takes it again (#2461).
 	 */
-	result = PgColumnarRowGroupPin(rel, rowNumber, mode, wait_policy, &fresh);
+	result = PgColumnarRowGroupPinTaken(rel, rowNumber, mode, wait_policy, &fresh,
+										&pinTaken);
 	if (result != TM_Ok)
 	{
 		/* SKIP LOCKED: a skipped row must not stay locked */
@@ -4976,10 +5301,46 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	}
 
 	/*
-	 * A writer committed after the caller's snapshot (section 1): the kind
-	 * decides, as pgcolumnar_gone_result says. The forward pointer (step 4)
-	 * serves only KeyShare lockers (K1').
+	 * A writer committed after the caller's snapshot (section 1). Under
+	 * FIND_LAST_VERSION (#2425 C) the row's fate decides: a DELETE is
+	 * TM_Deleted, a move to another partition heap's 40001, and a user's
+	 * UPDATE is followed to its new version, giving back the tag and the pin
+	 * this call took on the dead one, as heap holds nothing on it. A version
+	 * with no known next one (a key UPDATE, an online rewrite) is 40001 here,
+	 * never TM_Updated, which the executor cannot take from this lock.
+	 * Without the flag the kind decides, as pgcolumnar_gone_result says.
 	 */
+	if (!live && (flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+	{
+		uint64		next;
+		uint8		fate = pgcolumnar_row_fate(storageId, rowNumber, kind, &next);
+
+		if (fate == PGCOLUMNAR_ROW_MARK_DELETE)
+			return TM_Deleted;
+		if (fate == PGCOLUMNAR_ROW_MARK_MOVE)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
+		if (next == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+
+		if (fresh != 0)
+			PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
+		PgColumnarRowGroupPinGiveBack(&pinTaken);
+
+		/* nit 8: never grant past a chain this long */
+		if (++hops >= 100000)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("columnar: row lock chain of relation \"%s\" is longer than %d versions",
+							RelationGetRelationName(rel), hops)));
+		PgColumnarRowNumberToItemPointer(next, tid);
+		ItemPointerCopy(tid, &tmfd->ctid);
+		tmfd->traversed = true;
+		goto next_version;
+	}
 	if (!live)
 		return pgcolumnar_gone_result(storageId, rowNumber, kind, flags, tmfd);
 

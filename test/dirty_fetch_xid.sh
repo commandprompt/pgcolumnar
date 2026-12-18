@@ -235,17 +235,18 @@ both "ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and inse
 	"transactionid|ok|1:9" "transactionid|ok|1:9" "DELETE FROM %s WHERE id = 7;" COMMIT "INSERT INTO %s VALUES (7, 9) ON CONFLICT DO NOTHING;"
 both "ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and does nothing when it rolls back" \
 	"transactionid|ok|1:0" "transactionid|ok|1:0" "DELETE FROM %s WHERE id = 7;" ROLLBACK "INSERT INTO %s VALUES (7, 9) ON CONFLICT DO NOTHING;"
-# Same-row UPDATEs serialize on the row identity (class 104). At READ COMMITTED heap
-# re-applies the second update, and pgcolumnar fails it with 40001 (docs/limitations.md).
-both "an UPDATE of key 7 waits for an open UPDATE of key 7 and ends as documented when it commits" \
-	"transactionid|ok|1:2" "advisory:104|40001|1:1" "UPDATE %s SET v = 1 WHERE id = 7;" COMMIT "$U7"
+# Same-row UPDATEs: since #2425 the second writer waits for the first's transaction
+# before it writes, as heap does, and then serializes on the row identity (class 104).
+# At READ COMMITTED it re-applies its update on the new version, as heap does.
+both "an UPDATE of key 7 waits for an open UPDATE of key 7 and updates the new version when it commits" \
+	"transactionid|ok|1:2" "transactionid|ok|1:2" "UPDATE %s SET v = 1 WHERE id = 7;" COMMIT "$U7"
 both "an UPDATE of key 7 waits for an open UPDATE of key 7 and succeeds when it rolls back" \
-	"transactionid|ok|1:2" "advisory:104|ok|1:2" "UPDATE %s SET v = 1 WHERE id = 7;" ROLLBACK "$U7"
+	"transactionid|ok|1:2" "transactionid|ok|1:2" "UPDATE %s SET v = 1 WHERE id = 7;" ROLLBACK "$U7"
 both "REPEATABLE READ: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits" \
-	"transactionid|40001|1:1" "advisory:104|40001|1:1" "UPDATE %s SET v = 1 WHERE id = 7;" COMMIT "$U7" \
+	"transactionid|40001|1:1" "transactionid|40001|1:1" "UPDATE %s SET v = 1 WHERE id = 7;" COMMIT "$U7" \
 	"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "COMMIT;"
 both "SERIALIZABLE: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits" \
-	"transactionid|40001|1:1" "advisory:104|40001|1:1" "UPDATE %s SET v = 1 WHERE id = 7;" COMMIT "$U7" \
+	"transactionid|40001|1:1" "transactionid|40001|1:1" "UPDATE %s SET v = 1 WHERE id = 7;" COMMIT "$U7" \
 	"BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM %s WHERE id = 7;" "COMMIT;"
 
 # ---- the dirty fetch alone guards a same-key insert --------------------------------------

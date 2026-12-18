@@ -16,12 +16,13 @@ ten partitions also takes 128 unique-key buckets per partition, the documented i
 multiplier, which PG 19's table cannot hold at 10. The table's capacity is measured
 (advisory locks one idle session can take), not assumed.
 
-The second half proves the storage lock does the bucket's job: a second UPDATE of a
-row that a transaction past the bound updated, on a table with a primary key, waits on
-the storage lock and fails with 40001; without the wait it reaches the winner's unique
-key first and fails with 23505. Each arm reads, from pg_locks, the class of the lock
-the second session waited on. The fixture runs once, in the shell's order; each test
-asserts one reading.
+The second half covers a second UPDATE of a row that a transaction past the bound
+wrote, on a table with a primary key. Since #2425 it first waits for that transaction,
+as heap does, and at READ COMMITTED then updates the new version, never a 23505 for a
+duplicate the user never wrote; before, it waited on the storage lock (112) or the
+row's bucket (104) and failed with 40001. I7 and I8 still read the storage lock. Each
+arm reads, from pg_locks, the class of the lock the second session waited on. The
+fixture runs once, in the shell's order; each test asserts one reading.
 """
 import pathlib
 import shutil
@@ -395,39 +396,39 @@ def test_room_while_open(rlt, expect):
 
 
 def test_storage_lock_update(rlt, expect):
-    expect.text(rlt["i1"], "waited:112|ok|40001",
-                "an UPDATE of a row that a transaction past the bound updated waits on its storage lock, then fails "
-                "with 40001")
+    expect.text(rlt["i1"], "waited:transactionid|ok|ok",
+                "an UPDATE of a row that a transaction past the bound updated waits for that transaction, then "
+                "updates the new version")
 
 
 def test_storage_lock_delete(rlt, expect):
-    expect.text(rlt["i2"], "waited:112|ok|40001",
-                "an UPDATE of a row that a transaction past the bound deleted and re-inserted waits on its storage "
-                "lock, then fails with 40001")
+    expect.text(rlt["i2"], "waited:transactionid|ok|ok",
+                "an UPDATE of a row that a transaction past the bound deleted and re-inserted waits for that "
+                "transaction, then updates nothing and never fails with 23505")
 
 
 def test_bucket_past_bound(rlt, expect):
-    expect.text(rlt["i3"], "waited:104|ok|40001",
-                "a transaction past the bound still waits on the bucket of a row another transaction updated, then "
-                "fails with 40001")
+    expect.text(rlt["i3"], "waited:transactionid|ok|ok",
+                "a transaction past the bound waits for another transaction that updated the row, then updates "
+                "the new version")
 
 
 def test_storage_lock_savepoint(rlt, expect):
-    expect.text(rlt["i4"], "waited:112|ok|40001",
-                "after a rolled-back savepoint, an UPDATE of a row updated past the bound still waits on its storage "
-                "lock, then fails with 40001")
+    expect.text(rlt["i4"], "waited:transactionid|ok|ok",
+                "after a rolled-back savepoint, an UPDATE of a row updated past the bound waits for that "
+                "transaction, then updates the new version")
 
 
 def test_storage_lock_prepared(rlt, expect):
-    expect.text(rlt["i5"], "waited:112|ok|40001",
-                "a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until "
-                "COMMIT PREPARED, then fails with 40001")
+    expect.text(rlt["i5"], "waited:transactionid|ok|ok",
+                "an UPDATE of a row a prepared transaction past the bound updated waits until COMMIT PREPARED, "
+                "then updates the new version")
 
 
 def test_storage_lock_mid_statement(rlt, expect):
-    expect.text(rlt["i6"], "parked|waited:112|ok|40001|-1",
+    expect.text(rlt["i6"], "parked|waited:transactionid|ok|ok|-2",
                 "an UPDATE of a row that a transaction past the bound updated, while that statement is still "
-                "running, waits on its storage lock, then fails with 40001")
+                "running, waits for that transaction, then updates the new version")
 
 
 def test_probe_step_order(rlt, expect):
@@ -444,8 +445,9 @@ def test_storage_lock_deadlock_pinned(rlt, expect):
 
 
 def test_versions(rlt, expect):
-    expect.text(rlt["versions"], "0|27001:-1,27002:-3,27003:-5,27004:-7,27005:-9",
-                "each contested row has one version, the first writer's")
+    expect.text(rlt["versions"], "0|27001:-2,27002:-3,27003:-5,27004:-8,27005:-10",
+                "each contested row has one version: the second writer's where it followed the first's UPDATE, "
+                "the first's where the first deleted the row or the second rolled back")
 
 
 def test_no_signal(rlt, expect):

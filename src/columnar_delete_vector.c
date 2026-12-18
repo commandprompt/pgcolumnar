@@ -411,6 +411,79 @@ PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
 }
 
 /*
+ * PgColumnarUnmarkRowDeleted
+ *		Take back this transaction's mark of rowNumber, made by
+ *		PgColumnarMarkRowDeleted in the current subtransaction and not flushed
+ *		yet (#2425, E4). A writer that marked the row and then found that
+ *		another transaction had committed a change of it gives the row back
+ *		and reports TM_Updated or TM_Deleted, as heap does, instead of 40001.
+ *		The bit, its kind bits and its command id go; a chunk left with no
+ *		mark and no forward pointer goes too, so the flush writes nothing for
+ *		it. The mark has no forward pointer yet: the writer gives it back
+ *		before it writes a new version.
+ */
+void
+PgColumnarUnmarkRowDeleted(Relation rel, uint64 rowNumber)
+{
+	DeleteVectorBuffer *buf = delete_vector_get_buffer(rel, PgColumnarStorageId(rel));
+	ListCell   *lc;
+	uint64		bitIndex;
+	uint32		i;
+	DeleteVectorChunkBuffer *chunk = NULL;
+	char		bit;
+	bool		empty = true;
+
+	foreach(lc, buf->chunks)
+	{
+		DeleteVectorChunkBuffer *c = (DeleteVectorChunkBuffer *) lfirst(lc);
+
+		if (rowNumber >= c->startRowNumber && rowNumber <= c->endRowNumber)
+		{
+			chunk = c;
+			break;
+		}
+	}
+	if (chunk == NULL ||
+		!dv_row_deleted(chunk->mask, chunk->maskLen, rowNumber - chunk->startRowNumber))
+		elog(ERROR, "columnar: no unflushed mark of row " UINT64_FORMAT " to take back",
+			 rowNumber);
+
+	bitIndex = rowNumber - chunk->startRowNumber;
+	bit = (char) (1 << (bitIndex & 7));
+	chunk->mask[bitIndex >> 3] &= ~bit;
+	if (chunk->updated != NULL)
+		chunk->updated[bitIndex >> 3] &= ~bit;
+	if (chunk->moved != NULL)
+		chunk->moved[bitIndex >> 3] &= ~bit;
+	if (chunk->key_updated != NULL)
+		chunk->key_updated[bitIndex >> 3] &= ~bit;
+
+	/* the command id: listed only when it is not the buffer's firstCid */
+	foreach(lc, buf->otherCids)
+	{
+		DeleteVectorCidRows *cr = (DeleteVectorCidRows *) lfirst(lc);
+
+		for (i = 0; i < cr->n; i++)
+			if (cr->rows[i] == rowNumber)
+			{
+				cr->rows[i] = cr->rows[cr->n - 1];
+				cr->n--;
+				break;
+			}
+	}
+
+	for (i = 0; i < chunk->maskLen && empty; i++)
+		if (chunk->mask[i] != 0)
+			empty = false;
+	if (empty && chunk->nForward == 0)
+	{
+		buf->chunks = list_delete_ptr(buf->chunks, chunk);
+		if (buf->lastChunk == chunk)
+			buf->lastChunk = NULL;
+	}
+}
+
+/*
  * PgColumnarMarkRowForward
  *		Record that this transaction's non-key UPDATE of oldRow wrote its new
  *		version as newRow (#2095, section 6). The mark of oldRow is in this

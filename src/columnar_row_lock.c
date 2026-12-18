@@ -1178,11 +1178,29 @@ TM_Result
 PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockTupleMode mode,
 					  LockWaitPolicy waitPolicy, uint8 *fresh)
 {
+	return PgColumnarRowGroupPinTaken(rel, rowNumber, mode, waitPolicy, fresh, NULL);
+}
+
+/*
+ * PgColumnarRowGroupPinTaken
+ *		PgColumnarRowGroupPin, and *taken records the one acquisition this call
+ *		made, so PgColumnarRowGroupPinGiveBack can undo exactly it (#2425): a
+ *		READ COMMITTED lock that follows a row's update chain holds nothing on
+ *		the dead versions it passes, as heap holds nothing on them. taken may
+ *		be NULL.
+ */
+TM_Result
+PgColumnarRowGroupPinTaken(Relation rel, uint64 rowNumber, LockTupleMode mode,
+						   LockWaitPolicy waitPolicy, uint8 *fresh,
+						   PgColumnarPinTaken *taken)
+{
 	uint64		storageId = PgColumnarStorageId(rel);
 	bool		mayWait = (waitPolicy == LockWaitBlock);
 	LOCKTAG		pin;
 	LockAcquireResult r;
 
+	if (taken != NULL)
+		taken->held = taken->counted = false;
 	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PIN);
 
 	if (*row_lock_granted() >= (uint64) pgcolumnar_row_lock_buckets)
@@ -1192,6 +1210,11 @@ PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockTupleMode mode,
 		r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh);
 		if (r == LOCKACQUIRE_NOT_AVAIL)
 			return row_tag_busy(rel, waitPolicy);
+		if (taken != NULL)
+		{
+			taken->tag = pin;
+			taken->held = true;
+		}
 		return TM_Ok;
 	}
 	else
@@ -1221,6 +1244,11 @@ PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockTupleMode mode,
 			r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh);
 			if (r == LOCKACQUIRE_NOT_AVAIL)
 				return row_tag_busy(rel, waitPolicy);
+			if (taken != NULL)
+			{
+				taken->tag = pin;
+				taken->held = true;
+			}
 			return TM_Ok;
 		}
 		groupNumber = rg->groupNumber;
@@ -1232,8 +1260,49 @@ PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockTupleMode mode,
 			return row_tag_busy(rel, waitPolicy);
 		if (r == LOCKACQUIRE_OK)
 			(*row_lock_granted())++;
+		if (taken != NULL)
+		{
+			taken->tag = pin;
+			taken->held = true;
+			taken->counted = (r == LOCKACQUIRE_OK);
+		}
 		return TM_Ok;
 	}
+}
+
+/*
+ * PgColumnarRowGroupPinGiveBack
+ *		Undo the acquisition PgColumnarRowGroupPinTaken recorded. A pin this
+ *		transaction held before keeps its earlier holds: LockRelease drops one
+ *		local count, the one this call added.
+ */
+void
+PgColumnarRowGroupPinGiveBack(PgColumnarPinTaken *taken)
+{
+	if (!taken->held)
+		return;
+	LockRelease(&taken->tag, AccessShareLock, false);
+	if (taken->counted)
+		(*row_lock_granted())--;
+	taken->held = taken->counted = false;
+}
+
+/*
+ * PgColumnarRowGroupPinPass
+ *		A writer's pass through a group's pin (#2425, E2): take it in
+ *		AccessShare and give it back at once. It waits out an online rewrite
+ *		that holds the pin to its commit, and holds nothing afterwards, so it
+ *		never counts against the row-lock budget and never starves a rewrite.
+ */
+void
+PgColumnarRowGroupPinPass(uint64 storageId, uint64 groupNumber)
+{
+	LOCKTAG		pin;
+
+	SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
+						 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
+	(void) LockAcquire(&pin, AccessShareLock, false, false);
+	LockRelease(&pin, AccessShareLock, false);
 }
 
 /*
