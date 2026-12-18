@@ -115,6 +115,26 @@ savepoint() {	# savepoint AM -> "<errors>|<rows>"
 check "heap control: a DELETE after a TRUNCATE rolled back to a savepoint deletes the row" "$(savepoint heap)" "none|98|5,6"
 check "a DELETE after a TRUNCATE rolled back to a savepoint deletes the row from the old storage" "$(savepoint pgcolumnar)" "none|98|5,6"
 
+# 3b. The session's first use of the table is inside the savepoint, after the
+# TRUNCATE: its INSERT reads the new storage's id. A cache that kept that id past
+# ROLLBACK TO SAVEPOINT would hand it to the DELETE after (#2521 review).
+savepoint_first() {	# savepoint_first AM -> "<errors>|<rows>"
+	local t="sic_sf_${1:0:1}"
+	fresh "$t" "$1"
+	N="$t"; [ "$(sync "s$N")" = yes ] || echo "note: session not ready" >&2
+	send "BEGIN;"
+	send "SAVEPOINT s;"
+	send "TRUNCATE $t;"
+	send "INSERT INTO $t VALUES (1000, 1000);"
+	send "ROLLBACK TO SAVEPOINT s;"
+	send "DELETE FROM $t WHERE id IN (5, 6);"
+	send "COMMIT;"
+	[ "$(sync "e$N")" = yes ] || echo "note: session timed out" >&2
+	echo "$(errors "s$N" "e$N")|$(rows "$t")"
+}
+check "heap control: a DELETE after a savepoint rollback of the session's first TRUNCATE and INSERT deletes the rows" "$(savepoint_first heap)" "none|98|5,6"
+check "a DELETE after a savepoint rollback of the session's first TRUNCATE and INSERT deletes the rows from the old storage" "$(savepoint_first pgcolumnar)" "none|98|5,6"
+
 # ---- 4. a read after another session's TRUNCATE --------------------------------------
 reread() {	# reread AM -> "<errors>|<count before>|<count after>"
 	local t="sic_read_${1:0:1}" before after
