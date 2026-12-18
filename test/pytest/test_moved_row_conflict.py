@@ -820,6 +820,10 @@ def test_compact_rewrite_moved_row_seven(mr, expect):
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"])
 def test_update_of_a_moved_row_with_a_unique_index_fails_40001(mr, expect, iso):
+    if iso == "READ COMMITTED":  # #2425 M: it follows the rewrite's map, as heap follows t_ctid
+        expect.text(mr[("upd", iso)], "ok|1:8",
+                    "READ COMMITTED: an UPDATE of a row a concurrent compact_rewrite moved updates the moved row, as on heap, on a table with a unique index")
+        return
     expect.text(mr[("upd", iso)], "40001|1:7",
                 f"{iso}: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001, not 23505, on a table with a unique index")
 
@@ -897,6 +901,10 @@ OPEN_VERBS = [("compact", "compact_rewrite"), ("recluster", "recluster")]
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
 @pytest.mark.parametrize("verb,vn", OPEN_VERBS)
 def test_update_racing_an_open_rewrite_fails_40001_once_it_commits(mr, expect, verb, vn, iso):
+    if iso == "READ COMMITTED":  # #2425 M
+        expect.text(mr[("open", verb, iso, "COMMIT")], "ok|1:8",
+                    f"READ COMMITTED: an UPDATE that reaches a row while a concurrent {vn} is still open updates the moved row once the rewrite commits, as on heap, on a table with a unique index")
+        return
     expect.text(mr[("open", verb, iso, "COMMIT")], "40001|1:7",
                 f"{iso}: an UPDATE that reaches a row while a concurrent {vn} is still open fails with 40001, not 23505, once the rewrite commits, on a table with a unique index")
 
@@ -910,40 +918,60 @@ def test_update_waiting_on_an_open_rewrite_commits_once_it_rolls_back(mr, expect
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
 def test_genuine_duplicate_during_an_open_rewrite_waits_for_it(mr, expect, iso):
+    if iso == "READ COMMITTED":  # #2425 M: it follows the rewrite's map, as heap follows t_ctid
+        expect.text(mr[("open dup", iso)], "23505|1:7|1:0|retry:23505",
+                    "READ COMMITTED: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 once a concurrent compact_rewrite that moved row 7 commits, as on heap")
+        return
     expect.text(mr[("open dup", iso)], "40001|1:7|1:0|retry:23505",
                 f"{iso}: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 40001 while a concurrent compact_rewrite is open, and with 23505 on retry once the rewrite commits")
 
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
 def test_two_row_update_racing_an_open_rewrite_fails_40001_under_a_deferrable_immediate_unique(mr, expect, iso):
+    if iso == "READ COMMITTED":  # #2425 M: it follows the rewrite's map, as heap follows t_ctid
+        expect.text(mr[("open deferrable immediate", iso)], "ok|1:8|1:9",
+                    "READ COMMITTED: a two-row UPDATE whose rows a still-open compact_rewrite moved updates the moved rows once the rewrite commits, not 23505, under a DEFERRABLE INITIALLY IMMEDIATE unique constraint")
+        return
     expect.text(mr[("open deferrable immediate", iso)], "40001|1:7|1:8",
                 f"{iso}: a two-row UPDATE whose rows a still-open compact_rewrite moved fails with 40001, not 23505, once the rewrite commits, under a DEFERRABLE INITIALLY IMMEDIATE unique constraint")
 
 
 def test_two_row_update_racing_an_open_rewrite_fails_40001_under_a_deferred_unique(mr, expect):
-    expect.text(mr["open deferrable deferred"], "40001|1:7|1:8",
-                "READ COMMITTED: a two-row UPDATE whose rows a still-open compact_rewrite moved fails with 40001, not 23505, once the rewrite commits, under a DEFERRABLE INITIALLY DEFERRED unique constraint")
+    expect.text(mr["open deferrable deferred"], "ok|1:8|1:9",
+                "READ COMMITTED: a two-row UPDATE whose rows a still-open compact_rewrite moved updates the moved rows once the rewrite commits, not 23505, under a DEFERRABLE INITIALLY DEFERRED unique constraint")
 
 
 def test_foreign_key_check_does_not_raise_for_a_row_an_open_rewrite_moved(mr, expect):
-    expect.text(mr["open fk"], "40001|1:7|0|",
-                "READ COMMITTED: an UPDATE moving a referencing row whose group a still-open compact_rewrite moved fails with the flush's 40001, not with one from the foreign key check's liveness test")
+    expect.text(mr["open fk"], "ok||0|1:7",
+                "READ COMMITTED: an UPDATE moving a referencing row whose group a still-open compact_rewrite moved follows the moved row once the rewrite commits, and the foreign key check passes")
 
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
 def test_partition_move_racing_an_open_rewrite_fails_40001(mr, expect, iso):
+    if iso == "READ COMMITTED":  # #2425 M: it follows the rewrite's map, as heap follows t_ctid
+        expect.text(mr[("open move", iso)], "23505|1:7|1:1007",
+                    "READ COMMITTED: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 23505 on the moved destination key once the rewrite commits, as on heap")
+        return
     expect.text(mr[("open move", iso)], "40001|1:7|1:1007",
                 f"{iso}: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, once the rewrite commits")
 
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
 def test_partition_move_whose_destination_trigger_catches_an_error_fails_40001(mr, expect, iso):
+    if iso == "READ COMMITTED":  # #2425 M: it follows the rewrite's map, as heap follows t_ctid
+        expect.text(mr[("open move catch", iso)], "23505|1:7|1:1007",
+                    "READ COMMITTED: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 23505 on the moved destination key, as on heap, when the destination's BEFORE INSERT trigger catches an error")
+        return
     expect.text(mr[("open move catch", iso)], "40001|1:7|1:1007",
                 f"{iso}: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, when the destination's BEFORE INSERT trigger catches an error")
 
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
 def test_moved_second_key_fails_40001(mr, expect, iso):
+    if iso == "READ COMMITTED":  # #2425 M: it follows the rewrite's map, as heap follows t_ctid
+        expect.text(mr[("open second key", iso)], "23505|1:7|1:50",
+                    "READ COMMITTED: an UPDATE that sets row 7's key to a key the still-open compact_rewrite also moved fails with 23505 once the rewrite commits, as on heap")
+        return
     expect.text(mr[("open second key", iso)], "40001|1:7|1:50",
                 f"{iso}: an UPDATE that sets row 7's key to a key the still-open compact_rewrite also moved fails with 40001 once the rewrite commits (accepted, a retry gets 23505)")
 

@@ -3301,5 +3301,11 @@ guard_tests 967
 # #2425 phase B: 11279 + 32 (test_rc_follow.py: sixteen key-UPDATE arms, each with heap's control) = 11311.
 # #2425 phase B, the follow's dead-version tag: 11311 + 2 (test_rc_follow.py: one arm with heap's control) = 11313.
 # #2515 review (jdatcmd): 11313 + 8 (test_rc_follow.py: a key-UPDATE follow and a hand-back hold nothing on the dead versions, the lock and retire checks of each, with heap's controls) = 11321.
+# #2425 phase M: 11321 + 23 (test_rc_follow.py: ten rewrite-map arms and two REPEATABLE READ guards, each with heap's
+# control, and the map-prune check) = 11344. Merged onto phase B fd558db6: base bd9f8575 11286, + 35 (phase B since) + 23 (phase M) = 11344.
+# #2425 phase M, the walk after a rewrite: 11344 + 3 (test_current_of.py: an UPDATE then a compact_rewrite beside the
+# open cursor, heap's premise, the rewrite's premise and the columnar check) = 11347.
 # #2515 review B1 (handback2): rc_follow's section 13 gains a hand-back past two versions, 4 tests (lock and retire, each with a heap control): 11321 + 4 = 11325.
-cluster_tests 11325
+# Merged phase B 326404c0 into phase M: 11347 + 4 (phase B's handback2) = 11351.
+# #2516 review B2 (MAPRANGE): 11351 + 2 (test_rc_follow.py: a map's range, its premise and the check) = 11353.
+cluster_tests 11353
