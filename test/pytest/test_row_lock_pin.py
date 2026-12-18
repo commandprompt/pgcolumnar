@@ -1484,8 +1484,8 @@ def test_follow_gone_fk_delete(rp, expect):
 
 
 def test_follow_gone_fk_key_update(rp, expect):
-    expect.text(rp["gonekey"], "hold:yes x:ok a:40001 orphans:0",
-                "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 40001 when a committed UPDATE changed that version's key meanwhile")
+    expect.text(rp["gonekey"], "hold:yes x:ok a:23503 orphans:0",
+                "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 23503 when a committed UPDATE changed that version's key meanwhile")
 
 
 def test_follow_on_past_a_nokey_update(rp, expect):

@@ -5,8 +5,8 @@ At READ COMMITTED, heap's UPDATE, DELETE and SELECT ... FOR <mode> that waited f
 writer which then committed an UPDATE of the row follow the update chain to its last
 version, recheck the WHERE against it (EvalPlanQual) and act on it. Every check here
 expects HEAP'S value and runs a heap control on the same steps. #2425's first phase
-follows a user's non-key UPDATE; FOR KEY SHARE behind a key UPDATE and the arms behind
-an online rewrite stay red by design until its later phases. The guards (REPEATABLE
+follows a user's non-key UPDATE, and its phase B a key UPDATE too; the arms behind an
+online rewrite stay red by design until its later phases. The guards (REPEATABLE
 READ, SERIALIZABLE, a move to another partition, a WHERE the new version no longer
 matches, ON CONFLICT DO UPDATE) must keep passing.
 
@@ -194,6 +194,55 @@ ARMS += [
     # 9. ON CONFLICT DO UPDATE; SET reads the target's v, so old (0 + 10) and new (1 + 10) differ
     ("READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflicting row that commits updates the new version",
      "waits|ok:INSERT 0 1|1:11", "", U1, "INSERT INTO {t} AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v", {}),
+]
+
+# 12. behind a key UPDATE (#2425 phase B). heap sets t_ctid on every UPDATE, so a waiter
+# follows a key UPDATE as it follows any other. b moves row 1's key to 0 and back (KU2),
+# so a's WHERE id = 1 still matches the last version, or to 0 only (KU1). Key 0 is free
+# and lies in the first partition, so on a partitioned table KU2 stays inside it.
+KU1 = "UPDATE {t} SET id = 0, v = 1 WHERE id = 1"
+KU2 = ["UPDATE {t} SET id = 0, v = 1 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"]
+KROW = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id IN (0, 1)"
+ARMS += [
+    ("READ COMMITTED UPDATE waiting for a key UPDATE that commits updates the new version",
+     "waits|ok:UPDATE 1|1:11", "", KU2, AU, {}),
+    ("READ COMMITTED DELETE waiting for a key UPDATE that commits deletes the new version",
+     "waits|ok:DELETE 1|0:-1", "", KU2, AD, {}),
+    ("READ COMMITTED FOR UPDATE waiting for a key UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", KU2, f"{LK} FOR UPDATE", {}),
+    ("READ COMMITTED FOR NO KEY UPDATE waiting for a key UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", KU2, f"{LK} FOR NO KEY UPDATE", {}),
+    ("READ COMMITTED FOR SHARE waiting for a key UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", KU2, f"{LK} FOR SHARE", {}),
+    ("READ COMMITTED UPDATE whose WHERE matches both keys, waiting for a key UPDATE that commits, updates the new version",
+     "waits|ok:UPDATE 1|1:11", "", KU1, "UPDATE {t} SET v = v + 10 WHERE id IN (0, 1)", {"row": KROW}),
+    ("READ COMMITTED UPDATE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches",
+     "waits|ok:UPDATE 0|1:1", "", KU1, AU, {"row": KROW}),
+    ("READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches",
+     "waits|ok|1:1", "", KU1, f"{LK} FOR KEY SHARE", {"row": KROW}),
+    ("READ COMMITTED UPDATE through a partitioned table waiting for a key UPDATE within the partition that commits updates the new version",
+     "waits|ok:UPDATE 1|1:11", "part", KU2, AU, {}),
+    ("READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for a key UPDATE that commits, updates the new version",
+     "waits|ok:UPDATE 1|1:11", "trig", KU2, AU, {}),
+    # b's non-key UPDATE first: FOR KEY SHARE does not wait for it and follows its
+    # pointer, then waits on b's key UPDATE of the new version, and follows on once b commits
+    ("READ COMMITTED FOR KEY SHARE waiting for a transaction that updated the row's non-key column and then its key away and back returns the new version",
+     "waits|ok:1|1:1", "", [U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"],
+     f"{LK} FOR KEY SHARE", {}),
+    # a chain: c's key UPDATE waits for b's and follows it; a waits for c and follows both
+    ("READ COMMITTED UPDATE behind a chain of two committed key UPDATEs updates the last version",
+     "waits|ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111", "", KU2, AUG,
+     {"c": ["UPDATE {t} SET id = 2000000 WHERE id = 1", "UPDATE {t} SET id = 1, v = v + 100 WHERE id = 2000000"]}),
+    # guards: REPEATABLE READ and SERIALIZABLE still fail, FOR KEY SHARE included, and a
+    # FOR KEY SHARE at REPEATABLE READ beside a non-key UPDATE still gets the old version
+    ("REPEATABLE READ UPDATE waiting for a key UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", KU2, AU, {"pre": RR, "post": "ROLLBACK"}),
+    ("REPEATABLE READ FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", KU2, f"{LK} FOR KEY SHARE", {"pre": RR, "post": "ROLLBACK"}),
+    ("SERIALIZABLE FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", KU2, f"{LK} FOR KEY SHARE", {"pre": SR, "post": "ROLLBACK"}),
+    ("REPEATABLE READ FOR KEY SHARE beside an open non-key UPDATE returns the old version",
+     "none|ok:0|1:1", "", U1, f"{LK} FOR KEY SHARE", {"pre": RR, "post": "ROLLBACK"}),
 ]
 
 

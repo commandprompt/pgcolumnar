@@ -3293,4 +3293,5 @@ guard_tests 967
 # restated by jdatcmd onto e212fc99: 10655 + 502 (this branch's tests) = 11157.
 # test/2425-rc-follow-arms (OffgridwithJD), merged onto 95eeb252: 11157 + 85 (test_rc_follow.py) = 11242.
 # #2425 phase 1: 11242 + 10 (test_rc_follow.py: three own-mark arms and two race arms, each with heap's control) = 11252.
-cluster_tests 11252
+# #2425 phase B: 11252 + 32 (test_rc_follow.py: sixteen key-UPDATE arms, each with heap's control) = 11284.
+cluster_tests 11284

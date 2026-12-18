@@ -2641,7 +2641,8 @@ delete_rows_by_storage_id(const char *tableName, AttrNumber storageAttno,
  *
  * For each row a non-key UPDATE deleted, the new version's row number, so a
  * KeyShare locker that skips the wait for that UPDATE can lock the new version
- * too. One row per group per flush, with the flush's pointers sorted by offset.
+ * too. A key UPDATE records one as well (#2425 B), so a READ COMMITTED writer or
+ * locker that waited for it follows it, as heap follows t_ctid. One row per group per flush, with the flush's pointers sorted by offset.
  * A flush only appends: rewriting one growing array per group would cost each
  * single-row UPDATE statement in proportion to the earlier ones (P1). Rows go
  * with their group when it is retired, and with the storage.

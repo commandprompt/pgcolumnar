@@ -13097,18 +13097,24 @@ rc_follow	rc_follow	READ COMMITTED DELETE from a table with a BEFORE ROW DELETE 
 rc_follow	rc_follow	READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000	15;16;17;18;19	2026-12-18	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for a DELETE that commits deletes nothing	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for a compact_rewrite that moved the row deletes the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED DELETE waiting for a key UPDATE that commits deletes the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for a merge_small_groups that moved the row deletes the moved row once it commits	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for a recluster that moved the row deletes the moved row once it commits	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for an UPDATE that commits deletes the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
+rc_follow	rc_follow	READ COMMITTED FOR KEY SHARE waiting for a transaction that updated the row's non-key column and then its key away and back returns the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
+rc_follow	rc_follow	READ COMMITTED FOR NO KEY UPDATE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED FOR NO KEY UPDATE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR SHARE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED FOR SHARE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE behind a chain of two committed UPDATEs returns the last version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE behind an UPDATE and then a DELETE, both committed, returns nothing	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a DELETE that commits returns nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a compact_rewrite that moved the row returns the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a merge_small_groups that moved the row returns the moved row once it commits	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a recluster that moved the row returns the moved row once it commits	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
@@ -13116,45 +13122,61 @@ rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for an UPDATE that commits
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflicting row that commits updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	READ COMMITTED UPDATE behind a chain of two committed UPDATEs updates the last version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE behind a chain of two committed key UPDATEs updates the last version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED UPDATE behind an UPDATE and then a DELETE, both committed, updates nothing	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE of a row a function in its SET updated in a later command fails with 27000	15;16;17;18;19	2026-12-18	-
 rc_follow	rc_follow	READ COMMITTED UPDATE of a row in a one-row group waiting for an UPDATE that commits updates the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE of a row its BEFORE ROW trigger updated in a later command fails with 27000	15;16;17;18;19	2026-12-18	-
+rc_follow	rc_follow	READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for a key UPDATE that commits, updates the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for an UPDATE that commits, updates the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last	15;16;17;18;19	2026-12-18	-
 rc_follow	rc_follow	READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits	15;16;17;18;19	2026-12-18	-
+rc_follow	rc_follow	READ COMMITTED UPDATE through a partitioned table waiting for a key UPDATE within the partition that commits updates the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED UPDATE through a partitioned table waiting for an UPDATE within the partition that commits updates the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a DELETE that commits updates nothing	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a compact_rewrite that moved the row updates the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a key UPDATE that commits updates the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a merge_small_groups that moved the row updates the moved row once it commits	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a recluster that moved the row updates the moved row once it commits	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a transaction that updated the row and then deleted it updates nothing	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for an UPDATE that commits updates the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	READ COMMITTED UPDATE whose WHERE matches both keys, waiting for a key UPDATE that commits, updates the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	REPEATABLE READ DELETE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	REPEATABLE READ FOR KEY SHARE beside an open non-key UPDATE returns the old version	15;16;17;18;19	never	-
+rc_follow	rc_follow	REPEATABLE READ FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001	15;16;17;18;19	2026-12-18	phase B mutant: PgColumnarTupleLockLive follows a dead version's pointer for FOR KEY SHARE without FIND_LAST_VERSION, so REPEATABLE READ and SERIALIZABLE traverse a key UPDATE
 rc_follow	rc_follow	REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	2026-12-18	columnar_tableam.c: PgColumnarTupleLockLive follows the forward pointer without TUPLE_LOCK_FLAG_FIND_LAST_VERSION, so a REPEATABLE READ lock gets the new version
 rc_follow	rc_follow	REPEATABLE READ UPDATE waiting for a DELETE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	REPEATABLE READ UPDATE waiting for a key UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	REPEATABLE READ UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	SERIALIZABLE DELETE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	SERIALIZABLE FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001	15;16;17;18;19	2026-12-18	phase B mutant: PgColumnarTupleLockLive follows a dead version's pointer for FOR KEY SHARE without FIND_LAST_VERSION, so REPEATABLE READ and SERIALIZABLE traverse a key UPDATE
 rc_follow	rc_follow	SERIALIZABLE FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	2026-12-18	columnar_tableam.c: PgColumnarTupleLockLive follows the forward pointer without TUPLE_LOCK_FLAG_FIND_LAST_VERSION, so a REPEATABLE READ lock gets the new version
 rc_follow	rc_follow	SERIALIZABLE UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiting for an UPDATE that commits, deletes the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a DELETE that commits deletes nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a compact_rewrite that moved the row deletes the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a key UPDATE that commits deletes the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a merge_small_groups that moved the row deletes the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a recluster that moved the row deletes the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for an UPDATE that commits deletes the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR KEY SHARE waiting for a transaction that updated the row's non-key column and then its key away and back returns the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR NO KEY UPDATE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR NO KEY UPDATE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR SHARE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR SHARE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE behind a chain of two committed UPDATEs returns the last version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE behind an UPDATE and then a DELETE, both committed, returns nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a DELETE that commits returns nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a compact_rewrite that moved the row returns the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a merge_small_groups that moved the row returns the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a recluster that moved the row returns the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	never	-
@@ -13162,27 +13184,37 @@ rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for an UPDAT
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflicting row that commits updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE behind a chain of two committed UPDATEs updates the last version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE behind a chain of two committed key UPDATEs updates the last version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE behind an UPDATE and then a DELETE, both committed, updates nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a row a function in its SET updated in a later command fails with 27000	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a row in a one-row group waiting for an UPDATE that commits updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a row its BEFORE ROW trigger updated in a later command fails with 27000	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for a key UPDATE that commits, updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for an UPDATE that commits, updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE through a partitioned table waiting for a key UPDATE within the partition that commits updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE through a partitioned table waiting for an UPDATE within the partition that commits updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a DELETE that commits updates nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a compact_rewrite that moved the row updates the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a key UPDATE that commits updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a merge_small_groups that moved the row updates the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a recluster that moved the row updates the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a transaction that updated the row and then deleted it updates nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for an UPDATE that commits updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE whose WHERE matches both keys, waiting for a key UPDATE that commits, updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: REPEATABLE READ DELETE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: REPEATABLE READ FOR KEY SHARE beside an open non-key UPDATE returns the old version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: REPEATABLE READ FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: REPEATABLE READ UPDATE waiting for a DELETE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: REPEATABLE READ UPDATE waiting for a key UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: REPEATABLE READ UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: SERIALIZABLE DELETE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: SERIALIZABLE FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: SERIALIZABLE FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: SERIALIZABLE UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	no backend was terminated by a signal	15;16;17;18;19	never	-
@@ -13830,7 +13862,7 @@ row_lock_pin	row_lock_pin	a FOR UPDATE waiting on an open DELETE's xid holds no 
 row_lock_pin	row_lock_pin	a REPEATABLE READ writer of a version the follow moved on past, still holding its tag, fails with 40001 at once, as on heap	15;16;17;18;19	2026-12-18	main 95eeb252, before #2425: no check before the write and no chain follow, so the waiter raises 40001 or waits on a columnar lock
 row_lock_pin	row_lock_pin	a child INSERT whose foreign-key check follows a non-key UPDATE whose COMMIT waits for a synchronous standby succeeds, as on heap	15;16;17;18;19	2026-12-09	columnar_tableam.c: pgcolumnar_version_in_place asks the clog before the procarray (INPROGRESSLAST, D1)
 row_lock_pin	row_lock_pin	a child INSERT whose foreign-key check paused before the follow tags the new version fails with 23503 when a committed DELETE removed that version meanwhile	15;16;17;18;19	2026-12-09	columnar_tableam.c: the follow grants a version with no open writer without reading it at the latest snapshot (FOLLOWNOLIVE, D2)
-row_lock_pin	row_lock_pin	a child INSERT whose foreign-key check paused before the follow tags the new version fails with 40001 when a committed UPDATE changed that version's key meanwhile	15;16;17;18;19	2026-12-09	columnar_tableam.c: the follow grants a version with no open writer without reading it at the latest snapshot (FOLLOWNOLIVE, D2)
+row_lock_pin	row_lock_pin	a child INSERT whose foreign-key check paused before the follow tags the new version fails with 23503 when a committed UPDATE changed that version's key meanwhile	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): the K1' follow raises 40001 when a later version's key UPDATE commits, with no pointer to follow
 row_lock_pin	row_lock_pin	a child INSERT whose foreign-key check paused before the follow tags the new version succeeds when a committed non-key UPDATE replaced that version meanwhile	15;16;17;18;19	2026-12-09	columnar_tableam.c before DEF-2: a committed non-key UPDATE of the followed version gives TM_Updated, so 40001
 row_lock_pin	row_lock_pin	a key-changing ON CONFLICT DO UPDATE that waited for a non-key UPDATE still waits for an open child INSERT's carried FOR KEY SHARE and leaves no orphan	15;16;17;18;19	2026-12-14	columnar_tableam.c: pgcolumnar_wait_carried reads row_lock_record under caller snapshot instead of GetLatestSnapshot (#2474 review)
 row_lock_pin	row_lock_pin	a non-key ON CONFLICT DO UPDATE that waited for a non-key UPDATE carries an open child INSERT's FOR KEY SHARE forward so a DELETE waits and leaves no orphan	15;16;17;18;19	2026-12-14	columnar_tableam.c: pgcolumnar_capture_holders reads row_lock_record under caller snapshot instead of GetLatestSnapshot (#2474 review)
@@ -14138,6 +14170,7 @@ row_locking_apply	row_locking_apply	the columnar subscriptions had no apply erro
 row_locking_apply	row_locking_apply	two UPDATEs of one row in one transaction reach the subscriber	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000, so this arm's apply worker stops at its first UPDATE or DELETE
 row_locking_apply	row_locking_apply	with REPLICA IDENTITY FULL and no index, an applied UPDATE and DELETE reach the subscriber	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000, so this arm's apply worker stops at its first UPDATE or DELETE, and with the refusal gone, columnar_tableam.c: the slot's copy drops the row number, so the sequential search locks an invalid tid (NOTIDCOPY)
 row_locking_conc	row_locking_conc	8 workers locking one hot row for 10 s: no wait is longer than 3 times heap's longest, or 1 s	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000, so no worker finishes
+row_locking_conc	row_locking_conc	FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key, and returns no row once it commits	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): the K1' follow raises 40001 when a later version's key UPDATE commits, with no pointer to follow
 row_locking_conc	row_locking_conc	FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits	15;16;17;18;19	2026-12-08	columnar_tableam.c: the follow grants at a version whose open mark is not a non-key UPDATE (FOLLOWOK), so it does not wait for the open DELETE
 row_locking_conc	row_locking_conc	FOR SHARE waits for a statement still running that already updated the row, and gets 40001 at REPEATABLE READ once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking_conc	row_locking_conc	FOR UPDATE of every row of 64 partitions of 20 row groups holds at most 1500 lock-table entries	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
@@ -14167,10 +14200,10 @@ row_locking_conc	row_locking_conc	a writer waiting for a FOR SHARE holder has pu
 row_locking_conc	row_locking_conc	documented: A locks 1000 rows, B locks 1500 others past the budget without waiting, A's next 500 wait for B, and both commit	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking_conc	row_locking_conc	documented: A takes FOR SHARE on row 1 and then updates it while B, a writer of the group, waits for row 1: no deadlock on heap, 40P01 here	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking_conc	row_locking_conc	documented: A updates row 1, B locks row 2, A waits for row 2, B updates row 3 of the same group: no deadlock on heap, 40P01 here	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
-row_locking_conc	row_locking_conc	documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here	15;16;17;18;19	2026-12-08	columnar_tableam.c: the follow grants at a version whose open mark is not a non-key UPDATE (FOLLOWOK), so it does not wait for the open key UPDATE
 row_locking_conc	row_locking_conc	documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here	15;16;17;18;19	2026-12-08	columnar_row_lock.c: writers test the gate in Exclusive (GATEEXCL), which an escalated KeyShare does not block
 row_locking_conc	row_locking_conc	documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking_conc	row_locking_conc	documented: past the budget, a DELETE of a parent no child references waits on pgcolumnar; heap does not wait	15;16;17;18;19	2026-12-07	main's module: a foreign key cannot refer to a columnar table (#2096), so the FK child table is never created (42P01)
+row_locking_conc	row_locking_conc	heap control: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key, and returns no row once it commits	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: FOR SHARE waits for a statement still running that already updated the row, and gets 40001 at REPEATABLE READ once it commits	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: FOR UPDATE of every row of 64 partitions of 20 row groups holds at most 1500 lock-table entries	15;16;17;18;19	never	-
@@ -14192,7 +14225,6 @@ row_locking_conc	row_locking_conc	heap control: a transaction that deleted anoth
 row_locking_conc	row_locking_conc	heap control: documented: A locks 1000 rows, B locks 1500 others past the budget without waiting, A's next 500 wait for B, and both commit	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: documented: A takes FOR SHARE on row 1 and then updates it while B, a writer of the group, waits for row 1: no deadlock on heap, 40P01 here	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: documented: A updates row 1, B locks row 2, A waits for row 2, B updates row 3 of the same group: no deadlock on heap, 40P01 here	15;16;17;18;19	never	-
-row_locking_conc	row_locking_conc	heap control: documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: documented: past the budget, a DELETE of a parent no child references waits on pgcolumnar; heap does not wait	15;16;17;18;19	never	-

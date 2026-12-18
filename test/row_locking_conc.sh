@@ -738,8 +738,8 @@ DFOL=("b:UPDATE %s SET v = 5 WHERE id = 1;" "b:DELETE FROM %s WHERE id = 1;" "c&
 N=$((N + 1)); check "heap control: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits" "$(steps heap "${DFOL[@]}")" "a=ok b=ok c=ok"
 N=$((N + 1)); check "FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits" "$(steps pgcolumnar "${DFOL[@]}")" "a=ok b=ok c=ok"
 KFOL=("b:UPDATE %s SET v = 5 WHERE id = 1;" "b:UPDATE %s SET id = 9001 WHERE id = 1;" "c&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")
-N=$((N + 1)); check "heap control: documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here" "$(steps heap "${KFOL[@]}")" "a=ok b=ok c=ok"
-N=$((N + 1)); check "documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here" "$(steps pgcolumnar "${KFOL[@]}")" "a=ok b=ok c=40001"
+N=$((N + 1)); check "heap control: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key, and returns no row once it commits" "$(steps heap "${KFOL[@]}")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key, and returns no row once it commits" "$(steps pgcolumnar "${KFOL[@]}")" "a=ok b=ok c=ok"
 # #2095 step 4 review, finding 4: arms for the mutants CAPNOSUB, FWDANY and CACHENOCURCID
 CAPSUB=("a:SAVEPOINT s; SELECT v FROM %s WHERE id = 5 FOR KEY SHARE;" "b:UPDATE %s SET v = 7 WHERE id = 5; COMMIT; BEGIN;" "c&:DELETE FROM %s WHERE id = 5;")
 N=$((N + 1)); check "heap control: a DELETE waits for a FOR KEY SHARE taken inside a savepoint that stays open, after a committed non-key UPDATE carried it to the row" "$(steps heap "${CAPSUB[@]}")" "a=ok b=ok c=ok"

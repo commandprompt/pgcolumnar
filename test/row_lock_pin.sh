@@ -371,8 +371,8 @@ in_hold_pins() {
 # changes its key, and commits. a must not be granted a row a committed statement removed
 # (FOLLOWNOLIVE). Heap cannot reach this order: its locker locks the new version at once,
 # so the DELETE waits. The values are heap's once the row is gone: no row for FOR KEY
-# SHARE, 23503 for the child. A changed key is TM_Updated, which READ COMMITTED gives as
-# 40001 by design (section 1, #2425).
+# SHARE, 23503 for the child. A changed key is followed too, since #2425 B recorded a key
+# UPDATE's pointer: the new key fails the check's WHERE, so the child gets 23503 as well.
 # -> "hold:<a at the follow's catalog read> x:<the other statement> a:<a's outcome>
 #     [orphans:<child rows without a parent>]"
 followgone() {
@@ -403,8 +403,8 @@ check "a FOR KEY SHARE paused before the follow tags the new version returns no 
 	"$(followgone fgd plain "DELETE FROM %s WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:ok"
 check "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 23503 when a committed DELETE removed that version meanwhile" \
 	"$(followgone fgf fk "DELETE FROM %s WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:23503 orphans:0"
-check "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 40001 when a committed UPDATE changed that version's key meanwhile" \
-	"$(followgone fgk fk "UPDATE %s SET id = -1 WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:40001 orphans:0"
+check "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 23503 when a committed UPDATE changed that version's key meanwhile" \
+	"$(followgone fgk fk "UPDATE %s SET id = -1 WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:23503 orphans:0"
 # DEF-2 (step 5 review of 15fe279d): a committed non-key UPDATE of the new version moves
 # the follow on to the version after it, as heap's chain walk does, and locks that one:
 # a DELETE of row 1 then waits for a (FOLLOWNOKEY40001).

@@ -4436,7 +4436,20 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	 * missed the shared table is in the catalog already, without the pointer,
 	 * so the buffer is flushed again to put the pointer there too.
 	 */
-	if (!keyUpdate && PgColumnarRowForwardPresent())
+	if (keyUpdate && PgColumnarRowForwardPresent())
+	{
+		/*
+		 * #2425 B: a key UPDATE records its pointer too, as heap sets t_ctid on
+		 * every UPDATE, so a READ COMMITTED writer or locker that waited for it
+		 * follows it (pgcolumnar_row_fate). It goes in the buffer only, flushed
+		 * with the mark before this transaction commits: no reader follows it
+		 * sooner, since a key UPDATE blocks every lock mode until it ends. Its
+		 * KeyShare holders were waited for above, so there is nothing to
+		 * capture, and the follow of K1' still stops at a key UPDATE's mark.
+		 */
+		PgColumnarMarkRowForward(rel, oldRowNumber, rowNumber);
+	}
+	else if (!keyUpdate && PgColumnarRowForwardPresent())
 	{
 		bool		captureNeeded = true;
 
@@ -4644,8 +4657,11 @@ pgcolumnar_follow_release(Relation rel, const FollowTaken *taken, int ntaken,
  *		blocks the lock, as on heap (#2095 step 4 review, finding 2). Wait for
  *		that writer under the caller's wait policy. If it aborted, the version
  *		is live and the lock stands. If it committed, the row is gone: a
- *		DELETE is TM_Deleted, anything else TM_Updated, which under READ
- *		COMMITTED with FIND_LAST_VERSION is 40001, as for the first row.
+ *		DELETE is TM_Deleted, anything else TM_Updated. Under READ COMMITTED
+ *		with FIND_LAST_VERSION a key UPDATE sets *restart to the version it
+ *		replaced, and the caller follows its pointer (#2425 B), as
+ *		heapam_tuple_lock follows t_ctid after heap_lock_tuple's TM_Updated.
+ *		*restart is 0 otherwise.
  */
 /*
  * pgcolumnar_version_in_place
@@ -4740,11 +4756,14 @@ pgcolumnar_gone_result(uint64 storageId, uint64 rowNumber, uint8 kind,
  *		  version before, which the follow already holds (DEF-1);
  *		and a committed non-key UPDATE of this version sets *onward, so the
  *		follow moves on to the version after it and locks that (DEF-2).
+ *		Under FIND_LAST_VERSION any other committed change but a DELETE or a
+ *		move sets *restart to this version and gives TM_Updated: the caller
+ *		follows it as the first row's is followed (#2425 B, a key UPDATE).
  */
 static TM_Result
 pgcolumnar_follow_live(Relation rel, uint64 storageId, uint64 rowNumber,
 					   TransactionId writer, uint8 flags, TM_FailureData *tmfd,
-					   bool *onward)
+					   bool *onward, uint64 *restart)
 {
 	bool		live;
 	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
@@ -4773,6 +4792,12 @@ pgcolumnar_follow_live(Relation rel, uint64 storageId, uint64 rowNumber,
 		*onward = true;
 		return TM_Ok;
 	}
+	if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0 &&
+		kind != PGCOLUMNAR_ROW_MARK_DELETE && kind != PGCOLUMNAR_ROW_MARK_MOVE)
+	{
+		*restart = rowNumber;
+		return TM_Updated;
+	}
 	return pgcolumnar_gone_result(storageId, rowNumber, kind, flags, tmfd);
 }
 
@@ -4780,7 +4805,8 @@ static TM_Result
 pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						  uint64 forward, TransactionId writer, LockTupleMode mode,
 						  LockWaitPolicy wait_policy, uint8 flags,
-						  TM_FailureData *tmfd, TupleTableSlot *slot)
+						  TM_FailureData *tmfd, TupleTableSlot *slot,
+						  uint64 *restart)
 {
 	int			hops;
 	FollowTaken *taken = NULL;	/* rows whose tag/gates this call took fresh */
@@ -4788,6 +4814,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 	int			maxtaken = 0;
 	TM_Result	result;
 
+	*restart = 0;
 	for (hops = 0; hops < 100000; hops++)
 	{
 		TM_Result	r;
@@ -4866,7 +4893,9 @@ reread:
 			bool		onward;
 
 			result = pgcolumnar_follow_live(rel, storageId, row, writer, flags,
-											tmfd, &onward);
+											tmfd, &onward, restart);
+			if (*restart != 0)
+				goto handback;
 			if (!onward)
 				goto done;
 
@@ -4969,9 +4998,12 @@ reread:
 			goto done;
 		}
 		if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
-			ereport(ERROR,
-					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+		{
+			/* #2425 B: a key UPDATE, which the caller follows */
+			*restart = row;
+			result = TM_Updated;
+			goto handback;
+		}
 		result = TM_Updated;
 		goto done;
 	}
@@ -4982,6 +5014,22 @@ reread:
 			 errmsg("columnar: row lock chain of relation \"%s\" is longer than %d versions",
 					RelationGetRelationName(rel), hops)));
 	result = TM_Ok;				/* keep the compiler quiet */
+	goto done;
+
+handback:
+
+	/*
+	 * #2425 B: the chain goes on past a committed key UPDATE, and the caller
+	 * follows it from *restart. The versions this call passed are dead, so
+	 * it holds nothing on them, as heap's chain walk holds nothing on the
+	 * versions it fails on.
+	 */
+	{
+		int			i;
+
+		for (i = 0; i < ntaken; i++)
+			PgColumnarRowTagRelease(rel, taken[i].row, mode, taken[i].fresh);
+	}
 
 done:
 	/* step 4 approval, nit 1: every return frees the list of fresh tags */
@@ -5032,6 +5080,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	CommandId	markCid;
 	PgColumnarPinTaken pinTaken;
 	int			hops = 0;
+	uint64		deadRow;		/* the version the follow goes on from */
+	uint64		restart;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
 	tmfd->xmax = InvalidTransactionId;
@@ -5250,40 +5300,15 @@ next_version:
 	 * TM_Deleted, a move to another partition heap's 40001, and a user's
 	 * UPDATE is followed to its new version, giving back the tag and the pin
 	 * this call took on the dead one, as heap holds nothing on it. A version
-	 * with no known next one (a key UPDATE, an online rewrite) is 40001 here,
-	 * never TM_Updated, which the executor cannot take from this lock.
-	 * Without the flag the kind decides, as pgcolumnar_gone_result says.
+	 * with no known next one (an online rewrite) is 40001 here, never
+	 * TM_Updated, which the executor cannot take from this lock. A key UPDATE
+	 * has a pointer since #2425 B. Without the flag the kind decides, as
+	 * pgcolumnar_gone_result says.
 	 */
 	if (!live && (flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
 	{
-		uint64		next;
-		uint8		fate = pgcolumnar_row_fate(storageId, rowNumber, kind, &next);
-
-		if (fate == PGCOLUMNAR_ROW_MARK_DELETE)
-			return TM_Deleted;
-		if (fate == PGCOLUMNAR_ROW_MARK_MOVE)
-			ereport(ERROR,
-					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-					 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
-		if (next == 0)
-			ereport(ERROR,
-					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
-
-		if (fresh != 0)
-			PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
-		PgColumnarRowGroupPinGiveBack(&pinTaken);
-
-		/* nit 8: never grant past a chain this long */
-		if (++hops >= 100000)
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("columnar: row lock chain of relation \"%s\" is longer than %d versions",
-							RelationGetRelationName(rel), hops)));
-		PgColumnarRowNumberToItemPointer(next, tid);
-		ItemPointerCopy(tid, &tmfd->ctid);
-		tmfd->traversed = true;
-		goto next_version;
+		deadRow = rowNumber;
+		goto follow_chain;
 	}
 	if (!live)
 		return pgcolumnar_gone_result(storageId, rowNumber, kind, flags, tmfd);
@@ -5292,7 +5317,19 @@ next_version:
 	{
 		result = pgcolumnar_follow_forward(rel, storageId, rowNumber, forward,
 										   followWriter, mode, wait_policy,
-										   flags, tmfd, slot);
+										   flags, tmfd, slot, &restart);
+
+		/*
+		 * #2425 B: a later version's committed key UPDATE. The lock goes on
+		 * from the version it replaced, as heapam_tuple_lock follows t_ctid
+		 * when heap_lock_tuple's chain walk gives TM_Updated, and this call
+		 * holds nothing on the row it started from.
+		 */
+		if (restart != 0)
+		{
+			deadRow = restart;
+			goto follow_chain;
+		}
 		if (result != TM_Ok)
 		{
 			/* SKIP LOCKED: a skipped row must not stay locked */
@@ -5325,6 +5362,42 @@ next_version:
 	}
 
 	return TM_Ok;
+
+	/* #2425 C: follow deadRow's fate, under FIND_LAST_VERSION only */
+follow_chain:
+	{
+		uint64		next;
+		uint8		fate = pgcolumnar_row_fate(storageId, deadRow,
+											   deadRow == rowNumber ? kind
+											   : PGCOLUMNAR_ROW_MARK_UNKNOWN,
+											   &next);
+
+		if (fate == PGCOLUMNAR_ROW_MARK_DELETE)
+			return TM_Deleted;
+		if (fate == PGCOLUMNAR_ROW_MARK_MOVE)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
+		if (next == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+
+		if (fresh != 0)
+			PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
+		PgColumnarRowGroupPinGiveBack(&pinTaken);
+
+		/* nit 8: never grant past a chain this long */
+		if (++hops >= 100000)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("columnar: row lock chain of relation \"%s\" is longer than %d versions",
+							RelationGetRelationName(rel), hops)));
+		PgColumnarRowNumberToItemPointer(next, tid);
+		ItemPointerCopy(tid, &tmfd->ctid);
+		tmfd->traversed = true;
+		goto next_version;
+	}
 }
 
 static TM_Result
