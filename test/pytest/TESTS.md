@@ -18353,6 +18353,7 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | --- | --- | --- |
 | NOOP | the callback returns before the walk | the same 11 as main |
 | ONEHOP | the walk stops after one pointer | 2, the two three-UPDATE arms |
+| HOPS2 | the walk stops after two pointers | 1, the four-UPDATE arm (#2514 review, B1) |
 | NOVIS | the walk takes every version, visible or not | 2, the REPEATABLE READ UPDATE and DELETE arms on columnar |
 | SNAPPTR | the pointers are read under the active snapshot, not a dirty one | 1, the `currtid2` from RETURNING arm |
 
@@ -18440,6 +18441,8 @@ Step 6 (#2095): a cursor declared FOR UPDATE, by the custom scan and by an index
 | `test_chain_delete_after_update_columnar` | the same on columnar, as heap does (#2513) |
 | `test_chain_three_updates_heap` | premise: on heap, three UPDATEs ... WHERE CURRENT OF in a row each change the newest version |
 | `test_chain_three_updates_columnar` | the same on columnar, two hops, as heap does (#2513) |
+| `test_chain_four_updates_heap` | premise: on heap, four UPDATEs ... WHERE CURRENT OF in a row each change the newest version |
+| `test_chain_four_updates_columnar` | the same on columnar, three hops, as heap does (#2513) |
 | `test_chain_savepoint_heap` | premise: on heap, after an UPDATE ... WHERE CURRENT OF rolled back to a savepoint, the next one changes the old version and a third the newest |
 | `test_chain_savepoint_columnar` | the same on columnar, as heap does (#2513) |
 | `test_chain_pointers_are_flushed` | on columnar, three UPDATEs ... WHERE CURRENT OF in a row each change the newest version with each earlier one's forward pointer flushed to pgcolumnar.row_forward (#2513) |

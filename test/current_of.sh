@@ -600,6 +600,12 @@ check "premise: on heap, three UPDATEs ... WHERE CURRENT OF in a row each change
 	"$(chain vh "" u1 u2 u3)" "counts:1,1,1|row:4=3"
 check "on columnar, three UPDATEs ... WHERE CURRENT OF in a row each change the newest version, as heap does (#2513)" \
 	"$(chain vc "" u1 u2 u3)" "counts:1,1,1|row:4=3"
+# Three hops: a walk that gives up after two would leave the fourth UPDATE on a
+# removed version, and it would change nothing (#2514 review, B1).
+check "premise: on heap, four UPDATEs ... WHERE CURRENT OF in a row each change the newest version" \
+	"$(chain vh "" u1 u2 u3 u4)" "counts:1,1,1,1|row:4=4"
+check "on columnar, four UPDATEs ... WHERE CURRENT OF in a row each change the newest version, as heap does (#2513)" \
+	"$(chain vc "" u1 u2 u3 u4)" "counts:1,1,1,1|row:4=4"
 # The rolled-back UPDATE's pointer goes with its savepoint, so the old version is the
 # target again; the next UPDATE's own pointer then leads the third to its version.
 check "premise: on heap, after an UPDATE ... WHERE CURRENT OF rolled back to a savepoint, the next one changes the old version and a third the newest" \
