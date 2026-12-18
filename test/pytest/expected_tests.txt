@@ -3291,4 +3291,7 @@ guard_tests 967
 # restated by jdatcmd onto 6ff62e54: 10624 + 16 (this branch's tests) = 10640.
 # restated by jdatcmd onto 1bba570e: 10640 + 15 (this branch's tests) = 10655.
 # restated by jdatcmd onto e212fc99: 10655 + 502 (this branch's tests) = 11157.
-cluster_tests 11157
+# #2513 (OffgridwithJD): 11157 + 17 (test_current_of.py: ten chain tests, heap and columnar for five chains, the
+# flushed-pointer arm, currtid2 from RETURNING 2, the key-UPDATE pair 2, the REPEATABLE READ DELETE pair 2) = 11174.
+# #2514 review B1: + 2 (test_chain_four_updates_heap and _columnar) = 11176.
+cluster_tests 11176
