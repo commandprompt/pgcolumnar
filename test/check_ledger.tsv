@@ -1,3 +1,191 @@
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_extent.c: pgcolumnar_column_extent takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_extent.c: pgcolumnar_column_extent takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	column_extent: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY FROM behind a SHARE lock: a REVOKE that commits while the statement waits for the lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY FROM behind a SHARE lock: a policy that commits while the statement waits for the lock is enforced (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY FROM behind a SHARE lock: no row lands after a REVOKE during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY FROM behind a SHARE lock: no row lands after a policy during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY FROM: a REVOKE that commits while the statement waits for the lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY FROM: no row lands after a REVOKE during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY TO: a REVOKE that commits while the statement waits for the lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core COPY TO: no file is written after a REVOKE during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core INSERT: a REVOKE that commits while the statement waits for the lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core INSERT: a policy that commits during the lock wait refuses the rows (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core INSERT: no row lands after a REVOKE during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core INSERT: no row lands after a policy during the lock wait	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core SELECT on a partitioned table: a REVOKE on the parent that commits while the call waits for a partition's lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core SELECT: a REVOKE that commits while the statement waits for the lock is enforced (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	core SELECT: a policy that commits during the lock wait filters the rows	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_export_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_export_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: no file is written after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_export_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: no file is written after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_export_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_arrow: the served call writes its file	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a REVOKE USAGE ON SERVER that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes its LockRelationOid after the server USAGE check, not before it;columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader who holds USAGE on the server is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader whose USAGE on the server was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: no file is written after a REVOKE USAGE ON SERVER during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes its LockRelationOid after the server USAGE check, not before it;columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: no file is written after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: no file is written after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet.c: pgcolumnar_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: the served call to a server writes its file	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	export_parquet: the served call writes its file	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	get_storage_id: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_relation_storageid takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	get_storage_id: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	get_storage_id: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_import_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_import_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: no row lands after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_import_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: no row lands after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_arrow.c: pgcolumnar_import_arrow takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_arrow: the served call lands its 5 rows	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parquet_reader.c: pgcolumnar_import_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_parquet_reader.c: pgcolumnar_import_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: no row lands after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet_reader.c: pgcolumnar_import_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: no row lands after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_parquet_reader.c: pgcolumnar_import_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	import_parquet: the served call lands its 5 rows	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_copy: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parallel_copy.c: pgcolumnar_parallel_copy does not check INSERT and row-level security again after its ROW EXCLUSIVE locks;c9ec42ba before the review of #2482: no check after the lock waits that follow the first checks
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_copy: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_parallel_copy.c: pgcolumnar_parallel_copy does not check INSERT and row-level security again after its ROW EXCLUSIVE locks;c9ec42ba before the review of #2482: no check after the lock waits that follow the first checks
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_copy: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_copy: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_copy: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_copy: no row lands after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_parallel_copy.c: pgcolumnar_parallel_copy does not check INSERT and row-level security again after its ROW EXCLUSIVE locks;c9ec42ba before the review of #2482: no check after the lock waits that follow the first checks
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_copy: no row lands after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_parallel_copy.c: pgcolumnar_parallel_copy does not check INSERT and row-level security again after its ROW EXCLUSIVE locks;c9ec42ba before the review of #2482: no check after the lock waits that follow the first checks
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_copy: the served call lands its 5 rows	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet on a partitioned table: a REVOKE on the parent that commits while the call waits for a partition's lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet does not check SELECT and row-level security again after pexport_leaf_partitions;c9ec42ba before the review of #2482: no check after the lock waits that follow the first checks
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet on a partitioned table: a reader who holds SELECT on the parent is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet on a partitioned table: a reader whose SELECT on the parent was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet on a partitioned table: no file is written after a REVOKE during a partition's lock wait	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet does not check SELECT and row-level security again after pexport_leaf_partitions;c9ec42ba before the review of #2482: no check after the lock waits that follow the first checks
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet on a partitioned table: the served call writes a file per partition	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: no file is written after a REVOKE during the lock wait	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: no file is written after a policy during the lock wait	15;16;17;18;19	2026-12-14	columnar_parallel_export.c: pgcolumnar_parallel_export_parquet takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	parallel_export_parquet: the served call writes its file	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: column_extent finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: column_extent finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: column_extent queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: column_extent queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY FROM behind a SHARE lock finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY FROM behind a SHARE lock finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY FROM behind a SHARE lock queued on h's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY FROM behind a SHARE lock queued on h's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY FROM finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY FROM queued on h's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY TO finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core COPY TO queued on h's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core INSERT finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core INSERT queued on h's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core INSERT under a policy finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core INSERT under a policy queued on h's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT on a partitioned table finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT on a partitioned table queued on a partition's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT queued on h's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT under a policy finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: core SELECT under a policy queued on h's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_arrow finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_arrow finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_arrow queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_arrow queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet to a server finished after the REVOKE USAGE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: export_parquet to a server queued on t's lock behind the uncommitted REVOKE USAGE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: get_storage_id finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: get_storage_id queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_arrow finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_arrow finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_arrow queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_arrow queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_parquet finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_parquet finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_parquet queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: import_parquet queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_copy finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_copy finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_copy queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_copy queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet on a partitioned table finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet on a partitioned table queued on a partition's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: parallel_export_parquet queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: read_projection finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: read_projection finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: read_projection queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: read_projection queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: reconstruct_via_projection finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: reconstruct_via_projection finished after the policy committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: reconstruct_via_projection queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: reconstruct_via_projection queued on t's lock behind the uncommitted policy	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_groups finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_groups on a partitioned table finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_groups on a partitioned table queued on a partition's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_groups queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_leaves on a partitioned table finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_leaves on a partitioned table queued on a partition's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_retired finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_retired has a retired group to report	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_retired on a partitioned table finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_retired on a partitioned table has a retired group to report	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_retired on a partitioned table queued on a partition's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: rollup_source_retired queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: sort_status finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: sort_status queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: stats finished after the REVOKE committed	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	premise: stats queued on t's lock behind the uncommitted REVOKE	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_projection.c: pgcolumnar_read_projection takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_projection.c: pgcolumnar_read_projection takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	read_projection: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_projection.c: pgcolumnar_reconstruct_via_projection takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a policy that commits while the call waits for the lock is enforced (0A000)	15;16;17;18;19	2026-12-14	columnar_projection.c: pgcolumnar_reconstruct_via_projection takes no LockRelationOid before its checks;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a reader under a policy committed before the call is refused (0A000)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	reconstruct_via_projection: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_groups on a partitioned table: a REVOKE on the parent that commits while the call waits for a partition's lock is enforced (42501)	15;16;17;18;19	2026-12-14	pgcolumnar--1.0-alpha5.sql: rollup_source_leaves does not call require_caller_select again after pg_partition_tree locks the leaves;c9ec42ba before the review of #2482: no check after the lock waits that follow the first checks
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_groups on a partitioned table: a reader who holds SELECT on the parent is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_groups on a partitioned table: a reader whose SELECT on the parent was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_groups: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_require_caller_select takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_groups: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_groups: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_leaves on a partitioned table: a REVOKE on the parent that commits while the call waits for a partition's lock is enforced (42501)	15;16;17;18;19	2026-12-14	pgcolumnar--1.0-alpha5.sql: rollup_source_leaves does not call require_caller_select again after pg_partition_tree locks the leaves;c9ec42ba before the review of #2482: no check after the lock waits that follow the first checks
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_leaves on a partitioned table: a reader who holds SELECT on the parent is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_leaves on a partitioned table: a reader whose SELECT on the parent was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_retired on a partitioned table: a REVOKE on the parent that commits while the call waits for a partition's lock is enforced (42501)	15;16;17;18;19	2026-12-14	pgcolumnar--1.0-alpha5.sql: rollup_source_leaves does not call require_caller_select again after pg_partition_tree locks the leaves;c9ec42ba before the review of #2482: no check after the lock waits that follow the first checks
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_retired on a partitioned table: a reader who holds SELECT on the parent is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_retired on a partitioned table: a reader whose SELECT on the parent was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_retired: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_require_caller_select takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_retired: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	rollup_source_retired: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	sort_status: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_require_caller_select takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	sort_status: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	sort_status: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	stats: a REVOKE that commits while the call waits for the lock is enforced (42501)	15;16;17;18;19	2026-12-14	columnar_vacuum.c: pgcolumnar_require_caller_select takes no LockRelationOid before its check;main before #2476: privileges, row-level security and the server's USAGE checked before the relation lock
+acl_recheck_after_lock	acl_recheck_after_lock	stats: a reader who holds the privilege is served	15;16;17;18;19	never	-
+acl_recheck_after_lock	acl_recheck_after_lock	stats: a reader whose privilege was revoked before the call is refused (42501)	15;16;17;18;19	never	-
 advisory_lock_class	advisory_lock_class	a bulk UPDATE of 200000 rows holds one row-identity lock per bucket, row_lock_buckets of them	15;16;17;18;19	2026-10-15	columnar_row_lock.c: the row-identity bucket taken as the key mod 4294967291, not mod row_lock_buckets (one lock per row)
 advisory_lock_class	advisory_lock_class	a duplicate key is still rejected	15;16;17;18;19	never	-
 advisory_lock_class	advisory_lock_class	a user advisory lock on that tag does not block a columnar insert	15;16;17;18;19	2026-10-15	PGCOLUMNAR_LOCKCLASS_UNIQUE_KEY 103 changed to 2, the #430 defect (src/columnar.h)
@@ -810,6 +998,52 @@ autovacuum_expire	autovacuum_expire	the maintenance launcher is running	15;16;17
 autovacuum_expire	autovacuum_expire	yield: and it was granted fast (<= 8s, far under the 30s hold)	15;16;17;18;19	2026-10-12	the daemon worker no longer sets PROC_IS_AUTOVACUUM, so core never cancels it for a stronger lock
 autovacuum_expire	autovacuum_expire	yield: the AccessExclusive lock on a table in expire was granted	15;16;17;18;19	2026-10-12	the daemon worker no longer sets PROC_IS_AUTOVACUUM, so core never cancels it for a stronger lock
 autovacuum_expire	autovacuum_expire	yield: the daemon logged cancelling expire	15;16;17;18;19	2026-10-12	pgcolumnar_maintenance_hold removed from expire, so the daemon holds no lock inside expire long enough to yield;the daemon never runs expire, its call guarded by false;the daemon runs expire on every table and PgColumnarReadTtl invents a 1 day retention on ts where none is declared;the daemon worker no longer sets PROC_IS_AUTOVACUUM, so core never cancels it for a stronger lock;the daemon's 'skipped expire on <t>' LOG line removed
+autovacuum_sort_key	autovacuum_sort_key	comma: the daemon kept av_comma's declared key and curve	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted
+autovacuum_sort_key	autovacuum_sort_key	comma: the daemon laid av_comma out row for row as the explicit recluster laid out ref_comma	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	comma: the daemon reclustered av_comma (its appended tail folded to 0)	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	control: comma: an explicit recluster on the same key runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: comma: the daemon left ref_comma alone	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: comma: the explicit recluster folded ref_comma's tail	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: comma: the explicit recluster kept the declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: hilbert: an explicit recluster on the same key runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: hilbert: the daemon left ref_hilbert alone	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: hilbert: the explicit recluster folded ref_hilbert's tail	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: hilbert: the explicit recluster kept the declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: multi: an explicit recluster on the same key runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: multi: the daemon left ref_multi alone	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: multi: the explicit recluster folded ref_multi's tail	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: multi: the explicit recluster kept the declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: quote: an explicit recluster on the same key runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: quote: the daemon left ref_quote alone	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: quote: the explicit recluster folded ref_quote's tail	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: quote: the explicit recluster kept the declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	control: the set oracle is order-blind by design	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	hilbert: the daemon kept av_hilbert's declared key and curve	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted
+autovacuum_sort_key	autovacuum_sort_key	hilbert: the daemon laid av_hilbert out row for row as the explicit recluster laid out ref_hilbert	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	hilbert: the daemon reclustered av_hilbert (its appended tail folded to 0)	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	multi: the daemon kept av_multi's declared key and curve	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted
+autovacuum_sort_key	autovacuum_sort_key	multi: the daemon laid av_multi out row for row as the explicit recluster laid out ref_multi	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key joined on ',' and split again by string_to_array (main before #2487);columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	multi: the daemon reclustered av_multi (its appended tail folded to 0)	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	premise: comma: av_comma is not laid out as ref_comma before the daemon runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: comma: av_comma records its declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: comma: the daemon will find av_comma due a recluster and not a compaction	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: hilbert: av_hilbert is not laid out as ref_hilbert before the daemon runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: hilbert: av_hilbert records its declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: hilbert: the daemon will find av_hilbert due a recluster and not a compaction	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: multi: av_multi is not laid out as ref_multi before the daemon runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: multi: av_multi records its declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: multi: the daemon will find av_multi due a recluster and not a compaction	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: quote: av_quote is not laid out as ref_quote before the daemon runs	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: quote: av_quote records its declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: quote: the daemon will find av_quote due a recluster and not a compaction	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: the daemon is off while the fixtures are built	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: the maintenance launcher is running	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: the ordered oracle agrees with itself	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	premise: the ordered oracle is order-sensitive	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	quote: the daemon kept av_quote's declared key and curve	15;16;17;18;19	never	-
+autovacuum_sort_key	autovacuum_sort_key	quote: the daemon laid av_quote out row for row as the explicit recluster laid out ref_quote	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	quote: the daemon reclustered av_quote (its appended tail folded to 0)	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the key handed over as an array literal built from the joined names, unquoted;columnar_autovacuum.c: the key array passed without VARIADIC
+autovacuum_sort_key	autovacuum_sort_key	the daemon is now on	15;16;17;18;19	never	-
 autovacuum_verb_txn	autovacuum_verb_txn	a LOCK TABLE with a 1 s deadlock_timeout was granted beside the paused compact_rewrite	15;16;17;18;19	never	-
 autovacuum_verb_txn	autovacuum_verb_txn	after its cancelled compact_rewrite, the daemon's next verb on dl is the next pass's compact_rewrite, not a recluster	15;16;17;18;19	2026-11-27	columnar_autovacuum.c: a failed or cancelled compact_rewrite does not end the table's pass (recluster runs after it)
 autovacuum_verb_txn	autovacuum_verb_txn	and that writer commits	15;16;17;18;19	never	-
@@ -884,7 +1118,7 @@ avro_deflate	avro_deflate	a statement_timeout mid-inflate of a 200 MiB Avro defl
 avro_deflate	avro_deflate	a truncated Avro deflate block is refused XX001 naming the file	15;16;17;18;19	2026-12-05	columnar_avro.c: av_inflate before #2400, with malloc'd zlib state, no interrupt check and errors that name no file;columnar_avro.c: the truncated-deflate-block error without the file's name;columnar_avro.c: zs.zfree left unset, so zlib frees palloc'd memory with free()
 avro_deflate	avro_deflate	an Avro deflate block one MiB past the 256 MiB block limit is refused 54000 naming the file	15;16;17;18;19	2026-12-05	columnar_avro.c: av_inflate before #2400, with malloc'd zlib state, no interrupt check and errors that name no file;columnar_avro.c: av_inflate's block-limit error without the file's name;columnar_avro.c: zs.zfree left unset, so zlib frees palloc'd memory with free()
 avro_deflate	avro_deflate	no backend died on any of these files	15;16;17;18;19	2026-12-05	columnar_avro.c: zs.zfree left unset, so zlib frees palloc'd memory with free()
-avro_deflate	avro_deflate	one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 120 ms (refused 0A000 without zlib)	15;16;17;18;19	2026-12-05	columnar_avro.c: zs.zfree left unset, so zlib frees palloc'd memory with free()
+avro_deflate	avro_deflate	one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 80 ms (refused 0A000 without zlib)	15;16;17;18;19	2026-12-16	columnar_avro.c: zs.zfree left unset, so zlib frees palloc'd memory with free()
 avro_deflate	avro_deflate	premise: Python's zlib refuses the corrupt block, finds the truncated one short, and inflates the rest to their stated sizes	15;16;17;18;19	never	-
 avro_deflate	avro_deflate	premise: each of 200 reads of the 200 MiB block under the address-space limit fails 53200, out of memory mid-inflate (0A000 without zlib)	15;16;17;18;19	never	-
 avro_deflate	avro_deflate	premise: each of 200 reads of the control file fails XX001, refused before zlib starts (0A000 without zlib)	15;16;17;18;19	never	-
@@ -990,6 +1224,12 @@ bench_guards	bench_guards	[run_bench_readstream.sh] and lets a non-assert build 
 bench_guards	bench_guards	[run_bench_readstream.sh] and offers a named override rather than only refusing	15;16;17;18;19	2026-10-21	bench/run_*.sh: every runner ignores its ALLOW_CASSERT override
 bench_guards	bench_guards	[run_bench_readstream.sh] refuses an assert build rather than documenting the requirement	15;16;17;18;19	never	-
 bench_guards	bench_guards	[run_bench_readstream.sh] refuses when it CANNOT TELL, rather than treating that as a pass	15;16;17;18;19	2026-10-21	bench/run_*.sh: in every runner, an empty --configure capture is no longer refused
+bench_guards	bench_guards	[run_bench_width.sh] and does not decide from an unbuffered pipe into grep -c	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] and exits non-zero rather than warning past it	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] and lets a non-assert build through	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] and offers a named override rather than only refusing	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] refuses an assert build rather than documenting the requirement	15;16;17;18;19	never	-
+bench_guards	bench_guards	[run_bench_width.sh] refuses when it CANNOT TELL, rather than treating that as a pass	15;16;17;18;19	never	-
 bench_guards	bench_guards	[run_clickbench.sh] and does not decide from an unbuffered pipe into grep -c	15;16;17;18;19	2026-10-21	bench/run_*.sh: every runner decides from pg_config --configure piped straight into grep -c
 bench_guards	bench_guards	[run_clickbench.sh] and exits non-zero rather than warning past it	15;16;17;18;19	2026-10-21	bench/run_*.sh: in every runner, the assert-build refusal warns past it (its exit 1 became true)
 bench_guards	bench_guards	[run_clickbench.sh] and lets a non-assert build through	15;16;17;18;19	2026-10-21	bench/run_*.sh: every runner refuses every build as an assert build (over-applied)
@@ -1396,6 +1636,22 @@ cluster_key_types	cluster_key_types	recluster_hilbert accepts a uuid key beside 
 cluster_key_types	cluster_key_types	recluster_hilbert on the n key keeps every row	15;16;17;18;19	never	-
 cluster_key_types	cluster_key_types	recluster_hilbert on the t key keeps every row	15;16;17;18;19	never	-
 cluster_key_types	cluster_key_types	recluster_hilbert on the u key keeps every row	15;16;17;18;19	never	-
+cluster_virtual_generated	cluster_virtual_generated	stored generated: cluster accepts stored column and records zorder	15;16;17;18;19	never	-
+cluster_virtual_generated	cluster_virtual_generated	stored generated: cluster_hilbert accepts stored column and records hilbert	15;16;17;18;19	never	-
+cluster_virtual_generated	cluster_virtual_generated	stored generated: recluster accepts stored column and rewrites groups	15;16;17;18;19	never	-
+cluster_virtual_generated	cluster_virtual_generated	stored generated: recluster_hilbert accepts stored column and rewrites groups	15;16;17;18;19	never	-
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: cluster refuses virtual column in second position with 22023	15;16;17;18;19	2026-12-15	main dea658b5 (#2505): cluster_verb_validate accepted virtual generated column, rewrote storage and stamped sorted_by
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: cluster refuses virtual column with 22023	15;16;17;18;19	2026-12-15	main dea658b5 (#2505): cluster_verb_validate accepted virtual generated column, rewrote storage and stamped sorted_by
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: cluster_hilbert refuses virtual column in second position with 22023	15;16;17;18;19	2026-12-15	main dea658b5 (#2505): cluster_verb_validate accepted virtual generated column, rewrote storage and stamped sorted_by
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: cluster_hilbert refuses virtual column with 22023	15;16;17;18;19	2026-12-15	main dea658b5 (#2505): cluster_verb_validate accepted virtual generated column, rewrote storage and stamped sorted_by
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: non-virtual base column on same table still clusters	15;16;17;18;19	never	-
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: premise no chunk stored for virtual columns	15;16;17;18;19	never	-
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: recluster refuses virtual column in second position with 22023	15;16;17;18;19	2026-12-15	main dea658b5 (#2505): cluster_verb_validate accepted virtual generated column, rewrote groups and stamped sorted_by
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: recluster refuses virtual column with 22023	15;16;17;18;19	2026-12-15	main dea658b5 (#2505): cluster_verb_validate accepted virtual generated column, rewrote groups and stamped sorted_by
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: recluster_hilbert refuses virtual column in second position with 22023	15;16;17;18;19	2026-12-15	main dea658b5 (#2505): cluster_verb_validate accepted virtual generated column, rewrote groups and stamped sorted_by
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: recluster_hilbert refuses virtual column with 22023	15;16;17;18;19	2026-12-15	main dea658b5 (#2505): cluster_verb_validate accepted virtual generated column, rewrote groups and stamped sorted_by
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: unsupported-type virtual column reports 22023 before 0A000	15;16;17;18;19	2026-12-15	main dea658b5 (#2505): unsupported-type virtual column raised 0A000 hinting vacuum_sorted instead of 22023
+cluster_virtual_generated	cluster_virtual_generated	virtual generated: vacuum_sorted control refuses virtual column with 22023	15;16;17;18;19	never	-
 codec_untrusted_sizes	codec_untrusted_sizes	4000 BROTLI reads whose output buffer cannot be allocated grow one backend by under 2 MiB more than 4000 LZ4_RAW reads that fail the same way	15;16;17;18;19	2026-12-07	columnar_parquet_codec.c: BROTLI decoder state on brotli's default malloc, not palloc
 codec_untrusted_sizes	codec_untrusted_sizes	4000 GZIP reads whose output buffer cannot be allocated grow one backend by under 2 MiB more than 4000 LZ4_RAW reads that fail the same way	15;16;17;18;19	2026-12-07	columnar_parquet_codec.c and columnar_avro.c before #2433 (main 9afdd9b6);columnar_parquet_codec.c: GZIP without the palloc allocator, so zlib mallocs its state
 codec_untrusted_sizes	codec_untrusted_sizes	4000 ZSTD reads whose output buffer cannot be allocated grow one backend by under 2 MiB more than 4000 LZ4_RAW reads that fail the same way	15;16;17;18;19	2026-12-07	columnar_parquet_codec.c: the ZSTD context freed only on success, not in PG_FINALLY
@@ -1690,6 +1946,8 @@ create_with_options	create_with_options	a refused CREATE leaves neither a table 
 create_with_options	create_with_options	a sub-partitioned parent takes the defaults and passes them on	15;16;17;18;19	2026-12-02	M0 main d7de997f: core refuses the names in WITH and SET and set_options refuses a partitioned parent (main);M1 PgColumnarOptionsBefore never strips a CREATE TABLE's options;M2 pgcolumnar_inherit_options returns before copying the parent's row
 create_with_options	create_with_options	a temporary table takes WITH options too	15;16;17;18;19	2026-12-02	M0 main d7de997f: core refuses the names in WITH and SET and set_options refuses a partitioned parent (main);M1 PgColumnarOptionsBefore never strips a CREATE TABLE's options
 create_with_options	create_with_options	after the restore a WITH-created table still writes with its options: 5000 more rows make 5 more row groups	15;16;17;18;19	2026-12-02	M0 main d7de997f: core refuses the names in WITH and SET and set_options refuses a partitioned parent (main);M1 PgColumnarOptionsBefore never strips a CREATE TABLE's options
+create_with_options	create_with_options	an ALTER TABLE ... SET made only of pgcolumnar options fires no event trigger (a documented limit)	15;16;17;18;19	2026-12-14	NOSKIP: an options-only ALTER TABLE is sent on to core with no subcommands, and fires the trigger
+create_with_options	create_with_options	an ALTER TABLE ... SET that also sets a core option fires the event trigger	15;16;17;18;19	never	-
 create_with_options	create_with_options	an integer option that is not a number is refused with 22023	15;16;17;18;19	never	-
 create_with_options	create_with_options	an option given twice is refused with 22023	15;16;17;18;19	never	-
 create_with_options	create_with_options	an option with no value is refused with 22023	15;16;17;18;19	never	-
@@ -1713,6 +1971,7 @@ create_with_options	create_with_options	encode_effort = 'fast' from WITH stores 
 create_with_options	create_with_options	every options row survives the round trip	15;16;17;18;19	never	-
 create_with_options	create_with_options	every partition partition_create_ahead made takes the parent's defaults	15;16;17;18;19	2026-12-02	M0 main d7de997f: core refuses the names in WITH and SET and set_options refuses a partitioned parent (main);M2 pgcolumnar_inherit_options returns before copying the parent's row
 create_with_options	create_with_options	expire() retires the old row group under the retention WITH declared	15;16;17;18;19	2026-12-02	M0 main d7de997f: core refuses the names in WITH and SET and set_options refuses a partitioned parent (main);M1 PgColumnarOptionsBefore never strips a CREATE TABLE's options
+create_with_options	create_with_options	heap control: ALTER TABLE ... SET (fillfactor) on a heap table fires a ddl_command_end event trigger	15;16;17;18;19	never	-
 create_with_options	create_with_options	invalid chunk_group_row_limit: CREATE ... WITH, ALTER TABLE ... SET and set_options all refuse it with 22023	15;16;17;18;19	2026-12-02	M0 main d7de997f: core refuses the names in WITH and SET and set_options refuses a partitioned parent (main)
 create_with_options	create_with_options	invalid compression: CREATE ... WITH, ALTER TABLE ... SET and set_options all refuse it with 22023	15;16;17;18;19	2026-12-02	M0 main d7de997f: core refuses the names in WITH and SET and set_options refuses a partitioned parent (main)
 create_with_options	create_with_options	invalid compression_level: CREATE ... WITH, ALTER TABLE ... SET and set_options all refuse it with 22023	15;16;17;18;19	2026-12-02	M0 main d7de997f: core refuses the names in WITH and SET and set_options refuses a partitioned parent (main)
@@ -2612,6 +2871,7 @@ entry_point_privilege	entry_point_privilege	read_projection refuses an unprivile
 entry_point_privilege	entry_point_privilege	recluster_hilbert refuses an unprivileged caller with 42501	15;16;17;18;19	2026-10-14	cluster_verb_validate without its owner check
 entry_point_privilege	entry_point_privilege	reconstruct_via_projection refuses an unprivileged caller with 42501	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	require_caller_select refuses an unprivileged caller with 42501	15;16;17;18;19	2026-10-14	require_caller_select checks nothing
+entry_point_privilege	entry_point_privilege	require_options_owner refuses an unprivileged caller with 42501	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing
 entry_point_privilege	entry_point_privilege	the catalog and the install script agree on the symbol set	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the catalog-governed class is the six from #560	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call cluster_hilbert, so a refusal below is a refusal	15;16;17;18;19	never	-
@@ -2620,10 +2880,11 @@ entry_point_privilege	entry_point_privilege	the owner can call read_projection, 
 entry_point_privilege	entry_point_privilege	the owner can call recluster_hilbert, so a refusal below is a refusal	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call reconstruct_via_projection, so a refusal below is a refusal	15;16;17;18;19	2026-10-14	reconstruct_via_projection refuses even a superuser owner
 entry_point_privilege	entry_point_privilege	the owner can call require_caller_select, so a refusal below is a refusal	15;16;17;18;19	never	-
+entry_point_privilege	entry_point_privilege	the owner can call require_options_owner, so a refusal below is a refusal	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call truncate, so a refusal below is a refusal	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call vm_is_visible, so a refusal below is a refusal	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	the owner can call vm_selftest, so a refusal below is a refusal	15;16;17;18;19	never	-
-entry_point_privilege	entry_point_privilege	the relation-by-other-means class is the three that are known	15;16;17;18;19	never	-
+entry_point_privilege	entry_point_privilege	the relation-by-other-means class is the two that are known	15;16;17;18;19	never	-
 entry_point_privilege	entry_point_privilege	truncate refuses an unprivileged caller with 42501	15;16;17;18;19	2026-10-14	truncate without its owner check
 entry_point_privilege	entry_point_privilege	vm_is_visible refuses an unprivileged caller with 42501	15;16;17;18;19	2026-10-14	vm_is_visible without its owner check
 entry_point_privilege	entry_point_privilege	vm_selftest refuses an unprivileged caller with 42501	15;16;17;18;19	never	-
@@ -2678,6 +2939,54 @@ export_sink	export_sink	measured arrow size supports a mid-batch injection point
 export_sink	export_sink	no temp debris after successful exports	15;16;17;18;19	2026-10-21	the sink's finish never renames the temp file to the final name
 export_sink	export_sink	parquet export succeeds through the sink	15;16;17;18;19	never	-
 export_sink	export_sink	parquet round-trip hash-matches the source	15;16;17;18;19	2026-10-21	the sink's finish never renames the temp file to the final name
+export_virtual_generated	export_virtual_generated	premise: virtual columns have no stored chunks while base columns do	15;16;17;18;19	never	-
+export_virtual_generated	export_virtual_generated	stored generated: export_arrow matches SELECT	15;16;17;18;19	never	-
+export_virtual_generated	export_virtual_generated	stored generated: export_parquet matches SELECT	15;16;17;18;19	never	-
+export_virtual_generated	export_virtual_generated	stored generated: parallel_export_parquet matches SELECT	15;16;17;18;19	never	-
+export_virtual_generated	export_virtual_generated	virtual generated: export_arrow (file) matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: export_arrow writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: export_arrow (stream) matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: export_arrow writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: export_arrow leaves no file on expression error	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: failing virtual expression is never evaluated so file is written
+export_virtual_generated	export_virtual_generated	virtual generated: export_arrow raises on failing expression (22012)	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: failing virtual expression is never evaluated (returns ok instead of 22012)
+export_virtual_generated	export_virtual_generated	virtual generated: export_parquet leaves no file on expression error	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: failing virtual expression is never evaluated so file is written
+export_virtual_generated	export_virtual_generated	virtual generated: export_parquet matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: export_parquet writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: export_parquet raises on failing expression (22012)	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: failing virtual expression is never evaluated (returns ok instead of 22012)
+export_virtual_generated	export_virtual_generated	virtual generated: export_parquet writes accurate column statistics	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: all-NULL Parquet column stats make FDW filter return 0 rows
+export_virtual_generated	export_virtual_generated	virtual generated: parallel_export_parquet (partitioned, reordered leaf) matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: parallel_export_parquet writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: parallel_export_parquet (single table) matches SELECT	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: parallel_export_parquet writes NULL for every PG18+ VIRTUAL generated column
+export_virtual_generated	export_virtual_generated	virtual generated: session recovers after SAVEPOINT rollback of expression error	15;16;17;18;19	2026-12-15	main a2dd2c58 without the fix: subsequent export_parquet writes NULL for every virtual column
+extension_function_search_path	extension_function_search_path	ALTER PUBLICATION: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	columnar_tableam.c: pgcolumnar_publication_members without its pin;columnar_tableam.c: pgcolumnar_warn_publication_coverage without its pin;f3ff190a: the publication member check runs under the caller's search_path
+extension_function_search_path	extension_function_search_path	ALTER TABLE RESET: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	columnar_reloptions.c: pgcolumnar_pin_search_path sets no search_path;main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
+extension_function_search_path	extension_function_search_path	ALTER TABLE RESET: the option is cleared	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	ALTER TABLE SET: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
+extension_function_search_path	extension_function_search_path	ALTER TABLE SET: the option is stored	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	CREATE PUBLICATION: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	columnar_tableam.c: pgcolumnar_warn_publication_coverage without its pin;f3ff190a: the publication member check runs under the caller's search_path
+extension_function_search_path	extension_function_search_path	PARTITION OF: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	columnar_reloptions.c: pgcolumnar_pin_search_path sets no search_path;main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
+extension_function_search_path	extension_function_search_path	PARTITION OF: the partition takes the parent's options	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	alter_table_set_access_method: a text argument still resolves	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	alter_table_set_access_method: an unqualified name is converted, rows kept	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	alter_table_set_access_method: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
+extension_function_search_path	extension_function_search_path	analyze: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
+extension_function_search_path	extension_function_search_path	analyze: statistics are written for every column	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	control: core VACUUM FULL, ALTER TABLE SET and ANALYZE use nothing in the caller's search_path	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	every extension function but the row loaders and those typed internal or as a handler pins search_path to pg_catalog, pg_temp	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path;pgcolumnar--1.0-alpha5.sql: an added function with no SET search_path;pgcolumnar--1.0-alpha5.sql: set_options without its SET search_path;pgcolumnar--1.0-alpha5.sql: vacuum_full without its SET search_path
+extension_function_search_path	extension_function_search_path	every other function, called on real data, uses nothing in the caller's search_path	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	maintenance daemon: nothing in the database's search_path is used	15;16;17;18;19	2026-12-14	columnar_autovacuum.c: the worker without its search_path setting;main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
+extension_function_search_path	extension_function_search_path	maintenance daemon: the pass compacted the table	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	premise: ALTER PUBLICATION ran the member check, which warns about the pgcolumnar tables	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	premise: CREATE PUBLICATION ran the member check, which warns about the pgcolumnar tables	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	premise: each probe answers as pg_catalog would	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	premise: each probe, called under the caller's search_path, records itself	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	premise: the =(oid,integer) probe answers as pg_catalog would and records itself	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	premise: the catalog arm reads at least 85 of the extension's functions	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	rebuild_projections: a present projection is counted as not rebuilt and still reads	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	rebuild_projections: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
+extension_function_search_path	extension_function_search_path	reset_options: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path
+extension_function_search_path	extension_function_search_path	reset_options: the option is cleared	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	row loaders: import_parquet fires the table's trigger under the caller's search_path	15;16;17;18;19	2026-12-14	pgcolumnar--1.0-alpha5.sql: import_parquet with SET search_path = pg_catalog, pg_temp
+extension_function_search_path	extension_function_search_path	set_options: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path;pgcolumnar--1.0-alpha5.sql: set_options without its SET search_path
+extension_function_search_path	extension_function_search_path	set_options: the option is stored	15;16;17;18;19	never	-
+extension_function_search_path	extension_function_search_path	vacuum_full: nothing in the caller's search_path is used	15;16;17;18;19	2026-12-14	main e13369d1: the extension's functions and its SPI SQL run under the caller's search_path;pgcolumnar--1.0-alpha5.sql: vacuum_full without its SET search_path
+extension_function_search_path	extension_function_search_path	vacuum_full: the schema's table has no deleted rows left	15;16;17;18;19	never	-
 fdw_plan_privilege	fdw_plan_privilege	a privileged planner estimates the Iceberg table from its manifests	15;16;17;18;19	never	-
 fdw_plan_privilege	fdw_plan_privilege	a privileged planner estimates the Parquet table from the file's size	15;16;17;18;19	never	-
 fdw_plan_privilege	fdw_plan_privilege	an unprivileged planner gets the flat Parquet estimate	15;16;17;18;19	2026-10-14	the Parquet planner stats the file for any role (no pg_read_server_files gate)
@@ -4298,6 +4607,173 @@ harness_selftest	670-a-twin-the-sweep-cannot-measure-says-why	the unmeasured ver
 harness_selftest	670-a-twin-the-sweep-cannot-measure-says-why	the unmeasured verdict: an unset S3 integration endpoint is accepted	15;16;17;18;19	2026-12-07	pgc_twin_unmeasured_verdict answers refused for every reason
 harness_selftest	670-a-twin-the-sweep-cannot-measure-says-why	the unmeasured verdict: the opt-in arms that need several GB are accepted	15;16;17;18;19	2026-12-07	pgc_twin_unmeasured_verdict answers refused for every reason
 harness_selftest	670-a-twin-the-sweep-cannot-measure-says-why	the unmeasured verdict: the timing flag the sweep sets is accepted	15;16;17;18;19	2026-12-07	pgc_twin_unmeasured_verdict answers refused for every reason
+hash_fn_query	hash_fn_query	cmp: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	cmp: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	cmp: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	cmp: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	cmp: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	cmp: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	cmp: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	exc: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	exc: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	perform: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	perform: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	premise: exc: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: perform: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: seen: both inserts succeed and the hash function ran once a row on each side	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: self: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: subq: the columnar table's column carries bloom filters	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	premise: write: both hash functions are VOLATILE	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	seen: a read inside a hash function sees none of its statement's buffered rows, where heap sees every row so far (documented limit)	15;16;17;18;19	2026-12-14	SCANFLUSH (PG 18.7) - the busy skip in PgColumnarFlushWriteStateForRelation removed so the nested read re-entered the buffer
+hash_fn_query	hash_fn_query	self: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	self: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	self: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: COPY: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: COPY: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: COPY: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: UPDATE: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: UPDATE: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: UPDATE: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: VACUUM FULL: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: VACUUM FULL: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: VACUUM FULL: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a 20-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a 20-row INSERT: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a 20-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a DELETE then compact_rewrite: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a DELETE then compact_rewrite: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a DELETE then compact_rewrite: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a read back by equality: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a read back by equality: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: a read back by equality: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a second single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a second single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a second single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a single-row INSERT: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a single-row INSERT: the rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: a single-row INSERT: the statement succeeds, as heap's does	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: an INSERT crossing chunk-group and row-group flushes: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: an INSERT crossing chunk-group and row-group flushes: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: an INSERT crossing chunk-group and row-group flushes: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: merge_small_groups: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	subq: merge_small_groups: the rows match heap's	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	subq: merge_small_groups: the statement succeeds, as heap's does	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	wait: a statement_timeout cancels a write whose hash function runs a query	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	wait: no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7) - no busy guard so a support function query flushed the buffer mid-row
+hash_fn_query	hash_fn_query	wait: the cancel lands within 10 seconds	15;16;17;18;19	2026-12-14	main 3268934d (PG 18.7 cassert) - no busy guard so a support function query flushed the buffer mid-row and the backend spun
+hash_fn_query	hash_fn_query	wait: the table is writable and readable after the cancel	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: a hash function that inserts into its own columnar table is refused with 55000	15;16;17;18;19	2026-12-15	NOROWREFUSE (PG 18.7) - the 55000 refusal in PgColumnarWriteRow removed so write_state_enter raised XX000 re-entered
+hash_fn_query	hash_fn_query	write: heap takes the same write through its hash index	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: inside an EXCEPTION block the columnar rows match heap's	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: inside an EXCEPTION block the same write succeeds on columnar, as on heap	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: no backend terminated by signal and no TRAP	15;16;17;18;19	never	-
+hash_fn_query	hash_fn_query	write: the refused statement leaves the columnar table empty	15;16;17;18;19	never	-
 hilbert_curve	hilbert_curve	C0 premise: the battery encoded every case and every point	15;16;17;18;19	never	-
 hilbert_curve	hilbert_curve	C0 premise: the encoder was called once per point	15;16;17;18;19	never	-
 hilbert_curve	hilbert_curve	C1 the Hilbert index set is exactly the contiguous range	15;16;17;18;19	2026-10-21	columnar_curve.c: the transpose clears the top bit of X[0], so curve indices collide
@@ -6225,14 +6701,14 @@ maintenance_runs_as_owner	maintenance_runs_as_owner	add_projection: a non-owner 
 maintenance_runs_as_owner	maintenance_runs_as_owner	add_projection: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: caller role unchanged after refusal	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: every evaluation ran as the owner, security-restricted	15;16;17;18;19	never	-
-maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: every evaluation ran under the pinned search_path pg_catalog, pg_temp	15;16;17;18;19	2026-12-16	pgcolumnar--1.0-alpha5.sql: the verb functions without SET search_path (PG 15 and 16)
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: the caller is the current user again once it returns	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster: the caller's search_path is back once it returns	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: caller role unchanged after refusal	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: every evaluation ran as the owner, security-restricted	15;16;17;18;19	never	-
-maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: every evaluation ran under the pinned search_path pg_catalog, pg_temp	15;16;17;18;19	2026-12-16	pgcolumnar--1.0-alpha5.sql: the verb functions without SET search_path (PG 15 and 16)
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	cluster_hilbert: the caller is the current user again once it returns	15;16;17;18;19	never	-
@@ -6248,7 +6724,7 @@ maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: caller role
 maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: current_user is the caller again after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
 maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: current_user is the caller again after savepoint rollback	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: every evaluation ran as the owner, security-restricted	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner switches to the caller instead of relowner;columnar_vacuum.c: switch_to_owner without SECURITY_RESTRICTED_OPERATION;columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
-maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner without RestrictSearchPath (PG 17 and later);columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: every evaluation ran under the pinned search_path pg_catalog, pg_temp	15;16;17;18;19	2026-12-16	pgcolumnar--1.0-alpha5.sql: the verb functions without SET search_path (PG 15 and 16);columnar_vacuum.c: switch_to_owner without RestrictSearchPath, and the verb functions without SET search_path (PG 17 and later)
 maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	compact_rewrite: search_path is back after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
@@ -6278,7 +6754,7 @@ maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: caller r
 maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: current_user is the caller again after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
 maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: current_user is the caller again after savepoint rollback	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: every evaluation ran as the owner, security-restricted	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner switches to the caller instead of relowner;columnar_vacuum.c: switch_to_owner without SECURITY_RESTRICTED_OPERATION;columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
-maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner without RestrictSearchPath (PG 17 and later);columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: every evaluation ran under the pinned search_path pg_catalog, pg_temp	15;16;17;18;19	2026-12-16	pgcolumnar--1.0-alpha5.sql: the verb functions without SET search_path (PG 15 and 16);columnar_vacuum.c: switch_to_owner without RestrictSearchPath, and the verb functions without SET search_path (PG 17 and later)
 maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	merge_small_groups: search_path is back after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
@@ -6356,6 +6832,14 @@ maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of reclu
 maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of recluster_hilbert is a superuser before the savepoint rollback	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of vacuum is a superuser	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller of vacuum_sorted is a superuser	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller's search_path before cluster is not the pin	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller's search_path before cluster_hilbert is not the pin	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller's search_path before compact_rewrite is not the pin	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller's search_path before merge_small_groups is not the pin	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller's search_path before recluster is not the pin	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller's search_path before recluster_hilbert is not the pin	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller's search_path before vacuum is not the pin	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	premise: the caller's search_path before vacuum_sorted is not the pin	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	premise: truncate finished after the table passed to the heir	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	premise: truncate passed the pre-lock check and queued on t's lock	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	premise: vacuum evaluated mallory's index code	15;16;17;18;19	never	-
@@ -6376,7 +6860,7 @@ maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: caller role uncha
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: current_user is the caller again after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: current_user is the caller again after savepoint rollback	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: every evaluation ran as the owner, security-restricted	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner switches to the caller instead of relowner;columnar_vacuum.c: switch_to_owner without SECURITY_RESTRICTED_OPERATION;columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
-maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner without RestrictSearchPath (PG 17 and later);columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: every evaluation ran under the pinned search_path pg_catalog, pg_temp	15;16;17;18;19	2026-12-16	pgcolumnar--1.0-alpha5.sql: the verb functions without SET search_path (PG 15 and 16);columnar_vacuum.c: switch_to_owner without RestrictSearchPath, and the verb functions without SET search_path (PG 17 and later)
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster: search_path is back after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
@@ -6391,7 +6875,7 @@ maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: caller ro
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: current_user is the caller again after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call SetUserIdAndSecContext (the caller's user id not restored);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: current_user is the caller again after savepoint rollback	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: every evaluation ran as the owner, security-restricted	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner switches to the caller instead of relowner;columnar_vacuum.c: switch_to_owner without SECURITY_RESTRICTED_OPERATION;columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
-maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	2026-12-09	columnar_vacuum.c: switch_to_owner without RestrictSearchPath (PG 17 and later);columnar_vacuum.c: the four online rewrites call neither switch_to_owner nor restore_caller (main before #2053)
+maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: every evaluation ran under the pinned search_path pg_catalog, pg_temp	15;16;17;18;19	2026-12-16	pgcolumnar--1.0-alpha5.sql: the verb functions without SET search_path (PG 15 and 16);columnar_vacuum.c: switch_to_owner without RestrictSearchPath, and the verb functions without SET search_path (PG 17 and later)
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	recluster_hilbert: search_path is back after no-op	15;16;17;18;19	2026-12-09	columnar_vacuum.c: restore_caller does not call AtEOXact_GUC (search_path stays restricted);columnar_vacuum.c: restore_caller only when the verb rewrote or retired a group
@@ -6403,14 +6887,14 @@ maintenance_runs_as_owner	maintenance_runs_as_owner	truncate: a non-owner is ref
 maintenance_runs_as_owner	maintenance_runs_as_owner	truncate: the owner's own call succeeds	15;16;17;18;19	2026-12-10	columnar_vacuum.c: PgColumnarRequireTableOwnerAfterLock refuses every caller who is not a superuser, owner or not
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: caller role unchanged after refusal	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: every evaluation ran as the owner, security-restricted	15;16;17;18;19	never	-
-maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: every evaluation ran under the pinned search_path pg_catalog, pg_temp	15;16;17;18;19	2026-12-16	pgcolumnar--1.0-alpha5.sql: the verb functions without SET search_path (PG 15 and 16)
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: the caller is the current user again once it returns	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum: the caller's search_path is back once it returns	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: caller role unchanged after refusal	15;16;17;18;19	never	-
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: every evaluation ran as the owner, security-restricted	15;16;17;18;19	never	-
-maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: every evaluation ran under the restricted search_path from 17 (the caller's before)	15;16;17;18;19	never	-
+maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: every evaluation ran under the pinned search_path pg_catalog, pg_temp	15;16;17;18;19	2026-12-16	pgcolumnar--1.0-alpha5.sql: the verb functions without SET search_path (PG 15 and 16)
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: index code never ran after ownership changed	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: refused with 42501 after ownership changed during lock wait	15;16;17;18;19	2026-12-09	columnar_vacuum.c: require_table_owner_after_lock never refuses (no ownership check after the lock, as on 0ccc0ca1)
 maintenance_runs_as_owner	maintenance_runs_as_owner	vacuum_sorted: the caller is the current user again once it returns	15;16;17;18;19	never	-
@@ -8700,7 +9184,7 @@ native_truncate	native_truncate	truncate reclaims once the snapshot from just be
 native_truncate	native_truncate	truncate reclaims once the writer in another database ends	15;16;17;18;19	never	-
 native_truncate	native_truncate	truncate refused inside a transaction block	15;16;17;18;19	2026-10-16	pgcolumnar.truncate() runs inside a transaction block, its IsTransactionBlock refusal removed (columnar_vacuum.c)
 native_truncate	native_truncate	truncate returned blocks	15;16;17;18;19	2026-11-02	pgc_retry_past_horizon cut to one call (the code before the fix), a second session holding a snapshot from before the DELETE (#1979);pgcolumnar.truncate() returns 0 without truncating (columnar_vacuum.c)
-native_upgrade_converge	native_upgrade_converge	1.0-alpha -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	2026-12-15	pgcolumnar--1.0-alpha4--1.0-alpha5.sql: the COMMENT ON FOREIGN DATA WRAPPER of one Iceberg wrapper left out, or of both (#2492)
 native_upgrade_converge	native_upgrade_converge	1.0-alpha -> 1.0-alpha5 upgrade applies without error	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	1.0-alpha is at 1.0-alpha5 after upgrade	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	1.0-alpha2 -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	never	-
@@ -8732,6 +9216,7 @@ native_upgrade_converge	native_upgrade_converge	premise: no earlier run of this 
 native_upgrade_converge	native_upgrade_converge	premise: that catalog has no retired_group, which this library deletes from	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	premise: the epoch-1 cluster is in epoch 1, at 1.0-alpha4, with six 32-bit freed_xid rows	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	premise: the fixture sweep found fixtures to compare against their tags	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	premise: the fresh 1.0-alpha5 snapshot records the comment on all three foreign-data wrappers	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	premise: the window database runs this library over the previous release's catalog	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	the 1.0-alpha2 fixture is byte-identical to what v1.0-alpha2 shipped	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	the 1.0-alpha3 fixture is byte-identical to what v1.0-alpha3 shipped	15;16;17;18;19	never	-
@@ -9832,6 +10317,84 @@ objstore_web_identity	objstore_web_identity	userinfo in AWS_STS_ENDPOINT is refu
 objstore_web_identity	objstore_web_identity	web identity from the environment reads the object, signed with the stub's keys and session token	15;16;17;18;19	2026-12-06	main's module and FDW: no web identity
 objstore_web_identity	objstore_web_identity	whitespace or a control character in AWS_STS_ENDPOINT is refused, naming it, before any STS call (22023)	15;16;17;18;19	2026-12-07	main's module: only CR and LF refused in AWS_STS_ENDPOINT;columnar_objstore_module.c: the whitespace and control-character check dropped
 objstore_web_identity	objstore_web_identity	with no AWS_STS_ENDPOINT, STS is sts.<region>.amazonaws.com, and the allow-list refuses it by name (42501)	15;16;17;18;19	2026-12-06	main's module and FDW: no web identity
+on_commit_delete_rows	on_commit_delete_rows	5000 rows in five row groups over seven types: a COMMIT empties the table	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata
+on_commit_delete_rows	on_commit_delete_rows	a COMMIT keeps the other table's row and empties this one	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata
+on_commit_delete_rows	on_commit_delete_rows	a plain temp table keeps its rows across commits	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	after each of three commits the table has no pgcolumnar catalog rows left	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata
+on_commit_delete_rows	on_commit_delete_rows	an ON COMMIT DROP table is dropped at COMMIT, and the other row kept	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	an UPDATE and a DELETE before the COMMIT: it commits and empties the table	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata
+on_commit_delete_rows	on_commit_delete_rows	an autocommit INSERT commits and leaves the table empty	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata
+on_commit_delete_rows	on_commit_delete_rows	heap control: 5000 rows in five row groups over seven types: a COMMIT empties the table	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	heap control: a COMMIT keeps the other table's row and empties this one	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	heap control: a plain temp table keeps its rows across commits	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	heap control: an ON COMMIT DROP table is dropped at COMMIT, and the other row kept	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	heap control: an UPDATE and a DELETE before the COMMIT: it commits and empties the table	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	heap control: an autocommit INSERT commits and leaves the table empty	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	heap control: three transactions in turn each commit and leave the table empty	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	heap control: with a savepoint rolled back and one released, a COMMIT empties the table	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	heap control: with a unique index: a COMMIT empties the table and its index	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	no backend terminated by signal and no TRAP	15;16;17;18;19	2026-12-15	NOREG: the serial index build reads under an unregistered snapshot (TRAP on PG 18 cassert)
+on_commit_delete_rows	on_commit_delete_rows	premise: inside each transaction the table has pgcolumnar catalog rows	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	the server log has no 'resource was not closed' warning	15;16;17;18;19	2026-12-15	NOUNREG: the serial index build registers its snapshot and never unregisters it (7 'resource was not closed' warnings on PG 18.7 cassert, from the #2501 review)
+on_commit_delete_rows	on_commit_delete_rows	three commits leave no more pgcolumnar catalog rows in the database than before	15;16;17;18;19	never	-
+on_commit_delete_rows	on_commit_delete_rows	three transactions in turn each commit and leave the table empty	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata
+on_commit_delete_rows	on_commit_delete_rows	with a savepoint rolled back and one released, a COMMIT empties the table	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata
+on_commit_delete_rows	on_commit_delete_rows	with a unique index: a COMMIT empties the table and its index	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata;NOREG: the serial index build reads under an unregistered snapshot (TRAP on PG 18 cassert)
+owner_options	owner_options	ALTER TABLE ... SET and RESET with a planted operator succeed and never run it as a superuser	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller;NOPIN: the C option writes keep the caller's search_path
+owner_options	owner_options	ATTACH PARTITION copies the parent's options to the table core attached	15;16;17;18;19	2026-12-14	b41bfa44, before review: the ATTACH copy looked the child up by name again after the partition key changed search_path;NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	ATTACH PARTITION never copies them to another role's table that the changed search_path finds by the same name	15;16;17;18;19	2026-12-14	b41bfa44, before review: the ATTACH copy looked the child up by name again after the partition key changed search_path
+owner_options	owner_options	PUBLIC has no EXECUTE on pgcolumnar.require_options_owner	15;16;17;18;19	2026-12-14	NOREVOKE: neither script revokes require_options_owner from PUBLIC
+owner_options	owner_options	a non-owner's ALTER TABLE ... SET (compression) is refused with 42501 and changes nothing	15;16;17;18;19	never	-
+owner_options	owner_options	a non-owner's reset_options is refused with 42501 and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller
+owner_options	owner_options	a non-owner's reset_options on a locked table is refused at once (42501), not queued	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;PRELOCK: no ownership check before the lock, so a non-owner queues
+owner_options	owner_options	a non-owner's set_options is refused with 42501 and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller
+owner_options	owner_options	a non-owner's set_options on a heap table is refused with 42501	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller
+owner_options	owner_options	a non-owner's set_options on a locked table is refused at once (42501), not queued	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;PRELOCK: no ownership check before the lock, so a non-owner queues
+owner_options	owner_options	a superuser's reset_options on the owner's table succeeds	15;16;17;18;19	never	-
+owner_options	owner_options	a superuser's set_options on the owner's table succeeds	15;16;17;18;19	never	-
+owner_options	owner_options	a superuser's trigger on pgcolumnar.options cannot set another role's table during the owner's write (42501)	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;AUTHANY: the authorized relation is not compared by relid, so it passes any relation
+owner_options	owner_options	a superuser's trigger on pgcolumnar.options may set the owner's other table during the owner's write	15;16;17;18;19	never	-
+owner_options	owner_options	after the owner's function catches an error inside its option write, another role's set_options in the same transaction is refused (42501) and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;NOCLEAR: the authorized relation is cleared only when the option write succeeds
+owner_options	owner_options	an owner without USAGE on pgcolumnar still cannot call set_options (42501)	15;16;17;18;19	never	-
+owner_options	owner_options	an owner without USAGE on pgcolumnar: ALTER TABLE ... RESET (compression) succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	an owner without USAGE on pgcolumnar: ALTER TABLE ... SET (compression) succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	an owner without USAGE on pgcolumnar: CREATE TABLE ... WITH (...) succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	another role calling the owner's SECURITY DEFINER function that runs ALTER TABLE ... SET succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOAUTH: a write core authorized is judged again by the outer role
+owner_options	owner_options	heap control: a former owner's ALTER TABLE ... SET that waited for the lock is refused (42501)	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: a non-owner's ALTER TABLE ... SET (fillfactor) is refused with 42501	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: a non-owner's ALTER TABLE ... SET on a locked heap table is refused at once (42501)	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: after the owner's function catches a refused ALTER TABLE ... SET, another role's ALTER TABLE ... SET in the same transaction is refused (42501)	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: an owner without USAGE on pgcolumnar sets fillfactor on their heap table	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: another role calling the owner's SECURITY DEFINER function that sets fillfactor succeeds	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: core's ATTACH, with the partition key changing search_path, attaches the table it checked	15;16;17;18;19	never	-
+owner_options	owner_options	heap control: the owner's ALTER TABLE ... SET (fillfactor) on a heap table succeeds	15;16;17;18;19	never	-
+owner_options	owner_options	premise: a holder keeps t and h locked	15;16;17;18;19	never	-
+owner_options	owner_options	premise: a superuser gave the owner's partitioned parent options	15;16;17;18;19	never	-
+owner_options	owner_options	premise: heap control ALTER TABLE SET finished after h passed to the heir	15;16;17;18;19	never	-
+owner_options	owner_options	premise: heap control ALTER TABLE SET passed any pre-lock check and queued on h's lock	15;16;17;18;19	never	-
+owner_options	owner_options	premise: heap control ALTER TABLE SET: the heir owns h	15;16;17;18;19	never	-
+owner_options	owner_options	premise: pgc_oo_own is not a superuser and holds USAGE on pgcolumnar	15;16;17;18;19	never	-
+owner_options	owner_options	premise: pgc_oo_plain has no USAGE on pgcolumnar	15;16;17;18;19	never	-
+owner_options	owner_options	premise: pgcolumnar.options still carries no grant to PUBLIC or the owner	15;16;17;18;19	never	-
+owner_options	owner_options	premise: reset_options finished after t passed to the heir	15;16;17;18;19	never	-
+owner_options	owner_options	premise: reset_options: the heir owns t	15;16;17;18;19	never	-
+owner_options	owner_options	premise: set_options finished after t passed to the heir	15;16;17;18;19	never	-
+owner_options	owner_options	premise: set_options: the heir owns t	15;16;17;18;19	never	-
+owner_options	owner_options	premise: the owner's function catches the error its ALTER TABLE ... SET (compression = 'bogus') raises	15;16;17;18;19	never	-
+owner_options	owner_options	premise: the partition key function changes search_path when it runs	15;16;17;18;19	never	-
+owner_options	owner_options	premise: the planted operator runs when public comes before pg_catalog	15;16;17;18;19	never	-
+owner_options	owner_options	reset_options waits for t's lock while the owner change is uncommitted	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOOWNER: require_options_owner checks nothing;NODEFINER: set_options and reset_options keep the caller's rights
+owner_options	owner_options	reset_options: a former owner who waited for the lock is refused (42501) and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;POSTLOCK: no ownership check after the lock
+owner_options	owner_options	set_options waits for t's lock while the owner change is uncommitted	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOOWNER: require_options_owner checks nothing;NODEFINER: set_options and reset_options keep the caller's rights
+owner_options	owner_options	set_options: a former owner who waited for the lock is refused (42501) and changes nothing	15;16;17;18;19	2026-12-14	NOOWNER: require_options_owner checks nothing;GETUSER: require_options_owner judges GetUserId, the definer, not the caller;POSTLOCK: no ownership check after the lock
+owner_options	owner_options	the owner's ALTER TABLE ... RESET (compression) succeeds and clears the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	the owner's ALTER TABLE ... SET (compression) succeeds and records the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501)
+owner_options	owner_options	the owner's CREATE TABLE ... PARTITION OF their own parent succeeds and copies its options	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NOSWITCH: the C option writes run as the caller
+owner_options	owner_options	the owner's CREATE TABLE ... USING pgcolumnar WITH (...) succeeds and records the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501)
+owner_options	owner_options	the owner's DROP TABLE of a table with options succeeds and clears its row	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501)
+owner_options	owner_options	the owner's reset_options succeeds and clears the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NODEFINER: set_options and reset_options keep the caller's rights
+owner_options	owner_options	the owner's set_options of the retention options succeeds	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NODEFINER: set_options and reset_options keep the caller's rights
+owner_options	owner_options	the owner's set_options succeeds and records the option	15;16;17;18;19	2026-12-14	main e13369d1 without the fix: the owner is refused through every route (42501);NODEFINER: set_options and reset_options keep the caller's rights
 parallel	parallel	par count	15;16;17;18;19	2026-10-22	columnar_reader.c: a parallel custom scan claims row groups from its own rowGroupIndex, not the shared counter, so every participant reads every group (D6e)
 parallel	parallel	par filtered scan	15;16;17;18;19	2026-10-22	columnar_reader.c: a parallel custom scan claims row groups from its own rowGroupIndex, not the shared counter, so every participant reads every group (D6e)
 parallel	parallel	par no-filter	15;16;17;18;19	2026-10-22	columnar_reader.c: a parallel custom scan claims row groups from its own rowGroupIndex, not the shared counter, so every participant reads every group (D6e)
@@ -12223,6 +12786,49 @@ projection_update	projection_update	projection matches the heap before any updat
 projection_update	projection_update	read_projection matches the live base after that update	15;16;17;18;19	2026-10-14	projection rows storing the first projected column's value in every projected column
 projection_update	projection_update	read_projection still matches the live base	15;16;17;18;19	2026-10-14	projection rows storing the first projected column's value in every projected column
 projection_update	projection_update	reconstruct via the projection still rebuilds every live row	15;16;17;18;19	2026-10-14	projection rows storing the first projected column's value in every projected column
+projection_virtual_generated	projection_virtual_generated	crash reset control: a query of v gives the heap answer	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	crash reset control: drop_projection removes the stale declaration	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	crash reset control: the good declaration is rebuilt and holds the table's rows	15;16;17;18;19	2026-12-15	skip_virtual_declaration skips a declaration naming any generated column, STORED included;skip_virtual_declaration skips every declaration on a table that has a virtual column
+projection_virtual_generated	projection_virtual_generated	crash reset: the HINT says to drop it with drop_projection	15;16;17;18;19	2026-12-16	#2499 head ba786683: the first write after an unlogged crash reset builds a declaration naming a virtual generated column;the virtual-column skip removed from PgColumnarMaterializeDeclaredProjections;skip_virtual_declaration skips a declaration naming any generated column, STORED included;skip_virtual_declaration skips every declaration on a table that has a virtual column;skip_virtual_declaration prints the table with regclassout under the caller's search_path, not schema-qualified
+projection_virtual_generated	projection_virtual_generated	crash reset: the WARNING is SQLSTATE 0A000	15;16;17;18;19	2026-12-15	#2499 head ba786683: the first write after an unlogged crash reset builds a declaration naming a virtual generated column;the virtual-column skip removed from PgColumnarMaterializeDeclaredProjections
+projection_virtual_generated	projection_virtual_generated	crash reset: the WARNING names the table, projection and virtual column	15;16;17;18;19	2026-12-16	#2499 head ba786683: the first write after an unlogged crash reset builds a declaration naming a virtual generated column;the virtual-column skip removed from PgColumnarMaterializeDeclaredProjections;skip_virtual_declaration skips a declaration naming any generated column, STORED included;skip_virtual_declaration skips every declaration on a table that has a virtual column;skip_virtual_declaration prints the table with regclassout under the caller's search_path, not schema-qualified
+projection_virtual_generated	projection_virtual_generated	crash reset: the stale declaration stays, with no projection built for it	15;16;17;18;19	2026-12-15	#2499 head ba786683: the first write after an unlogged crash reset builds a declaration naming a virtual generated column;the virtual-column skip removed from PgColumnarMaterializeDeclaredProjections
+projection_virtual_generated	projection_virtual_generated	ordinary projection: add_projection accepts plain columns	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	ordinary projection: the projection holds the table's values	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	premise: before the crash the stale declaration is unbuilt and the good one built	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	premise: the crash reset emptied the unlogged table	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	premise: the first write after the crash succeeds	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	premise: the rewrite table has two stale declarations and a good one, none built	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	premise: the rewriting ALTER TABLE succeeds	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	premise: the sort-key-only stale declaration names v only in sort_key	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	premise: the stale declaration and the other one are both unbuilt	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	premise: v is a virtual generated column	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	rewrite control: a query of v gives the heap answer	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	rewrite control: drop_projection removes the stale declaration	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	rewrite control: the good declaration is rebuilt and holds the table's rows	15;16;17;18;19	2026-12-15	skip_virtual_declaration skips a declaration naming any generated column, STORED included;skip_virtual_declaration skips every declaration on a table that has a virtual column
+projection_virtual_generated	projection_virtual_generated	rewrite: a declaration with v only in its sort key is skipped with the WARNING too	15;16;17;18;19	2026-12-16	#2499 head ba786683: the repair after a rewrite builds a declaration naming a virtual generated column;the virtual-column skip removed from PgColumnarRerecordProjectionsAfterRewrite;skip_virtual_declaration checks only columns, not sort_key;skip_virtual_declaration prints the table with regclassout under the caller's search_path, not schema-qualified
+projection_virtual_generated	projection_virtual_generated	rewrite: the HINT says to drop it with drop_projection	15;16;17;18;19	2026-12-16	#2499 head ba786683: the repair after a rewrite builds a declaration naming a virtual generated column;the virtual-column skip removed from PgColumnarRerecordProjectionsAfterRewrite;skip_virtual_declaration prints the table with regclassout under the caller's search_path, not schema-qualified
+projection_virtual_generated	projection_virtual_generated	rewrite: the WARNING is SQLSTATE 0A000	15;16;17;18;19	2026-12-15	#2499 head ba786683: the repair after a rewrite builds a declaration naming a virtual generated column;the virtual-column skip removed from PgColumnarRerecordProjectionsAfterRewrite
+projection_virtual_generated	projection_virtual_generated	rewrite: the WARNING names the table, projection and virtual column	15;16;17;18;19	2026-12-16	#2499 head ba786683: the repair after a rewrite builds a declaration naming a virtual generated column;the virtual-column skip removed from PgColumnarRerecordProjectionsAfterRewrite;skip_virtual_declaration prints the table with regclassout under the caller's search_path, not schema-qualified
+projection_virtual_generated	projection_virtual_generated	rewrite: the stale declaration stays, with no projection built for it	15;16;17;18;19	2026-12-15	#2499 head ba786683: the repair after a rewrite builds a declaration naming a virtual generated column;the virtual-column skip removed from PgColumnarRerecordProjectionsAfterRewrite
+projection_virtual_generated	projection_virtual_generated	stale declaration: drop_projection removes the stale declaration	15;16;17;18;19	2026-12-15	#2499 head 1c1dacf0: rebuild_projections raises 0A000 on a declaration naming a virtual column and builds nothing;drop_projection without the declaration-only branch (42704)
+projection_virtual_generated	projection_virtual_generated	stale declaration: dropping one stale declaration leaves the table's other	15;16;17;18;19	2026-12-16	drop_projection's declaration-only branch deletes the table's first declaration, not the one named
+projection_virtual_generated	projection_virtual_generated	stale declaration: no declaration is left for it afterwards	15;16;17;18;19	2026-12-16	#2499 head 1c1dacf0: rebuild_projections raises 0A000 on a declaration naming a virtual column and builds nothing;drop_projection without the declaration-only branch (42704);drop_projection's declaration-only branch deletes the table's first declaration, not the one named
+projection_virtual_generated	projection_virtual_generated	stale declaration: rebuild_projections() rebuilds the other declaration	15;16;17;18;19	2026-12-16	#2499 head 1c1dacf0: rebuild_projections raises 0A000 on a declaration naming a virtual column and builds nothing;rebuild_projections without the virtual-column skip;rebuild_projections' virtual-column skip checks only columns, not sort_key
+projection_virtual_generated	projection_virtual_generated	stale declaration: rebuild_projections() returns normally	15;16;17;18;19	2026-12-16	#2499 head 1c1dacf0: rebuild_projections raises 0A000 on a declaration naming a virtual column and builds nothing;rebuild_projections without the virtual-column skip;rebuild_projections' virtual-column skip checks only columns, not sort_key
+projection_virtual_generated	projection_virtual_generated	stale declaration: the HINT says to drop it with drop_projection	15;16;17;18;19	2026-12-16	#2499 head 1c1dacf0: rebuild_projections raises 0A000 on a declaration naming a virtual column and builds nothing;rebuild_projections without the virtual-column skip;rebuild_projections' virtual-column skip checks only columns, not sort_key
+projection_virtual_generated	projection_virtual_generated	stale declaration: the WARNING names the sort-key-only declaration	15;16;17;18;19	2026-12-16	rebuild_projections' virtual-column skip checks only columns, not sort_key
+projection_virtual_generated	projection_virtual_generated	stale declaration: the WARNING names the table and projection	15;16;17;18;19	2026-12-16	#2499 head 1c1dacf0: rebuild_projections raises 0A000 on a declaration naming a virtual column and builds nothing;rebuild_projections without the virtual-column skip;rebuild_projections' virtual-column skip checks only columns, not sort_key
+projection_virtual_generated	projection_virtual_generated	stale declaration: the other table's projection is rebuilt and readable	15;16;17;18;19	2026-12-16	#2499 head 1c1dacf0: rebuild_projections raises 0A000 on a declaration naming a virtual column and builds nothing;rebuild_projections without the virtual-column skip;rebuild_projections' virtual-column skip checks only columns, not sort_key
+projection_virtual_generated	projection_virtual_generated	stored generated: add_projection accepts a STORED generated column	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	stored generated: the projection holds the computed values	15;16;17;18;19	never	-
+projection_virtual_generated	projection_virtual_generated	virtual generated: a virtual column among several sort keys is refused (0A000)	15;16;17;18;19	2026-12-15	main fb917169 without the fix: add_projection accepts a virtual generated column;add_projection checks only columns for a virtual generated column, not sort_key
+projection_virtual_generated	projection_virtual_generated	virtual generated: a virtual column as the only sort key is refused (0A000)	15;16;17;18;19	2026-12-15	main fb917169 without the fix: add_projection accepts a virtual generated column;add_projection checks only columns for a virtual generated column, not sort_key
+projection_virtual_generated	projection_virtual_generated	virtual generated: a virtual column in columns and sort_key is refused (0A000)	15;16;17;18;19	2026-12-15	main fb917169 without the fix: add_projection accepts a virtual generated column
+projection_virtual_generated	projection_virtual_generated	virtual generated: a virtual column in columns is refused (0A000)	15;16;17;18;19	2026-12-15	main fb917169 without the fix: add_projection accepts a virtual generated column;add_projection checks only sort_key for a virtual generated column, not columns
+projection_virtual_generated	projection_virtual_generated	virtual generated: no declaration is left after the refusals	15;16;17;18;19	2026-12-15	main fb917169 without the fix: add_projection accepts a virtual generated column;add_projection checks only sort_key for a virtual generated column, not columns
+projection_virtual_generated	projection_virtual_generated	virtual generated: no projection is left after the refusals	15;16;17;18;19	2026-12-15	main fb917169 without the fix: add_projection accepts a virtual generated column;add_projection checks only sort_key for a virtual generated column, not columns
+projection_virtual_generated	projection_virtual_generated	virtual generated: the refusal names the column	15;16;17;18;19	2026-12-15	main fb917169 without the fix: add_projection accepts a virtual generated column;add_projection checks only sort_key for a virtual generated column, not columns
 projections	projections	#2215 premise: add_projection's session had its transaction open before and after the other session's statements	15;16;17;18;19	never	-
 projections	projections	#2215 premise: drop_projection's session had its transaction open before and after the other session's INSERT	15;16;17;18;19	never	-
 projections	projections	#2215 premise: the ALTER TABLE's session had its transaction open before and after the other session's INSERT	15;16;17;18;19	never	-
@@ -12620,6 +13226,8 @@ recluster_extent	recluster_extent	no row was rewritten and also kept	15;16;17;18
 recluster_extent	recluster_extent	noproj: a full recluster claims every row	15;16;17;18;19	2026-10-20	the online recluster records no extent at all
 recluster_extent	recluster_extent	noproj: a full recluster leaves nothing appended	15;16;17;18;19	2026-10-20	the online recluster records no extent at all
 recluster_extent	recluster_extent	premise: the concurrent insert was not in the rewrite's work set	15;16;17;18;19	never	-
+recluster_extent	recluster_extent	premise: the held writer's 5000 rows committed	15;16;17;18;19	never	-
+recluster_extent	recluster_extent	premise: the recluster beside the held writer reported groups reclustered	15;16;17;18;19	never	-
 recluster_extent	recluster_extent	the concurrent rows are reported as appended	15;16;17;18;19	2026-10-20	the run claims every group, below and above the rewrite (#342)
 recluster_extent	recluster_extent	the counts still cover every stored row	15;16;17;18;19	never	-
 recluster_extent	recluster_extent	the id-drawn-below counts still cover every stored row	15;16;17;18;19	never	-
@@ -13777,13 +14385,28 @@ scan_self_visibility	scan_self_visibility	premise: the cursor's range query plan
 scan_self_visibility	scan_self_visibility	premise: the function's range query plans the projection p	15;16;17;18;19	never	-
 scan_self_visibility	scan_self_visibility	premise: with the custom scan off, the cursor's row query plans Seq Scan on ssv_pgcolumnar	15;16;17;18;19	never	-
 scan_self_visibility	scan_self_visibility	premise: with the custom scan on, the cursor's row query plans Custom Scan (PgColumnarScan)	15;16;17;18;19	never	-
+serializable	serializable	a DELETE against an INSERT: the first deletes a doctor the second read, the second inserts a row the first's read would have seen; SSI refuses one, as on heap	15;16;17;18;19	never	-
+serializable	serializable	a serializable fetch-free index-only read of a columnar table holds a page-level SIRead lock on the table (#2498)	15;16;17;18;19	never	-
 serializable	serializable	a serializable read of a columnar table holds SIRead locks on columnar's row_group and delete_vector catalog	15;16;17;18;19	2026-10-15	PgColumnarCatalogSnapshot returns a SNAPSHOT_SELF copy, so a serializable read takes no SIRead lock on columnar's catalog
+serializable	serializable	a serializable read of a columnar table holds a relation-level SIRead lock on the table, by a scan, through an index and by ctid (#2498)	15;16;17;18;19	2026-12-15	PgColumnarBeginReadWithStorage takes no predicate lock (columnar_reader.c);main's columnar_reader.c and columnar_tableam.c, before #2498;pgcolumnar_index_fetch_tuple takes no predicate lock (columnar_tableam.c);pgcolumnar_tuple_fetch_row_version takes no predicate lock (columnar_tableam.c)
+serializable	serializable	at REPEATABLE READ both deleting transactions commit and no one stays on call, as on heap	15;16;17;18;19	never	-
 serializable	serializable	at REPEATABLE READ both doctors' transactions commit and no one stays on call, in one row group and in two, as on heap	15;16;17;18;19	never	-
 serializable	serializable	at REPEATABLE READ both ward transactions commit and two are on call, by a scan and by an index, as on heap	15;16;17;18;19	never	-
+serializable	serializable	premise: a read by ctid of the doctors table is a TID scan that finds one row	15;16;17;18;19	never	-
+serializable	serializable	premise: a read of a few ids is an index-only scan with no heap fetch	15;16;17;18;19	never	-
+serializable	serializable	premise: the delete-skew tables hold their rows in one row group, except dd2's two, and ddv's group already has a delete vector	15;16;17;18;19	never	-
+serializable	serializable	premise: the doctors lookup by id is an index scan on both tables	15;16;17;18;19	never	-
 serializable	serializable	premise: the second doctors table holds its two rows in two row groups, the first in one	15;16;17;18;19	never	-
 serializable	serializable	premise: the ward lookup is an index scan on both tables	15;16;17;18;19	never	-
+serializable	serializable	the same when both read the doctors through an index	15;16;17;18;19	2026-12-15	main's columnar_reader.c and columnar_tableam.c, before #2498;pgcolumnar_index_fetch_tuple takes no predicate lock (columnar_tableam.c);pgcolumnar_tuple_delete does not call CheckForSerializableConflictIn (columnar_tableam.c)
 serializable	serializable	the same when both read the ward through an index	15;16;17;18;19	never	-
+serializable	serializable	the same when the first deleter commits before the second deletes	15;16;17;18;19	2026-12-15	PgColumnarBeginReadWithStorage takes no predicate lock (columnar_reader.c);main's columnar_reader.c and columnar_tableam.c, before #2498;pgcolumnar_tuple_delete does not call CheckForSerializableConflictIn (columnar_tableam.c)
+serializable	serializable	the same when the first deletes and the second takes its doctor off call by an UPDATE	15;16;17;18;19	never	-
+serializable	serializable	the same when the first takes its doctor off call by an UPDATE and the second deletes	15;16;17;18;19	2026-12-15	PgColumnarBeginReadWithStorage takes no predicate lock (columnar_reader.c);main's columnar_reader.c and columnar_tableam.c, before #2498;pgcolumnar_tuple_delete does not call CheckForSerializableConflictIn (columnar_tableam.c)
+serializable	serializable	the same when the row group already has a delete vector	15;16;17;18;19	2026-12-15	PgColumnarBeginReadWithStorage takes no predicate lock (columnar_reader.c);main's columnar_reader.c and columnar_tableam.c, before #2498;pgcolumnar_tuple_delete does not call CheckForSerializableConflictIn (columnar_tableam.c)
+serializable	serializable	the same with the deleted doctors in two row groups	15;16;17;18;19	never	-
 serializable	serializable	the same with the two doctors in two row groups	15;16;17;18;19	2026-10-15	PgColumnarCatalogSnapshot returns a SNAPSHOT_SELF copy, so a serializable read takes no SIRead lock on columnar's catalog
+serializable	serializable	two doctors in one row group each deleted: SSI refuses one of the two with 40001, and one stays on call, as on heap (#2498)	15;16;17;18;19	2026-12-15	PgColumnarBeginReadWithStorage takes no predicate lock (columnar_reader.c);main's columnar_reader.c and columnar_tableam.c, before #2498;pgcolumnar_tuple_delete does not call CheckForSerializableConflictIn (columnar_tableam.c)
 serializable	serializable	two doctors in one row group each taken off call: SSI refuses one of the two with 40001, and one stays on call, as on heap	15;16;17;18;19	2026-10-15	PgColumnarCatalogSnapshot returns a SNAPSHOT_SELF copy, so a serializable read takes no SIRead lock on columnar's catalog
 serializable	serializable	two sessions that each see an empty ward by a scan of the whole table and each put someone on call: SSI refuses one of the two with 40001, as on heap	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	coverage check found the file functions (not an empty scan)	15;16;17;18;19	never	-
@@ -14399,6 +15022,31 @@ tablesample	tablesample	premise: tsm_system_rows is installed in this database	1
 tablesample	tablesample	rows another session deleted and has not committed still appear in SYSTEM (100) and BERNOULLI (100)	15;16;17;18;19	2026-12-02	main before #2104, the sample callbacks raise 0A000 TABLESAMPLE is not supported yet;the sample reader also returns rows the snapshot sees as deleted (PgColumnarReadSetEmitDeleted, columnar_tableam.c);the sample reader runs under SnapshotAny instead of the scan snapshot (columnar_tableam.c)
 tablesample	tablesample	rows another session inserted and has not committed never appear in SYSTEM (100) or BERNOULLI (100)	15;16;17;18;19	2026-12-02	main before #2104, the sample callbacks raise 0A000 TABLESAMPLE is not supported yet;the sample reader runs under SnapshotAny instead of the scan snapshot (columnar_tableam.c)
 tablesample	tablesample	sum() TABLESAMPLE sums a sample rather than the whole table	15;16;17;18;19	2026-12-02	main before #2104, the sample callbacks raise 0A000 TABLESAMPLE is not supported yet;the custom scan and both vectorized-aggregate hooks take a sampled scan again (columnar_customscan.c, columnar_vector.c);the per-tuple test is skipped, NextSampleTuple is ignored and every offset of a block returned (columnar_tableam.c)
+temp_table_orphan	temp_table_orphan	DROP SCHEMA of an orphaned temp namespace with a columnar table succeeds	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	DROP TABLE of an orphaned columnar temp table succeeds	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	a superuser drops a live session's columnar temp table	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	autovacuum drops an orphaned columnar temp table	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	autovacuum goes on to vacuum the database's other tables	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	control: DROP TABLE of an orphaned heap temp table succeeds	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	control: a superuser drops a live session's heap temp table	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	control: autovacuum drops an orphaned heap temp table	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	every new session creates its temp table	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	one of them was given the orphan's namespace	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	premise: a1 has an index	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	premise: a1 has six row groups, deleted rows and an options row	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	premise: c1 has a projection with row groups, so pgcolumnar.storage holds two rows for it	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	premise: c1 has six row groups	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	premise: d1 has six row groups	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	premise: the crash left the columnar temp tables behind	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	premise: the two sessions hold their temp tables in two temp namespaces	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	the dropped orphan is gone, with its index	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	the dropped orphan leaves no pgcolumnar catalog row	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497);columnar_tableam.c: the drop hook's other-temp branch deletes no catalog rows (#2497)
+temp_table_orphan	temp_table_orphan	the live session's dropped table leaves no pgcolumnar catalog row	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497);columnar_tableam.c: the drop hook's other-temp branch deletes no catalog rows (#2497)
+temp_table_orphan	temp_table_orphan	the log has no 'cannot access temporary tables of other sessions'	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
+temp_table_orphan	temp_table_orphan	the log has no failed assertion and no backend killed by a signal	15;16;17;18;19	never	-
+temp_table_orphan	temp_table_orphan	the orphan autovacuum dropped leaves no pgcolumnar catalog row	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497);columnar_tableam.c: the drop hook's other-temp branch deletes no catalog rows (#2497);columnar_tableam.c: the drop hook's other-temp branch deletes only the last storage id it finds (#2497 review)
+temp_table_orphan	temp_table_orphan	the orphan dropped with its schema leaves no pgcolumnar catalog row	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497);columnar_tableam.c: the drop hook's other-temp branch deletes no catalog rows (#2497)
+temp_table_orphan	temp_table_orphan	the orphan in that namespace is gone, and left no catalog row	15;16;17;18;19	2026-12-15	main's code: the drop hook reads the metapage of another backend's temp table (#2497);columnar_tableam.c: the drop hook's RELATION_IS_OTHER_TEMP branch disabled (#2497)
 tid_range_scan	tid_range_scan	DELETE ... WHERE ctid = '(0,0)' deletes no row, and every row is still there	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)
 tid_range_scan	tid_range_scan	DELETE ... WHERE ctid = '(0,292)' deletes no row, and every row is still there	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)
 tid_range_scan	tid_range_scan	DELETE ... WHERE ctid = '(1,0)' deletes no row, and every row is still there	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)

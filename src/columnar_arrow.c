@@ -69,6 +69,7 @@
 #include "utils/typcache.h"
 #include "utils/tuplestore.h"
 #include "utils/uuid.h"
+#include "storage/lmgr.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_export_arrow);
 PG_FUNCTION_INFO_V1(pgcolumnar_import_arrow);
@@ -1342,6 +1343,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	int		   *live;
 	Datum	   *liveValues;
 	bool	   *liveNulls;
+	PgColumnarVirtualGen * volatile vgen = NULL;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR,
@@ -1381,6 +1383,13 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 					 errmsg("invalid export_arrow format \"%s\"", format),
 					 errhint("Use 'stream' or 'file'.")));
 	}
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
 
 	/*
 	 * SELECT on the source, before the file is opened (#559). The server-file
@@ -1509,6 +1518,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 
 	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
 	readState = PgColumnarBeginRead(rel, snapshot, NULL, NULL, 0, NULL);
+	vgen = PgColumnarVirtualGenBegin(rel);
 
 	while (PgColumnarReadNextRow(readState, values, nulls, &rowNumber))
 	{
@@ -1516,6 +1526,8 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 		int64		rowBytes = 0;
 
 		CHECK_FOR_INTERRUPTS();
+
+		PgColumnarVirtualGenEval(vgen, values, nulls);
 
 		for (i = 0; i < ncols; i++)
 		{
@@ -1552,6 +1564,8 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 			batchRows = 0;
 		}
 	}
+	PgColumnarVirtualGenEnd(vgen);
+	vgen = NULL;
 	PgColumnarEndRead(readState);
 
 	if (batchRows > 0)
@@ -1583,6 +1597,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	}
 	PG_CATCH();
 	{
+		PgColumnarVirtualGenEnd(vgen);
 		PgColumnarSinkAbortAndRethrow(snk);	/* never returns (#1741) */
 	}
 	PG_END_TRY();
@@ -4662,6 +4677,13 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 
 	relid = PG_GETARG_OID(0);
 	path = text_to_cstring(PG_GETARG_TEXT_PP(1));
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, RowExclusiveLock);
 
 	/*
 	 * INSERT on the target, before the file is opened (#559). The server-file

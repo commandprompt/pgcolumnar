@@ -39,7 +39,7 @@ SELECT pgcolumnar.alter_table_set_access_method('events', 'pgcolumnar');
 
 On PostgreSQL 13 and 14 the helper rebuilds the table and does not preserve its
 OID or dependent objects such as views and foreign keys. See the
-[SQL reference](sql-reference.md#pgcolumnaralter_table_set_access_methodt-text-method-text).
+[SQL reference](sql-reference.md#pgcolumnaralter_table_set_access_methodt-regclass-method-text).
 
 To convert back to the default heap, use `heap` as the method.
 

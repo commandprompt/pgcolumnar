@@ -37,6 +37,7 @@
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/tuplestore.h"
+#include "storage/lmgr.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_add_projection);
 PG_FUNCTION_INFO_V1(pgcolumnar_drop_projection);
@@ -158,6 +159,8 @@ record_base_projection(Relation rel, uint64 storageId, List *existing)
  * inside an unrelated ALTER TABLE ... ALTER COLUMN id TYPE bigint and the type
  * change rolled back.
  */
+static bool declaration_names_column(ArrayType *arr, const char *attname);
+
 static bool
 declaration_resolves(Oid relid, ArrayType *names)
 {
@@ -289,6 +292,109 @@ materialize_projection(Relation rel, char *projname, ArrayType *colsArr,
 }
 
 /*
+ * refuse_virtual_generated
+ *		Refuse a virtual generated column among names (#2494).
+ *
+ * pgcolumnar stores no data for a virtual generated column, and a projection is
+ * read directly rather than through the rewriter that expands one, so the
+ * projection held NULL for it in every row. Refused with 0A000, as core refuses
+ * an index on one. A name that does not resolve is left for resolve_columns.
+ */
+static void
+refuse_virtual_generated(Relation rel, ArrayType *names)
+{
+#if PG_VERSION_NUM >= 180000
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Datum	   *elems;
+	bool	   *nulls;
+	int			count;
+	int			i;
+
+	if (names == NULL)
+		return;
+
+	deconstruct_array(names, TEXTOID, -1, false, TYPALIGN_INT,
+					  &elems, &nulls, &count);
+
+	for (i = 0; i < count; i++)
+	{
+		char	   *colname;
+		AttrNumber	attno;
+
+		if (nulls[i])
+			continue;
+		colname = text_to_cstring(DatumGetTextPP(elems[i]));
+		attno = get_attnum(RelationGetRelid(rel), colname);
+		if (attno <= 0 || attno > tupdesc->natts)
+			continue;
+		if (TupleDescAttr(tupdesc, attno - 1)->attgenerated ==
+			ATTRIBUTE_GENERATED_VIRTUAL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot use virtual generated column \"%s\" in a projection",
+							colname),
+					 errdetail("pgcolumnar stores no data for a virtual generated column."),
+					 errhint("Use a STORED generated column instead.")));
+	}
+#endif
+}
+
+/*
+ * skip_virtual_declaration
+ *		Whether a declaration names a virtual generated column, and if so a
+ *		WARNING that it was skipped (#2503).
+ *
+ * add_projection refuses one (#2494), but a declaration an earlier build
+ * recorded, which a dump then carries, can still name one. The repair after a
+ * rewrite and the crash reset of an unlogged table build straight from the
+ * declaration, so each asks this first. Built, the projection held NULL for the
+ * column in every row. The test and the WARNING are rebuild_projections()'s:
+ * the first such column in attnum order, and the same SQLSTATE, text and HINT.
+ * The declaration is kept, so drop_projection can still remove it.
+ */
+static bool
+skip_virtual_declaration(Relation rel, PgColumnarProjectionDeclaration *d)
+{
+#if PG_VERSION_NUM >= 180000
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	int			i;
+
+	for (i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+		const char *attname = NameStr(att->attname);
+		char	   *relname;
+
+		if (att->attisdropped ||
+			att->attgenerated != ATTRIBUTE_GENERATED_VIRTUAL)
+			continue;
+		if (!declaration_names_column(d->columns, attname) &&
+			!declaration_names_column(d->sortKey, attname))
+			continue;
+
+		/*
+		 * Schema-qualified, as rebuild_projections() prints it under its pinned
+		 * search_path (#2483): the same WARNING and HINT name the table one way
+		 * whichever path skipped the declaration, and the HINT works from any
+		 * search_path (#2499 review).
+		 */
+		relname = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(rel)),
+											 RelationGetRelationName(rel));
+		ereport(WARNING,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("could not rebuild projection \"%s\" on %s: column \"%s\" is a virtual generated column",
+						d->name, relname, attname),
+				 errdetail("pgcolumnar stores no data for a virtual generated column, so add_projection refuses one."),
+				 errhint("Drop it with pgcolumnar.drop_projection(%s, %s).",
+						 quote_literal_cstr(relname),
+						 quote_literal_cstr(d->name))));
+		return true;
+	}
+#endif
+	return false;
+}
+
+/*
  * pgcolumnar.add_projection(rel, name, columns text[], sort_key text[])
  *		Declare a projection: a named column subset sorted on sort_key.
  */
@@ -342,6 +448,15 @@ pgcolumnar_add_projection(PG_FUNCTION_ARGS)
 	 */
 	rel = table_open(relid, ShareLock);
 	PgColumnarRequireTableOwnerAfterLock(rel, ShareLock);
+
+	/*
+	 * Here rather than in materialize_projection, which the post-rewrite repair
+	 * and the crash-reset path also call: there a raise would fail an unrelated
+	 * statement or a write. Before the sort-key subset check, so a virtual sort
+	 * key gets this error whether or not it is also in columns.
+	 */
+	refuse_virtual_generated(rel, colsArr);
+	refuse_virtual_generated(rel, sortArr);
 
 	materialize_projection(rel, projname, colsArr, sortArr);
 
@@ -518,6 +633,10 @@ PgColumnarRerecordProjectionsAfterRewrite(Oid relid)
 		if (present)
 			continue;
 
+		/* not one naming a virtual generated column (#2503) */
+		if (skip_virtual_declaration(rel, d))
+			continue;
+
 		/*
 		 * A declaration naming a column this relation no longer has cannot be
 		 * materialised, and must not take the statement that triggered this
@@ -537,8 +656,8 @@ PgColumnarRerecordProjectionsAfterRewrite(Oid relid)
 	 * add_projection, not "correct the declaration": there is no operation that
 	 * edits a declaration in place, and the two obvious alternatives were measured
 	 * to fail here. rebuild_projections() re-runs the same stale declaration and
-	 * raises the same missing-column error, and drop_projection() refuses with
-	 * 42704 because the projection row is exactly what is absent. add_projection()
+	 * raises the same missing-column error, and drop_projection() only forgets
+	 * the declaration (#2494), which gives the projection up. add_projection()
 	 * with the same name replaces the declaration and materialises it: measured,
 	 * it restored all 200 rows on a table whose declaration named a dropped column.
 	 */
@@ -620,7 +739,9 @@ PgColumnarRerecordProjectionsAfterRewrite(Oid relid)
  * PgColumnarRerecordProjectionsAfterRewrite: its ShareLock would wait on the
  * ROW EXCLUSIVE lock of a writer queued behind the caller. A declaration that
  * no longer resolves is skipped with the same WARNING that function gives, and
- * stays for pgcolumnar.rebuild_projections(). Any other error is the writer's.
+ * stays for pgcolumnar.rebuild_projections(). One naming a virtual generated
+ * column is skipped as that function skips it (#2503). Any other error is the
+ * writer's.
  */
 void
 PgColumnarMaterializeDeclaredProjections(Relation rel)
@@ -643,6 +764,9 @@ PgColumnarMaterializeDeclaredProjections(Relation rel)
 				present = true;
 		}
 		if (present)
+			continue;
+		/* not one naming a virtual generated column (#2503) */
+		if (skip_virtual_declaration(rel, d))
 			continue;
 		if (!declaration_resolves(relid, d->columns) ||
 			!declaration_resolves(relid, d->sortKey))
@@ -761,6 +885,32 @@ pgcolumnar_drop_projection(PG_FUNCTION_ARGS)
 			targetId = p->projectionId;
 			targetStorageId = p->projStorageId;
 			break;
+		}
+	}
+
+	/*
+	 * Declared but never materialized: forget the declaration and succeed
+	 * (#2494). A restore leaves every projection in this state until
+	 * rebuild_projections() runs, and that function skips a declaration naming
+	 * a virtual generated column with a WARNING telling the user to drop it
+	 * here. Refusing with 42704 left that declaration with no way out but a
+	 * DELETE on the catalog.
+	 */
+	if (targetId < 0)
+	{
+		ListCell   *dc;
+
+		foreach(dc, PgColumnarListProjectionDeclarations(relid))
+		{
+			PgColumnarProjectionDeclaration *d =
+				(PgColumnarProjectionDeclaration *) lfirst(dc);
+
+			if (strcmp(d->name, projname) == 0)
+			{
+				PgColumnarDeleteProjectionDeclaration(relid, projname);
+				table_close(rel, NoLock);
+				PG_RETURN_VOID();
+			}
 		}
 	}
 
@@ -972,6 +1122,13 @@ pgcolumnar_read_projection(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("set-valued function called in context that cannot accept a set")));
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
 
 	/*
 	 * SELECT on the BASE relation, checked before a single row is read (#562).
@@ -1186,6 +1343,13 @@ pgcolumnar_reconstruct_via_projection(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("set-valued function called in context that cannot accept a set")));
+
+	/*
+	 * The lock before the checks (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE or a policy that commits during the wait is seen.
+	 * table_open below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
 
 	/*
 	 * SELECT on the BASE relation, checked before a single row is read (#562).

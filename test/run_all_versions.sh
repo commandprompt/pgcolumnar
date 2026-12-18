@@ -39,6 +39,7 @@ set -uo pipefail
 # One name per line means two pull requests adding two suites touch two different
 # lines and merge cleanly. Do not re-flow this into one line to save space.
 SUITES=(
+	acl_recheck_after_lock
 	advisory_lock_class
 	alter_am_cleanup
 	alter_column_type
@@ -62,6 +63,7 @@ SUITES=(
 	audit
 	autovacuum
 	autovacuum_expire
+	autovacuum_sort_key
 	autovacuum_verb_txn
 	autovacuum_yield
 	avro_codecs
@@ -82,6 +84,7 @@ SUITES=(
 	catalog_plan_index
 	catalog_scan_index
 	cluster_key_types
+	cluster_virtual_generated
 	codec_untrusted_sizes
 	collation_change
 	column_extent
@@ -111,6 +114,8 @@ SUITES=(
 	entry_point_privilege
 	estimate_deleted
 	export_sink
+	export_virtual_generated
+	extension_function_search_path
 	fdw_plan_privilege
 	fk_columnar_parent
 	fk_crosscheck
@@ -128,6 +133,7 @@ SUITES=(
 	hardening
 	harness_isolation
 	harness_selftest
+	hash_fn_query
 	hilbert_cluster
 	hilbert_curve
 	hilbert_locality
@@ -294,6 +300,8 @@ SUITES=(
 	objstore_tls_read
 	objstore_userinfo
 	objstore_web_identity
+	on_commit_delete_rows
+	owner_options
 	parallel
 	parallel_am_scan
 	parallel_copy
@@ -346,6 +354,7 @@ SUITES=(
 	projection_scan_cost
 	projection_scan_io
 	projection_update
+	projection_virtual_generated
 	projections
 	publication_guard
 	pushdown_report
@@ -396,6 +405,7 @@ SUITES=(
 	storage_row_repair
 	system_columns
 	tablesample
+	temp_table_orphan
 	temporal
 	tid_range_scan
 	tier_partition

@@ -648,6 +648,20 @@ extern bool PgColumnarImportRow(PgColumnarImportState *st, Relation rel,
 								TupleTableSlot *slot, CommandId cid);
 extern void PgColumnarImportEnd(PgColumnarImportState *st);
 
+/*
+ * Virtual generated column evaluator for direct-storage exporters (#2491).
+ * On PostgreSQL 18+, virtual generated columns ('v') have no stored column
+ * chunks and are normally expanded by the rewriter on SELECT; export_parquet,
+ * parallel_export_parquet and export_arrow bypass the rewriter and call this
+ * per row after PgColumnarReadNextRow. Begin returns NULL when the relation
+ * has no virtual generated columns (or on PG < 18), and Eval/End accept NULL.
+ */
+typedef struct PgColumnarVirtualGen PgColumnarVirtualGen;
+extern PgColumnarVirtualGen *PgColumnarVirtualGenBegin(Relation rel);
+extern void PgColumnarVirtualGenEval(PgColumnarVirtualGen *vg,
+									 Datum *values, bool *nulls);
+extern void PgColumnarVirtualGenEnd(PgColumnarVirtualGen *vg);
+
 
 /* a contiguous run of all-visible row numbers (gap 28 phase 3), and the row
  * group that holds it, whose chunk-group lock VACUUM takes to set it (#2268) */

@@ -1187,6 +1187,38 @@ true until the next version shipped.
   new block used bare `python`, which is not on PATH in the container and would
   have failed for the reader the section is written for.
   Reported by @OffgridwithJD.
+- Every SQL-callable function of the extension now pins `search_path` to
+  `pg_catalog, pg_temp`, as PostgreSQL recommends for the functions of an
+  extension script, and so does the SQL the extension runs through SPI for
+  `ALTER TABLE ... SET`, `ALTER TABLE ... RESET`, `CREATE TABLE ... PARTITION OF`,
+  the publication member check of `CREATE PUBLICATION` and `ALTER PUBLICATION`,
+  and the maintenance daemon's worker. Fourteen functions had the pin before;
+  the rest now have it too, except the `approx_count_distinct` support
+  functions and the three handlers, which take or return `internal` or a
+  handler type, and the three row loaders, `import_arrow`, `import_parquet`
+  and `parallel_copy`, which store rows as `COPY FROM` does and fire the
+  target's triggers, whose bodies resolve names through the caller's
+  `search_path` as they would under `COPY`. `pgcolumnar.alter_table_set_access_method` takes `regclass`
+  instead of `text`, so the table name is resolved through the caller's
+  `search_path` at the call; a `text` argument still works through its implicit
+  cast. `pgcolumnar.analyze` excludes the most common values with
+  `array_position` rather than `<> ALL`. A message that names a table from
+  inside one of these functions, and the publication warning's list of covered
+  pgcolumnar tables, now name it with its schema, as a `regclass` prints under
+  `pg_catalog, pg_temp`. The 1.0-alpha4 to 1.0-alpha5 upgrade
+  script sets the pin on the functions earlier scripts created and re-creates
+  `alter_table_set_access_method`, so an upgraded catalog stays identical to a
+  fresh one. `test/extension_function_search_path.sh` and
+  `test_extension_function_search_path.py` check that same-named objects in the
+  caller's search_path are not used. On PostgreSQL 15 and 16, eight verbs now
+  run index expressions and partial-index predicates under the pin, not the
+  caller's path. PostgreSQL 17 does the same for its own maintenance. The verbs
+  are `vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`,
+  `compact_rewrite`, `recluster`, `recluster_hilbert` and `merge_small_groups`.
+  So such a function must name objects outside `pg_catalog` with their schema
+  on every version. `maintenance_runs_as_owner` expected the
+  caller's path on 15 and 16 and failed in the nightly run; it now expects the
+  pin on every version (#2511).
 
 ### Fixed
 - `pgcolumnar.expire` no longer drops a row that a running transaction holds a
@@ -1195,7 +1227,133 @@ true until the next version shipped.
   retires it. Before, expire retired the group and the row was gone while the
   lock still stood. `compact_rewrite`, `recluster` and `merge_small_groups` skip
   such a group the same way.
+- `export_parquet`, `parallel_export_parquet` and `export_arrow` now compute
+  PostgreSQL 18+ `VIRTUAL` generated columns on export instead of silently
+  writing `NULL` (#2491). pgColumnar stores no column chunks for virtual
+  generated columns (`attgenerated = 'v'`), so direct-storage exporters that
+  read via `PgColumnarReadNextRow` previously wrote all-`NULL` values and
+  all-`NULL` Parquet column statistics for every virtual column. Both export
+  paths now evaluate virtual generation expressions per row through PostgreSQL's
+  executor (`PgColumnarVirtualGenBegin`/`Eval`/`End`), matching `SELECT` across
+  single-table, parallel, partitioned (including reordered leaves), dropped-column
+  and `ADD COLUMN ... DEFAULT` tables, with clean abort on expression errors.
+  `test/export_virtual_generated.sh` and `test_export_virtual_generated.py`.
+- `pgcolumnar.cluster`, `pgcolumnar.cluster_hilbert`, `pgcolumnar.recluster` and
+  `pgcolumnar.recluster_hilbert` now refuse PostgreSQL 18+ `VIRTUAL` generated
+  columns with SQLSTATE 22023 (#2505). Because virtual generated columns store
+  no column chunk, `cluster_verb_validate` letting them through caused all four
+  verbs to cluster on constant NULLs and falsely record the virtual column in
+  `pgcolumnar.storage.sorted_by`. The check runs before `cluster_type_supported`
+  so an unsupported-type virtual column is refused as virtual (22023) rather
+  than told to use `vacuum_sorted` (0A000), matching `vacuum_sorted` and
+  `set_options(sort_by => ...)`. `STORED` generated columns and non-virtual
+  columns on the same table are unaffected. docs/sql-reference.md.
+  `test/cluster_virtual_generated.sh` and `test_cluster_virtual_generated.py`.
+- `pgcolumnar.add_projection` refuses a PostgreSQL 18+ `VIRTUAL` generated
+  column, in `columns` or `sort_key`, with `0A000`, naming the column (#2494).
+  pgColumnar stores no data for a virtual column, so the projection held `NULL`
+  for it in every row and a virtual sort key ordered nothing. PostgreSQL 18
+  refuses an index on one the same way. `STORED` generated columns are still
+  accepted. `rebuild_projections()` skips a declaration naming a virtual
+  column, which an earlier build could record and a dump carries, with a
+  WARNING whose HINT says to drop it, and builds the others. It used to raise
+  `0A000` and build nothing for any table after the restore.
+  The repair after a table rewrite, and the first write after an unlogged
+  table's crash reset, built such a declaration silently, with `NULL` for the
+  virtual column. Both now skip it with the same WARNING (#2503).
+  `drop_projection` now drops a projection that is declared but has no
+  storage, by removing its declaration; it used to refuse with `42704`.
+  `test/projection_virtual_generated.sh` and
+  `test_projection_virtual_generated.py`.
+- Functions that check a privilege or row-level security on a table now check
+  it after they take the table's lock, not before (#2476). `column_extent`,
+  `get_storage_id`, `read_projection`, `reconstruct_via_projection`,
+  `export_parquet`, `export_arrow`, `parallel_export_parquet`, `import_parquet`
+  and `import_arrow` checked SELECT or INSERT, and whether a policy applied to
+  the caller, and then waited for the lock. A `REVOKE`, or `ENABLE ROW LEVEL
+  SECURITY` plus a policy, that committed during the wait was never seen, and
+  the call read or wrote the table anyway. `stats`, `sort_status`,
+  `rollup_source_groups` and `rollup_source_retired` checked SELECT with no lock
+  at all. `export_parquet` checked USAGE on its server before the lock too, so
+  a `REVOKE USAGE ON SERVER` that committed during the wait was missed as well.
+  Each refuses with SQLSTATE 42501 or 0A000 now, as PostgreSQL's `SELECT`,
+  `COPY` and `INSERT` do. A caller without the privilege now waits behind an
+  exclusive lock before it is refused, as a core `SELECT` does. Three calls
+  also waited after their checks (review of #2482): `parallel_copy` checked
+  under an `ACCESS SHARE` lock it then let go, and waited for `ROW EXCLUSIVE`;
+  on a partitioned table, `parallel_export_parquet`, `rollup_source_groups`
+  and `rollup_source_retired` checked the parent and then waited for each
+  partition's lock. Each checks again once those locks are held.
+  `test/acl_recheck_after_lock.sh` and `test_acl_recheck_after_lock.py`.
+- A columnar temp table created `ON COMMIT DELETE ROWS` no longer fails every
+  COMMIT after a write with XX000 `tuple already updated by self` (#2496). The
+  failed COMMIT used to roll back the transaction's other writes too. The
+  truncate that empties the table at commit now makes the transaction's own
+  pre-commit catalog writes visible before it deletes the table's catalog rows.
+  An index on such a table is rebuilt empty at the same point, and that rebuild
+  now reads under a registered snapshot: an assert build stopped there.
+- Another backend's columnar temp table can now be dropped (#2497). The drop
+  read the table's metapage for its storage id, and PostgreSQL refuses to read
+  another backend's temp relation. So a temp table that a crash orphaned
+  failed autovacuum every naptime, before it reached any other table of that
+  database. A superuser's `DROP TABLE` or `DROP SCHEMA pg_temp_N CASCADE`
+  failed the same way, for an orphan and for a live session's table. So did
+  the next backend given that temp namespace, which could create no temp
+  table. Such a drop now finds the storage ids in `pgcolumnar.storage` by
+  relation oid and deletes their catalog rows as before.
+- A database upgraded to `1.0-alpha5` from `1.0-dev` or `1.0-alpha` now has the
+  comments on the `pgcolumnar_iceberg` and `pgcolumnar_iceberg_catalog`
+  foreign-data wrappers that a fresh install has (#2492). The alpha4 to alpha5
+  upgrade script sets both. The upgrade-convergence snapshots in
+  `native_upgrade_converge` and `extension_upgrade`, and their pytest twins, now
+  compare each foreign-data wrapper's comment, owner and ACL as well as its
+  handler and validator.
+- At `SERIALIZABLE`, a write skew made of two `DELETE`s in one row group was not
+  detected, and both transactions committed (#2498). Heap fails one with 40001.
+  The same was true when one transaction updated and the other deleted. A
+  serializable read of a columnar table now takes a predicate lock on the whole
+  table, as a heap sequential scan does. Every insert, update and delete checks
+  it. Through an index this is coarser than heap, so a few more transactions can
+  fail with 40001; retry resolves it.
+- A column whose type's hash or btree comparison function runs a query no
+  longer crashes the writer (#2486). The writer calls those functions while it
+  buffers a row (the hash for the bloom filter, the comparison for the chunk's
+  min/max), and the flush calls the comparison too. The query's own statement
+  end flushed every write buffer of the subtransaction, so it flushed the very
+  buffer the row was half-way into. A multi-row `INSERT`, `COPY`, `VACUUM FULL`
+  or `compact_rewrite` then died with signal 11 on a release build and spun,
+  ignoring cancel, on an assert build; with a comparison function the nested
+  flush wrote the row group twice (duplicate `column_chunk_pkey`). A buffer is
+  now marked busy while a row goes in or the buffer is flushed, and no other
+  flush touches it until the change is done. A support function that writes
+  to the table its own write is buffering is refused with SQLSTATE 55000
+  rather than corrupting the buffer. One documented limit: a support
+  function's read of the table being written does not see the rows its own
+  statement has buffered, where heap's would through an index on the type.
+  `test/hash_fn_query.sh` and `test_hash_fn_query.py`.
+- The maintenance daemon reclusters a table on exactly its declared sort key,
+  whatever characters the column names hold (#2487). It joined the key into
+  one string on commas and split it again, so a column whose name holds a
+  comma was read as two: a table keyed on `"c,d"` was reclustered on the
+  columns `c` and `d`, and recorded as sorted on `{c,d}`. The daemon now hands
+  `recluster` and `recluster_hilbert` the key array's own quoted text form,
+  cast back to `name[]`. `test/autovacuum_sort_key.sh` and
+  `test_autovacuum_sort_key.py`.
+- A table's owner can now set and reset its pgcolumnar options without being a
+  superuser (#2477). Before, every route refused them with `42501`, because
+  `pgcolumnar.options` has no `GRANT`. That covered `ALTER TABLE ... SET` and
+  `RESET`, `CREATE TABLE ... WITH`, `set_options`, `reset_options`, and
+  `CREATE TABLE ... PARTITION OF` a parent with options. `set_options` and
+  `reset_options` are now `SECURITY DEFINER`. They refuse a caller who does not
+  own the table, and check again after taking the table's lock. So if an
+  `ALTER TABLE ... OWNER TO` commits while they wait, the former owner is
+  refused. The `ALTER TABLE` and `CREATE TABLE` routes write the options as the
+  extension's owner, with `search_path` fixed, after PostgreSQL has checked
+  ownership. They no longer need `USAGE` on the `pgcolumnar` schema. Calling
+  `set_options` or `reset_options` still does. `test/owner_options.sh` and
+  `test_owner_options.py`.
 - A scan now costs what the query's projection is rather than what the
+  relation's column count is, so adding columns to a table no longer slows down
   relation's column count is, so adding columns to a table no longer slows down
   queries that never name them (#2478). The row producer decoded exactly the
   projected columns, as #338 intended, and then walked every other column of the
@@ -1478,8 +1636,11 @@ true until the next version shipped.
   superuser, and a superuser may call any of them on any table. So a table owner with no other
   privilege could put a function in an index and have it run as a superuser.
   Each verb now switches to the owner after its ownership check, as PostgreSQL's
-  `CLUSTER` and index builds do. From PostgreSQL 17 it also restricts
-  `search_path`. The caller's identity and settings come back when it returns.
+  `CLUSTER` and index builds do. The index code runs with `search_path` set to
+  `pg_catalog, pg_temp` on every supported version, because each verb's function
+  pins it (see the `search_path` entry under Changed). From PostgreSQL 17 the
+  switch also restricts it. The caller's identity and settings come back when it
+  returns.
   `merge_small_groups` (#2254) re-inserts the rows it merges by the same route
   and had the same hole; it switches too.
   `vacuum`, `vacuum_sorted` and `cluster` rebuild indexes through PostgreSQL,

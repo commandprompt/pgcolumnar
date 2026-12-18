@@ -66,6 +66,7 @@
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
 #include "utils/uuid.h"
+#include "storage/lmgr.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_export_parquet);
 
@@ -1815,6 +1816,7 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 	Datum	   *liveValues;
 	bool	   *liveNulls;
 	PgColumnarParquetWriteOptions defaults;
+	PgColumnarVirtualGen * volatile vgen = NULL;
 
 	if (opts == NULL)
 	{
@@ -1867,6 +1869,7 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 	liveNulls = palloc(sizeof(bool) * Max(ntop, 1));
 
 	readState = PgColumnarBeginRead(rel, snapshot, NULL, NULL, 0, NULL);
+	vgen = PgColumnarVirtualGenBegin(rel);
 	/*
 	 * NULL restrictGroups means no restriction (the whole table). A non-NULL
 	 * list restricts to exactly those groups, so an empty list (nRestrictGroups
@@ -1884,6 +1887,8 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 		if (got)
 		{
 			CHECK_FOR_INTERRUPTS();
+
+			PgColumnarVirtualGenEval(vgen, values, nulls);
 
 			for (i = 0; i < ntop; i++)
 			{
@@ -1923,6 +1928,8 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 		if (!got)
 			break;
 	}
+	PgColumnarVirtualGenEnd(vgen);
+	vgen = NULL;
 	PgColumnarEndRead(readState);
 
 	/* ---- FileMetaData footer ---- */
@@ -1991,6 +1998,7 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 	}
 	PG_CATCH();
 	{
+		PgColumnarVirtualGenEnd(vgen);
 		PgColumnarSinkAbortAndRethrow(snk);	/* never returns (#1741) */
 	}
 	PG_END_TRY();
@@ -2165,6 +2173,15 @@ pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 				 errmsg("server must not be null")));
+
+	/*
+	 * The lock before the checks (#2476), the server's USAGE among them. Taking
+	 * it accepts what committed while it waited, so a REVOKE on the table or on
+	 * the server, or a policy, that commits during the wait is seen. table_open
+	 * below takes it again.
+	 */
+	LockRelationOid(relid, AccessShareLock);
+
 	if (PG_NARGS() > 2 && NameStr(*PG_GETARG_NAME(2))[0] != '\0')
 	{
 		ForeignServer *server;

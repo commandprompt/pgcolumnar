@@ -6,12 +6,16 @@
 # have read differently, so at SERIALIZABLE one of them must fail with
 # serialization_failure (40001).
 #
-# Four shapes, each on a columnar table and on heap, and heap is the answer:
+# These shapes, each on a columnar table and on heap, and heap is the answer:
 #   - the on-call doctors: both read who is on call, each takes a different doctor
 #     off call. Once with the two rows in one row group, once in two;
 #   - the empty ward: both see no one on call in a ward, each inserts someone.
 #     Once read by a scan of the whole table (columnar's custom scan), once through
 #     an index.
+#   - the doctors again, each deleted rather than updated (#2498): in one row group,
+#     with the first committing before the second deletes, with a delete vector
+#     already present, with an UPDATE against a DELETE, in two row groups, and
+#     through an index.
 # In each, the first transaction commits, the second is refused by SSI with 40001
 # ("could not serialize access due to read/write dependencies"), and the invariant
 # holds afterwards. WHICH STATEMENT raises differs: on heap the second COMMIT; on
@@ -63,8 +67,13 @@ skew() {
 	step 7 "$W/so1" m1 "SET application_name = 'sk_s1'; BEGIN ISOLATION LEVEL $lvl; $1"
 	step 8 "$W/so2" m2 "SET application_name = 'sk_s2'; BEGIN ISOLATION LEVEL $lvl; $1"
 	step 7 "$W/so1" m3 "$2"
-	step 8 "$W/so2" m4 "$3" sk_s2
-	step 7 "$W/so1" m5 "COMMIT;"
+	if [ "${5:-}" = seq ]; then	# s1 commits before s2 writes (#2498)
+		step 7 "$W/so1" m5 "COMMIT;"
+		step 8 "$W/so2" m4 "$3"
+	else
+		step 8 "$W/so2" m4 "$3" sk_s2
+		step 7 "$W/so1" m5 "COMMIT;"
+	fi
 	step 8 "$W/so2" m6 "COMMIT;"
 	exec 7>&- 8>&-
 	wait "$p1" "$p2"
@@ -100,12 +109,14 @@ check "premise: the second doctors table holds its two rows in two row groups, t
 	"$(q "SELECT (SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('doc1_pgcolumnar'))
 	          || '/' || (SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('doc2_pgcolumnar'))")" "1/2"
 
-# WHERE THE PROTECTION COMES FROM. The access method takes no predicate locks of its
-# own. A serializable read of a columnar table reads columnar's catalog -- row_group,
-# delete_vector, column_chunk, which are heap tables -- and heap SSI takes SIRead
-# locks there; a write later updates those catalog rows, and heap finds the conflict.
-# So a change that stopped reading the catalog per statement (a cache) or read it
-# with a non-MVCC snapshot would drop the protection silently. This arm pins it.
+# WHERE THE PROTECTION COMES FROM. Two places. A serializable read of a columnar
+# table takes a predicate lock on the whole table, which every write checks (#2498;
+# its arm is with the delete arms below). And the read also reads columnar's catalog
+# -- row_group, delete_vector, column_chunk, which are heap tables -- where heap SSI
+# takes SIRead locks that a later write to those catalog rows conflicts with. The
+# catalog alone missed a skew of two DELETEs in one row group. This arm pins the
+# catalog locks, so a change that stopped reading the catalog per statement (a
+# cache) or read it with a non-MVCC snapshot turns it red.
 check "a serializable read of a columnar table holds SIRead locks on columnar's row_group and delete_vector catalog" \
 	"$(q "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM doc1_pgcolumnar WHERE on_call;
 	      SELECT count(*) FILTER (WHERE c.relname IN ('row_group', 'row_group_pkey')) || '/' ||
@@ -113,11 +124,11 @@ check "a serializable read of a columnar table holds SIRead locks on columnar's 
 	        FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
 	       WHERE l.mode = 'SIReadLock' AND l.pid = pg_backend_pid(); COMMIT;" | grep -E '^[0-9]+/[0-9]+$' | sed 's#^\([1-9][0-9]*\)/\([1-9][0-9]*\)$#held#')" "held"
 
-both() {	# both TABLESTEM READ WRITE1 WRITE2 INVARIANT [LEVEL] -> "<columnar>  <heap>"
+both() {	# both TABLESTEM READ WRITE1 WRITE2 INVARIANT [LEVEL [ORDER]] -> "<columnar>  <heap>"
 	local am out=""
 	for am in pgcolumnar heap; do
 		t="$1_$am"
-		out="$out$(skew "${2//%t/$t}" "${3//%t/$t}" "${4//%t/$t}" "${6:-}")|$(q "${5//%t/$t}" | tail -1)  "
+		out="$out$(skew "${2//%t/$t}" "${3//%t/$t}" "${4//%t/$t}" "${6:-}" "${7:-}")|$(q "${5//%t/$t}" | tail -1)  "
 	done
 	echo "${out%  }"
 }
@@ -151,6 +162,105 @@ check "the same when both read the ward through an index" \
 	        "INSERT INTO %t VALUES (101, 7, true);" "INSERT INTO %t VALUES (102, 7, true);" \
 	        "SELECT count(*) FROM %t WHERE ward = 7 AND on_call")" \
 	"|40001/ssi|1  |40001/ssi|1"
+
+# ---- the same skew made of DELETEs (#2498) ----------------------------------------
+# A DELETE of a columnar row writes no row of the table: it records the row in its
+# group's delete_vector row, which the second DELETE in the same group then updates
+# in place. The first reader's SIRead lock is on what it read, not on that newer
+# version, so heap SSI on the catalog alone never sees the first reader's edge. Each
+# arm has its own pair of tables, so no arm depends on another's leftovers.
+for am in pgcolumnar heap; do
+	psql_run "CREATE TABLE dd1_$am (id int, on_call bool) USING $am;
+	          INSERT INTO dd1_$am VALUES (1, true), (2, true);
+	          CREATE TABLE dds_$am (id int, on_call bool) USING $am;
+	          INSERT INTO dds_$am VALUES (1, true), (2, true);
+	          CREATE TABLE ddv_$am (id int, on_call bool) USING $am;
+	          INSERT INTO ddv_$am VALUES (1, true), (2, true), (3, false);
+	          DELETE FROM ddv_$am WHERE id = 3;
+	          CREATE TABLE ddu_$am (id int, on_call bool) USING $am;
+	          INSERT INTO ddu_$am VALUES (1, true), (2, true);
+	          CREATE TABLE dd2_$am (id int, on_call bool) USING $am;
+	          INSERT INTO dd2_$am VALUES (1, true);
+	          INSERT INTO dd2_$am VALUES (2, true);
+	          CREATE TABLE ddi_$am (id int, on_call bool) USING $am;
+	          INSERT INTO ddi_$am SELECT g, g <= 2 FROM generate_series(1, 2000) g;
+	          CREATE INDEX ddi_${am}_id ON ddi_$am (id);
+	          ANALYZE ddi_$am;
+	          CREATE TABLE ddr_$am (id int, on_call bool) USING $am;
+	          INSERT INTO ddr_$am VALUES (1, true), (2, true);
+	          CREATE TABLE ddw_$am (id int, on_call bool) USING $am;
+	          INSERT INTO ddw_$am VALUES (1, true), (2, true);
+	          CREATE TABLE ddn_$am (id int, on_call bool) USING $am;
+	          INSERT INTO ddn_$am VALUES (1, true), (2, true);"
+done
+check "premise: the delete-skew tables hold their rows in one row group, except dd2's two, and ddv's group already has a delete vector" \
+	"$(q "SELECT string_agg(t || '=' || (SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id((t || '_pgcolumnar')::regclass)), ',' ORDER BY t)
+	        || '/' || (SELECT count(*) FROM pgcolumnar.delete_vector WHERE storage_id = pgcolumnar.get_storage_id('ddv_pgcolumnar'))
+	      FROM unnest(ARRAY['dd1','dd2','ddi','ddn','ddr','dds','ddu','ddv','ddw']) t")" \
+	"dd1=1,dd2=2,ddi=1,ddn=1,ddr=1,dds=1,ddu=1,ddv=1,ddw=1/1"
+# The protection is a predicate lock on the whole columnar table, taken by every
+# serializable read, which each write then checks, as heap's sequential scan does.
+# Through an index too: the btree locks its own pages, and the fetch locks the table.
+sireadrel() {	# sireadrel TABLE READ -> the relation-level SIReadLocks READ leaves on TABLE
+	q "BEGIN ISOLATION LEVEL SERIALIZABLE; $2
+	   SELECT 'locks=' || count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND locktype = 'relation'
+	      AND relation = '$1'::regclass AND pid = pg_backend_pid(); COMMIT;" | sed -n 's/^locks=//p'
+}
+# A TID scan reads by the row-version fetch, which takes the lock too. The custom
+# scan or a sequential scan would answer a ctid qual itself, so both are off for this read.
+TID="$(q "SELECT ctid FROM dd1_pgcolumnar WHERE id = 2")"
+check "premise: a read by ctid of the doctors table is a TID scan that finds one row" \
+	"$(q "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; EXPLAIN (COSTS OFF) SELECT count(*) FROM dd1_pgcolumnar WHERE ctid = '$TID'" | grep -c 'Tid Scan')/$(q "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; SELECT count(*) FROM dd1_pgcolumnar WHERE ctid = '$TID'" | tail -1)" "1/1"
+check "a serializable read of a columnar table holds a relation-level SIRead lock on the table, by a scan, through an index and by ctid (#2498)" \
+	"$(sireadrel dd1_pgcolumnar "SELECT count(*) FROM dd1_pgcolumnar WHERE on_call AND id > 0;")/$(sireadrel ddi_pgcolumnar "${IDX//LOCAL /} SELECT count(*) FROM ddi_pgcolumnar WHERE on_call AND id <= 2;")/$(sireadrel dd1_pgcolumnar "SET LOCAL pgcolumnar.enable_custom_scan = off; SET LOCAL enable_seqscan = off; SELECT count(*) FROM dd1_pgcolumnar WHERE ctid = '$TID';")" \
+	"1/1/1"
+# A FETCH-FREE INDEX-ONLY READ never reaches the index fetch, so it takes no relation
+# lock. Core locks the page of each TID it returns instead (PredicateLockPage), and a
+# write's check must name the row's page to see it. Today the catalog catches this
+# read anyway: the first delete in an all-visible group inserts a delete_vector row
+# onto the index page the read locked. The arm pins the page lock itself.
+psql_run "CREATE TABLE dio_pgcolumnar (id int) USING pgcolumnar;
+          INSERT INTO dio_pgcolumnar SELECT g FROM generate_series(1, 8000) g;
+          CREATE INDEX dio_pgcolumnar_id ON dio_pgcolumnar (id);"
+psql_run "VACUUM ANALYZE dio_pgcolumnar;"	# alone: VACUUM refuses a transaction block
+IOS="SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;"
+check "premise: a read of a few ids is an index-only scan with no heap fetch" \
+	"$(q "$IOS EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM dio_pgcolumnar WHERE id BETWEEN 4000 AND 4002" | grep -E -c 'Index Only Scan using dio_pgcolumnar_id|Heap Fetches: 0')" "2"
+check "a serializable fetch-free index-only read of a columnar table holds a page-level SIRead lock on the table (#2498)" \
+	"$(q "BEGIN ISOLATION LEVEL SERIALIZABLE; ${IOS//SET /SET LOCAL } SELECT count(*) FROM dio_pgcolumnar WHERE id BETWEEN 4000 AND 4002;
+	      SELECT 'pages=' || count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND locktype = 'page'
+	         AND relation = 'dio_pgcolumnar'::regclass AND pid = pg_backend_pid(); COMMIT;" | sed -n 's/^pages=\([1-9][0-9]*\)$/held/p')" "held"
+DREAD="SELECT count(*) FROM %t WHERE on_call AND id > 0;"
+DINV="SELECT count(*) FROM %t WHERE on_call"
+check "two doctors in one row group each deleted: SSI refuses one of the two with 40001, and one stays on call, as on heap (#2498)" \
+	"$(both dd1 "$DREAD" "DELETE FROM %t WHERE id = 1;" "DELETE FROM %t WHERE id = 2;" "$DINV")" \
+	"|40001/ssi|1  |40001/ssi|1"
+check "the same when the first deleter commits before the second deletes" \
+	"$(both dds "$DREAD" "DELETE FROM %t WHERE id = 1;" "DELETE FROM %t WHERE id = 2;" "$DINV" SERIALIZABLE seq)" \
+	"|40001/ssi|1  |40001/ssi|1"
+check "the same when the row group already has a delete vector" \
+	"$(both ddv "$DREAD" "DELETE FROM %t WHERE id = 1;" "DELETE FROM %t WHERE id = 2;" "$DINV")" \
+	"|40001/ssi|1  |40001/ssi|1"
+check "the same when the first takes its doctor off call by an UPDATE and the second deletes" \
+	"$(both ddu "$DREAD" "UPDATE %t SET on_call = false WHERE id = 1;" "DELETE FROM %t WHERE id = 2;" "$DINV")" \
+	"|40001/ssi|1  |40001/ssi|1"
+check "the same when the first deletes and the second takes its doctor off call by an UPDATE" \
+	"$(both ddw "$DREAD" "DELETE FROM %t WHERE id = 1;" "UPDATE %t SET on_call = false WHERE id = 2;" "$DINV")" \
+	"|40001/ssi|1  |40001/ssi|1"
+check "a DELETE against an INSERT: the first deletes a doctor the second read, the second inserts a row the first's read would have seen; SSI refuses one, as on heap" \
+	"$(both ddn "$DREAD" "DELETE FROM %t WHERE id = 1;" "INSERT INTO %t VALUES (3, false);" "SELECT count(*) FROM %t")" \
+	"|40001/ssi|1  |40001/ssi|1"
+check "the same with the deleted doctors in two row groups" \
+	"$(both dd2 "$DREAD" "DELETE FROM %t WHERE id = 1;" "DELETE FROM %t WHERE id = 2;" "$DINV")" \
+	"|40001/ssi|1  |40001/ssi|1"
+check "premise: the doctors lookup by id is an index scan on both tables" \
+	"$(for t in ddi_pgcolumnar ddi_heap; do q "SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off; EXPLAIN (COSTS OFF) SELECT count(*) FROM $t WHERE on_call AND id <= 2" | grep -c "Index.* Scan using ${t}_id"; done | paste -sd'|')" "1|1"
+check "the same when both read the doctors through an index" \
+	"$(both ddi "$IDX SELECT count(*) FROM %t WHERE on_call AND id <= 2;" "DELETE FROM %t WHERE id = 1;" "DELETE FROM %t WHERE id = 2;" "$DINV")" \
+	"|40001/ssi|1  |40001/ssi|1"
+check "at REPEATABLE READ both deleting transactions commit and no one stays on call, as on heap" \
+	"$(both ddr "$DREAD" "DELETE FROM %t WHERE id = 1;" "DELETE FROM %t WHERE id = 2;" "$DINV" "REPEATABLE READ")" \
+	"||0  ||0"
 
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so

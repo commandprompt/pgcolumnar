@@ -37,6 +37,20 @@
 -- converge; native_upgrade_converge.sh is what asserts that.
 ALTER TABLE pgcolumnar.zone_map ADD COLUMN IF NOT EXISTS max_upper bytea;
 
+-- The owner check set_options and reset_options make first (#2477). Both are
+-- SECURITY DEFINER, so that a table's owner may write pgcolumnar.options, which
+-- carries no GRANT; this is then what refuses a role that does not own the table.
+-- It judges the calling role before and after taking the table's lock.
+CREATE FUNCTION pgcolumnar.require_options_owner(rel regclass) RETURNS void
+	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
+	AS 'MODULE_PATHNAME', 'pgcolumnar_require_options_owner';
+
+REVOKE ALL ON FUNCTION pgcolumnar.require_options_owner(regclass) FROM PUBLIC;
+
+COMMENT ON FUNCTION pgcolumnar.require_options_owner(regclass)
+	IS 'raise 42501 unless the calling role owns the relation, judged before and after taking its lock; for set_options and reset_options (#2477)';
+
 -- reset_options must refuse what set_options refuses (#1265). It had no guard
 -- at all, so it reported success for a heap table, a partitioned parent and a
 -- plain view while its sibling errored on the same relation. The predicate is
@@ -56,9 +70,20 @@ CREATE FUNCTION pgcolumnar.reset_options(
 	sort_by bool DEFAULT false,
 	sketch_columns bool DEFAULT false)
 	RETURNS void
-	LANGUAGE plpgsql
+	LANGUAGE plpgsql SECURITY DEFINER
+	SET search_path = pg_catalog, pg_temp
 	AS $reset_options$
 BEGIN
+	/*
+	 * THE OWNER FIRST (#2477). This function is SECURITY DEFINER, so that a
+	 * table's owner may write pgcolumnar.options, which carries no GRANT, and
+	 * nothing else refuses anyone. require_options_owner judges the calling
+	 * role, then takes the lock ALTER TABLE ... SET takes and judges it again,
+	 * so an ownership change that commits while this call waits refuses the
+	 * former owner, as core does.
+	 */
+	PERFORM pgcolumnar.require_options_owner(table_name);
+
 	/*
 	 * THE SAME PREDICATE set_options USES, and the pair must stay that way
 	 * (#1265). This function had no guard at all -- no relam test, no relkind
@@ -159,11 +184,22 @@ CREATE FUNCTION pgcolumnar.set_options(
 	ttl_interval interval DEFAULT NULL,
 	sketch_columns name[] DEFAULT NULL)
 	RETURNS void
-	LANGUAGE plpgsql
+	LANGUAGE plpgsql SECURITY DEFINER
+	SET search_path = pg_catalog, pg_temp
 	AS $set_options$
 DECLARE
 	col name;
 BEGIN
+	/*
+	 * THE OWNER FIRST (#2477). This function is SECURITY DEFINER, so that a
+	 * table's owner may write pgcolumnar.options, which carries no GRANT, and
+	 * nothing else refuses anyone. require_options_owner judges the calling
+	 * role, then takes the lock ALTER TABLE ... SET takes and judges it again,
+	 * so an ownership change that commits while this call waits refuses the
+	 * former owner, as core does.
+	 */
+	PERFORM pgcolumnar.require_options_owner(table_name);
+
 	/*
 	 * The options are per-relation and are read by the columnar writer, so a row
 	 * recorded for a relation that is not columnar can never be used. Storing one
@@ -393,6 +429,7 @@ COMMENT ON FUNCTION pgcolumnar.set_options(regclass, int, int, name, int, name, 
 CREATE OR REPLACE FUNCTION pgcolumnar."analyze"(rel regclass, columns text[] DEFAULT NULL::text[])
 	RETURNS void
 	LANGUAGE plpgsql
+	SET search_path = pg_catalog, pg_temp
 	AS $$
 DECLARE
 	sid        bigint;
@@ -783,6 +820,13 @@ BEGIN
 			 * and it can disagree with the list actually written if the tie-break
 			 * ever differs. format_type gives the element type without a typmod,
 			 * which is what the array literal must be parsed against.
+			 *
+			 * array_position rather than `<> ALL`: this function's search_path
+			 * is pg_catalog, so an operator is found only there, and the `<>`
+			 * of a type created in another schema would not be. array_position
+			 * compares with the type's default equality, from the type cache.
+			 * The values are not null on both sides, so "not in the list" is
+			 * exactly "no position".
 			 */
 			EXECUTE format(
 				'SELECT percentile_disc(
@@ -793,8 +837,8 @@ BEGIN
 				   FROM %I.%I WHERE %I IS NOT NULL %s',
 				nv, nfrac, nv, nfrac, att.attname, schname, relnm, att.attname,
 				CASE WHEN mcvvals IS NULL THEN ''
-					 ELSE format('AND %I <> ALL (%L::%s[])', att.attname, mcvvals,
-								 format_type(att.atttypid, NULL))
+					 ELSE format('AND pg_catalog.array_position(%L::%s[], %I) IS NULL',
+								 mcvvals, format_type(att.atttypid, NULL), att.attname)
 				END)
 				INTO hist;
 		END IF;
@@ -1216,6 +1260,7 @@ CREATE INDEX column_extent_pkey
 CREATE FUNCTION pgcolumnar.column_extent(rel regclass, col name)
 	RETURNS TABLE (complete bool, minimum text, maximum text)
 	LANGUAGE C STRICT STABLE
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_column_extent';
 
 COMMENT ON FUNCTION pgcolumnar.column_extent(regclass, name)
@@ -1322,7 +1367,9 @@ SELECT pg_catalog.pg_extension_config_dump('pgcolumnar.rollup', '');
 -- The view depends on its source, and the partials on the view, recorded by this
 -- trigger whenever a rollup row is written, a restore included (#1376, #1377).
 CREATE FUNCTION pgcolumnar.rollup_record_dependencies() RETURNS trigger
-	LANGUAGE C AS 'MODULE_PATHNAME', 'pgcolumnar_rollup_record_dependencies';
+	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
+	AS 'MODULE_PATHNAME', 'pgcolumnar_rollup_record_dependencies';
 CREATE TRIGGER rollup_dependencies
 	AFTER INSERT OR UPDATE OF rollup, partials, source ON pgcolumnar.rollup
 	FOR EACH ROW EXECUTE FUNCTION pgcolumnar.rollup_record_dependencies();
@@ -1337,6 +1384,7 @@ CREATE TRIGGER rollup_dependencies
 CREATE FUNCTION pgcolumnar.row_tid(row_number bigint)
 	RETURNS tid
 	LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_row_tid';
 
 CREATE FUNCTION pgcolumnar.rollup_source_groups(source regclass, only_leaf regclass DEFAULT NULL)
@@ -1423,6 +1471,12 @@ BEGIN
 	   AND (c.relkind <> 'r' OR am.amname IS DISTINCT FROM 'pgcolumnar')
 	 ORDER BY t.level, t.relid::text
 	 LIMIT 1;
+	-- the caller's SELECT on the source again (#2476): pg_partition_tree above
+	-- locked every leaf, held to the end of the transaction, and could wait for
+	-- it, while the check above ran under the source's lock alone, so a REVOKE
+	-- that committed during the wait was not seen. Core's SELECT on a
+	-- partitioned table judges it after the leaf locks too
+	PERFORM pgcolumnar.require_caller_select(source);
 	IF bad = source THEN
 		RAISE EXCEPTION '% is not a columnar table, so a rollup cannot track it', source
 			USING ERRCODE = 'feature_not_supported',
@@ -2100,6 +2154,7 @@ CREATE FUNCTION pgcolumnar.export_parquet(rel regclass, path text,
 										  dictionary boolean DEFAULT true)
 	RETURNS bigint
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_export_parquet';
 
 COMMENT ON FUNCTION pgcolumnar.export_parquet(regclass, text, name, text, integer, boolean)
@@ -2112,6 +2167,7 @@ CREATE FUNCTION pgcolumnar.parallel_export_parquet(target regclass, path text,
 												   dictionary boolean DEFAULT true)
 	RETURNS bigint
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_parallel_export_parquet';
 
 COMMENT ON FUNCTION pgcolumnar.parallel_export_parquet(regclass, text, int, text, integer, boolean)
@@ -2127,6 +2183,7 @@ COMMENT ON FUNCTION pgcolumnar.parallel_export_parquet(regclass, text, int, text
 CREATE FUNCTION pgcolumnar.path_glob_matches(pattern text, path text)
 	RETURNS boolean
 	LANGUAGE C VOLATILE STRICT PARALLEL SAFE
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_path_glob_matches';
 
 COMMENT ON FUNCTION pgcolumnar.path_glob_matches(text, text)
@@ -2727,6 +2784,7 @@ CREATE UNIQUE INDEX sketch_pkey
 CREATE FUNCTION pgcolumnar.check_sketch_column(table_name regclass, col name)
 	RETURNS void
 	LANGUAGE C STABLE STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_check_sketch_column';
 
 COMMENT ON FUNCTION pgcolumnar.check_sketch_column(regclass, name)
@@ -2785,6 +2843,7 @@ CREATE FUNCTION pgcolumnar.iceberg_rest_table_location(catalog_uri text,
 													   table_name text)
 	RETURNS text
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_table_location_levels';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_table_location(text, text[], text)
@@ -2795,6 +2854,7 @@ CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text,
 											 table_name text)
 	RETURNS SETOF record
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text)
@@ -2803,6 +2863,7 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text)
 CREATE FUNCTION pgcolumnar.iceberg_rest_namespace_levels(catalog_uri text)
 	RETURNS SETOF text[]
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_namespace_levels';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_namespace_levels(text)
@@ -2811,6 +2872,7 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_rest_namespace_levels(text)
 CREATE FUNCTION pgcolumnar.iceberg_rest_tables(catalog_uri text, namespace text[])
 	RETURNS SETOF text
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_tables_levels';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_tables(text, text[])
@@ -2828,6 +2890,7 @@ COMMENT ON FUNCTION pgcolumnar.parquet_schema(text)
 CREATE FUNCTION pgcolumnar.reserve_row_numbers_test(rel regclass, next bigint)
 	RETURNS bigint
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_reserve_row_numbers_test';
 
 COMMENT ON FUNCTION pgcolumnar.reserve_row_numbers_test(regclass, bigint)
@@ -2840,6 +2903,7 @@ REVOKE ALL ON FUNCTION pgcolumnar.reserve_row_numbers_test(regclass, bigint) FRO
 CREATE FUNCTION pgcolumnar.merge_small_groups(tablename regclass, min_fill float8 DEFAULT 0.5)
 	RETURNS bigint
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_merge_small_groups';
 
 COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
@@ -2861,6 +2925,7 @@ COMMENT ON FUNCTION pgcolumnar.read_parquet(text)
 CREATE FUNCTION pgcolumnar.read_parquet(path text, match_by text)
 	RETURNS SETOF record
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet_match';
 
 COMMENT ON FUNCTION pgcolumnar.read_parquet(text, text)
@@ -2898,6 +2963,7 @@ COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean, text,
 CREATE FUNCTION pgcolumnar.read_parquet(path text, hive_partitioning boolean)
 	RETURNS SETOF record
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet';
 
 COMMENT ON FUNCTION pgcolumnar.read_parquet(text, boolean)
@@ -2906,6 +2972,7 @@ COMMENT ON FUNCTION pgcolumnar.read_parquet(text, boolean)
 CREATE FUNCTION pgcolumnar.read_parquet(path text, match_by text, hive_partitioning boolean)
 	RETURNS SETOF record
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet_match';
 
 COMMENT ON FUNCTION pgcolumnar.read_parquet(text, text, boolean)
@@ -2923,6 +2990,7 @@ CREATE FUNCTION pgcolumnar.export_arrow(rel regclass, path text,
 										format text DEFAULT 'stream')
 	RETURNS bigint
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_export_arrow';
 
 COMMENT ON FUNCTION pgcolumnar.export_arrow(regclass, text, text)
@@ -2934,6 +3002,7 @@ COMMENT ON FUNCTION pgcolumnar.import_arrow(regclass, text)
 CREATE FUNCTION pgcolumnar.read_arrow(path text)
 	RETURNS SETOF record
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_read_arrow';
 
 COMMENT ON FUNCTION pgcolumnar.read_arrow(text)
@@ -2951,6 +3020,7 @@ COMMENT ON FUNCTION pgcolumnar.read_arrow(text)
 CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, snapshot_id bigint)
 	RETURNS SETOF record
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_scan_snapshot_id';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, bigint)
@@ -2959,6 +3029,7 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, bigint)
 CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, as_of timestamptz)
 	RETURNS SETOF record
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_scan_as_of';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, timestamptz)
@@ -2967,6 +3038,7 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, timestamptz)
 CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, ref text)
 	RETURNS SETOF record
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_scan_ref';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, text)
@@ -2975,6 +3047,7 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, text)
 CREATE FUNCTION pgcolumnar.iceberg_data_files(metadata_path text, snapshot_id bigint)
 	RETURNS TABLE (file_path text, file_format text, record_count bigint, partition text)
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_data_files_snapshot_id';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, bigint)
@@ -2983,6 +3056,7 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, bigint)
 CREATE FUNCTION pgcolumnar.iceberg_data_files(metadata_path text, as_of timestamptz)
 	RETURNS TABLE (file_path text, file_format text, record_count bigint, partition text)
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_data_files_as_of';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, timestamptz)
@@ -2991,6 +3065,7 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, timestamptz)
 CREATE FUNCTION pgcolumnar.iceberg_data_files(metadata_path text, ref text)
 	RETURNS TABLE (file_path text, file_format text, record_count bigint, partition text)
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_data_files_ref';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, text)
@@ -3000,6 +3075,7 @@ CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text,
 											 table_name text, snapshot_id bigint)
 	RETURNS SETOF record
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_snapshot_id';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text, bigint)
@@ -3009,6 +3085,7 @@ CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text,
 											 table_name text, as_of timestamptz)
 	RETURNS SETOF record
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_as_of';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text, timestamptz)
@@ -3018,6 +3095,7 @@ CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text,
 											 table_name text, ref text)
 	RETURNS SETOF record
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_ref';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text, text)
@@ -3027,6 +3105,7 @@ CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text[],
 											 table_name text, snapshot_id bigint)
 	RETURNS SETOF record
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels_snapshot_id';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text, bigint)
@@ -3036,6 +3115,7 @@ CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text[],
 											 table_name text, as_of timestamptz)
 	RETURNS SETOF record
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels_as_of';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text, timestamptz)
@@ -3045,6 +3125,7 @@ CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text[],
 											 table_name text, ref text)
 	RETURNS SETOF record
 	LANGUAGE C
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels_ref';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text, text)
@@ -3056,6 +3137,7 @@ CREATE FUNCTION pgcolumnar.iceberg_snapshots(metadata_path text)
 				   manifest_list text, schema_id integer, is_current boolean,
 				   in_snapshot_log boolean)
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_snapshots';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_snapshots(text)
@@ -3066,6 +3148,7 @@ CREATE FUNCTION pgcolumnar.iceberg_refs(metadata_path text)
 				   max_ref_age_ms bigint, min_snapshots_to_keep integer,
 				   max_snapshot_age_ms bigint)
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_refs';
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_refs(text)
@@ -3106,6 +3189,7 @@ CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
 											   OUT overflow_flushes bigint)
 	RETURNS record
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_mark_usage';
 
 COMMENT ON FUNCTION pgcolumnar.row_lock_mark_usage()
@@ -3117,6 +3201,7 @@ CREATE FUNCTION pgcolumnar.row_lock_holder_usage(OUT relations_counted bigint,
 												 OUT prepared_entries bigint)
 	RETURNS record
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_holder_usage';
 
 COMMENT ON FUNCTION pgcolumnar.row_lock_holder_usage()
@@ -3143,3 +3228,193 @@ UPDATE pgcolumnar.free_space f
    SET freed_xid = c.cur - ((c.cur - f.freed_xid) % 4294967296)
   FROM (SELECT pg_current_xact_id()::text::bigint AS cur) c
  WHERE f.freed_xid >= 3 AND f.freed_xid < 4294967296 AND f.freed_xid <= c.cur;
+
+-- The two Iceberg foreign-data wrappers carry their comments (#2492). The
+-- 1.0-alpha--1.0-alpha2 script created both without one, and no later script
+-- added it, so a database that started at 1.0-dev or 1.0-alpha had none while a
+-- fresh install had both. Commenting again is idempotent, so the paths from
+-- 1.0-alpha2, 1.0-alpha3 and 1.0-alpha4 are unchanged. The text is the base
+-- script's, byte for byte.
+COMMENT ON FOREIGN DATA WRAPPER pgcolumnar_iceberg
+	IS 'read an Apache Iceberg table as a foreign table, pruning data files by a predicate on an identity-partition column; table option: metadata_path (#388)';
+
+COMMENT ON FOREIGN DATA WRAPPER pgcolumnar_iceberg_catalog
+	IS 'name an Iceberg REST catalog: a SERVER holds catalog_uri, a USER MAPPING holds the bearer token; the iceberg_rest_* functions accept a server name in place of a catalog URI (#656)';
+
+-- rebuild_projections skips a declaration naming a virtual generated column
+-- with a WARNING instead of raising (#2494). add_projection now refuses one, and
+-- an alpha4 database can hold such a declaration, as can a dump of it. The body
+-- is the base script's, byte for byte, so a fresh install and an upgraded one
+-- stay identical. CREATE OR REPLACE keeps the function's comment and grants.
+CREATE OR REPLACE FUNCTION pgcolumnar.rebuild_projections(rel regclass DEFAULT NULL)
+	RETURNS integer
+	LANGUAGE plpgsql
+	AS $$
+DECLARE
+	d          record;
+	rebuilt    integer := 0;
+	virt       name;
+BEGIN
+	/*
+	 * Forget a declaration whose relation is gone (#304). The drop hook removes
+	 * these, so a current build does not make them. A database created by a
+	 * build that did not clean up on drop still holds them, and one such row
+	 * used to abort this function for every other table in the database: the
+	 * guard below resolves pd.rel, and resolving a dropped relation raises.
+	 * Deleting them here makes an affected database repair itself.
+	 */
+	DELETE FROM pgcolumnar.projection_declaration pd
+	 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pd.rel);
+
+	FOR d IN
+		SELECT pd.rel, pd.name, pd.columns, pd.sort_key
+		  FROM pgcolumnar.projection_declaration pd
+		 WHERE (rebuild_projections.rel IS NULL OR pd.rel = rebuild_projections.rel)
+		   AND NOT EXISTS (
+			   SELECT 1
+				 FROM pgcolumnar.projection p
+				WHERE p.storage_id = pgcolumnar.get_storage_id(pd.rel)
+				  AND p.name = pd.name
+				  AND p.projection_id > 0)
+		 ORDER BY pd.rel::text, pd.name
+	LOOP
+		/*
+		 * Skip a declaration naming a virtual generated column (#2494), with a
+		 * WARNING, and go on to the rest. add_projection refuses one with 0A000,
+		 * and a build before that recorded such declarations, which a dump then
+		 * carries: raising here rebuilt nothing for any table after the restore.
+		 * Asked of pg_attribute first rather than caught as 0A000, so no other
+		 * feature_not_supported error is swallowed. On PostgreSQL 15 to 17 no
+		 * column has attgenerated 'v', so this never matches there.
+		 */
+		SELECT a.attname INTO virt
+		  FROM pg_catalog.pg_attribute a
+		 WHERE a.attrelid = d.rel
+		   AND a.attnum > 0
+		   AND NOT a.attisdropped
+		   AND a.attgenerated = 'v'
+		   AND a.attname::text = ANY (d.columns || d.sort_key)
+		 ORDER BY a.attnum
+		 LIMIT 1;
+		IF FOUND THEN
+			RAISE WARNING USING
+				ERRCODE = 'feature_not_supported',
+				MESSAGE = pg_catalog.format(
+					'could not rebuild projection "%s" on %s: column "%s" is a virtual generated column',
+					d.name, d.rel, virt),
+				DETAIL = 'pgcolumnar stores no data for a virtual generated column, so add_projection refuses one.',
+				HINT = pg_catalog.format('Drop it with pgcolumnar.drop_projection(%L, %L).',
+										 d.rel::text, d.name);
+			CONTINUE;
+		END IF;
+		PERFORM pgcolumnar.add_projection(d.rel, d.name::text, d.columns, d.sort_key);
+		rebuilt := rebuilt + 1;
+	END LOOP;
+	RETURN rebuilt;
+END;
+$$;
+
+-- search_path is pinned to pg_catalog, pg_temp on every extension function, as
+-- PostgreSQL recommends for the functions of an extension script, and as the
+-- install script declares it. The functions above that this script creates
+-- carry the SET clause on their CREATE; the ones an earlier script created get
+-- it here. LAST in the script on purpose: a CREATE OR REPLACE after an ALTER
+-- FUNCTION ... SET would replace the setting with the new definition's.
+-- The support functions of approx_count_distinct and the three handlers take
+-- or return internal or a handler type, are not callable from SQL, and are
+-- left as they are, in both scripts. So are the three row loaders,
+-- import_arrow, import_parquet and parallel_copy: they store rows as COPY FROM
+-- does, firing the target's triggers, whose bodies resolve names through the
+-- caller's search_path as they would under COPY.
+ALTER FUNCTION pgcolumnar.add_projection(regclass, text, text[], text[]) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.cluster(regclass, name[]) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.cluster_hilbert(regclass, name[]) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.compact(regclass) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.compact_rewrite(regclass, double precision, integer) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.drop_projection(regclass, text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.expire(regclass) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.file_split_offsets(text, integer) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.get_storage_id(regclass) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.iceberg_catalog_fdw_validator(text[], oid) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.iceberg_current_snapshot(text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.iceberg_data_files(text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.iceberg_fdw_validator(text[], oid) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.iceberg_rest_namespaces(text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.iceberg_rest_table_location(text, text, text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.iceberg_rest_tables(text, text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.iceberg_scan(text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.parquet_fdw_validator(text[], oid) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.parquet_schema(text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.read_avro_manifest(text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.read_manifest_list(text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.read_parquet(text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.read_parquet(text, integer[]) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.read_projection(regclass, text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.rebuild_projections(regclass) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.recluster(regclass, name[]) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.recluster_hilbert(regclass, name[]) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.reconstruct_via_projection(regclass, text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.require_caller_select(regclass) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.truncate(regclass) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.vacuum(regclass, integer) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.vacuum_full(name, real, integer) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.vacuum_sorted(regclass) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.vacuum_sorted(regclass, name[]) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.vm_is_visible(regclass, integer) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION pgcolumnar.vm_selftest(regclass, integer) SET search_path = pg_catalog, pg_temp;
+
+-- alter_table_set_access_method takes regclass instead of text, so the table
+-- name is resolved through the CALLER'S search_path at the call, before the
+-- function's pinned search_path applies (see the install script). Changing an
+-- argument type is a new function, so the text one is dropped. Every existing
+-- call still resolves: a literal is read as regclass, and text casts to
+-- regclass implicitly.
+DROP FUNCTION pgcolumnar.alter_table_set_access_method(text, text);
+
+CREATE FUNCTION pgcolumnar.alter_table_set_access_method(t regclass, method text)
+	RETURNS void
+	LANGUAGE plpgsql
+	SET search_path = pg_catalog, pg_temp
+	AS $alter_table_set_access_method$
+DECLARE
+	rel regclass := t;
+	nsp text;
+	tbl text;
+	tmp text;
+BEGIN
+	/*
+	 * PostgreSQL 15 introduced ALTER TABLE ... SET ACCESS METHOD, which
+	 * rewrites the table in place through the target access method and
+	 * preserves the relation's identity and dependents. Use it when available.
+	 */
+	IF current_setting('server_version_num')::int >= 150000 THEN
+		EXECUTE format('ALTER TABLE %s SET ACCESS METHOD %I', rel::text, method);
+		RETURN;
+	END IF;
+
+	/*
+	 * PostgreSQL 13 and 14 have no ALTER TABLE ... SET ACCESS METHOD. Convert
+	 * by building a sibling table that uses the target access method, copying
+	 * every row through it, and swapping names. Column definitions, defaults,
+	 * NOT NULL and CHECK constraints, and indexes are carried over
+	 * (LIKE ... INCLUDING ALL). This does not preserve the original table's OID
+	 * or objects that depend on it (views, foreign keys); on those majors that
+	 * is a documented limitation of the conversion helper.
+	 */
+	SELECT n.nspname, c.relname INTO nsp, tbl
+	  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+	 WHERE c.oid = rel;
+	tmp := tbl || '_pgcolumnar_conv';
+
+	EXECUTE format('CREATE TABLE %I.%I (LIKE %I.%I INCLUDING ALL) USING %I',
+				   nsp, tmp, nsp, tbl, method);
+	EXECUTE format('INSERT INTO %I.%I SELECT * FROM %I.%I',
+				   nsp, tmp, nsp, tbl);
+	EXECUTE format('DROP TABLE %I.%I', nsp, tbl);
+	EXECUTE format('ALTER TABLE %I.%I RENAME TO %I', nsp, tmp, tbl);
+END;
+$alter_table_set_access_method$;
+
+COMMENT ON FUNCTION pgcolumnar.alter_table_set_access_method(regclass, text)
+	IS 'convert a table between heap and columnar storage';

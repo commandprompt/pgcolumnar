@@ -77,6 +77,9 @@
 #include "executor/executor.h"
 #include "executor/nodeModifyTable.h"
 #include "nodes/execnodes.h"
+#if PG_VERSION_NUM >= 180000
+#include "rewrite/rewriteHandler.h"
+#endif
 #include "utils/rel.h"
 #include "commands/trigger.h"
 #include "nodes/parsenodes.h"
@@ -396,4 +399,124 @@ PgColumnarImportEnd(PgColumnarImportState *st)
 	ExecCloseResultRelations(st->estate);
 	FreeExecutorState(st->estate);
 	pfree(st);
+}
+
+/*
+ * Virtual generated column evaluation for direct-storage exporters (#2491).
+ *
+ * PostgreSQL 18 introduced VIRTUAL generated columns (attgenerated = 'v'),
+ * which are also the default for `GENERATED ALWAYS AS (...)`. pgColumnar writes
+ * no column chunk for them (src/columnar_write_state.c), so PgColumnarReadNextRow
+ * leaves their slots NULL. Normal queries expand their generation expressions in
+ * the rewriter; direct-storage exporters (Parquet, parallel Parquet, Arrow)
+ * bypass the rewriter and evaluate them here per row before encoding.
+ */
+struct PgColumnarVirtualGen
+{
+#if PG_VERSION_NUM >= 180000
+	EState	   *estate;
+	ExprContext *econtext;
+	TupleTableSlot *slot;
+	int			natts;
+	int			nvirtual;
+	int		   *attidxs;
+	ExprState **exprs;
+#else
+	int			unused;
+#endif
+};
+
+PgColumnarVirtualGen *
+PgColumnarVirtualGenBegin(Relation rel)
+{
+#if PG_VERSION_NUM >= 180000
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	int			nvirtual = 0;
+	int			i;
+	int			k;
+	PgColumnarVirtualGen *vg;
+
+	for (i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+		if (!att->attisdropped && att->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+			nvirtual++;
+	}
+	if (nvirtual == 0)
+		return NULL;
+
+	vg = palloc0(sizeof(PgColumnarVirtualGen));
+	vg->estate = CreateExecutorState();
+	vg->econtext = GetPerTupleExprContext(vg->estate);
+	vg->slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+	vg->natts = tupdesc->natts;
+	vg->nvirtual = nvirtual;
+	vg->attidxs = palloc(sizeof(int) * nvirtual);
+	vg->exprs = palloc(sizeof(ExprState *) * nvirtual);
+
+	k = 0;
+	for (i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+		if (!att->attisdropped && att->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+		{
+			Node	   *expr = build_generation_expression(rel, i + 1);
+
+			vg->attidxs[k] = i;
+			vg->exprs[k] = ExecPrepareExpr((Expr *) expr, vg->estate);
+			k++;
+		}
+	}
+	return vg;
+#else
+	return NULL;
+#endif
+}
+
+void
+PgColumnarVirtualGenEval(PgColumnarVirtualGen *vg, Datum *values, bool *nulls)
+{
+#if PG_VERSION_NUM >= 180000
+	int			i;
+
+	if (vg == NULL)
+		return;
+
+	/*
+	 * Reset at the start of the row, not the end: varlena and composite Datums
+	 * returned by ExecEvalExprSwitchContext live in ecxt_per_tuple_memory while
+	 * the caller encodes this row, and are freed before the next row runs.
+	 */
+	ResetExprContext(vg->econtext);
+	ExecClearTuple(vg->slot);
+	memcpy(vg->slot->tts_values, values, sizeof(Datum) * vg->natts);
+	memcpy(vg->slot->tts_isnull, nulls, sizeof(bool) * vg->natts);
+	ExecStoreVirtualTuple(vg->slot);
+	vg->econtext->ecxt_scantuple = vg->slot;
+
+	for (i = 0; i < vg->nvirtual; i++)
+	{
+		int			attidx = vg->attidxs[i];
+
+		values[attidx] = ExecEvalExprSwitchContext(vg->exprs[i],
+												   vg->econtext,
+												   &nulls[attidx]);
+	}
+#endif
+}
+
+void
+PgColumnarVirtualGenEnd(PgColumnarVirtualGen *vg)
+{
+#if PG_VERSION_NUM >= 180000
+	if (vg == NULL)
+		return;
+	ExecDropSingleTupleTableSlot(vg->slot);
+	FreeExecutorState(vg->estate);
+	pfree(vg->attidxs);
+	pfree(vg->exprs);
+	pfree(vg);
+#endif
 }

@@ -117,7 +117,17 @@ Datum
 pgcolumnar_require_caller_select(PG_FUNCTION_ARGS)
 {
 	Oid			relid = PG_GETARG_OID(0);
-	AclResult	ac = pg_class_aclcheck(relid, GetOuterUserId(), ACL_SELECT);
+	AclResult	ac;
+
+	/*
+	 * The lock before the check (#2476), the lock every caller's later
+	 * get_storage_id takes. Without it the check ran unlocked, the caller then
+	 * waited in get_storage_id, and a REVOKE that committed during that wait
+	 * was never seen. Taking it accepts what committed while it waited. Held
+	 * to the end of the transaction, as a SELECT holds it.
+	 */
+	LockRelationOid(relid, AccessShareLock);
+	ac = pg_class_aclcheck(relid, GetOuterUserId(), ACL_SELECT);
 
 	if (ac != ACLCHECK_OK)
 		aclcheck_error(ac, OBJECT_TABLE, get_rel_name(relid));
@@ -152,7 +162,9 @@ pgcolumnar_require_caller_select(PG_FUNCTION_ARGS)
  * owner too, which is why declaring this surface owner-only would narrow the
  * hole rather than close it.
  *
- * Call this AFTER the relation ACL check, not before it.
+ * Call this AFTER the relation ACL check, not before it, and after the
+ * relation lock: a policy that commits while the lock waits is otherwise
+ * never seen (#2476).
  *
  * An earlier version of this argued the opposite, that an RLS check below the
  * ACL check "is never reached by the only caller that needs it". That reasoning
@@ -1512,7 +1524,8 @@ cluster_curve_label(const char *curve)
  *
  *		The SQLSTATEs, which are the contract:
  *		  22004 a null table name
- *		  22023 no columns, more than eight, or a null column name
+ *		  22023 no columns, more than eight, a null column name, or a virtual
+ *		        generated column
  *		  42809 not a columnar table
  *		  42703 no such column
  *		  0A000 a column whose type has no order-preserving ordinal
@@ -1598,6 +1611,25 @@ cluster_verb_validate(FunctionCallInfo fcinfo, const char *curve,
 							colname, RelationGetRelationName(rel))));
 		}
 		att = TupleDescAttr(tupdesc, attno - 1);
+
+		/*
+		 * A virtual generated column ('v', PG18+) has no stored value, so rows
+		 * cannot be clustered by it (#2505). Checked before cluster_type_supported
+		 * so an unsupported-type virtual column is refused as virtual (22023)
+		 * rather than told to use vacuum_sorted(), which also refuses it. The
+		 * literal is inert on PG < 18, where attgenerated is only '\0' or 's'.
+		 * Stored generated columns are fine.
+		 */
+		if (att->attgenerated == 'v')
+		{
+			table_close(rel, lockmode);
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("column \"%s\" is a virtual generated column and cannot be a clustering key",
+							colname),
+					 errhint("Virtual generated columns are not stored, so rows cannot be clustered by them.")));
+		}
+
 		if (!cluster_type_supported(att->atttypid))
 		{
 			table_close(rel, lockmode);
@@ -2413,6 +2445,14 @@ pgcolumnar_relation_storageid(PG_FUNCTION_ARGS)
 	Oid			relid = PG_GETARG_OID(0);
 	Relation	rel;
 	uint64		storageId;
+
+	/*
+	 * The lock before the check (#2476). Taking it accepts what committed while
+	 * it waited, so a REVOKE that commits during the wait is seen.
+	 * try_relation_open below takes it again; a dropped relid still fails in
+	 * the ACL check, as before.
+	 */
+	LockRelationOid(relid, AccessShareLock);
 
 	/*
 	 * SELECT on the relation (#566). This returns an internal storage identifier
