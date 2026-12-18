@@ -1202,6 +1202,17 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- `pgcolumnar.cluster`, `pgcolumnar.cluster_hilbert`, `pgcolumnar.recluster` and
+  `pgcolumnar.recluster_hilbert` now refuse PostgreSQL 18+ `VIRTUAL` generated
+  columns with SQLSTATE 22023 (#2505). Because virtual generated columns store
+  no column chunk, `cluster_verb_validate` letting them through caused all four
+  verbs to cluster on constant NULLs and falsely record the virtual column in
+  `pgcolumnar.storage.sorted_by`. The check runs before `cluster_type_supported`
+  so an unsupported-type virtual column is refused as virtual (22023) rather
+  than told to use `vacuum_sorted` (0A000), matching `vacuum_sorted` and
+  `set_options(sort_by => ...)`. `STORED` generated columns and non-virtual
+  columns on the same table are unaffected. docs/sql-reference.md.
+  `test/cluster_virtual_generated.sh` and `test_cluster_virtual_generated.py`.
 - `pgcolumnar.add_projection` refuses a PostgreSQL 18+ `VIRTUAL` generated
   column, in `columns` or `sort_key`, with `0A000`, naming the column (#2494).
   pgColumnar stores no data for a virtual column, so the projection held `NULL`

@@ -498,6 +498,7 @@ behaviour, the source of that number is named.
 - [450. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock](#450-test_acl_recheck_after_lockpy-privileges-and-row-level-security-are-judged-after-the-table-lock)
 - [451. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path](#451-test_extension_function_search_pathpy-every-extension-function-and-the-sql-the-extension-runs-from-c-pin-search_path)
 - [452. test_projection_virtual_generated.py: add_projection refuses a PostgreSQL 18+ virtual generated column](#452-test_projection_virtual_generatedpy-add_projection-refuses-a-postgresql-18-virtual-generated-column)
+- [453. test_cluster_virtual_generated.py: cluster, cluster_hilbert, recluster and recluster_hilbert refuse PG 18+ VIRTUAL generated columns](#453-test_cluster_virtual_generatedpy-cluster-cluster_hilbert-recluster-and-recluster_hilbert-refuse-pg-18-virtual-generated-columns)
 
 ## 1. How to read a test in here
 
@@ -19911,3 +19912,46 @@ Ledger for #2503: 20 rows on 15;16;17;18;19, 11 dated and 9 `never`: the five pr
 | `test_virtual_generated_refusal` | PostgreSQL 18+, nineteen cases: premise that `v` is virtual; 0A000 for a virtual column in `columns`, in both, as the only sort key and among several; the message naming the column; no projection row and no declaration row left after the refusals; and for the stale declarations, a premise that `pv_stale` and the good one are unbuilt, a premise that `pv_sk` is unbuilt and names `v` only in `sort_key`, `rebuild_projections()` returning 1 without error, the other projection readable, the WARNING and HINT text for `pv_stale`, the WARNING for `pv_sk`, `drop_projection` removing `pv_stale`, and `pv_sk` still declared afterwards |
 | `test_rewrite_skips_a_virtual_declaration` | PostgreSQL 18+, ten cases (#2503): premises that both stale declarations and the good one are unbuilt and that the `ALTER` rewrote the table; after it, the stale declaration kept with no projection, the WARNING text, its 0A000 and HINT, and a sort-key-only declaration skipped with its own WARNING; controls that the good projection holds the table's rows, a query of `v` matches heap, and `drop_projection` removes the stale declaration |
 | `test_crash_reset_skips_a_virtual_declaration` | PostgreSQL 18+, ten cases on a private cluster (#2503): premises that the stale declaration is unbuilt before the crash, the crash emptied the unlogged table, and the first write succeeds; after that write, the same four arms and three controls as the rewrite |
+
+## 453. test_cluster_virtual_generated.py: cluster, cluster_hilbert, recluster and recluster_hilbert refuse PG 18+ VIRTUAL generated columns
+
+The twin of `test/cluster_virtual_generated.sh`, with the same 16 check names (#2505). All four clustering verbs validate their key columns through `cluster_verb_validate` in `src/columnar_vacuum.c`. Unlike `vacuum_sorted` and `set_options(sort_by => ...)`, `cluster_verb_validate` did not reject PG 18+ `VIRTUAL` generated columns (`attgenerated = 'v'`). Because virtual columns store no column chunk, `pgcolumnar_compact_relation_curve` and `pgcolumnar_recluster_online` read `NULL` for every row, rewrote the table on constant `NULL` curve bits, and stamped `sorted_by` / `sorted_kind` in `pgcolumnar.storage` with the virtual column name.
+
+`cluster_verb_validate` now refuses `att->attgenerated == 'v'` with SQLSTATE `22023`, checked before `cluster_type_supported` so an unsupported-type virtual column reports `22023` rather than telling the caller to use `vacuum_sorted` (which also refuses it). Each refusal arm uses its own isolated 2000-row table (two row groups) and asserts SQLSTATE `22023`, the column name and `virtual` in the message, unchanged `storage_id` and physical layout, and `sort_status` still `<NULL>|<NULL>|0/2`.
+
+Red on main (`dea658b5`) on PG 18.7:
+
+| harness | checks red |
+| --- | --- |
+| `test/cluster_virtual_generated.sh` | 9 of 16 (all 8 four-verb virtual checks succeeded and rewrote storage; the `bytea` virtual column returned `0A000` instead of `22023`) |
+| `test/pytest/test_cluster_virtual_generated.py` | 9 of 16 (the exact same 9 checks) |
+
+Removal proof, PG 18.7:
+
+| mutant | what it changes | caught by |
+| --- | --- | --- |
+| M1 (no check) | remove `att->attgenerated == 'v'` check in `cluster_verb_validate` (identical to main `dea658b5`) | 9 of 16 in both harnesses (all 8 four-verb virtual checks + unsupported-type ordering check) |
+| M2 (order swap) | place `att->attgenerated == 'v'` check after `!cluster_type_supported(att->atttypid)` | 1 of 16 (`test_virtual_unsupported_type_reports_22023_before_0A000`: got `0A000` instead of `22023`) |
+
+Ledger: 16 rows, all on `15;16;17;18;19`, 9 dated `2026-12-15` (observed red on `dea658b5`) and 7 `never` (4 `STORED` generated controls, 1 virtual-column zero-chunk premise, 1 `vacuum_sorted` refusal control, 1 non-virtual base-column control). On PG 15–17, the 12 virtual checks decline with `UNSUPPORTED_MAJOR` and are listed in `expected_unrunnable.txt`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_stored_cluster_records_zorder` | control: `cluster()` accepts a `STORED` generated column and records `{s}|zorder|2/2` |
+| `test_stored_cluster_hilbert_records_hilbert` | control: `cluster_hilbert()` accepts `(a, s)` with a `STORED` generated column and records `{a,s}|hilbert|2/2` |
+| `test_stored_recluster_rewrites_groups` | control: `recluster()` accepts a `STORED` generated column, rewrites both groups and records `{s}|zorder|2/2` |
+| `test_stored_recluster_hilbert_rewrites_groups` | control: `recluster_hilbert()` accepts `(a, s)`, rewrites both groups and records `{a,s}|hilbert|2/2` |
+| `test_virtual_premise_no_chunk_stored` | premise (PG 18+): `gv_base` stores zero `column_chunk` rows for virtual columns `v` and `u` while storing chunks for base column `a` |
+| `test_virtual_vacuum_sorted_control_refuses_22023` | control (PG 18+): `vacuum_sorted()` refuses virtual column `v` with `22023` and leaves storage and `sort_status` untouched |
+| `test_virtual_cluster_refuses_22023` | `cluster('gv_c1', 'v')` refuses with `22023`, names `v` and `virtual`, and leaves storage, layout and `sort_status` untouched |
+| `test_virtual_cluster_second_col_refuses_22023` | `cluster('gv_c2', 'a', 'v')` refuses with `22023` when the virtual column is second, leaving storage untouched |
+| `test_virtual_cluster_hilbert_refuses_22023` | `cluster_hilbert('gv_ch1', 'v')` refuses with `22023` and leaves storage untouched |
+| `test_virtual_cluster_hilbert_second_col_refuses_22023` | `cluster_hilbert('gv_ch2', 'a', 'v')` refuses with `22023` when the virtual column is second, leaving storage untouched |
+| `test_virtual_recluster_refuses_22023` | `recluster('gv_r1', 'v')` refuses with `22023` and leaves storage and physical layout untouched |
+| `test_virtual_recluster_second_col_refuses_22023` | `recluster('gv_r2', 'a', 'v')` refuses with `22023` when the virtual column is second, leaving physical layout untouched |
+| `test_virtual_recluster_hilbert_refuses_22023` | `recluster_hilbert('gv_rh1', 'v')` refuses with `22023` and leaves storage and physical layout untouched |
+| `test_virtual_recluster_hilbert_second_col_refuses_22023` | `recluster_hilbert('gv_rh2', 'a', 'v')` refuses with `22023` when the virtual column is second, leaving physical layout untouched |
+| `test_virtual_unsupported_type_reports_22023_before_0A000` | `cluster('gv_u', 'u')` on a `bytea` virtual column reports `22023` (virtual) before `0A000` (unsupported type) |
+| `test_virtual_base_column_still_clusters` | control (PG 18+): `cluster('gv_base', 'a')` on the non-virtual base column of the same table still succeeds and virtual column `v` still evaluates to `a * 2` on all 2000 rows |
