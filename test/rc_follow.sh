@@ -621,8 +621,7 @@ followheld() {
 		esac
 		[ -n "$ogrp" ] || ret="no group"
 	else
-		case "$(sed -n "/^<<r$N>>\$/,/^<<rd$N>>\$/p" "$W/c.out" |
-		        grep -oE 'tuples: 1 removed|have 1 dead item identifiers|had 1 dead item identifiers removed' | head -1)" in
+		case "$(sed -n "/^<<r$N>>\$/,/^<<rd$N>>\$/p" "$W/c.out" | grep -oE 'tuples: 1 removed|have 1 dead item identifiers|had 1 dead item identifiers removed' | head -1)" in
 			"") ret=kept ;;
 			*) ret=retired ;;
 		esac
