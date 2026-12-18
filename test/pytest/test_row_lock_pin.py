@@ -493,13 +493,15 @@ def _pin_wait(dsn, t, lmode, wsql):
         ww = _blocked_by(dsn, wc.info.backend_pid, names)
         r.commit()
         lt.join(60)
-        wt.join(60)
+        then = _blocked_by(dsn, wc.info.backend_pid, names)
         lc.rollback()
+        wt.join(60)
     finally:
         r.close()
         lc.close()
         wc.close()
-    return f"rw:{rw} l:{lw} w:{ww} L:{got.get('L', 'no outcome')} W:{got.get('W', 'no outcome')}"
+    return (f"rw:{rw} l:{lw} w:{ww} L:{got.get('L', 'no outcome')} then:{then} "
+            f"W:{got.get('W', 'no outcome')}")
 
 
 def _pin_wait_first(dsn):
@@ -1519,27 +1521,27 @@ def test_pin_order(rp, expect):
 
 
 def test_pin_first(rp, expect):
-    expect.text(rp["pinfirst"], "hold:yes rw:1 a:40001",
-                "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row gets 40001 at READ COMMITTED")
+    expect.text(rp["pinfirst"], "hold:yes rw:1 a:ok:0",
+                "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row returns the moved row at READ COMMITTED")
 
 
 def test_pin_wait_for_update_delete(rp, expect):
-    expect.text(rp["pinwaitdel"], "rw:ok:1 l:R w:R L:40001 W:40001",
-                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+    expect.text(rp["pinwaitdel"], "rw:ok:1 l:R w:R L:ok:950 then:L W:ok",
+                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, and once the rewrite commits it locks the moved row and the writer waits for it")
 
 
 def test_pin_wait_key_share_delete(rp, expect):
-    expect.text(rp["pinwaitks"], "rw:ok:1 l:R w:R L:40001 W:40001",
-                "a FOR KEY SHARE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+    expect.text(rp["pinwaitks"], "rw:ok:1 l:R w:R L:ok:950 then:L W:ok",
+                "a FOR KEY SHARE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, and once the rewrite commits it locks the moved row and the writer waits for it")
 
 
 def test_pin_wait_for_update_update(rp, expect):
-    expect.text(rp["pinwaitupd"], "rw:ok:1 l:R w:R L:40001 W:40001",
-                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+    expect.text(rp["pinwaitupd"], "rw:ok:1 l:R w:R L:ok:950 then:L W:ok",
+                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, and once the rewrite commits it locks the moved row and the writer waits for it")
 
 
 def test_pin_wait_writer_first(rp, expect):
-    expect.text(rp["pinwaitfirst"], "hold:yes rw:ok:1 l:R w:R L:40001 W:40001",
+    expect.text(rp["pinwaitfirst"], "hold:yes rw:ok:1 l:R w:R L:ok:950 W:40001",
                 "a writer paused between its publish and its tag test waits for the rewrite, not for a FOR UPDATE that came later and waits for the rewrite's pin")
 
 
@@ -1594,8 +1596,8 @@ def test_follow_held_tag(rp, expect):
 
 
 def test_fk_pin(rp, expect):
-    expect.text(rp["fkpin"], "hold:yes rw:1 a:40001",
-                "documented: a child INSERT whose foreign-key check pauses between its tag and its pin while compact_rewrite moves the parent row gets 40001 at READ COMMITTED")
+    expect.text(rp["fkpin"], "hold:yes rw:1 a:ok",
+                "a child INSERT whose foreign-key check pauses between its tag and its pin while compact_rewrite moves the parent row succeeds at READ COMMITTED, as on heap")
 
 
 def test_rc_vacuum(rp, expect):

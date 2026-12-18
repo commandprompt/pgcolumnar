@@ -58,17 +58,26 @@ CREATE TABLE pgcolumnar.row_lock_record (
 CREATE UNIQUE INDEX row_lock_record_pkey
 	ON pgcolumnar.row_lock_record USING btree (storage_id, row_number);
 
--- The forward pointer (#2095, section 6): for each row a non-key UPDATE deleted,
--- its offset in the group and the new version's row number. One row per group
--- per flush; a flush only appends.
+-- The forward pointer (#2095, section 6): for each row an UPDATE deleted, its
+-- offset in the group and the new version's row number. One row per group per
+-- flush; a flush only appends. An online rewrite (compact_rewrite, recluster,
+-- merge_small_groups) adds one row per group it retires, its map (#2425 M1):
+-- map_row_count is the old group's row count, and run i covers the offsets from
+-- offsets[i] up to the next run's. rows[i] > 0 is the new row number of the run's
+-- first row, the rest following in order; rows[i] <= 0 says the run's rows did
+-- not move, and -rows[i] is the kind of the mark that removed them. A user's
+-- pointers leave map_row_count NULL. Rows are found by first_row, the group's
+-- first row number, so they outlive the group; lazy VACUUM prunes them.
 CREATE TABLE pgcolumnar.row_forward (
 	storage_id bigint NOT NULL,
 	group_number bigint NOT NULL,
+	first_row bigint NOT NULL,
 	offsets integer[] NOT NULL,
-	rows bigint[] NOT NULL
+	rows bigint[] NOT NULL,
+	map_row_count bigint
 );
 CREATE INDEX row_forward_idx
-	ON pgcolumnar.row_forward USING btree (storage_id, group_number);
+	ON pgcolumnar.row_forward USING btree (storage_id, first_row);
 
 /* ---------------------------------------------------------------------------
  * pgcolumnar.options (spec 7.4)

@@ -32,9 +32,8 @@ true until the next version shipped.
 
   Row locks need `pgcolumnar` in `shared_preload_libraries`. Where the results
   differ from heap is in `docs/limitations.md`, "Row locking". The main
-  difference: at READ COMMITTED, some locks get `40001` instead of the new
-  version (#683, #2425). Those are locks that waited for an online rewrite that
-  moved the row. The settings
+  difference: at REPEATABLE READ, a lock of a row an online rewrite moved gets
+  `40001` (#683, #2425). The settings
   `pgcolumnar.row_lock_marks` and `pgcolumnar.row_lock_count_entries` are new. So
   are `pgcolumnar.row_lock_mark_usage()` and `pgcolumnar.row_lock_holder_usage()`.
 - With no access key pair, an `s3://` read can take temporary credentials from
@@ -762,8 +761,9 @@ true until the next version shipped.
   column too: it now records a link to its new version, as heap's `t_ctid` does,
   so the waiter follows it (#2425 phase B). A `FOR KEY SHARE` still waits for such
   an `UPDATE`, and at REPEATABLE READ still gets `40001` after it, as on heap.
-  Release note: `40001` remains where heap follows a row an online rewrite moved
-  (`docs/limitations.md`, "Row locking"). At
+  An online rewrite (`compact_rewrite`, `recluster`, `merge_small_groups`) now
+  records where each row went, so the waiter follows a moved row too (#2425
+  phase M). A row deleted and then compacted reports deleted. At
   REPEATABLE READ and SERIALIZABLE the `40001` now comes from the executor, with
   heap's message ("could not serialize access due to concurrent update"). A
   statement whose BEFORE ROW trigger, or a volatile function, changed the row in

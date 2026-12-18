@@ -894,7 +894,8 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 			int64	   *pairs = palloc(sizeof(int64) * 2 * chunk->nForward);
 
 			memcpy(pairs, chunk->forward, sizeof(int64) * 2 * chunk->nForward);
-			PgColumnarRowForwardInsert(buf->storageId, chunk->stripeId, pairs,
+			PgColumnarRowForwardInsert(buf->storageId, chunk->stripeId,
+									   chunk->startRowNumber, pairs,
 									   (int) chunk->nForward);
 			pfree(pairs);
 		}

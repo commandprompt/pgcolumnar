@@ -3295,4 +3295,6 @@ guard_tests 967
 # #2425 phase 1: 11242 + 10 (test_rc_follow.py: three own-mark arms and two race arms, each with heap's control) = 11252.
 # #2425 phase B: 11252 + 32 (test_rc_follow.py: sixteen key-UPDATE arms, each with heap's control) = 11284.
 # #2425 phase B, the follow's dead-version tag: 11284 + 2 (test_rc_follow.py: one arm with heap's control) = 11286.
-cluster_tests 11286
+# #2425 phase M: 11286 + 23 (test_rc_follow.py: ten rewrite-map arms and two REPEATABLE READ guards, each with heap's
+# control, and the map-prune check) = 11309.
+cluster_tests 11309

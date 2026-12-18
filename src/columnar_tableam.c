@@ -2851,10 +2851,10 @@ pgcolumnar_relation_vacuum(Relation rel, COLUMNAR_VACUUM_PARAMS params,
 	PgColumnarRetireFullyDeletedGroups(rel);
 
 	/*
-	 * Records and pointers no running transaction can need (#2095, finding 5).
-	 * The retire above deleted its groups' pointer rows, and only coalescing
-	 * makes them invisible to this command's catalog scans. Without it the
-	 * prune met them again (#2095 step 4 recheck, finding 1).
+	 * Records, pointers and rewrite maps no running transaction can need
+	 * (#2095, finding 5; #2425 M3). The retire above keeps its groups' pointer
+	 * rows since #2425, but its other catalog writes are made visible to this
+	 * command's scans first all the same (#2095 step 4 recheck, finding 1).
 	 */
 	CommandCounterIncrement();
 	(void) PgColumnarPruneRowLockCatalog(PgColumnarStorageId(rel),
@@ -3965,9 +3965,15 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
  * pgcolumnar_row_fate
  *		What became of a row that another, committed, transaction changed, read
  *		at the latest snapshot: the kind of its mark (DELETE, MOVE, UPDATE,
- *		NOKEY), and *next, the version a user's UPDATE wrote, or 0 when none is
- *		known. No group at all (an online rewrite retired it) gives the kind
- *		hint the caller has, or UNKNOWN.
+ *		NOKEY), or REWRITTEN, and *next, the version a user's UPDATE wrote or
+ *		the row an online rewrite moved it to, or 0 when none is known.
+ *
+ *		A row whose group is gone was in a group an online rewrite retired
+ *		(#2425 M1-M4). row_forward, found by row number, still holds the user's
+ *		pointer, which comes first, and the rewrite's map: the row moved
+ *		(REWRITTEN), or the kind of the mark that removed it before the rewrite
+ *		(G2: a DELETE gives TM_Deleted, as on heap). Nothing at all, as in the
+ *		upgrade window, gives the kind hint the caller has, or UNKNOWN.
  */
 static uint8
 pgcolumnar_row_fate(uint64 storageId, uint64 row, uint8 hint, uint64 *next)
@@ -3975,6 +3981,7 @@ pgcolumnar_row_fate(uint64 storageId, uint64 row, uint8 hint, uint64 *next)
 	NativeRowGroupMetadata *rg;
 	Snapshot	catalog;
 	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+	PgColumnarRowForwardFate f;
 
 	*next = 0;
 	PushActiveSnapshot(GetLatestSnapshot());
@@ -3984,10 +3991,25 @@ pgcolumnar_row_fate(uint64 storageId, uint64 row, uint8 hint, uint64 *next)
 	{
 		kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
 											 row - rg->firstRowNumber, catalog);
-		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY || kind == PGCOLUMNAR_ROW_MARK_UPDATE)
-			*next = PgColumnarRowForwardRead(storageId, rg->groupNumber,
-											 (uint32) (row - rg->firstRowNumber),
-											 catalog);
+		if ((kind == PGCOLUMNAR_ROW_MARK_NOKEY || kind == PGCOLUMNAR_ROW_MARK_UPDATE) &&
+			PgColumnarRowForwardFind(storageId, row, catalog, &f))
+			*next = f.updateNext;
+	}
+	else if (PgColumnarRowForwardFind(storageId, row, catalog, &f))
+	{
+		if (f.updateNext != 0)
+		{
+			kind = f.mapped && f.mapKind == PGCOLUMNAR_ROW_MARK_NOKEY
+				? PGCOLUMNAR_ROW_MARK_NOKEY : PGCOLUMNAR_ROW_MARK_UPDATE;
+			*next = f.updateNext;
+		}
+		else if (f.rewriteNext != 0)
+		{
+			kind = PGCOLUMNAR_ROW_MARK_REWRITTEN;
+			*next = f.rewriteNext;
+		}
+		else
+			kind = f.mapKind;
 	}
 	PopActiveSnapshot();
 	if (kind == PGCOLUMNAR_ROW_MARK_UNKNOWN)
@@ -4704,26 +4726,20 @@ pgcolumnar_version_in_place(Relation rel, uint64 storageId, uint64 rowNumber,
  *		shared table gave the kind of a mark still unflushed when we found it; a
  *		flushed one's kind is in its delete_vector row, read at the latest
  *		snapshot (section 7). A DELETE is TM_Deleted. An UPDATE is TM_Updated:
- *		under READ COMMITTED, with FIND_LAST_VERSION, that is 40001 rather than
- *		the new version, by design (section 1, #683) until #2425. No kind at all
- *		means no delete marks the row: an online rewrite retired its group.
+ *		under READ COMMITTED, with FIND_LAST_VERSION, the caller follows it
+ *		instead (#2425), so this sees it only without the flag. No kind at all
+ *		means no delete marks the row: an online rewrite retired its group, and
+ *		the row's fate is read from row_forward (#2425 M).
  */
 static TM_Result
 pgcolumnar_gone_result(uint64 storageId, uint64 rowNumber, uint8 kind,
 					   uint8 flags, TM_FailureData *tmfd)
 {
-	if (kind == PGCOLUMNAR_ROW_MARK_UNKNOWN)
-	{
-		NativeRowGroupMetadata *rg;
+	uint64		next = 0;
 
-		PushActiveSnapshot(GetLatestSnapshot());
-		rg = PgColumnarLookupRowGroup(storageId, GetActiveSnapshot(), rowNumber);
-		if (rg != NULL)
-			kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
-												 rowNumber - rg->firstRowNumber,
-												 GetActiveSnapshot());
-		PopActiveSnapshot();
-	}
+	/* #2425 M: a retired group's row has its fate in row_forward */
+	if (kind == PGCOLUMNAR_ROW_MARK_UNKNOWN)
+		kind = pgcolumnar_row_fate(storageId, rowNumber, kind, &next);
 	if (kind == PGCOLUMNAR_ROW_MARK_DELETE)
 		return TM_Deleted;
 	if (kind == PGCOLUMNAR_ROW_MARK_MOVE)
@@ -4740,6 +4756,8 @@ pgcolumnar_gone_result(uint64 storageId, uint64 rowNumber, uint8 kind,
 		ereport(ERROR,
 				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 				 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+	if (next != 0)
+		PgColumnarRowNumberToItemPointer(next, &tmfd->ctid);	/* as heap's t_ctid */
 	return TM_Updated;
 }
 
@@ -4825,16 +4843,13 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		if (forward == 0)
 		{
 			SnapshotData dirty;
-			NativeRowGroupMetadata *rg;
+			PgColumnarRowForwardFate fate;
 
 			/* a test pauses here, before the catalog read (step 4 recheck, finding 3) */
 			PgColumnarRowLockHold();
 			InitDirtySnapshot(dirty);
-			rg = PgColumnarLookupRowGroup(storageId, &dirty, row);
-			if (rg != NULL)
-				forward = PgColumnarRowForwardRead(storageId, rg->groupNumber,
-												   (uint32) (row - rg->firstRowNumber),
-												   &dirty);
+			if (PgColumnarRowForwardFind(storageId, row, &dirty, &fate))
+				forward = fate.updateNext;
 		}
 		if (forward == 0)
 		{
@@ -5299,10 +5314,10 @@ next_version:
 	 * FIND_LAST_VERSION (#2425 C) the row's fate decides: a DELETE is
 	 * TM_Deleted, a move to another partition heap's 40001, and a user's
 	 * UPDATE is followed to its new version, giving back the tag and the pin
-	 * this call took on the dead one, as heap holds nothing on it. A version
-	 * with no known next one (an online rewrite) is 40001 here, never
-	 * TM_Updated, which the executor cannot take from this lock. A key UPDATE
-	 * has a pointer since #2425 B. Without the flag the kind decides, as
+	 * this call took on the dead one, as heap holds nothing on it. So is a
+	 * row an online rewrite moved, through its map (#2425 M). A version with
+	 * no known next one is 40001 here, never TM_Updated, which the executor
+	 * cannot take from this lock. A key UPDATE has a pointer since #2425 B. Without the flag the kind decides, as
 	 * pgcolumnar_gone_result says.
 	 */
 	if (!live && (flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)

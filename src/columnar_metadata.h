@@ -58,9 +58,21 @@ extern bool PgColumnarRowLockRecordPresent(void);
 extern bool PgColumnarRowForwardPresent(void);
 extern int64 PgColumnarPruneRowLockCatalog(uint64 storageId, TransactionId oldestXmin);
 extern void PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber,
-									   int64 *pairs, int n);
-extern uint64 PgColumnarRowForwardRead(uint64 storageId, uint64 groupNumber,
-									   uint32 offset, Snapshot snapshot);
+									   uint64 firstRow, int64 *pairs, int n);
+extern void PgColumnarRowForwardWriteMap(uint64 storageId, uint64 groupNumber,
+										 uint64 firstRow, uint64 rowCount,
+										 int64 *pairs, int n, Snapshot snapshot);
+
+/* what row_forward says of one row (#2425 M2) */
+typedef struct PgColumnarRowForwardFate
+{
+	uint64		updateNext;		/* a user's UPDATE pointer, or 0 */
+	bool		mapped;			/* an online rewrite's map covers the row */
+	uint64		rewriteNext;	/* ... and moved it there, or 0 */
+	uint8		mapKind;		/* ... or the kind of the mark it did not move */
+} PgColumnarRowForwardFate;
+extern bool PgColumnarRowForwardFind(uint64 storageId, uint64 row, Snapshot snapshot,
+									 PgColumnarRowForwardFate *fate);
 extern void PgColumnarRowLockRecordWrite(uint64 storageId, uint64 rowNumber,
 										 const TransactionId *xids, int n);
 extern int	PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,

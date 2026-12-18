@@ -882,10 +882,10 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `serialization_failure`, as on heap. So the row is never duplicated and no
   update is lost. A row an `UPDATE` moved to another partition gives
   `serialization_failure` at every level, as on heap. This holds whether or not
-  the first writer's `UPDATE` changed a key column (#2425). One case still gives
-  `serialization_failure` at `READ COMMITTED` where heap follows: an online
-  rewrite moved the row (below). Retry the transaction
-  on this error, as you retry one at `REPEATABLE READ`. Some tables have a
+  the first writer's `UPDATE` changed a key column (#2425). It also holds when an
+  online rewrite moved the row: `compact_rewrite`, `recluster` or
+  `merge_small_groups`. The rewrite records where each row went (#2425). Retry the
+  transaction on this error, as you retry one at `REPEATABLE READ`. Some tables have a
   unique index, immediate or deferrable, or an exclusion constraint. On those,
   an `UPDATE` serializes each row as it reaches it, not at the end of the statement.
   Two multi-row `UPDATE`s that reach shared rows in opposite orders can therefore
@@ -1081,13 +1081,16 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   open when the `UPDATE` reaches the row, the unique check waits for it. Once it
   commits, the `UPDATE` gets the same `40001` (#2446). That holds under a
   deferrable unique constraint, and for a row the `UPDATE` moves to another
-  partition. A deferrable constraint's recheck covers the first 65,536 rows one
+  partition. At READ COMMITTED both cases now update the moved row instead, as
+  on heap. The `UPDATE` follows the rewrite's record of where the row went
+  (#2425). Only REPEATABLE READ and SERIALIZABLE still get the `40001`. A deferrable constraint's recheck covers the first 65,536 rows one
   statement updates. A row past those still gets `23505`.
 - An `UPDATE` that sets a row's key to the key of a committed row can get
   `40001` rather than `23505`. That happens when an open rewrite moved both rows
   (#2446). The unique check waits for the rewrite, and once it commits the
   updated row's group is gone, so the `UPDATE` is told to retry. The retry gets
-  the `23505`.
+  the `23505`. At READ COMMITTED the `UPDATE` follows the row and gets the
+  `23505` at once, as on heap (#2425).
 - Run each of `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` in its own
   transaction. The first verb keeps the storage-row lock until commit. A second
   verb in the same transaction then waits for a busy row group while it holds that
@@ -1151,16 +1154,14 @@ lock fails with `0A000`.
   Another open transaction runs a non-key `UPDATE` on a row and then deletes it.
   `FOR KEY SHARE SKIP LOCKED` follows to the new version and skips the row.
   Heap waits in the update chain instead (#2425).
-- **An online rewrite can move a row a later lock needs.** The rewrites are
-  `compact_rewrite`, `recluster`, `merge_small_groups` and the maintenance
-  daemon. A row lock keeps a rewrite off the row's row group. But a
+- **At REPEATABLE READ, an online rewrite can move a row a later lock needs.**
+  The rewrites are `compact_rewrite`, `recluster`, `merge_small_groups` and the
+  maintenance daemon. A row lock keeps a rewrite off the row's row group. But a
   lock that starts after the rewrite commits finds the row gone from its old
-  place:
-  - At READ COMMITTED this is a short race. A statement whose snapshot predates
-    the rewrite's commit gets `40001`. The next statement sees the moved row.
-  - At REPEATABLE READ it lasts for the rest of the transaction. Each later lock
-    of a moved row gets `40001`. That includes the foreign-key check of a child
-    `INSERT`. Heap's foreign-key checks do not fail here.
+  place. Each later lock of a moved row gets `40001` for the rest of the
+  transaction. That includes the foreign-key check of a child `INSERT`. Heap's
+  foreign-key checks do not fail here. At READ COMMITTED the lock follows the row
+  to its new place, as on heap (#2425).
 - **`xmax` of a locked row reads 0.** Heap shows the locking transaction's id.
   An `UPDATE` by the transaction that locked the row gives the new version that
   transaction's id, as on heap. So `RETURNING (xmax = 0)` after `ON CONFLICT DO
