@@ -3189,6 +3189,7 @@ CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
 											   OUT overflow_flushes bigint)
 	RETURNS record
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_mark_usage';
 
 COMMENT ON FUNCTION pgcolumnar.row_lock_mark_usage()
@@ -3200,6 +3201,7 @@ CREATE FUNCTION pgcolumnar.row_lock_holder_usage(OUT relations_counted bigint,
 												 OUT prepared_entries bigint)
 	RETURNS record
 	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
 	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_holder_usage';
 
 COMMENT ON FUNCTION pgcolumnar.row_lock_holder_usage()
