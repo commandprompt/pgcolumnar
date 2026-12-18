@@ -981,6 +981,36 @@ PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
 }
 
 /*
+ * PgColumnarRowMarkWithdraw
+ *		Remove this transaction's published mark of a row, which its writer
+ *		took back (#2425, E4: PgColumnarUnmarkRowDeleted). A backend that saw
+ *		the entry and waits on this transaction's xid reads the row again when
+ *		it wakes: the mark it saw says nothing once it is gone.
+ */
+void
+PgColumnarRowMarkWithdraw(uint64 storageId, uint64 rowNumber)
+{
+	TransactionId xid = GetCurrentTransactionIdIfAny();
+	int			i;
+
+	for (i = nLocals - 1; i >= 0; i--)
+	{
+		if (Locals[i].storageId != storageId || Locals[i].rowNumber != rowNumber ||
+			!TransactionIdEquals(Locals[i].xid, xid))
+			continue;
+		if (RowMarks != NULL)
+		{
+			LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+			row_mark_remove_locked(storageId, rowNumber, xid);
+			LWLockRelease(RowMarks->lock);
+		}
+		Locals[i] = Locals[nLocals - 1];
+		nLocals--;
+		return;
+	}
+}
+
+/*
  * PgColumnarRowMarkSetForward
  *		Record the new version of a row this backend's UPDATE marked (#2095,
  *		section 6). Set before the writer captures the old row's tag holders,

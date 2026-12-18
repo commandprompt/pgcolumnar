@@ -1,14 +1,14 @@
-"""READ COMMITTED follows the update chain (#2425): acceptance arms, RED BY DESIGN until
-#2425 lands. The pytest twin of `test/rc_follow.sh`, every check by the shell's name.
+"""READ COMMITTED follows the update chain (#2425): acceptance arms. The pytest twin of
+`test/rc_follow.sh`, every check by the shell's name.
 
 At READ COMMITTED, heap's UPDATE, DELETE and SELECT ... FOR <mode> that waited for a
 writer which then committed an UPDATE of the row follow the update chain to its last
-version, recheck the WHERE against it (EvalPlanQual) and act on it. pgcolumnar raises
-40001 instead (#683), as docs/limitations.md and test_row_locking.py's "documented:"
-arms say. Every check here expects HEAP'S value and runs a heap control on the same
-steps, so the follow arms fail on pgcolumnar until #2425 is implemented. The guards
-(REPEATABLE READ, SERIALIZABLE, a move to another partition, a WHERE the new version no
-longer matches, ON CONFLICT DO UPDATE) pass today and must keep passing.
+version, recheck the WHERE against it (EvalPlanQual) and act on it. Every check here
+expects HEAP'S value and runs a heap control on the same steps. #2425's first phase
+follows a user's non-key UPDATE; FOR KEY SHARE behind a key UPDATE and the arms behind
+an online rewrite stay red by design until its later phases. The guards (REPEATABLE
+READ, SERIALIZABLE, a move to another partition, a WHERE the new version no longer
+matches, ON CONFLICT DO UPDATE) must keep passing.
 
 b opens a transaction and writes the row; c, when an arm has one, starts its own write
 and waits for b; a's statement runs on a thread while the main thread reads whether a
@@ -563,19 +563,23 @@ def test_rc_follow_self_pgcolumnar(rf, expect, arm):
 
 
 def test_rc_follow_race_wait_heap_control(rf, expect):
-    expect.text(rf[(RACE_WAIT, "heap")], "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111", f"heap control: {RACE_WAIT}")
+    expect.text(rf[(RACE_WAIT, "heap")], "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111",
+                "heap control: READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last")
 
 
 def test_rc_follow_race_wait(rf, expect):
-    expect.text(rf[(RACE_WAIT, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111", RACE_WAIT)
+    expect.text(rf[(RACE_WAIT, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111",
+                "READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last")
 
 
 def test_rc_follow_race_publish_heap_control(rf, expect):
-    expect.text(rf[(RACE_PUBLISH, "heap")], "a:yes,yes,ok:UPDATE 1|1:11", f"heap control: {RACE_PUBLISH}")
+    expect.text(rf[(RACE_PUBLISH, "heap")], "a:yes,yes,ok:UPDATE 1|1:11",
+                "heap control: READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits")
 
 
 def test_rc_follow_race_publish(rf, expect):
-    expect.text(rf[(RACE_PUBLISH, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|1:11", RACE_PUBLISH)
+    expect.text(rf[(RACE_PUBLISH, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|1:11",
+                "READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits")
 
 
 def test_rc_follow_no_crash(rf, expect):

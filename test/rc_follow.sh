@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 #
-# READ COMMITTED follows the update chain (#2425): acceptance arms, RED BY DESIGN
-# until #2425 lands.
+# READ COMMITTED follows the update chain (#2425): acceptance arms.
 #
 # At READ COMMITTED, heap's UPDATE, DELETE and SELECT ... FOR <mode> that waited for
 # a writer which then committed an UPDATE of the row follow the row's update chain to
 # its last version, recheck the statement's WHERE against it (EvalPlanQual) and act
-# on it. pgcolumnar raises 40001 there instead (#683's Option A), and documents it in
-# docs/limitations.md and in test/row_locking.sh's "documented:" arms. #2425 gives
-# columnar heap's behaviour, for a user's UPDATE and for a rewrite's move alike.
+# on it. #2425 gives columnar heap's behaviour, for a user's UPDATE and for a
+# rewrite's move alike.
 #
 # Every check here expects HEAP'S value, and each runs a heap control on the same
-# steps. So the follow arms fail on pgcolumnar until #2425 is implemented: they are
-# its specification. The guards, where heap raises 40001 too (REPEATABLE READ,
-# SERIALIZABLE, a move to another partition) or skips the row (a waited-for DELETE,
-# a new version the WHERE no longer matches), pass today and must keep passing.
+# steps. #2425's first phase follows a user's non-key UPDATE, so those arms pass.
+# Still red by design until its later phases: FOR KEY SHARE behind a key UPDATE
+# (a key UPDATE leaves no forward pointer yet) and every arm behind an online
+# rewrite (the rewrite map). The guards, where heap raises 40001 too (REPEATABLE
+# READ, SERIALIZABLE, a move to another partition) or skips the row (a waited-for
+# DELETE, a new version the WHERE no longer matches), must keep passing.
 #
 # Sessions a, b and c run over fifos. b opens a transaction and writes the row. c,
 # when an arm has one, starts its own write of the row and waits for b. a then runs

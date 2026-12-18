@@ -122,8 +122,8 @@ def test_a_prepared_transaction_across_sessions_and_a_crash(pgc_cluster, expect)
         got = _contend(dsn, "px_rowc", "UPDATE px SET v = 'other' WHERE k = 7", "COMMIT PREPARED 'px_row'")
         row = _one(dsn, "SELECT count(*) || '/' || min(v) FROM px WHERE k = 7")
         expect.text(f"{got}|{row}",
-                    "yes|40001|1/prepared",
-                    "an UPDATE of a row a prepared transaction updated waits, then fails with 40001 after COMMIT PREPARED")
+                    "yes|ok|1/other",
+                    "at READ COMMITTED, an UPDATE of a row a prepared transaction updated waits, then updates the new version after COMMIT PREPARED, as on heap")
 
         _run(dsn, "CREATE TABLE px_heap (k int PRIMARY KEY, v text)",
              "INSERT INTO px_heap SELECT g, md5(g::text) FROM generate_series(5001, 10000) g",

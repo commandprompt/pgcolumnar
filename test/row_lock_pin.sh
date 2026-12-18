@@ -853,10 +853,10 @@ check "a FOR KEY SHARE whose follow waited on a savepoint's DELETE of the new ve
 # version (v=5). Another session updates that version again (v=6) and commits, and c
 # deletes the newest version and stays open. a moves on to the newest version, keeping
 # the tag of the one b's snapshot sees, and waits on c. b then deletes row 1: its version
-# was updated by a committed transaction. Heap fails b with 40001 at once. Here b's
-# publish does not fail it: b reaches the tag test and waits on a's kept tag (class 114)
-# until a's wait ends, then fails with 40001. Documented, not heap's: the result is
-# heap's, the wait is not, and it lasts as long as a's transaction.
+# was updated by a committed transaction. Heap fails b with 40001 at once, and so does
+# columnar since #2425: b's check before it writes finds the row not live and returns
+# TM_Updated, so b never reaches the tag test. Before, b waited on a's kept tag (class
+# 114) until a's wait ended, then failed with 40001.
 # -> "hold:<a paused> x:<the second UPDATE> l:<whom a waits for>
 #     bwait:<b's DELETE waits, for whom, on which lock> B:<b> L:<a once c rolls back>"
 followheld() {
@@ -890,8 +890,8 @@ followheld() {
 	sess_sync b "fhb4" >/dev/null
 	echo "hold:$h x:$x l:$l bwait:$bw B:${bo:-ok} L:$lo"
 }
-check "documented: a REPEATABLE READ writer of a version the follow moved on past, still holding its tag, waits on that tag before it fails with 40001" \
-	"$(followheld)" "hold:yes x:ok l:R bwait:waits:L lk:advisory:114 B:40001 L:ok:0"
+check "a REPEATABLE READ writer of a version the follow moved on past, still holding its tag, fails with 40001 at once, as on heap" \
+	"$(followheld)" "hold:yes x:ok l:R bwait:none B:40001 L:ok:0"
 
 # Step 5b (agreed, no pointer yet): the same window for a foreign-key check. The
 # child's INSERT locks parent row 1 FOR KEY SHARE and pauses before its pin; the

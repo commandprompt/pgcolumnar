@@ -25,6 +25,7 @@ extern bool PgColumnarDeleteVectorGroupOf(Relation rel, uint64 storageId, uint64
 										  uint64 *groupNumber);
 extern void PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
 									 uint8 kind);
+extern void PgColumnarUnmarkRowDeleted(Relation rel, uint64 rowNumber);
 
 extern bool PgColumnarDeleteVectorBufferedDeleted(Relation rel, uint64 rowNumber,
 												  Snapshot snapshot);

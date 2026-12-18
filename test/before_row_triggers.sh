@@ -22,9 +22,8 @@
 #
 # The concurrent arm: b updates row 7 and stays open, a's UPDATE of row 7 waits (an
 # ungranted lock in pg_locks, polled, never a sleep), b commits. Heap re-reads the row
-# and applies a's update on b's version (EvalPlanQual). The columnar design raises 40001
-# instead, as docs/limitations.md says (#2425), so that arm is marked "documented
-# (#2425)" and expects 40001; it flips when #2425 lands.
+# and applies a's update on b's version (EvalPlanQual), and so does columnar since
+# #2425 (before, 40001).
 #
 # Usage:  test/before_row_triggers.sh [PG_CONFIG]
 # Written fresh for pgColumnar. The pytest twin is test/pytest/test_before_row_triggers.py,
@@ -277,8 +276,8 @@ SQL
 }
 check "heap control: at READ COMMITTED, an UPDATE of a table with a BEFORE ROW UPDATE trigger that waited for a committed UPDATE of the same row applies on the new version" \
 	"$(waited heap)" "waits|ok|11"
-check "documented (#2425): at READ COMMITTED, an UPDATE of a table with a BEFORE ROW UPDATE trigger that waited for a committed UPDATE of the same row fails with 40001, where heap applies on the new version" \
-	"$(waited pgcolumnar)" "waits|40001|1"
+check "at READ COMMITTED, an UPDATE of a table with a BEFORE ROW UPDATE trigger that waited for a committed UPDATE of the same row applies on the new version" \
+	"$(waited pgcolumnar)" "waits|ok|11"
 
 check "no backend was terminated by a signal" "$(( $(crashes) - CRASHES_BEFORE ))" "0"
 psql_run "DROP SCHEMA bt_heap CASCADE; DROP SCHEMA bt_pgcolumnar CASCADE;

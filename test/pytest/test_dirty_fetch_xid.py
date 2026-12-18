@@ -126,15 +126,15 @@ ARMS = [
      "INSERT INTO {t} VALUES (7, 9) ON CONFLICT DO NOTHING", {}),
     # same-row UPDATEs serialize on the row identity (class 104); at READ COMMITTED heap
     # re-applies the second update and pgcolumnar fails it with 40001 (docs/limitations.md)
-    ("an UPDATE of key 7 waits for an open UPDATE of key 7 and ends as documented when it commits",
-     "transactionid|ok|1:2", "advisory:104|40001|1:1", "UPDATE {t} SET v = 1 WHERE id = 7", "COMMIT", U7, {}),
+    ("an UPDATE of key 7 waits for an open UPDATE of key 7 and updates the new version when it commits",
+     "transactionid|ok|1:2", "transactionid|ok|1:2", "UPDATE {t} SET v = 1 WHERE id = 7", "COMMIT", U7, {}),
     ("an UPDATE of key 7 waits for an open UPDATE of key 7 and succeeds when it rolls back",
-     "transactionid|ok|1:2", "advisory:104|ok|1:2", "UPDATE {t} SET v = 1 WHERE id = 7", "ROLLBACK", U7, {}),
+     "transactionid|ok|1:2", "transactionid|ok|1:2", "UPDATE {t} SET v = 1 WHERE id = 7", "ROLLBACK", U7, {}),
     ("REPEATABLE READ: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits",
-     "transactionid|40001|1:1", "advisory:104|40001|1:1", "UPDATE {t} SET v = 1 WHERE id = 7", "COMMIT", U7,
+     "transactionid|40001|1:1", "transactionid|40001|1:1", "UPDATE {t} SET v = 1 WHERE id = 7", "COMMIT", U7,
      {"pre": RR, "post": "COMMIT"}),
     ("SERIALIZABLE: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits",
-     "transactionid|40001|1:1", "advisory:104|40001|1:1", "UPDATE {t} SET v = 1 WHERE id = 7", "COMMIT", U7,
+     "transactionid|40001|1:1", "transactionid|40001|1:1", "UPDATE {t} SET v = 1 WHERE id = 7", "COMMIT", U7,
      {"pre": SER, "post": "COMMIT"}),
     # the dirty fetch alone guards a same-key insert: the per-key insert lock is off in a,
     # and c commits a row after b's, so b's row group is not the last one the scan reads

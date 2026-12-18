@@ -21,13 +21,14 @@
 # assumed, because it depends on the major's background slots and on spare shared
 # memory, and each premise is stated against that measurement.
 #
-# The second half proves the storage lock does the bucket's job. A transaction past
-# the bound holds no bucket for a row it updates in a storage it locked whole, so a
-# second UPDATE of that row (on a table with a primary key, the only kind that waits
-# during the statement, #1421) must wait on the storage lock and then fail with
-# 40001. Without that wait it reaches the winner's unique key first and fails with
-# 23505, a duplicate the user never wrote. Each arm reads which lock the second
-# session waited on, by class, from pg_locks.
+# The second half covers a second UPDATE of a row that a transaction past the bound
+# wrote (on a table with a primary key, the only kind that waits during the
+# statement, #1421). Since #2425 the second writer first waits for that transaction,
+# as heap does, and at READ COMMITTED then updates the new version, never a 23505
+# for a duplicate the user never wrote. Before, it waited on the storage lock (class
+# 112) or the row's bucket (class 104) and failed with 40001. The storage lock still
+# covers a writer whose mark the check before the write cannot see yet; I7 and I8
+# read it. Each arm reads which lock the second session waited on from pg_locks.
 #
 # Usage:  test/row_lock_table.sh [PG_CONFIG]
 # Written fresh for pgColumnar. The pytest twin is test/pytest/test_row_lock_table.py,
@@ -213,8 +214,8 @@ _w="$(waited b)"
 send a "COMMIT;"
 sess_sync a i1c >/dev/null
 sess_sync b i1e >/dev/null
-check "an UPDATE of a row that a transaction past the bound updated waits on its storage lock, then fails with 40001" \
-	"$_w|$(since a i1)|$(since b i1)" "waited:112|ok|40001"
+check "an UPDATE of a row that a transaction past the bound updated waits for that transaction, then updates the new version" \
+	"$_w|$(since a i1)|$(since b i1)" "waited:transactionid|ok|ok"
 
 # I2: the same for a DELETE, whose rows are serialized at the flush: a deletes row
 # 27002 and inserts its key again, so b, without the wait, reaches a's key first.
@@ -227,8 +228,8 @@ _w="$(waited b)"
 send a "COMMIT;"
 sess_sync a i2c >/dev/null
 sess_sync b i2e >/dev/null
-check "an UPDATE of a row that a transaction past the bound deleted and re-inserted waits on its storage lock, then fails with 40001" \
-	"$_w|$(since a i2)|$(since b i2)" "waited:112|ok|40001"
+check "an UPDATE of a row that a transaction past the bound deleted and re-inserted waits for that transaction, then updates nothing and never fails with 23505" \
+	"$_w|$(since a i2)|$(since b i2)" "waited:transactionid|ok|ok"
 
 # I3: a, inside the bound, updates row 27003 and holds its bucket. b spends the bound
 # and then updates the row: it still waits on the bucket.
@@ -241,8 +242,8 @@ _w="$(waited b)"
 send a "COMMIT;"
 sess_sync a i3c >/dev/null
 sess_sync b i3e >/dev/null
-check "a transaction past the bound still waits on the bucket of a row another transaction updated, then fails with 40001" \
-	"$_w|$(since a i3)|$(since b i3)" "waited:104|ok|40001"
+check "a transaction past the bound waits for another transaction that updated the row, then updates the new version" \
+	"$_w|$(since a i3)|$(since b i3)" "waited:transactionid|ok|ok"
 send b "ROLLBACK;"
 sess_sync b i3r >/dev/null
 
@@ -257,8 +258,8 @@ _w="$(waited b)"
 send a "COMMIT;"
 sess_sync a i4c >/dev/null
 sess_sync b i4e >/dev/null
-check "after a rolled-back savepoint, an UPDATE of a row updated past the bound still waits on its storage lock, then fails with 40001" \
-	"$_w|$(since a i4)|$(since b i4)" "waited:112|ok|40001"
+check "after a rolled-back savepoint, an UPDATE of a row updated past the bound waits for that transaction, then updates the new version" \
+	"$_w|$(since a i4)|$(since b i4)" "waited:transactionid|ok|ok"
 
 # I5: PREPARE TRANSACTION carries the storage lock into the prepared transaction, as
 # it carries the buckets. b waits until COMMIT PREPARED.
@@ -271,8 +272,8 @@ _w="$(waited b)"
 send a "COMMIT PREPARED 'rlt_i5';"
 sess_sync a i5c >/dev/null
 sess_sync b i5e >/dev/null
-check "a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until COMMIT PREPARED, then fails with 40001" \
-	"$_w|$(since a i5)|$(since b i5)" "waited:112|ok|40001"
+check "an UPDATE of a row a prepared transaction past the bound updated waits until COMMIT PREPARED, then updates the new version" \
+	"$_w|$(since a i5)|$(since b i5)" "waited:transactionid|ok|ok"
 
 # I6: the probe's own storage lock is what covers a row between the probe and the
 # flush, because past the bound step 3 gives the row's bucket back. a spends the
@@ -308,8 +309,8 @@ sess_sync a i6d >/dev/null
 send a "COMMIT;"
 sess_sync a i6c >/dev/null
 sess_sync b i6e >/dev/null
-check "an UPDATE of a row that a transaction past the bound updated, while that statement is still running, waits on its storage lock, then fails with 40001" \
-	"$_p|$_w|$(since a i6)|$(since b i6)|$(q "SELECT v FROM pk WHERE id = 27006")" "parked|waited:112|ok|40001|-1"
+check "an UPDATE of a row that a transaction past the bound updated, while that statement is still running, waits for that transaction, then updates the new version" \
+	"$_p|$_w|$(since a i6)|$(since b i6)|$(q "SELECT v FROM pk WHERE id = 27006")" "parked|waited:transactionid|ok|ok|-2"
 
 # I7: the order of the probe's first two steps. pgcolumnar.row_lock_hold_ms pauses b's
 # probe of row 27008 between them, and a, past the bound, updates the row in the pause.
@@ -365,10 +366,10 @@ check "pinned: a transaction past the bound does not wait at the unique index fo
 sess_close a
 sess_close b
 sess_close c
-check "each contested row has one version, the first writer's" \
+check "each contested row has one version: the second writer's where it followed the first's UPDATE, the first's where the first deleted the row or the second rolled back" \
 	"$(q "SELECT (SELECT count(*) - count(DISTINCT id) FROM pk) || '|' ||
 	             (SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM pk WHERE id BETWEEN 27001 AND 27005)")" \
-	"0|27001:-1,27002:-3,27003:-5,27004:-7,27005:-9"
+	"0|27001:-2,27002:-3,27003:-5,27004:-8,27005:-10"
 check "no backend was terminated by a signal" \
 	"$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null || true)" "0"
 

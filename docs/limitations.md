@@ -874,15 +874,21 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   old row. If another open transaction deleted rows in that row group, the
   `UPDATE` waits for it on the row-mask entry above, at statement end.
 - A concurrent `UPDATE` or `DELETE` of the same row serializes on the row
-  identity. The second writer waits for the first to commit. It then gets a
-  retryable `serialization_failure`, so the row is never duplicated and no update
-  is lost. This holds at every isolation level and needs no unique index. Retry
-  the transaction on this error, as you retry one at `REPEATABLE READ`. The
-  behavior is stricter than a heap at `READ COMMITTED`. A heap re-applies both
-  updates transparently there; pgColumnar makes the loser retry. The same holds
-  for a row an `UPDATE` moves to another partition. Some tables have a unique index,
-  immediate or deferrable, or an exclusion constraint. On those, an `UPDATE`
-  serializes each row as it reaches it, not at the end of the statement.
+  identity. The second writer waits for the first to commit. At `READ COMMITTED`
+  it then acts on the row's new version, as on heap (#2425). It rechecks its
+  `WHERE` against that version and updates or deletes it. It leaves the row when
+  the first writer deleted it or the new version no longer matches. At
+  `REPEATABLE READ` and `SERIALIZABLE` it gets a retryable
+  `serialization_failure`, as on heap. So the row is never duplicated and no
+  update is lost. A row an `UPDATE` moved to another partition gives
+  `serialization_failure` at every level, as on heap. Two cases still give
+  `serialization_failure` at `READ COMMITTED` where heap follows. In the first,
+  the first writer's `UPDATE` changed a key column: a column of a unique index a
+  foreign key can reference. pgColumnar records no link to that new version yet.
+  In the second, an online rewrite moved the row (below). Retry the transaction
+  on this error, as you retry one at `REPEATABLE READ`. Some tables have a
+  unique index, immediate or deferrable, or an exclusion constraint. On those,
+  an `UPDATE` serializes each row as it reaches it, not at the end of the statement.
   Two multi-row `UPDATE`s that reach shared rows in opposite orders can therefore
   deadlock. One of them then gets `deadlock_detected` (40P01), which is also
   retryable. The GUC
@@ -1142,11 +1148,14 @@ lock fails with `0A000`.
 
 ### Where the results differ from heap
 
-- **A lock that waited for an `UPDATE` gets `40001` at READ COMMITTED.** Heap
-  re-reads the row's new version and locks that. Here the statement fails with
+- **A lock that waited for a key-changing `UPDATE` gets `40001` at READ
+  COMMITTED.** Heap re-reads the row's new version and locks that. pgColumnar
+  does the same after an `UPDATE` that changed no key column (#2425). The lock,
+  and an `UPDATE` or `DELETE` that waited, follow the new version and recheck the
+  `WHERE` against it. An `UPDATE` that changed a column of a unique index leaves
+  no link to its new version yet. There the statement fails with
   `serialization_failure`, and the application retries it (#683). A row that a
-  waited-for `DELETE` removed is skipped, as on heap. #2425 tracks following the
-  new version.
+  waited-for `DELETE` removed is skipped, as on heap.
 - **`FOR KEY SHARE SKIP LOCKED` skips an open update-then-delete chain.**
   Another open transaction runs a non-key `UPDATE` on a row and then deletes it.
   `FOR KEY SHARE SKIP LOCKED` follows to the new version and skips the row.

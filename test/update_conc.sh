@@ -28,7 +28,9 @@
 # measures.
 #
 # THE FIX HAS LANDED: src/columnar_row_lock.c serializes the row identity, and
-# every check here passes. The paragraphs above and below describe the code the
+# every check here passes. Since #2425 the loser at READ COMMITTED no longer gets
+# serialization_failure: it re-applies its statement to the new version, as heap,
+# and the RC checks below expect that. The paragraphs above and below describe the code the
 # suite was written against. Its pytest twin is test/pytest/test_update_conc.py.
 #
 # This suite is RED-first: the checks encode the CORRECT (post-fix) behavior, so
@@ -305,9 +307,9 @@ uu t_col  "READ COMMITTED" uurc_c; C_CNT=$RES_CNT; C_VALS=$RES_VALS; C_SS=$RES_S
 echo "-- heap: count=$H_CNT vals={$H_VALS} sqlstate=$H_SS ; col: count=$C_CNT vals={$C_VALS} sqlstate=$C_SS"
 check "uu/RC heap oracle composes both updates (one row)" "$H_CNT" "1"
 check "uu/RC columnar keeps a single row (no duplicate)"  "$C_CNT" "1"
-check "uu/RC columnar loser gets serialization_failure"  "$C_SS"  "40001"
-# RC value is intentionally NOT compared to heap: the minimal fix makes the loser
-# retry (col ends {10}) where a heap re-applies transparently (heap ends {20}).
+check "uu/RC columnar loser re-applies its update on the new version with no error, as heap"  "$C_SS"  "00000"
+# Since #2425 the loser re-applies on the new version, as heap (both end {20}). Before,
+# it got 40001 and the value was not compared.
 
 echo; echo "### update-vs-update, REPEATABLE READ"
 uu t_heap "REPEATABLE READ" uurr_h; H_CNT=$RES_CNT; H_VALS=$RES_VALS; H_SS=$RES_SS
@@ -353,7 +355,7 @@ ud t_heap udrc_h; H_CNT=$RES_CNT; H_SS=$RES_SS
 ud t_col  udrc_c; C_CNT=$RES_CNT; C_SS=$RES_SS
 echo "-- heap: count=$H_CNT sqlstate=$H_SS ; col: count=$C_CNT sqlstate=$C_SS"
 check "ud/RC heap oracle: delete applies to the live row (count 0)" "$H_CNT" "0"
-check "ud/RC columnar loser gets serialization_failure"             "$C_SS"  "40001"
+check "ud/RC columnar DELETE applies to the live row with no error, as heap" "$C_SS" "00000"
 
 # ---------------------------------------------------------------------------
 # delete-vs-update, RC: s1 DELETEs id=1, s2 UPDATEs id=1. Heap: the row is gone,
@@ -383,7 +385,7 @@ du t_col  durc_c; C_CNT=$RES_CNT; C_SS=$RES_SS
 echo "-- heap: count=$H_CNT sqlstate=$H_SS ; col: count=$C_CNT sqlstate=$C_SS"
 check "du/RC heap oracle: committed delete stands (count 0)" "$H_CNT" "0"
 check "du/RC columnar count matches heap oracle"             "$C_CNT" "$H_CNT"
-check "du/RC columnar loser gets serialization_failure"      "$C_SS"  "40001"
+check "du/RC columnar loser updates nothing with no error, as heap" "$C_SS" "00000"
 
 # ---------------------------------------------------------------------------
 # self-update in ONE statement (no concurrency, fully deterministic): UPDATE .. FROM
@@ -431,7 +433,7 @@ multirow t_col  mrrc_c; C_TOT=$RES_TOT; C_SS=$RES_SS
 echo "-- heap: total=$H_TOT sqlstate=$H_SS ; col: total=$C_TOT sqlstate=$C_SS"
 check "multirow heap oracle total unchanged (200)" "$H_TOT" "200"
 check "multirow columnar total matches heap (no per-row duplicates)" "$C_TOT" "$H_TOT"
-check "multirow columnar loser gets serialization_failure" "$C_SS" "40001"
+check "multirow columnar loser re-applies its update on the new versions with no error, as heap" "$C_SS" "00000"
 
 # ---------------------------------------------------------------------------
 # CONTROL (removal proof): the SAME two columnar updates run NON-overlapping in
@@ -457,7 +459,7 @@ check "CONTROL serial columnar keeps the last writer's value" "$(vals t_col)" "2
 # error. The primary fixture above still has no unique index, so this arm and that
 # one exercise the two paths separately.
 # ---------------------------------------------------------------------------
-echo; echo "### a covering UNIQUE(id): the loser still gets 40001 (#1421)"
+echo; echo "### a covering UNIQUE(id): the loser composes as without one (#1421, #2425)"
 ctl_q "CREATE TABLE t_colu (id int, v int) USING pgcolumnar;" >/dev/null
 ctl_q "CREATE UNIQUE INDEX t_colu_uidx ON t_colu (id);" >/dev/null
 ctl_q "CREATE TABLE t_heapu (id int, v int);" >/dev/null
@@ -466,8 +468,8 @@ uu t_heapu "READ COMMITTED" uxh_; H_CNT=$RES_CNT; H_SS=$RES_SS
 uu t_colu  "READ COMMITTED" uxc_; C_CNT=$RES_CNT; C_SS=$RES_SS
 echo "-- heap+uniq: count=$H_CNT sqlstate=$H_SS ; col+uniq: count=$C_CNT sqlstate=$C_SS"
 check "unique/RC heap composes with no error (sqlstate 00000)" "$H_SS" "00000"
-check "unique/RC columnar loser gets serialization_failure (40001), as without a unique index" \
-	"$C_SS|$C_CNT" "40001|1"
+check "unique/RC columnar composes with no error, as heap and as without a unique index" \
+	"$C_SS|$C_CNT" "00000|1"
 
 # ---------------------------------------------------------------------------
 # An exclusion constraint, btree (id WITH =) and gist && (#2063). The loser must
@@ -477,14 +479,14 @@ check "unique/RC columnar loser gets serialization_failure (40001), as without a
 # (23P01) for a row it only updated. A deferrable unique index cannot pin this:
 # its loser gets 40001 either way.
 # ---------------------------------------------------------------------------
-echo; echo "### an exclusion constraint: the loser still gets 40001 (#2063)"
+echo; echo "### an exclusion constraint: the loser composes as without one (#2063, #2425)"
 ctl_q "CREATE TABLE t_colxb (id int, v int, EXCLUDE USING btree (id WITH =)) USING pgcolumnar;" >/dev/null
 ctl_q "CREATE TABLE t_colxg (id int, v int, EXCLUDE USING gist (int4range(id, id, '[]') WITH &&)) USING pgcolumnar;" >/dev/null
 for x in xb xg; do
 	uu "t_col$x" "READ COMMITTED" "uxc${x}_"
 	echo "-- col+$x: count=$RES_CNT sqlstate=$RES_SS"
-	check "exclusion $x/RC columnar loser gets serialization_failure (40001)" \
-		"$RES_SS|$RES_CNT" "40001|1"
+	check "exclusion $x/RC columnar composes with no error, as heap" \
+		"$RES_SS|$RES_CNT" "00000|1"
 done
 
 # ---------------------------------------------------------------------------

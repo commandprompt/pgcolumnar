@@ -1589,8 +1589,8 @@ def test_follow_retake(rp, expect):
 
 
 def test_follow_held_tag(rp, expect):
-    expect.text(rp["followheld"], "hold:yes x:ok l:R bwait:waits:L lk:advisory:114 B:40001 L:ok:0",
-                "documented: a REPEATABLE READ writer of a version the follow moved on past, still holding its tag, waits on that tag before it fails with 40001")
+    expect.text(rp["followheld"], "hold:yes x:ok l:R bwait:none B:40001 L:ok:0",
+                "a REPEATABLE READ writer of a version the follow moved on past, still holding its tag, fails with 40001 at once, as on heap")
 
 
 def test_fk_pin(rp, expect):

@@ -32,8 +32,9 @@ true until the next version shipped.
 
   Row locks need `pgcolumnar` in `shared_preload_libraries`. Where the results
   differ from heap is in `docs/limitations.md`, "Row locking". The main
-  difference: at READ COMMITTED, a lock that waited for an `UPDATE` of the row gets
-  `40001` instead of the new version (#683, #2425). The settings
+  difference: at READ COMMITTED, some locks get `40001` instead of the new
+  version (#683, #2425). Those are locks that waited for an `UPDATE` that changed
+  a key column of the row, or for an online rewrite that moved it. The settings
   `pgcolumnar.row_lock_marks` and `pgcolumnar.row_lock_count_entries` are new. So
   are `pgcolumnar.row_lock_mark_usage()` and `pgcolumnar.row_lock_holder_usage()`.
 - With no access key pair, an `s3://` read can take temporary credentials from
@@ -747,6 +748,23 @@ true until the next version shipped.
   (`test/parquet_skip_cross_type.sh`). Each has a pytest twin.
 
 ### Changed
+
+- **At READ COMMITTED, an `UPDATE`, `DELETE` or `SELECT ... FOR <mode>` that
+  waited for another transaction's `UPDATE` of the row acts on its new version,
+  as on heap (#2425).** It rechecks its `WHERE` against the new version
+  (EvalPlanQual). It then updates, deletes or locks that version. It leaves the
+  row when the version no longer matches or the chain ends in a `DELETE`. This
+  holds behind a chain of several committed updates, through a partitioned
+  table, and through a BEFORE ROW trigger. Before, each of these raised `40001`
+  ("columnar: could not serialize access due to concurrent update or delete of
+  the same row"). A waited-for `DELETE` made an `UPDATE` or `DELETE` raise it
+  too, where heap reports 0 rows. Release note: `40001` remains in two cases
+  where heap follows. One is an `UPDATE` that changed a key column. The other
+  is a row an online rewrite moved (`docs/limitations.md`, "Row locking"). At
+  REPEATABLE READ and SERIALIZABLE the `40001` now comes from the executor, with
+  heap's message ("could not serialize access due to concurrent update"). A
+  statement whose BEFORE ROW trigger, or a volatile function, changed the row in
+  a later command now raises `27000` as on heap, where it raised `40001`.
 
 - **`read_parquet` and the `pgcolumnar_parquet` foreign table bind declared
   columns to file columns by name, not by position (#2109).** Each column of

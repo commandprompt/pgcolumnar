@@ -14,8 +14,7 @@ Each concurrent scenario runs the same interleaving on a heap table, the oracle,
 on a columnar one. s1 updates and holds its transaction open; s2's statement runs in
 a thread and must wait on a lock, which a poll of pg_stat_activity confirms, never a
 sleep; then s1 commits. At READ COMMITTED a heap re-applies s2's update to the new
-version, where columnar gives s2 a 40001, so at RC the columnar VALUE is not compared
-with the heap's.
+version, and so does columnar since #2425 (before, it gave s2 a 40001).
 
 A PRIVATE DATABASE on the shared cluster: the waits are read from pg_stat_activity
 for this database only. Each session runs at a 30s lock_timeout, as the shell's
@@ -180,9 +179,9 @@ def test_update_vs_update_read_committed(race, expect):
     c_cnt, _, c_ss = race.uu("t_col", "READ COMMITTED")
     expect.num(h_cnt, 1, "uu/RC heap oracle composes both updates (one row)")
     expect.num(c_cnt, 1, "uu/RC columnar keeps a single row (no duplicate)")
-    expect.text(c_ss, "40001", "uu/RC columnar loser gets serialization_failure")
-    # The value is not compared with the heap's: columnar's loser retries (it ends
-    # {10}) where a heap re-applies transparently (it ends {20}).
+    expect.text(c_ss, "00000", "uu/RC columnar loser re-applies its update on the new version with no error, as heap")
+    # Since #2425 columnar's loser re-applies on the new version, as heap; before, it
+    # got 40001 and the value was not compared.
 
 
 def test_update_vs_update_repeatable_read(race, expect):
@@ -214,7 +213,7 @@ def test_update_vs_delete_read_committed(race, expect):
     h_cnt, _ = ud("t_heap")
     _, c_ss = ud("t_col")
     expect.num(h_cnt, 0, "ud/RC heap oracle: delete applies to the live row (count 0)")
-    expect.text(c_ss, "40001", "ud/RC columnar loser gets serialization_failure")
+    expect.text(c_ss, "00000", "ud/RC columnar DELETE applies to the live row with no error, as heap")
 
 
 def test_delete_vs_update_read_committed(race, expect):
@@ -228,7 +227,7 @@ def test_delete_vs_update_read_committed(race, expect):
     c_cnt, c_ss = du("t_col")
     expect.num(h_cnt, 0, "du/RC heap oracle: committed delete stands (count 0)")
     expect.num(c_cnt, h_cnt, "du/RC columnar count matches heap oracle")
-    expect.text(c_ss, "40001", "du/RC columnar loser gets serialization_failure")
+    expect.text(c_ss, "00000", "du/RC columnar loser updates nothing with no error, as heap")
 
 
 def test_a_row_updated_twice_by_one_statement(race, expect):
@@ -257,7 +256,7 @@ def test_overlapping_multi_row_updates(race, expect):
     c_tot, c_ss = multirow("t_col")
     expect.num(h_tot, 200, "multirow heap oracle total unchanged (200)")
     expect.num(c_tot, h_tot, "multirow columnar total matches heap (no per-row duplicates)")
-    expect.text(c_ss, "40001", "multirow columnar loser gets serialization_failure")
+    expect.text(c_ss, "00000", "multirow columnar loser re-applies its update on the new versions with no error, as heap")
 
 
 def test_serial_updates_control(race, expect):
@@ -274,25 +273,25 @@ def test_serial_updates_control(race, expect):
 
 
 def test_a_covering_unique_index(race, expect):
-    """The loser gets 40001 here too, as docs/limitations.md promises. It used to get
-    23505: its new version's unique-key lock waited on the winner's identical key, and
-    the unique check fired before the flush that raises 40001 (#1421)."""
+    """The loser composes as without a unique index (#2425). It used to get 23505: its
+    new version's unique-key lock waited on the winner's identical key, and the unique
+    check fired first (#1421); then 40001, until #2425."""
     _, _, h_ss = race.uu("t_heapu", "READ COMMITTED")
     c_cnt, _, c_ss = race.uu("t_colu", "READ COMMITTED")
     expect.text(h_ss, "00000", "unique/RC heap composes with no error (sqlstate 00000)")
-    expect.text(f"{c_ss}|{c_cnt}", "40001|1",
-                "unique/RC columnar loser gets serialization_failure (40001), as without a unique index")
+    expect.text(f"{c_ss}|{c_cnt}", "00000|1",
+                "unique/RC columnar composes with no error, as heap and as without a unique index")
 
 
 @pytest.mark.parametrize("x", ["xb", "xg"])
 def test_an_update_on_an_exclusion_constrained_table(race, expect, x):
-    """The loser gets 40001 on a table with an exclusion constraint, btree (id WITH =)
+    """The loser composes, as heap (#2425), on a table with an exclusion constraint, btree (id WITH =)
     or gist &&, as with a unique index (#2063). PgColumnarHasUniqueIndex answers yes
     for it, so the update serializes the old row before the new version's key lock
     (#1421). If it answered no, the loser got 23P01 for a row it only updated."""
     c_cnt, _, c_ss = race.uu(f"t_col{x}", "READ COMMITTED")
-    expect.text(f"{c_ss}|{c_cnt}", "40001|1",
-                f"exclusion {x}/RC columnar loser gets serialization_failure (40001)")
+    expect.text(f"{c_ss}|{c_cnt}", "00000|1",
+                f"exclusion {x}/RC columnar composes with no error, as heap")
 
 
 def _id1(race, table):

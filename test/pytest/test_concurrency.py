@@ -682,14 +682,14 @@ def test_h_premise_s2_waits_for_s1(cc, expect):
                 "premise: H s2's UPDATE waits for s1's transaction while s1 is open, holding no group lock")
 
 
-def test_h_same_row_update_fails_40001(cc, expect):
-    expect.text(str(cc["H s2 fails"]), "1/1",
-                "H once s1 commits, s2's UPDATE of the same row fails with serialization_failure")
+def test_h_same_row_update_follows(cc, expect):
+    expect.text(str(cc["H s2 fails"]), "0/0",
+                "H once s1 commits, s2's UPDATE skips the row s1's version took out of its WHERE and updates the other, with no error, as heap")
 
 
 def test_h_one_version_of_the_row(cc, expect):
-    expect.text(str(cc["H ids"]), "-6,1,2,3,4,5,7,8",
-                "H the row s1 updated has one version, and s2 changed nothing")
+    expect.text(str(cc["H ids"]), "-6,1,3,4,5,7,8,102",
+                "H the row s1 updated has one version, s1's, and s2 updated only the other row")
 
 
 def test_i_premise_no_storage_row(cc, expect):
@@ -746,9 +746,9 @@ def test_l_premise_s2_waits_for_s1(cc, expect):
                 "premise: L s2's UPDATE of a row s1 is updating waits for s1")
 
 
-def test_l_same_row_update_fails_40001(cc, expect):
-    expect.text(str(cc["L s2 fails"]), "1/1",
-                "L once s1 commits, s2's UPDATE of the same row fails with serialization_failure")
+def test_l_same_row_update_follows(cc, expect):
+    expect.text(str(cc["L s2 fails"]), "0/0",
+                "L once s1 commits, s2's UPDATE of the same row finds s1's version out of its WHERE and updates nothing, with no error, as heap")
 
 
 def test_l_one_version_of_the_row(cc, expect):
