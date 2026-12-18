@@ -840,3 +840,9 @@
 17 test_export_virtual_generated.py::test_virtual_generated_export[sp_ok]
 17 test_export_virtual_generated.py::test_virtual_generated_export_error_leaves_no_file[err_pq_files]
 17 test_export_virtual_generated.py::test_virtual_generated_export_error_leaves_no_file[err_ar_files]
+15 test_row_locking_apply.py::test_apply_conflict_origin_heap_control
+15 test_row_locking_apply.py::test_apply_conflict_origin
+16 test_row_locking_apply.py::test_apply_conflict_origin_heap_control
+16 test_row_locking_apply.py::test_apply_conflict_origin
+17 test_row_locking_apply.py::test_apply_conflict_origin_heap_control
+17 test_row_locking_apply.py::test_apply_conflict_origin

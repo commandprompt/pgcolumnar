@@ -341,9 +341,9 @@ upsert_race 2 "INSERT INTO u VALUES (2, 'b') ON CONFLICT (id) DO UPDATE SET pad 
 check "premise: the writer of id 2 is held before its row_group row" "$ur_held" "yes"
 check "an upsert DO UPDATE during the flush waits for the writer" "$ur_waited" "Lock"
 check "premise: the writer of id 2 was still held while the upsert waited" "$ur_still" "yes"
-check "the upsert DO UPDATE then fails with 0A000, as on main" "$ur_out" "ERROR:  0A000"
+check "the upsert DO UPDATE then updates the writer's row, as heap (#2094)" "$ur_out" "INSERT 0 1"
 check "premise: the writer of id 2 committed its row" "$ur_writer" "INSERT 0 1"
-check "id 2 holds the writer's row" "$ur_rows" "2:a"
+check "id 2 holds the writer's row with the upsert's update" "$ur_rows" "2:c"
 
 # Equal counts, both read from the log: an unreadable log reads empty on both
 # sides, which check refuses.

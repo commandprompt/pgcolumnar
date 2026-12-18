@@ -26,6 +26,7 @@ extern void PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber);
 
 extern void PgColumnarLockChunkGroup(uint64 storageId, uint64 groupNumber);
 extern bool PgColumnarConditionalLockChunkGroup(uint64 storageId, uint64 groupNumber);
+extern bool PgColumnarChunkGroupBusy(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarUnlockChunkGroup(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarLockStorageRow(uint64 storageId);
 extern void PgColumnarUnlockStorageRow(uint64 storageId);
@@ -53,6 +54,20 @@ extern List *PgColumnarComputeAllVisibleGroupsEx(uint64 storageId,
 											   TransactionId oldestXmin,
 											   uint64 *totalRows);
 extern bool PgColumnarGroupHasDeleteDirty(uint64 storageId, uint64 groupNumber);
+extern bool PgColumnarRowLockRecordPresent(void);
+extern bool PgColumnarRowForwardPresent(void);
+extern int64 PgColumnarPruneRowLockCatalog(uint64 storageId, TransactionId oldestXmin);
+extern void PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber,
+									   int64 *pairs, int n);
+extern uint64 PgColumnarRowForwardRead(uint64 storageId, uint64 groupNumber,
+									   uint32 offset, Snapshot snapshot);
+extern void PgColumnarRowLockRecordWrite(uint64 storageId, uint64 rowNumber,
+										 const TransactionId *xids, int n);
+extern int	PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,
+										Snapshot snapshot, TransactionId **xids);
+extern bool PgColumnarRowLockRecordAny(uint64 storageId, Snapshot snapshot);
+extern int	PgColumnarRowLockRecordLiveRows(uint64 storageId, Snapshot snapshot,
+											uint64 **rows);
 extern void PgColumnarLockIndexFetchCatalogs(void);
 
 extern void PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s);

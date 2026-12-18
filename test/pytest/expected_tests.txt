@@ -3290,4 +3290,5 @@ guard_tests 967
 # rewrite cases and ten crash-reset cases) = 10624.
 # restated by jdatcmd onto 6ff62e54: 10624 + 16 (this branch's tests) = 10640.
 # restated by jdatcmd onto 1bba570e: 10640 + 15 (this branch's tests) = 10655.
-cluster_tests 10655
+# restated by jdatcmd onto e212fc99: 10655 + 502 (this branch's tests) = 11157.
+cluster_tests 11157

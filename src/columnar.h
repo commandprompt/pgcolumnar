@@ -516,6 +516,10 @@ typedef struct DeleteVectorMetadata
 	int			deletedCount;
 	char	   *bitmap;			/* bitmapLen bytes, in the caller's context */
 	uint32		bitmapLen;
+	/* bitmapLen bytes each, or NULL: an UPDATE's or a move's deletes (#2095) */
+	char	   *updated;
+	char	   *moved;
+	char	   *key_updated;
 	/* under a dirty snapshot: the transaction still writing this version (#2390) */
 	TransactionId dirtyXmin;
 } DeleteVectorMetadata;
@@ -884,6 +888,8 @@ extern Snapshot PgColumnarCatalogSnapshot(Snapshot base);
 extern List *PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId,
 									 Snapshot snapshot);
 extern void PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm);
+extern uint8 PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
+										   uint64 bitIndex, Snapshot snapshot);
 extern uint64 PgColumnarGroupDeletedCount(uint64 storageId, NativeRowGroupMetadata *rg,
 									  Snapshot snapshot);
 
@@ -1375,6 +1381,19 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  */
 #define PGCOLUMNAR_LOCKCLASS_UNIQUE_INDEX	113
 
+/*
+ * Row locks (#2095; design/ISSUE_2095_ROW_LOCKING.md). ROW_TAG is one row's tag,
+ * keyed by (storage id, row number), held to transaction end in heap's mapping of
+ * the four row-lock modes. ROW_GATE is a storage's gate, keyed by (storage id, 0):
+ * below the budget a locker holds it only across a grant that does not wait, and
+ * past the budget it holds it in its mode to commit. GROUP_PIN and STORAGE_PIN keep
+ * online rewrites off a locked row's group (section 8).
+ */
+#define PGCOLUMNAR_LOCKCLASS_ROW_TAG		114
+#define PGCOLUMNAR_LOCKCLASS_ROW_GATE		115
+#define PGCOLUMNAR_LOCKCLASS_GROUP_PIN		116
+#define PGCOLUMNAR_LOCKCLASS_STORAGE_PIN	117
+
 /* -------------------------------------------------------------------------
  * concurrent unique-key insert serialization (pgcolumnar_unique.c, issue #5)
  *
@@ -1404,6 +1423,44 @@ extern bool PgColumnarRowWriteConflict(Relation rel, ItemPointer otid,
 extern void PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows,
 										 int nrows);
 extern void PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber);
+extern void PgColumnarRowLockHold(void);
+
+/* dev/test: where step 4d pauses for pgcolumnar.row_lock_hold_ms (#2095) */
+#define PGCOLUMNAR_COUNT_HOLD_NONE		0
+#define PGCOLUMNAR_COUNT_HOLD_PUBLISH	1	/* a writer, before its publish hold */
+#define PGCOLUMNAR_COUNT_HOLD_POINTER	2	/* a writer, between publish and pointer */
+#define PGCOLUMNAR_COUNT_HOLD_LOCKER	3	/* a locker, after its tag, before the marks */
+#define PGCOLUMNAR_COUNT_HOLD_PIN		4	/* a locker, after its tag, before its pin (step 5) */
+#define PGCOLUMNAR_COUNT_HOLD_TEST		5	/* a writer, between publish and tag test (#2461) */
+#define PGCOLUMNAR_COUNT_HOLD_GATE		6	/* a writer, holding its own mode's gate in its tag test */
+extern int	pgcolumnar_row_lock_count_hold;
+extern void PgColumnarRowCountHold(int point);
+extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,
+									TransactionId **xids);
+extern void PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber,
+									  LockTupleMode mode);
+/*
+ * flags for *fresh returned by PgColumnarRowTagLock (#2095, #2474 review).
+ * The gate bits record every acquisition taken by this call (LOCKACQUIRE_OK or
+ * LOCKACQUIRE_ALREADY_HELD) so releasing one count on skip balances exactly
+ * this call without dropping any gate count held before this call.
+ */
+#define PGCOLUMNAR_ROW_FRESH_TAG		0x01	/* below-budget row tag newly taken */
+#define PGCOLUMNAR_ROW_FRESH_ESC_GATE	0x02	/* escalators' gate count taken by this call */
+#define PGCOLUMNAR_ROW_FRESH_MODE_GATE	0x04	/* mode gate count taken by this call */
+
+extern TM_Result PgColumnarRowTagLock(Relation rel, uint64 rowNumber,
+									  LockTupleMode mode,
+									  LockWaitPolicy waitPolicy, uint8 *fresh);
+extern bool PgColumnarRowLockHeldByMe(Relation rel, uint64 rowNumber);
+extern void PgColumnarRowTagRelease(Relation rel, uint64 rowNumber,
+									LockTupleMode mode, uint8 fresh);
+extern TM_Result PgColumnarRowGroupPin(Relation rel, uint64 rowNumber,
+									   LockTupleMode mode,
+									   LockWaitPolicy waitPolicy, uint8 *fresh);
+extern bool PgColumnarRewriteTryStoragePin(uint64 storageId);
+extern bool PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber);
+extern void PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarUpdateMemoStatementStart(void);
 extern void PgColumnarUpdateMemoNote(uint64 newStorageId, uint64 newRowNumber,
 									 uint64 oldStorageId, uint64 oldRowNumber);

@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 
 import psycopg
 import pytest
@@ -176,6 +177,77 @@ def window_db(pgc_cluster, staging):
         admin("DROP DATABASE IF EXISTS pgc_upgrade_window WITH (FORCE)")
 
 
+def _win_state(dsn, sql):
+    """-> "ok", or the SQLSTATE the statements raised"""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(sql)
+        return "ok"
+    except psycopg.Error as exc:
+        return exc.sqlstate or type(exc).__name__
+
+
+def _hold(dsn, sql, seconds):
+    """Run sql in an open transaction for seconds, in a thread; -> the thread, started."""
+    def run():
+        try:
+            with psycopg.connect(dsn) as c:
+                c.execute(sql)
+                c.execute("SELECT pg_sleep(%s)", (seconds,))
+                c.rollback()
+        except psycopg.Error:
+            pass
+    th = threading.Thread(target=run)
+    th.start()
+    time.sleep(1)
+    return th
+
+
+def _win_k1(dsn, t, am):
+    """-> "W:<W's UPDATE>|D:<D's DELETE>|<row 5's count>", as the shell's win_k1"""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
+    th = _hold(dsn, f"SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE", 9)
+    w = _win_state(dsn, f"SET lock_timeout = '3s'; UPDATE {t} SET v = 7 WHERE id = 5")
+    d = _win_state(dsn, f"SET lock_timeout = '2s'; DELETE FROM {t} WHERE id = 5")
+    th.join()
+    return f"W:{w}|D:{d}|{_one(dsn, f'SELECT count(*) FROM {t} WHERE id = 5')}"
+
+
+def _crash_count(cluster):
+    try:
+        return (cluster.datadir / "server.log").read_text(errors="replace").count("terminated by signal")
+    except OSError:
+        return -1
+
+
+def _win_kind_lock(dsn, cluster):
+    """-> "L:<L's FOR KEY SHARE>|crashes:<new server crashes>", as the shell's win_kind_lock"""
+    before = _crash_count(cluster)
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE TABLE wl (id int, v int) USING pgcolumnar")
+        c.execute("INSERT INTO wl SELECT g, 0 FROM generate_series(1, 3000) g")
+
+    def run():
+        try:
+            with psycopg.connect(dsn) as c:
+                c.execute("DELETE FROM wl WHERE id = 10")
+                c.execute("SELECT count(*) FROM wl")
+                c.execute("SELECT pg_sleep(4)")
+                c.rollback()
+        except psycopg.Error:
+            pass
+    th = threading.Thread(target=run)
+    th.start()
+    time.sleep(1)
+    lk = _win_state(dsn, "SET lock_timeout = '2s'; SELECT v FROM wl WHERE id = 10 FOR KEY SHARE")
+    th.join()
+    after = _crash_count(cluster)
+    crashes = "unreadable" if before < 0 or after < 0 else after - before
+    return f"L:{lk}|crashes:{crashes}"
+
+
 def _one(dsn, sql):
     with psycopg.connect(dsn, autocommit=True) as c:
         return c.execute(sql).fetchone()[0]
@@ -255,7 +327,7 @@ def test_two_stagings_at_once_keep_the_original(tmp_path, expect):
                 "two stagings at once leave the prefix's own file in place")
 
 
-def test_the_upgrade_window(window_db, expect):
+def test_the_upgrade_window(window_db, pgc_cluster, expect):
     dsn, prev = window_db
     expect.text(_one(dsn, "SELECT extversion FROM pg_extension WHERE extname = 'pgcolumnar'"), prev,
                 "premise: the window database runs this library over the previous release's catalog")
@@ -278,6 +350,31 @@ def test_the_upgrade_window(window_db, expect):
     expect.text(_refusal(dsn, "SELECT pgcolumnar.vacuum('w')"), "42P01|names-the-update",
                 "in the window, pgcolumnar.vacuum() is refused and names ALTER EXTENSION UPDATE")
     expect.text(rows(), "13334|133346667", "in the window, the refused operations changed nothing")
+    # #2095 review, finding 2: the second write to one group's delete_vector row reads the
+    # kinds stored in it, columns the previous release's catalog does not have
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE TABLE w2 (id int, v int) USING pgcolumnar")
+        c.execute("INSERT INTO w2 SELECT g, 0 FROM generate_series(1, 3000) g")
+    dml = _succeeds(dsn, "DELETE FROM w2 WHERE id = 1", "DELETE FROM w2 WHERE id = 2",
+                    "UPDATE w2 SET v = 5 WHERE id = 3")
+    try:
+        after = _one(dsn, "SELECT count(*) || '|' || sum(v) FROM w2")
+    except psycopg.Error as exc:
+        after = exc.sqlstate or type(exc).__name__
+    expect.text(f"{'ok' if dml == 'succeeded' else 'failed'}|{after}", "ok|2998|5",
+                "in the window, two DELETEs and an UPDATE in one row group work")
+
+    # #2095 step 4 review, findings 3 and 6: row locks in the window, as the shell's
+    # win_k1 and win_kind_lock
+    expect.text(_win_k1(dsn, "wk_h", "heap"), "W:ok|D:55P03|1",
+                "heap control: documented: in the window, a non-key UPDATE of a row held FOR KEY SHARE commits "
+                "on heap and waits as a key UPDATE here, and a later DELETE waits for the FOR KEY SHARE and gets 55P03")
+    expect.text(_win_k1(dsn, "wk_p", "pgcolumnar"), "W:55P03|D:55P03|1",
+                "documented: in the window, a non-key UPDATE of a row held FOR KEY SHARE commits "
+                "on heap and waits as a key UPDATE here, and a later DELETE waits for the FOR KEY SHARE and gets 55P03")
+    expect.text(_win_kind_lock(dsn, pgc_cluster), "L:55P03|crashes:0",
+                "in the window, FOR KEY SHARE on a row an open DELETE marked reads the flushed mark "
+                "without crashing, and gets 55P03 at its lock timeout")
 
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("ALTER EXTENSION pgcolumnar UPDATE")

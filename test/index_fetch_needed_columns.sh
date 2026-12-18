@@ -36,9 +36,8 @@
 # NOT HERE: a bitmap heap scan, which since #2108 fetches through the same
 # deferred slot and is narrowed the same way; test/bitmap_scan.sh covers it.
 # NOT REACHABLE ON A COLUMNAR TABLE, and therefore not here: an EvalPlanQual
-# recheck (row locks are refused, so a concurrent writer gets 40001 instead; the
-# premise below pins the refusal) and a BEFORE UPDATE row trigger (it locks the
-# row, refused the same way).
+# recheck. Row locks work since #2095, but a concurrent writer of the same row
+# gets 40001 rather than a recheck, as the concurrent UPDATE below pins.
 #
 # Usage:  test/index_fetch_needed_columns.sh [PG_CONFIG]
 
@@ -327,8 +326,8 @@ check "AFTER UPDATE and AFTER DELETE triggers read the OLD and NEW rows heap's t
 	"$(agree "$(q "SELECT count(*) || '|' || md5(string_agg(x, ',' ORDER BY n)) FROM tlog WHERE tab = 'nf'")" \
 	"$(q "SELECT count(*) || '|' || md5(string_agg(x, ',' ORDER BY n)) FROM tlog WHERE tab = 'nfh'")")" "same"
 
-# A concurrent UPDATE of the same row. Row locks are refused, so there is no
-# EvalPlanQual recheck: the second writer waits, then fails with 40001.
+# A concurrent UPDATE of the same row. There is no EvalPlanQual recheck: the
+# second writer waits, then fails with 40001.
 # sqlstate_of SQL -> "ok" or the SQLSTATE
 sqlstate_of() {
 	local out
@@ -340,8 +339,8 @@ sqlstate_of() {
 		*) echo ok ;;
 	esac
 }
-check "premise: SELECT FOR UPDATE through the index is refused with 0A000, so no EvalPlanQual tree is built" \
-	"$(sqlstate_of "SELECT id FROM nf WHERE id = 50 FOR UPDATE")" "0A000"
+check "premise: SELECT FOR UPDATE through the index is granted, now that row locks work (#2095)" \
+	"$(sqlstate_of "SELECT id FROM nf WHERE id = 50 FOR UPDATE")" "ok"
 
 # The holder updates row 60, names itself, and commits once another backend
 # waits on a lock, or after 15 s. The second writer has a 20 s lock_timeout.

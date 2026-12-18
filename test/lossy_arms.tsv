@@ -160,7 +160,6 @@ import_export_privilege	premise: the attacker's own source files exist
 index_am_support	premise: $am, which the page claims, has a probe in this suite
 int8_agg_int128	premise: its values are NOT low-cardinality, so the fold is not answered from runs
 logical_decoding_cdc_recipe	premise: and it is the whole block, not a fragment
-logical_subscriber	it retries rather than giving up, so the subscription is wedged
 native_fetch_bigcap	premise: fetching one row touched a measurable number of buffers
 native_fetch_bigcap	premise: fetching ten rows touched a measurable number of buffers
 native_fetch_bigcap	premise: the fixture really has a row group above the cap

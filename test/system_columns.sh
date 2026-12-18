@@ -276,16 +276,30 @@ check "premise: recluster merges mc's three groups, each from its own transactio
 check "on columnar, after recluster merged three transactions' groups, every row reports the newest of their xmins" \
 	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM mc;")" "$(q "SELECT xmin FROM mh WHERE id = 3;")"
 
-# --- A4: tripwires. Each is refused today; when one goes green, xmax must stop being
-# 0 for the rows it touches, so this suite must be revisited (#2101).
-psql_run "CREATE TABLE su (id int PRIMARY KEY, v int) USING pgcolumnar; INSERT INTO su VALUES (1, 1);" >/dev/null
-check "tripwire (#2094): INSERT ... ON CONFLICT DO UPDATE on an existing key is refused (0A000); when it is not, xmax must stop being 0 for the updated row, see RETURNING (xmax = 0) AS inserted" \
-	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt -v VERBOSITY=sqlstate \
-		-c "INSERT INTO su VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING (xmax = 0) AS inserted;" 2>&1 |
-		grep -oE '^ERROR:  [0-9A-Z]{5}' | cut -c9-)" "0A000"
-check "tripwire (#2095): SELECT ... FOR UPDATE is refused (0A000); when it is not, a locked row's xmax must be the locker's xid" \
-	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt -v VERBOSITY=sqlstate \
-		-c "SELECT id FROM su WHERE id = 1 FOR UPDATE;" 2>&1 | grep -oE '^ERROR:  [0-9A-Z]{5}' | cut -c9-)" "0A000"
+# --- A4: xmax after a row lock (#2095, section 6a). heap_update gives the new version
+# the old version's xmax when a locker remains, so upsert reads xmax <> 0 for an updated
+# row, and FOR UPDATE then UPDATE shows the locker's xid. A scan of a locked row shows 0
+# here: columnar keeps no xmax per row (documented in docs/limitations.md).
+psql_run "CREATE TABLE su (id int PRIMARY KEY, v int) USING pgcolumnar; INSERT INTO su VALUES (1, 1);
+	CREATE TABLE suh (id int PRIMARY KEY, v int); INSERT INTO suh VALUES (1, 1);" >/dev/null
+# lastrow SQL -> the last line psql prints for a script, or the first SQLSTATE it raised
+lastrow() {
+	local out
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt \
+		-v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -c "$1" 2>&1)"
+	if grep -q '^ERROR:' <<<"$out"; then grep -oE '^ERROR:  [0-9A-Z]{5}' <<<"$out" | head -1 | cut -c9-
+	else grep -v '^$' <<<"$out" | tail -1; fi
+}
+# xmax_pair SQL-WITH-%s -> "heap=<suh's answer> columnar=<su's answer>"
+xmax_pair() { echo "heap=$(lastrow "${1//%s/suh}") columnar=$(lastrow "${1//%s/su}")"; }
+check "on columnar, ON CONFLICT DO UPDATE RETURNING (xmax = 0) gives heap's answer: false for the updated row, true for the inserted row" \
+	"$(xmax_pair "WITH r AS (INSERT INTO %s VALUES (1, 2), (5, 5) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, (xmax = 0) AS ins) SELECT string_agg(id || ':' || ins, ',' ORDER BY id) FROM r;")" "heap=1:false,5:true columnar=1:false,5:true"
+check "on columnar, FOR UPDATE then UPDATE of the row in one transaction returns this transaction's xid as the new version's xmax, as on heap" \
+	"$(xmax_pair "BEGIN; SELECT id FROM %s WHERE id = 1 FOR UPDATE; WITH r AS (UPDATE %s SET v = 7 WHERE id = 1 RETURNING xmax) SELECT (xmax = pg_current_xact_id()::xid)::text FROM r; COMMIT;")" "heap=true columnar=true"
+check "on columnar, a plain UPDATE returns xmax 0 for the new version, as on heap" \
+	"$(xmax_pair "WITH r AS (UPDATE %s SET v = 8 WHERE id = 1 RETURNING xmax) SELECT xmax FROM r;")" "heap=0 columnar=0"
+check "documented: in the transaction that locked it FOR UPDATE, a columnar row reads xmax 0, where heap reads the locker's xid" \
+	"$(xmax_pair "BEGIN; SELECT id FROM %s WHERE id = 1 FOR UPDATE; SELECT (xmax = pg_current_xact_id()::xid)::text FROM %s WHERE id = 1; COMMIT;")" "heap=true columnar=false"
 
 # --- a whole-table rewrite: xmin becomes the rewriter's (documented). Heap's
 # VACUUM FULL keeps it. A guard on the old xmin then changes nothing: a spurious

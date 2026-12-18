@@ -18,8 +18,8 @@ columns", collected here from the connection's notices.
 
 Not here: a bitmap heap scan, which since #2108 fetches through the same deferred slot
 and is narrowed the same way (test_bitmap_scan.py covers it). Not reachable on a
-columnar table: an EvalPlanQual recheck (row locks are refused, pinned by a premise; a
-concurrent writer gets 40001) and a BEFORE UPDATE row trigger (it locks the row).
+columnar table: an EvalPlanQual recheck. Row locks work since #2095, but a concurrent
+writer of the same row gets 40001 rather than a recheck.
 
 ON A PRIVATE DATABASE, built once by a module fixture in the shell's order. Each query
 runs on a connection of its own with the plan settings in its startup options.
@@ -621,9 +621,9 @@ def test_needed_cols_triggers(nfc, expect):
     expect.text(nfc["triggers"], "same", "AFTER UPDATE and AFTER DELETE triggers read the OLD and NEW rows heap's triggers read")
 
 
-def test_needed_cols_for_update_refused(nfc, expect):
-    expect.text(nfc["for update"], "0A000",
-                "premise: SELECT FOR UPDATE through the index is refused with 0A000, so no EvalPlanQual tree is built")
+def test_needed_cols_for_update_granted(nfc, expect):
+    expect.text(nfc["for update"], "ok",
+                "premise: SELECT FOR UPDATE through the index is granted, now that row locks work (#2095)")
 
 
 def test_needed_cols_concurrent_update(nfc, expect):
