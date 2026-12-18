@@ -3294,4 +3294,6 @@ guard_tests 968
 # #2513 (OffgridwithJD): 11157 + 17 (test_current_of.py: ten chain tests, heap and columnar for five chains, the
 # flushed-pointer arm, currtid2 from RETURNING 2, the key-UPDATE pair 2, the REPEATABLE READ DELETE pair 2) = 11174.
 # #2514 review B1: + 2 (test_chain_four_updates_heap and _columnar) = 11176.
-cluster_tests 11176
+# #2518 (jdatcmd): 11176 + 12 (test_storage_id_cache.py) + 2 (test_unlogged.py: the storage id arm and its heap
+# control) = 11190.
+cluster_tests 11190

@@ -507,6 +507,7 @@ behaviour, the source of that number is named.
 - [459. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#459-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
 - [460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#460-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
 - [461. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#461-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
+- [462. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage](#462-test_storage_id_cachepy-each-session-caches-a-tables-storage-id-and-the-cache-follows-every-change-of-the-tables-storage)
 
 ## 1. How to read a test in here
 
@@ -16556,7 +16557,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build: 
 
 ## 379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them
 
-The twin of `test/unlogged.sh`, with the same 37 check names (#2105). `set_new_filelocator` refused `RELPERSISTENCE_UNLOGGED`, so `CREATE UNLOGGED TABLE ... USING pgcolumnar`, `SET UNLOGGED` and `SET ACCESS METHOD pgcolumnar` on an unlogged heap table failed. It now writes an init fork whose metapage names storage id 0 with `unloggedReset` set, WAL-logged. After a crash the main fork is that page, so the table reads empty although its old catalog rows survive in the logged catalogs, and its first write moves it to a fresh storage id (`PgColumnarPrepareUnloggedWrite`): it deletes the old rows and load fingerprints and records the declared projections again. A private primary, because the arms stop it cleanly and immediately. WAL is counted with `pg_waldump --relation --fork` over the table's own file.
+The twin of `test/unlogged.sh`, with the same 39 check names (#2105, and two from #2518). `set_new_filelocator` refused `RELPERSISTENCE_UNLOGGED`, so `CREATE UNLOGGED TABLE ... USING pgcolumnar`, `SET UNLOGGED` and `SET ACCESS METHOD pgcolumnar` on an unlogged heap table failed. It now writes an init fork whose metapage names storage id 0 with `unloggedReset` set, WAL-logged. After a crash the main fork is that page, so the table reads empty although its old catalog rows survive in the logged catalogs, and its first write moves it to a fresh storage id (`PgColumnarPrepareUnloggedWrite`): it deletes the old rows and load fingerprints and records the declared projections again. A private primary, because the arms stop it cleanly and immediately. WAL is counted with `pg_waldump --relation --fork` over the table's own file.
 
 Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 are red; the two premises and the logged-table control stay green. With no init fork, 14 are red; with an init fork that names the main fork's storage id and no reset flag, 12; with the move keeping the old storage and load fingerprints, 3 (the old rows, the dedup reload and the second cycle); with an aborted move taken as finished, 2 (the projection after the rolled-back first write, and the old rows); with page writes that skip WAL for a relation created in the transaction, 1 (the table made `SET LOGGED` loses its rows in the crash).
 
@@ -16597,6 +16598,8 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_partitions_take_rows` | the parent takes rows into the partitions after the crash |
 | `test_second_crash` | a second immediate stop empties the table again |
 | `test_second_crash_takes_rows` | it takes rows again, with its index and projection, and the storage of the first cycle is deleted |
+| `test_heap_first_write_after_crash` | heap control: after the second crash a session's first write to a reset unlogged heap table succeeds |
+| `test_storage_id_then_write_after_crash` | after the second crash, one session asks for the reset table's storage id (0), then writes, which moves the table to a fresh storage in place; the write succeeds, the session's next `get_storage_id` is not 0, and the rows are there. Added with the storage id cache (#2518, section 462): a session that cached the 0 handed it to the catalog writers (`XX000`) |
 | `test_premise_the_crash_emptied_uc` | premise: the second crash emptied `uc` before anything wrote to it |
 | `test_concurrent_first_writers_all_commit` | eight sessions, held behind an advisory lock and released together, write first into the reset table; every one commits and none errors. Without the reset lock (advisory class 111) 7 of 8 failed |
 | `test_concurrent_first_writers_keep_every_row` | all 8000 rows of the eight sessions are there exactly once; without the reset lock none were |
@@ -20514,3 +20517,36 @@ Of these mutants, only TRIGLOCK0A000 reddens the PK-move, 23505, transition-tabl
 | `test_waited_heap_control` | at READ COMMITTED, an UPDATE with a BEFORE trigger that waited for a committed UPDATE of the row applies on the new version, on heap |
 | `test_waited_documented_2425` | documented (#2425): the same UPDATE gets 40001 on columnar, and the row keeps b's value |
 | `test_before_row_triggers_no_crash` | no backend was terminated by a signal |
+
+## 462. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage
+
+The twin of `test/storage_id_cache.sh`, with the same 12 check names (#2518). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
+
+Each arm holds one session open with a warm cache while the table gets a new storage. The three ways: VACUUM FULL in the same session, VACUUM FULL in another session, and a `TRUNCATE` rolled back to a savepoint. Its next `DELETE` must delete the row from the storage the table has now. A fourth arm reads after another session's `TRUNCATE` and `INSERT`. Each arm runs on a heap table as the control. The last arm shows the cache itself: `pg_stat_get_xact_blocks_fetched` counts a 1000-row `DELETE`'s buffer reads of the table. The arm for a reset unlogged table is in `test_unlogged.py` (section 379), which already stops the server.
+
+Removal proof, PG 18, both harnesses with the same names. With these tests on main's code (`f36d4166`), 11 of 12 pass in each harness. The buffer-read arm is red: 2008 reads in the shell suite and 2012 in pytest. With the cache, 3.
+
+Mutants of the cache, PG 18, both harnesses with the same names:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| STATIC | one cache per session, keyed by the relation's OID and never cleared | 3: the two VACUUM FULL arms and the read after `TRUNCATE`; and the unlogged arm in section 379 |
+| UNLOGGED | unlogged tables are cached too | 1: the unlogged arm in section 379 (`XX000`) |
+| NOLOC | the entry is used without comparing the file it was read from | none: it relies on the invalidation alone, which frees the entry on every change of the file. The file comparison is a second guard, and no arm can reach a change of file without an invalidation |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_same_session_heap` | heap control: a `DELETE` after VACUUM FULL in the same session deletes the row |
+| `test_rewrite_gives_new_storage` | premise: VACUUM FULL gives a columnar table a new storage id, each read on a fresh connection |
+| `test_same_session` | a `DELETE` after VACUUM FULL in the same session deletes the row from the new storage |
+| `test_other_session_heap` | heap control: a `DELETE` after another session's VACUUM FULL deletes the row |
+| `test_other_session` | a `DELETE` after another session's VACUUM FULL deletes the row from the new storage |
+| `test_savepoint_heap` | heap control: a `DELETE` after a `TRUNCATE` rolled back to a savepoint deletes the row |
+| `test_savepoint` | a `DELETE` after a `TRUNCATE` rolled back to a savepoint deletes the row from the old storage |
+| `test_reread_heap` | heap control: a read after another session's `TRUNCATE` and `INSERT` sees the new rows |
+| `test_reread` | a read after another session's `TRUNCATE` and `INSERT` sees the new storage's rows |
+| `test_bulk_delete_deleted` | premise: the 1000-row `DELETE` deleted 1000 rows |
+| `test_bulk_delete_reads_few_buffers` | a 1000-row `DELETE` reads the table's buffers fewer than 200 times |
+| `test_storage_id_cache_no_crash` | no backend was terminated by a signal |

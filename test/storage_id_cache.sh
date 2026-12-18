@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+#
+# Each backend caches a table's storage id (#2518). PgColumnarStorageId read the
+# metapage through the buffer manager on every call, and a DELETE called it
+# several times a row. The cache lives in rd_amcache, which a relcache
+# invalidation frees, and it is keyed on the table's file as well. These arms
+# hold one session open, so its cache is warm, while the table gets a new
+# storage: a rewrite in the same session, a rewrite in another session, and a
+# TRUNCATE rolled back to a savepoint. The session's next statement must reach
+# the table's storage as it is now. Each arm has a heap control. The last arm
+# shows the cache itself: a 1000-row DELETE reads the table's buffers far fewer
+# than 1000 times.
+#
+# Usage:  test/storage_id_cache.sh [PG_CONFIG]
+
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+pgc_setup "${1:-/usr/lib/postgresql/18/bin/pg_config}"
+
+q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+crashes() { local n; n="$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null | head -1)"; echo "${n:-0}"; }
+CRASHES_BEFORE="$(crashes)"
+
+# ---- one session over a fifo ---------------------------------------------------------
+W="$PGC_WORKDIR/sic"
+mkdir -p "$W" && chmod 777 "$W"
+mkfifo "$W/a.in"
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+	-qAtX -v VERBOSITY=sqlstate <"$W/a.in" >"$W/a.out" 2>&1 &
+APID=$!
+exec {AFD}>"$W/a.in"
+send() { printf '%s\n' "$1" >&"$AFD"; }
+send "SET application_name = 'sic_a'; SET statement_timeout = '60s';"
+# sync TAG: wait until the session has run everything sent so far -> yes|timeout
+sync() {
+	local i
+	send "\\echo <<$1>>"
+	for i in $(seq 1 600); do
+		grep -q "^<<$1>>\$" "$W/a.out" 2>/dev/null && { echo yes; return; }
+		sleep 0.1
+	done
+	echo timeout
+}
+# errors TAG0 TAG1: the session's error SQLSTATEs between two tags, or none
+errors() {
+	local e
+	e="$(sed -n "/^<<$1>>\$/,/^<<$2>>\$/p" "$W/a.out" | sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' | tr '\n' ',')"
+	echo "${e:-none}"
+}
+
+fresh() {	# fresh TABLE AM: 100 rows, ids 1 to 100
+	q "DROP TABLE IF EXISTS $1; CREATE TABLE $1 (id int, v int) USING $2;
+	   INSERT INTO $1 SELECT g, g FROM generate_series(1, 100) g;" >/dev/null
+}
+rows() {	# rows TABLE: the row count and the missing ids below 11
+	q "SELECT count(*) || '|' || coalesce((SELECT string_agg(g::text, ',' ORDER BY g)
+	   FROM generate_series(1, 10) g WHERE NOT EXISTS (SELECT 1 FROM $1 WHERE id = g)), '')
+	   FROM $1"
+}
+sid() { q "SELECT pgcolumnar.get_storage_id('$1')"; }
+
+# ---- 1. a rewrite in the same session ------------------------------------------------
+# The session deletes a row, so its cache holds the storage id; VACUUM FULL moves
+# the table to a new storage; the next DELETE must mark the row there.
+same() {	# same AM -> "<errors>|<rows>"
+	local t="sic_same_${1:0:1}"
+	fresh "$t" "$1"
+	N="$t"; [ "$(sync "s$N")" = yes ] || echo "note: session not ready" >&2
+	send "DELETE FROM $t WHERE id = 1;"
+	send "VACUUM FULL $t;"
+	send "DELETE FROM $t WHERE id = 2;"
+	[ "$(sync "e$N")" = yes ] || echo "note: session timed out" >&2
+	echo "$(errors "s$N" "e$N")|$(rows "$t")"
+}
+check "heap control: a DELETE after VACUUM FULL in the same session deletes the row" "$(same heap)" "none|98|1,2"
+b="$(q "DROP TABLE IF EXISTS sic_probe; CREATE TABLE sic_probe (id int) USING pgcolumnar;
+        INSERT INTO sic_probe VALUES (1); SELECT pgcolumnar.get_storage_id('sic_probe');")"
+q "VACUUM FULL sic_probe" >/dev/null
+check "premise: VACUUM FULL gives a columnar table a new storage id" \
+	"$([ -n "$b" ] && [ "$(sid sic_probe)" != "$b" ] && echo new || echo "same: $b")" "new"
+check "a DELETE after VACUUM FULL in the same session deletes the row from the new storage" "$(same pgcolumnar)" "none|98|1,2"
+
+# ---- 2. a rewrite in another session -------------------------------------------------
+other() {	# other AM -> "<errors>|<rows>"
+	local t="sic_other_${1:0:1}"
+	fresh "$t" "$1"
+	N="$t"; [ "$(sync "s$N")" = yes ] || echo "note: session not ready" >&2
+	send "DELETE FROM $t WHERE id = 3;"
+	[ "$(sync "m$N")" = yes ] || echo "note: session timed out" >&2
+	q "VACUUM FULL $t" >/dev/null
+	send "DELETE FROM $t WHERE id = 4;"
+	[ "$(sync "e$N")" = yes ] || echo "note: session timed out" >&2
+	echo "$(errors "s$N" "e$N")|$(rows "$t")"
+}
+check "heap control: a DELETE after another session's VACUUM FULL deletes the row" "$(other heap)" "none|98|3,4"
+check "a DELETE after another session's VACUUM FULL deletes the row from the new storage" "$(other pgcolumnar)" "none|98|3,4"
+
+# ---- 3. a TRUNCATE rolled back to a savepoint ----------------------------------------
+# TRUNCATE gives the table a new storage inside the transaction; ROLLBACK TO
+# SAVEPOINT gives it the old one back. The DELETE after must mark the old storage.
+savepoint() {	# savepoint AM -> "<errors>|<rows>"
+	local t="sic_sp_${1:0:1}"
+	fresh "$t" "$1"
+	N="$t"; [ "$(sync "s$N")" = yes ] || echo "note: session not ready" >&2
+	send "BEGIN;"
+	send "DELETE FROM $t WHERE id = 5;"
+	send "SAVEPOINT s;"
+	send "TRUNCATE $t;"
+	send "ROLLBACK TO SAVEPOINT s;"
+	send "DELETE FROM $t WHERE id = 6;"
+	send "COMMIT;"
+	[ "$(sync "e$N")" = yes ] || echo "note: session timed out" >&2
+	echo "$(errors "s$N" "e$N")|$(rows "$t")"
+}
+check "heap control: a DELETE after a TRUNCATE rolled back to a savepoint deletes the row" "$(savepoint heap)" "none|98|5,6"
+check "a DELETE after a TRUNCATE rolled back to a savepoint deletes the row from the old storage" "$(savepoint pgcolumnar)" "none|98|5,6"
+
+# ---- 4. a read after another session's TRUNCATE --------------------------------------
+reread() {	# reread AM -> "<errors>|<count before>|<count after>"
+	local t="sic_read_${1:0:1}" before after
+	fresh "$t" "$1"
+	N="$t"; [ "$(sync "s$N")" = yes ] || echo "note: session not ready" >&2
+	send "\\echo <<c$N>>"
+	send "SELECT count(*) FROM $t;"
+	[ "$(sync "m$N")" = yes ] || echo "note: session timed out" >&2
+	q "TRUNCATE $t; INSERT INTO $t SELECT g, g FROM generate_series(1, 7) g;" >/dev/null
+	send "\\echo <<d$N>>"
+	send "SELECT count(*) FROM $t;"
+	[ "$(sync "e$N")" = yes ] || echo "note: session timed out" >&2
+	before="$(sed -n "/^<<c$N>>\$/{n;p;}" "$W/a.out")"
+	after="$(sed -n "/^<<d$N>>\$/{n;p;}" "$W/a.out")"
+	echo "$(errors "s$N" "e$N")|$before|$after"
+}
+check "heap control: a read after another session's TRUNCATE and INSERT sees the new rows" "$(reread heap)" "none|100|7"
+check "a read after another session's TRUNCATE and INSERT sees the new storage's rows" "$(reread pgcolumnar)" "none|100|7"
+
+# ---- 5. the cache itself -------------------------------------------------------------
+# pg_stat_get_xact_blocks_fetched counts this transaction's buffer reads of the
+# table. Without the cache, each deleted row read the metapage several times.
+q "DROP TABLE IF EXISTS sic_reads; CREATE TABLE sic_reads (id int, v int) USING pgcolumnar;
+   INSERT INTO sic_reads SELECT g, g FROM generate_series(1, 2000) g;" >/dev/null
+reads="$(q "BEGIN; DELETE FROM sic_reads WHERE id <= 1000;
+            SELECT pg_stat_get_xact_blocks_fetched('sic_reads'::regclass); COMMIT;" | grep -E '^[0-9]+$' | tail -n 1)"
+check "premise: the 1000-row DELETE deleted 1000 rows" "$(q "SELECT count(*) FROM sic_reads")" "1000"
+echo "-- buffer reads for a 1000-row DELETE: $reads"
+check "a 1000-row DELETE reads the table's buffers fewer than 200 times, as the storage id is cached" \
+	"$([ -n "$reads" ] && [ "$reads" -lt 200 ] && echo under || echo "reads: ${reads:-none}")" "under"
+
+send "\\q"
+exec {AFD}>&-
+wait "$APID" 2>/dev/null
+check "no backend was terminated by a signal" \
+	"$(( $(crashes) - CRASHES_BEFORE ))" "0"
+pgc_summary

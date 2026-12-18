@@ -244,6 +244,12 @@ sid_mid="$(sid ul)"
 # a table whose first write after this crash comes from several sessions at once
 psql_run "CREATE UNLOGGED TABLE uc (id int, s text) USING pgcolumnar;
 	INSERT INTO uc SELECT g, 'b' || g FROM generate_series(1, 2000) g;" >/dev/null
+# a table whose first write after this crash comes from a session that asked for
+# its storage id first (#2518), and its heap control
+psql_run "CREATE UNLOGGED TABLE usid (id int) USING pgcolumnar;
+	INSERT INTO usid SELECT generate_series(1, 40);
+	CREATE UNLOGGED TABLE usid_h (id int);
+	INSERT INTO usid_h SELECT generate_series(1, 40);" >/dev/null
 restart immediate
 check "a second immediate stop empties the table again" \
 	"$(state "SELECT count(*) FROM ul")|$(cnt ul)|$(groups_of_sid "$(sid ul)")" "ok|0|0|0"
@@ -251,6 +257,25 @@ psql_run "INSERT INTO ul SELECT g, g % 5, 's' || g FROM generate_series(1, 3000)
 check "and it takes rows again, with its index and projection" \
 	"$(cnt ul)|$(by_index "SELECT count(*) FROM ul WHERE id BETWEEN 100 AND 199")|$(proj_md5 ul ul_p)|$(groups_of_sid "$sid_mid")" \
 	"3000|4501500|100|$(q "SELECT count(*) || '|' || md5(string_agg(x, '' ORDER BY x)) FROM (SELECT concat_ws('|', g % 5, g) AS x FROM generate_series(1, 3000) g) s")|0"
+
+# One session reads the reset table's storage id (0, as the init fork names no
+# storage), then writes, which moves the table to a fresh storage in place. The
+# session's own later reads of the id, and its write, must use the fresh one:
+# a backend that cached the 0 would hand it to the catalog writers (#2518).
+sid_then_write() {	# sid_then_write TABLE -> "<state>|<sid before>|<sid after nonzero>|<count>"
+	local out
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-At -v VERBOSITY=sqlstate -v ON_ERROR_STOP=1 \
+		-c "SELECT 'before:' || pgcolumnar.get_storage_id('$1')" \
+		-c "INSERT INTO $1 SELECT generate_series(1, 25)" \
+		-c "SELECT 'after:' || (pgcolumnar.get_storage_id('$1') <> 0)::int" 2>&1)" || {
+		echo "$(sed -n 's/^.*ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' <<<"$out" | head -1)"; return; }
+	echo "ok|$(sed -n 's/^before://p' <<<"$out")|$(sed -n 's/^after://p' <<<"$out")|$(q "SELECT count(*) FROM $1")"
+}
+check "heap control: after the crash a session's first write to the reset table succeeds" \
+	"$(state "INSERT INTO usid_h SELECT generate_series(1, 25)")|$(q "SELECT count(*) FROM usid_h")" "ok|25"
+check "after the crash a session that read the storage id writes to the fresh storage and sees it" \
+	"$(sid_then_write usid)" "ok|0|1|25"
 
 
 # --- 6. concurrent first writers after a crash ------------------------------

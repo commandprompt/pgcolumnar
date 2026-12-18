@@ -401,6 +401,7 @@ SUITES=(
 	sorted_projection
 	statement_self_visibility
 	stats_privilege
+	storage_id_cache
 	storage_row_repair
 	system_columns
 	tablesample
