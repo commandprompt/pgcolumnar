@@ -3300,4 +3300,5 @@ guard_tests 967
 # #2471 review B1, B2: 11271 + 8 (test_rc_follow.py: two own-command skip arms after a nested command, and the followed-lock and retire checks, each with heap's control) = 11279.
 # #2425 phase B: 11279 + 32 (test_rc_follow.py: sixteen key-UPDATE arms, each with heap's control) = 11311.
 # #2425 phase B, the follow's dead-version tag: 11311 + 2 (test_rc_follow.py: one arm with heap's control) = 11313.
-cluster_tests 11313
+# #2515 review (jdatcmd): 11313 + 8 (test_rc_follow.py: a key-UPDATE follow and a hand-back hold nothing on the dead versions, the lock and retire checks of each, with heap's controls) = 11321.
+cluster_tests 11321

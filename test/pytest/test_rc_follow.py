@@ -652,6 +652,102 @@ def _followheld(dsn, t, am):
                 conn.close()
 
 
+
+# 13. a lock that followed a key UPDATE holds nothing on the dead versions (#2515,
+# jdatcmd: give the pins back, as B1 asks of phase 1). The same reads as section 12,
+# behind b's key UPDATE away and back (KU2), so the chain has two dead versions, the old
+# row and the version with id 0, each in its own row group. "dead" counts a's locks on
+# every version but the live one: on pgcolumnar a's row tags (114) on any row but the new
+# version's and its group pins (116) on any group but the new version's group; on heap
+# a's tuple locks on any ctid but the new one. The rewrite must retire the old row's
+# group, as in section 12. The groups b's UPDATEs wrote hold one row each, so the dead
+# versions there leave a group fully deleted: compact_rewrite leaves such a group to
+# pgcolumnar.compact, which takes no pin, so there only "dead" can see a pin a kept. Two
+# shapes: FOR UPDATE waits for b's key UPDATE and follows its pointer
+# (PgColumnarTupleLockLive); FOR KEY SHARE skips b's non-key UPDATE, follows its pointer,
+# waits for b's key UPDATE of that version, and is handed back to follow on
+# (pgcolumnar_follow_forward, #2425 B): a hand-back must give back the group pins the
+# follow took, not only the tags.
+FK_LOCKS = ("READ COMMITTED FOR UPDATE that followed a key UPDATE to its new version holds no lock on the dead "
+            "versions, and holds the new one")
+FK_RETIRE = ("READ COMMITTED FOR UPDATE that followed a key UPDATE to its new version leaves the dead versions for a "
+             "rewrite to retire while it is still open")
+FKH_LOCKS = ("READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version "
+             "holds no lock on the dead versions, and holds the new one")
+FKH_RETIRE = ("READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version "
+              "leaves the dead versions for a rewrite to retire while it is still open")
+FK_ARMS = [
+    (FK_LOCKS, FK_RETIRE, KU2, "UPDATE"),
+    (FKH_LOCKS, FKH_RETIRE, [U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"], "KEY SHARE"),
+]
+GROUP_OF = ("SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = %s "
+            "AND %s >= first_row_number AND %s < first_row_number + row_count")
+DEAD_COLUMNAR_ALL = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' "
+                     "AND classid::bigint = %s %% 4294967296 "
+                     "AND ((objsubid = 114 AND objid::bigint <> %s) OR (objsubid = 116 AND objid::bigint <> %s))")
+DEAD_HEAP_ALL = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'tuple' "
+                 "AND relation = %s::regclass AND NOT (page = %s AND tuple = %s)")
+
+
+def _followkey(dsn, t, am, bsql, mode):
+    """-> ("<a's wait>|<a>|dead:<n>|nowait:<c>", "<rewrite>|<row 1>")"""
+    _fresh(dsn, t, am)
+    a, b, c, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b, c):
+            conn.execute("SET statement_timeout = '30s'")
+        orow = watch.execute(OLDPOS.format(t=t)).fetchone()[0]
+        sid = ogrp = None
+        if am == "pgcolumnar":
+            sid = watch.execute("SELECT pgcolumnar.get_storage_id(%s)", (t,)).fetchone()[0]
+            grp = watch.execute(GROUP_OF, (sid, orow, orow)).fetchone()
+            ogrp = grp[0] if grp else None
+        b.execute("BEGIN")
+        for st in _list(bsql):
+            b.execute(st.format(t=t))
+        a.execute("BEGIN")
+        got = {}
+        ta = _start(a, [f"{LK.format(t=t)} FOR {mode}"], got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        b.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|not read", "not read"
+        nrow, npage, ntup = watch.execute(OLDPOS.format(t=t)).fetchone()
+        ngrp = None
+        if am == "pgcolumnar":
+            grp = watch.execute(GROUP_OF, (sid, nrow, nrow)).fetchone()
+            ngrp = grp[0] if grp else None
+            dead = watch.execute(DEAD_COLUMNAR_ALL, (a.info.backend_pid, sid, nrow,
+                                                     -1 if ngrp is None else ngrp)).fetchone()[0]
+        else:
+            dead = watch.execute(DEAD_HEAP_ALL, (a.info.backend_pid, t, npage, ntup)).fetchone()[0]
+        try:
+            c.execute(f"{LK.format(t=t)} FOR UPDATE NOWAIT")
+            nowait = "ok"
+        except psycopg.Error as exc:
+            nowait = _err(exc)
+        if am == "pgcolumnar":
+            c.execute("SELECT pgcolumnar.compact_rewrite(%s, 0.0)", (t,))
+            left = watch.execute("SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = %s "
+                                 "AND group_number = %s", (sid, -1 if ogrp is None else ogrp)).fetchone()[0]
+            ret = "no group" if ogrp is None or ogrp == ngrp else ("retired" if left == 0 else "kept")
+        else:
+            msgs = []
+            c.add_notice_handler(lambda d: msgs.append(d.message_primary or ""))
+            c.execute(f"VACUUM (VERBOSE) {t}")
+            ret = "retired" if any(re.search(r"tuples: [1-9][0-9]* removed|have [1-9][0-9]* dead item identifiers|"
+                                             r"had [1-9][0-9]* dead item identifiers removed", m) for m in msgs) else "kept"
+        a.execute("COMMIT")
+        locks = f"{wait}|{got.get('a', 'no outcome')}|dead:{dead}|nowait:{nowait}"
+        return locks, f"{ret}|{_read(dsn, ROW1.format(t=t))}"
+    finally:
+        for conn, th in ((a, ta), (b, None), (c, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
 @pytest.fixture(scope="module")
 def rf(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -688,6 +784,10 @@ def rf(pgc_cluster):
         n += 2
         for am in ("heap", "pgcolumnar"):
             r[(FH_LOCKS, am)], r[(FH_RETIRE, am)] = _followheld(dsn, f"rf{n}_{am[0]}", am)
+        n += 1
+        for i, (locks, retire, bsql, mode) in enumerate(FK_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(locks, am)], r[(retire, am)] = _followkey(dsn, f"rf{n + i}_{am[0]}", am, bsql, mode)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -762,6 +862,26 @@ def test_rc_follow_followed_retire_heap_control(rf, expect):
 def test_rc_follow_followed_retire(rf, expect):
     expect.text(rf[(FH_RETIRE, "pgcolumnar")], "retired|1:1", FH_RETIRE)
 
+
+
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback"])
+def test_rc_follow_key_followed_lock_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")], "waits|ok:1|dead:0|nowait:55P03", f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback"])
+def test_rc_follow_key_followed_lock(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")], "waits|ok:1|dead:0|nowait:55P03", arm[0])
+
+
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback"])
+def test_rc_follow_key_followed_retire_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[1], "heap")], "retired|1:1", f"heap control: {arm[1]}")
+
+
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback"])
+def test_rc_follow_key_followed_retire(rf, expect, arm):
+    expect.text(rf[(arm[1], "pgcolumnar")], "retired|1:1", arm[1])
 
 def test_rc_follow_no_crash(rf, expect):
     expect.text(str(rf["crashes"]), "0", "no backend was terminated by a signal")

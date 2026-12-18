@@ -696,6 +696,112 @@ fh="$(followheld pgcolumnar)"
 check "$FH_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
 check "$FH_RETIRE" "${fh#*#}" "retired|1:1"
 
+# ---- 13. a lock that followed a key UPDATE holds nothing on the dead versions -----------
+# (#2515, jdatcmd: give the pins back, as B1 asks of phase 1.) The same reads as section
+# 12, behind b's key UPDATE away and back (KU2), so the chain has two dead versions, the
+# old row and the version with id 0, each in its own row group. "dead" now counts a's
+# locks on every version but the live one: on pgcolumnar a's row tags (114) on any row
+# but the new version's and its group pins (116) on any group but the new version's
+# group; on heap a's tuple locks on any ctid but the new one. The rewrite must retire
+# the old row's group, as in section 12. The groups b's UPDATEs wrote hold one row
+# each, so the dead versions there leave a group fully deleted: compact_rewrite leaves
+# such a group to pgcolumnar.compact, which takes no pin, so there only "dead" can see
+# a pin a kept. Two shapes:
+#   FOR UPDATE waits for b's key UPDATE and follows its pointer (PgColumnarTupleLockLive);
+#   FOR KEY SHARE skips b's non-key UPDATE, follows its pointer, waits for b's key UPDATE
+#   of that version, and is handed back to follow on (pgcolumnar_follow_forward, #2425 B):
+#   a hand-back must give back the group pins the follow took, not only the tags.
+# followkey AM BSQL MODE -> "<a's wait>|<a>|dead:<n>|nowait:<c>" and, after "#",
+# "<rewrite>|<ROW>"
+followkey() {
+	local am="$1" bsql="$2" mode="$3" t w out orow ogrp sid nrow npage ntup ngrp dead nw rw ret
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	orow="$(q "SELECT ((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint FROM $t WHERE id = 1")"
+	if [ "$am" = pgcolumnar ]; then
+		sid="$(q "SELECT pgcolumnar.get_storage_id('$t')")"
+		ogrp="$(q "SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = $sid
+		           AND $orow >= first_row_number AND $orow < first_row_number + row_count")"
+	fi
+	send b "BEGIN; ${bsql//%s/$t}"
+	sess_sync b "bd$N" >/dev/null
+	send a "BEGIN;"
+	send a "\\echo <<a$N>>"
+	send a "SELECT v FROM $t WHERE id = 1 FOR $mode;"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
+	send b "COMMIT;"
+	sess_sync b "be$N" >/dev/null
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	read -r nrow npage ntup <<<"$(q "SELECT ((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint || ' ' ||
+	        (ctid::text::point)[0]::bigint || ' ' || (ctid::text::point)[1]::bigint FROM $t WHERE id = 1")"
+	if [ "$am" = pgcolumnar ]; then
+		ngrp="$(q "SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = $sid
+		           AND $nrow >= first_row_number AND $nrow < first_row_number + row_count")"
+		dead="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'advisory'
+		             AND l.classid::bigint = $sid % 4294967296
+		             AND ((l.objsubid = 114 AND l.objid::bigint <> ${nrow:--1})
+		               OR (l.objsubid = 116 AND l.objid::bigint <> ${ngrp:--1}))")"
+	else
+		dead="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'tuple' AND l.relation = '$t'::regclass
+		             AND NOT (l.page = ${npage:--1} AND l.tuple = ${ntup:--1})")"
+	fi
+	send c "\\echo <<c$N>>"
+	send c "SELECT v FROM $t WHERE id = 1 FOR UPDATE NOWAIT;"
+	send c "\\echo <<cd$N>>"
+	sess_sync c "ce$N" >/dev/null
+	nw="$(span c "c$N" "cd$N")"
+	nw="${nw%% *}"
+	send c "\\echo <<r$N>>"
+	if [ "$am" = pgcolumnar ]; then
+		send c "SELECT pgcolumnar.compact_rewrite('$t', 0.0);"
+	else
+		send c "VACUUM (VERBOSE) $t;"
+	fi
+	send c "\\echo <<rd$N>>"
+	[ "$(sess_sync c "re$N")" = yes ] || rw="c never finished"
+	if [ "$am" = pgcolumnar ]; then
+		case "$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = $sid AND group_number = ${ogrp:--1}")" in
+			0) ret=retired ;;
+			*) ret=kept ;;
+		esac
+		[ -n "$ogrp" ] && [ "$ogrp" != "$ngrp" ] || ret="no group"
+	else
+		case "$(sed -n "/^<<r$N>>\$/,/^<<rd$N>>\$/p" "$W/c.out" | grep -oE 'tuples: [1-9][0-9]* removed|have [1-9][0-9]* dead item identifiers|had [1-9][0-9]* dead item identifiers removed' | head -1)" in
+			"") ret=kept ;;
+			*) ret=retired ;;
+		esac
+	fi
+	send a "COMMIT;"
+	sess_sync a "ac$N" >/dev/null
+	echo "$w|$out|dead:$dead|nowait:$nw#${rw:+$rw,}$ret|$(q "${ROW1//%s/$t}")"
+}
+FK_LOCKS="READ COMMITTED FOR UPDATE that followed a key UPDATE to its new version holds no lock on the dead versions, and holds the new one"
+FK_RETIRE="READ COMMITTED FOR UPDATE that followed a key UPDATE to its new version leaves the dead versions for a rewrite to retire while it is still open"
+FKH_LOCKS="READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version holds no lock on the dead versions, and holds the new one"
+FKH_RETIRE="READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version leaves the dead versions for a rewrite to retire while it is still open"
+KUH="$U1 UPDATE %s SET id = 0 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;"
+N=$((N + 1))
+fh="$(followkey heap "$KU2" "UPDATE")"
+check "heap control: $FK_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "heap control: $FK_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey pgcolumnar "$KU2" "UPDATE")"
+check "$FK_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "$FK_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey heap "$KUH" "KEY SHARE")"
+check "heap control: $FKH_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "heap control: $FKH_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey pgcolumnar "$KUH" "KEY SHARE")"
+check "$FKH_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "$FKH_RETIRE" "${fh#*#}" "retired|1:1"
+
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
 sess_close b

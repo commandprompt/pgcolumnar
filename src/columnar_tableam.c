@@ -4717,7 +4717,9 @@ pgcolumnar_follow_release(Relation rel, const FollowTaken *taken, int ntaken,
  *		with FIND_LAST_VERSION a key UPDATE sets *restart to the version it
  *		replaced, and the caller follows its pointer (#2425 B), as
  *		heapam_tuple_lock follows t_ctid after heap_lock_tuple's TM_Updated.
- *		*restart is 0 otherwise.
+ *		*restart is 0 otherwise. Then *handPins holds the group pins this call
+ *		took on the versions it passed, *nHandPins of them, for the caller to
+ *		give back once it has read *restart's fate (#2515).
  */
 /*
  * pgcolumnar_version_in_place
@@ -4862,15 +4864,21 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						  uint64 forward, TransactionId writer, LockTupleMode mode,
 						  LockWaitPolicy wait_policy, uint8 flags,
 						  TM_FailureData *tmfd, TupleTableSlot *slot,
-						  uint64 *restart)
+						  uint64 *restart, PgColumnarPinTaken **handPins,
+						  int *nHandPins)
 {
 	int			hops;
 	FollowTaken *taken = NULL;	/* rows whose tag/gates this call took fresh */
 	int			ntaken = 0;
 	int			maxtaken = 0;
+	PgColumnarPinTaken *pins = NULL;	/* each pin acquisition this call made */
+	int			npins = 0;
+	int			maxpins = 0;
 	TM_Result	result;
 
 	*restart = 0;
+	*handPins = NULL;
+	*nHandPins = 0;
 	for (hops = 0; hops < 100000; hops++)
 	{
 		TM_Result	r;
@@ -4911,7 +4919,16 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		 * for the pin gives back this version's fresh tag and takes it again
 		 * (#2461), so it joins the list only once the pin is held.
 		 */
-		r = PgColumnarRowGroupPin(rel, forward, mode, wait_policy, &fresh);
+		if (npins == maxpins)
+		{
+			maxpins = Max(8, maxpins * 2);
+			pins = pins == NULL ? palloc(sizeof(PgColumnarPinTaken) * maxpins)
+				: repalloc(pins, sizeof(PgColumnarPinTaken) * maxpins);
+		}
+		r = PgColumnarRowGroupPinTaken(rel, forward, mode, wait_policy, &fresh,
+									   &pins[npins]);
+		if (pins[npins].held)
+			npins++;
 		if (fresh != 0)
 		{
 			if (ntaken == maxtaken)
@@ -5078,19 +5095,26 @@ handback:
 	 * #2425 B: the chain goes on past a committed key UPDATE, and the caller
 	 * follows it from *restart. The versions this call passed are dead, so
 	 * it holds nothing on them, as heap's chain walk holds nothing on the
-	 * versions it fails on.
+	 * versions it fails on: their tags go now, and their group pins (#2515)
+	 * go to the caller, which gives them back after it reads *restart's
+	 * fate, as it gives back the first row's.
 	 */
 	{
 		int			i;
 
 		for (i = 0; i < ntaken; i++)
 			PgColumnarRowTagRelease(rel, taken[i].row, mode, taken[i].fresh);
+		*handPins = pins;
+		*nHandPins = npins;
+		pins = NULL;
 	}
 
 done:
 	/* step 4 approval, nit 1: every return frees the list of fresh tags */
 	if (taken != NULL)
 		pfree(taken);
+	if (pins != NULL)
+		pfree(pins);
 	return result;
 }
 
@@ -5138,6 +5162,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	int			hops = 0;
 	uint64		deadRow;		/* the version the follow goes on from */
 	uint64		restart;
+	PgColumnarPinTaken *handPins = NULL;	/* a hand-back's pins, #2515 */
+	int			nHandPins = 0;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
 	tmfd->xmax = InvalidTransactionId;
@@ -5373,7 +5399,8 @@ next_version:
 	{
 		result = pgcolumnar_follow_forward(rel, storageId, rowNumber, forward,
 										   followWriter, mode, wait_policy,
-										   flags, tmfd, slot, &restart);
+										   flags, tmfd, slot, &restart,
+										   &handPins, &nHandPins);
 
 		/*
 		 * #2425 B: a later version's committed key UPDATE. The lock goes on
@@ -5442,6 +5469,17 @@ follow_chain:
 		if (fresh != 0)
 			PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
 		PgColumnarRowGroupPinGiveBack(&pinTaken);
+		if (handPins != NULL)
+		{
+			int			i;
+
+			/* #2515: and the pins a hand-back took on the versions it passed */
+			for (i = 0; i < nHandPins; i++)
+				PgColumnarRowGroupPinGiveBack(&handPins[i]);
+			pfree(handPins);
+			handPins = NULL;
+			nHandPins = 0;
+		}
 
 		/* nit 8: never grant past a chain this long */
 		if (++hops >= 100000)
