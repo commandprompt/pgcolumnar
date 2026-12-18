@@ -1524,7 +1524,8 @@ cluster_curve_label(const char *curve)
  *
  *		The SQLSTATEs, which are the contract:
  *		  22004 a null table name
- *		  22023 no columns, more than eight, or a null column name
+ *		  22023 no columns, more than eight, a null column name, or a virtual
+ *		        generated column
  *		  42809 not a columnar table
  *		  42703 no such column
  *		  0A000 a column whose type has no order-preserving ordinal
@@ -1610,6 +1611,25 @@ cluster_verb_validate(FunctionCallInfo fcinfo, const char *curve,
 							colname, RelationGetRelationName(rel))));
 		}
 		att = TupleDescAttr(tupdesc, attno - 1);
+
+		/*
+		 * A virtual generated column ('v', PG18+) has no stored value, so rows
+		 * cannot be clustered by it (#2505). Checked before cluster_type_supported
+		 * so an unsupported-type virtual column is refused as virtual (22023)
+		 * rather than told to use vacuum_sorted(), which also refuses it. The
+		 * literal is inert on PG < 18, where attgenerated is only '\0' or 's'.
+		 * Stored generated columns are fine.
+		 */
+		if (att->attgenerated == 'v')
+		{
+			table_close(rel, lockmode);
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("column \"%s\" is a virtual generated column and cannot be a clustering key",
+							colname),
+					 errhint("Virtual generated columns are not stored, so rows cannot be clustered by them.")));
+		}
+
 		if (!cluster_type_supported(att->atttypid))
 		{
 			table_close(rel, lockmode);

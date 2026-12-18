@@ -498,13 +498,15 @@ behaviour, the source of that number is named.
 - [450. test_acl_recheck_after_lock.py: privileges and row-level security are judged after the table lock](#450-test_acl_recheck_after_lockpy-privileges-and-row-level-security-are-judged-after-the-table-lock)
 - [451. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path](#451-test_extension_function_search_pathpy-every-extension-function-and-the-sql-the-extension-runs-from-c-pin-search_path)
 - [452. test_projection_virtual_generated.py: add_projection refuses a PostgreSQL 18+ virtual generated column](#452-test_projection_virtual_generatedpy-add_projection-refuses-a-postgresql-18-virtual-generated-column)
-- [453. test_row_locking.py: row locks on a columnar table give heap's results](#453-test_row_lockingpy-row-locks-on-a-columnar-table-give-heaps-results)
-- [454. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#454-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
-- [455. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#455-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
-- [456. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#456-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
-- [457. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#457-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
-- [458. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#458-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
-- [459. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#459-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
+- [453. test_cluster_virtual_generated.py: cluster, cluster_hilbert, recluster and recluster_hilbert refuse PG 18+ VIRTUAL generated columns](#453-test_cluster_virtual_generatedpy-cluster-cluster_hilbert-recluster-and-recluster_hilbert-refuse-pg-18-virtual-generated-columns)
+- [454. test_export_virtual_generated.py: Parquet and Arrow export compute PostgreSQL 18+ VIRTUAL generated columns](#454-test_export_virtual_generatedpy-parquet-and-arrow-export-compute-postgresql-18-virtual-generated-columns)
+- [455. test_row_locking.py: row locks on a columnar table give heap's results](#455-test_row_lockingpy-row-locks-on-a-columnar-table-give-heaps-results)
+- [456. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#456-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
+- [457. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#457-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
+- [458. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#458-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
+- [459. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#459-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
+- [460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#460-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
+- [461. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#461-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
 
 ## 1. How to read a test in here
 
@@ -19928,7 +19930,73 @@ Ledger for #2503: 20 rows on 15;16;17;18;19, 11 dated and 9 `never`: the five pr
 | `test_rewrite_skips_a_virtual_declaration` | PostgreSQL 18+, ten cases (#2503): premises that both stale declarations and the good one are unbuilt and that the `ALTER` rewrote the table; after it, the stale declaration kept with no projection, the WARNING text, its 0A000 and HINT, and a sort-key-only declaration skipped with its own WARNING; controls that the good projection holds the table's rows, a query of `v` matches heap, and `drop_projection` removes the stale declaration |
 | `test_crash_reset_skips_a_virtual_declaration` | PostgreSQL 18+, ten cases on a private cluster (#2503): premises that the stale declaration is unbuilt before the crash, the crash emptied the unlogged table, and the first write succeeds; after that write, the same four arms and three controls as the rewrite |
 
-## 453. test_row_locking.py: row locks on a columnar table give heap's results
+## 453. test_cluster_virtual_generated.py: cluster, cluster_hilbert, recluster and recluster_hilbert refuse PG 18+ VIRTUAL generated columns
+
+The twin of `test/cluster_virtual_generated.sh`, with the same 16 check names (#2505). All four clustering verbs validate their key columns through `cluster_verb_validate` in `src/columnar_vacuum.c`. Unlike `vacuum_sorted` and `set_options(sort_by => ...)`, `cluster_verb_validate` did not reject PG 18+ `VIRTUAL` generated columns (`attgenerated = 'v'`). Because virtual columns store no column chunk, `pgcolumnar_compact_relation_curve` and `pgcolumnar_recluster_online` read `NULL` for every row, rewrote the table on constant `NULL` curve bits, and stamped `sorted_by` / `sorted_kind` in `pgcolumnar.storage` with the virtual column name.
+
+`cluster_verb_validate` now refuses `att->attgenerated == 'v'` with SQLSTATE `22023`, checked before `cluster_type_supported` so an unsupported-type virtual column reports `22023` rather than telling the caller to use `vacuum_sorted` (which also refuses it). Each refusal arm uses its own isolated 2000-row table (two row groups) and asserts SQLSTATE `22023`, the column name and `virtual` in the message, unchanged `storage_id` and physical layout, and `sort_status` still `<NULL>|<NULL>|0/2`.
+
+Red on main (`dea658b5`) on PG 18.7:
+
+| harness | checks red |
+| --- | --- |
+| `test/cluster_virtual_generated.sh` | 9 of 16 (all 8 four-verb virtual checks succeeded and rewrote storage; the `bytea` virtual column returned `0A000` instead of `22023`) |
+| `test/pytest/test_cluster_virtual_generated.py` | 9 of 16 (the exact same 9 checks) |
+
+Removal proof, PG 18.7:
+
+| mutant | what it changes | caught by |
+| --- | --- | --- |
+| M1 (no check) | remove `att->attgenerated == 'v'` check in `cluster_verb_validate` (identical to main `dea658b5`) | 9 of 16 in both harnesses (all 8 four-verb virtual checks + unsupported-type ordering check) |
+| M2 (order swap) | place `att->attgenerated == 'v'` check after `!cluster_type_supported(att->atttypid)` | 1 of 16 (`test_virtual_unsupported_type_reports_22023_before_0A000`: got `0A000` instead of `22023`) |
+
+Ledger: 16 rows, all on `15;16;17;18;19`, 9 dated `2026-12-15` (observed red on `dea658b5`) and 7 `never` (4 `STORED` generated controls, 1 virtual-column zero-chunk premise, 1 `vacuum_sorted` refusal control, 1 non-virtual base-column control). On PG 15–17, the 12 virtual checks decline with `UNSUPPORTED_MAJOR` and are listed in `expected_unrunnable.txt`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_stored_cluster_records_zorder` | control: `cluster()` accepts a `STORED` generated column and records `{s}|zorder|2/2` |
+| `test_stored_cluster_hilbert_records_hilbert` | control: `cluster_hilbert()` accepts `(a, s)` with a `STORED` generated column and records `{a,s}|hilbert|2/2` |
+| `test_stored_recluster_rewrites_groups` | control: `recluster()` accepts a `STORED` generated column, rewrites both groups and records `{s}|zorder|2/2` |
+| `test_stored_recluster_hilbert_rewrites_groups` | control: `recluster_hilbert()` accepts `(a, s)`, rewrites both groups and records `{a,s}|hilbert|2/2` |
+| `test_virtual_premise_no_chunk_stored` | premise (PG 18+): `gv_base` stores zero `column_chunk` rows for virtual columns `v` and `u` while storing chunks for base column `a` |
+| `test_virtual_vacuum_sorted_control_refuses_22023` | control (PG 18+): `vacuum_sorted()` refuses virtual column `v` with `22023` and leaves storage and `sort_status` untouched |
+| `test_virtual_cluster_refuses_22023` | `cluster('gv_c1', 'v')` refuses with `22023`, names `v` and `virtual`, and leaves storage, layout and `sort_status` untouched |
+| `test_virtual_cluster_second_col_refuses_22023` | `cluster('gv_c2', 'a', 'v')` refuses with `22023` when the virtual column is second, leaving storage untouched |
+| `test_virtual_cluster_hilbert_refuses_22023` | `cluster_hilbert('gv_ch1', 'v')` refuses with `22023` and leaves storage untouched |
+| `test_virtual_cluster_hilbert_second_col_refuses_22023` | `cluster_hilbert('gv_ch2', 'a', 'v')` refuses with `22023` when the virtual column is second, leaving storage untouched |
+| `test_virtual_recluster_refuses_22023` | `recluster('gv_r1', 'v')` refuses with `22023` and leaves storage and physical layout untouched |
+| `test_virtual_recluster_second_col_refuses_22023` | `recluster('gv_r2', 'a', 'v')` refuses with `22023` when the virtual column is second, leaving physical layout untouched |
+| `test_virtual_recluster_hilbert_refuses_22023` | `recluster_hilbert('gv_rh1', 'v')` refuses with `22023` and leaves storage and physical layout untouched |
+| `test_virtual_recluster_hilbert_second_col_refuses_22023` | `recluster_hilbert('gv_rh2', 'a', 'v')` refuses with `22023` when the virtual column is second, leaving physical layout untouched |
+| `test_virtual_unsupported_type_reports_22023_before_0A000` | `cluster('gv_u', 'u')` on a `bytea` virtual column reports `22023` (virtual) before `0A000` (unsupported type) |
+| `test_virtual_base_column_still_clusters` | control (PG 18+): `cluster('gv_base', 'a')` on the non-virtual base column of the same table still succeeds and virtual column `v` still evaluates to `a * 2` on all 2000 rows |
+
+## 454. test_export_virtual_generated.py: Parquet and Arrow export compute PostgreSQL 18+ VIRTUAL generated columns
+
+The twin of `test/export_virtual_generated.sh`, with the same 15 check names (#2491). On PostgreSQL 18+, `GENERATED ALWAYS AS (...)` defaults to `VIRTUAL` (`attgenerated = 'v'`). pgColumnar writes no column chunks for virtual generated columns (`src/columnar_write_state.c`), relying on PostgreSQL's rewriter to expand them on `SELECT`. Direct-storage exporters (`export_parquet`, `parallel_export_parquet` and `export_arrow`) bypass the rewriter and read straight from `PgColumnarReadNextRow`, which leaves virtual column slots NULL. Previously every exported Parquet and Arrow file silently carried all-NULL values (and all-NULL Parquet column statistics) for every virtual generated column.
+
+The fix adds `PgColumnarVirtualGenBegin`, `PgColumnarVirtualGenEval` and `PgColumnarVirtualGenEnd` (`src/columnar_index.c`, compiled under `PG_VERSION_NUM >= 180000`, returning `NULL` when a table has no virtual generated columns) and evaluates each virtual generated column via `build_generation_expression` + `ExecPrepareExpr` + `ExecEvalExprSwitchContext` per row in `PgColumnarWriteParquetFileWith` (`src/columnar_parquet.c`) and `pgcolumnar_export_arrow` (`src/columnar_arrow.c`), with cleanup on both normal exit and `PG_CATCH`.
+
+Red on main (`a2dd2c58`) on PostgreSQL 18.7:
+
+| harness | red checks |
+| --- | --- |
+| `test/export_virtual_generated.sh` | 11 of 15 (all 11 virtual export/stats/error arms fail; 3 stored controls and 1 virtual-no-chunk premise pass) |
+| `test/pytest/test_export_virtual_generated.py` | 11 of 15 (same 11 virtual arms fail) |
+
+Ledger: 15 rows on `15;16;17;18;19` (11 dated `2026-12-15` observed red on main `a2dd2c58`, 4 `never`: the 3 `STORED` controls and the 1 virtual-no-chunk premise).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_stored_generated_export_control` | cross-major (15–19) control: `export_parquet`, `parallel_export_parquet` and `export_arrow` export `STORED` generated columns matching `SELECT` |
+| `test_virtual_generated_export` | PostgreSQL 18+: premise that virtual columns store no chunks while base columns do; `export_parquet` (values and FDW-filtered column statistics), `parallel_export_parquet` (single table across multiple row groups and partitioned with a reordered attached leaf), `export_arrow` (`stream` and `file`), `22012` propagation on a failing virtual expression, and `SAVEPOINT` recovery |
+| `test_virtual_generated_export_error_leaves_no_file` | PostgreSQL 18+: failing virtual expression during `export_parquet` or `export_arrow` leaves no output file behind |
+
+## 455. test_row_locking.py: row locks on a columnar table give heap's results
 
 The twin of `test/row_locking.sh`, with the same 211 check names (#2095 batch 1 with #2094, #2096 and #2098, batch 4's steps 3 and 4, and #2094's acceptance arms). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
 
@@ -19972,7 +20040,7 @@ The acceptance arms of #2094 (OffgridwithJD, test-only): 21 arms, each with a he
 
 Removal proof, PG 18, both harnesses with the same names and the same values. On main `7803c04a` with these tests, the 18 arms with a conflicting update are red: 17 get 0A000. The MERGE-after-upsert arm gets 25P02, because its upsert failed earlier in the transaction. The three no-conflict arms, the 21 heap controls and the premise are green. The whole module went 112 passed and 99 failed in each harness. The `fkcasc` fixture now goes on when main refuses its foreign key, as the shell's `fresh()` does. Before that change, every pytest case errored on main. Four mutants of the branch's module. TLOCK0A000, every row lock refused, reddens the same 18. NOKEYOKNOLOCK, TM_Ok for FOR NO KEY UPDATE with no lock and no slot fill, reddens 17, all with XX000 except the 25P02 arm. NOKEYASKEY, a non-key lock taken as FOR UPDATE, reddens the two non-key arms beside FOR KEY SHARE. NOINVISIBLE, no TM_Invisible for the caller's own unseen row, reddens the writable CTE arm, which loops until 57014. KEYASNOKEY, a key lock taken as FOR NO KEY UPDATE, survives in the key-changing arm, which still waits. Green on PG 15, 16, 17, 18, 18 with assertions, and 19, 211 of 211 in each harness.
 
-## 454. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
+## 456. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
 The twin of `test/row_locking_conc.sh`, with the same 93 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
@@ -20070,7 +20138,7 @@ OffgridwithJD's recheck of step 4 added 3 more checks. Each was measured in both
 
 OffgridwithJD's approval of step 4 added 1 more check, the busy-hop arm. A SKIP LOCKED follow takes version 2's tag, then finds version 3's tag busy and skips. It must release version 2's tag. NOHOPREL, which skips that release, survived every earlier arm. Measured on `a8e11c55`, PG 18, in both harnesses with the same names: the arm passes, and NOHOPREL fails only this arm.
 
-## 455. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
+## 457. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
 
 The twin of `test/row_locking_apply.sh`, with the same 27 check names (#2095 batch 3). The apply worker locks each row it updates or deletes, and on main pgcolumnar refuses every row lock. So on main, a subscription that carries UPDATE or DELETE stops at its first one. It runs two private clusters: a heap publisher, and a subscriber with each table twice, as heap and as pgcolumnar in row groups of 1000. The heap tables share one subscription, and each columnar table has its own. So a columnar apply that stops cannot stall the heap controls, or the other columnar arms. A check compares an md5 of every row on the two sides.
 
@@ -20106,7 +20174,7 @@ Step 6 G4 (#2095), PG 18 and later: a remote UPDATE of a row the subscriber chan
 | `test_apply_conflict_origin` | the same on pgcolumnar, whose slot gives the local row's xmin, so its origin is read from its commit timestamp |
 | `test_apply_no_crash` | no backend on the subscriber was terminated by a signal |
 
-## 456. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock
+## 458. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock
 
 The twin of `test/row_lock_count.sh`, with the same 19 check names (#2095 step 4d and its review). A writer of a table that no transaction holds a row lock on skips the tag test, the wait for carried holders and the capture. It still writes its forward pointer and its `row_forward` rows. The count must never read 0 while a holder exists, and these arms pin each way it could. It runs on a private cluster with `pgcolumnar.row_lock_count_entries = 4` and prepared transactions, and restarts the server once.
 
@@ -20160,7 +20228,7 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 | `test_empty` | after every locker ended, nothing is counted and nothing overflows |
 | `test_count_no_crash` | no backend was terminated by a signal |
 
-## 457. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
+## 459. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
 The twin of `test/row_lock_pin.sh`, with the same 70 check names (#2095 step 5, #2461, the #2095 gate review, and the #2474 review). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
@@ -20353,7 +20421,7 @@ Mutants, on the heads named, the PG 18 build, both harnesses with the same names
 | `test_relock_weaker_vs_esc` | a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table |
 | `test_pin_no_crash` | no backend was terminated by a signal |
 
-## 458. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results
+## 460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results
 
 The twin of `test/fk_columnar_parent.sh`, with the same 49 check names (#2096). The referential-integrity check reads the parent row with FOR KEY SHARE, and until row locks (#2095) a columnar table refused that lock, so a foreign key to one was refused at DDL. `test_fk_referencing.py` covers the basic routes and `test_row_locking.py` the waits and races between parent and child writers. These arms cover the rest of the constraint's life on a columnar parent: SET ACCESS METHOD on a referenced table and a round trip back to heap, ADD CONSTRAINT and NOT VALID / VALIDATE over clean and bad rows, ON UPDATE CASCADE, ON DELETE SET NULL and SET DEFAULT, RESTRICT, a NO ACTION key update, DEFERRABLE INITIALLY DEFERRED, a composite MATCH FULL key with a partial NULL, a UNIQUE key that is not the primary key, a self-referencing table, a columnar child with ON DELETE CASCADE, key and non-key updates in a 3000-row parent with a 1000-row bulk key update, and TRUNCATE with and without CASCADE.
 
@@ -20380,7 +20448,7 @@ Green on PG 15, 16, 17, 18, 18 with assertions, and 19: 49 of 49 in each harness
 | `test_fk_columnar_parent_premise_pgcolumnar` | in the columnar run every referenced table is columnar (red under the conversion refusal) |
 | `test_fk_columnar_parent_no_crash` | no backend was terminated by a signal |
 
-## 459. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results
+## 461. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results
 
 The twin of `test/before_row_triggers.sh`, with the same 26 check names (#2098). Before core runs a BEFORE ROW UPDATE or DELETE trigger it locks the row and reads its latest version (GetTupleForTrigger calls `table_tuple_lock`), and until row locks (#2095) that call refused with 0A000. `test_row_locking.py` covers the hard cases (a self-join that reaches a row twice, CMAXCURRENT, 27000, a key-changing trigger under FOR KEY SHARE). These arms cover the ordinary shapes: the issue's own repro, BEFORE DELETE alone, RETURN NULL for DELETE and for UPDATE, WHEN (OLD ...) and UPDATE OF, a trigger that moves the primary key (RETURNING, an index scan and a sequential scan agree, onto an existing key 23505), a cross-partition move driven by the trigger's NEW on a partitioned table with columnar partitions, a BEFORE trigger beside an AFTER statement trigger with OLD and NEW transition tables, and 20000 rows in four row groups.
 

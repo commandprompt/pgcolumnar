@@ -84,6 +84,7 @@ SUITES=(
 	catalog_plan_index
 	catalog_scan_index
 	cluster_key_types
+	cluster_virtual_generated
 	codec_untrusted_sizes
 	collation_change
 	column_extent
@@ -113,6 +114,7 @@ SUITES=(
 	entry_point_privilege
 	estimate_deleted
 	export_sink
+	export_virtual_generated
 	extension_function_search_path
 	fdw_plan_privilege
 	fk_columnar_parent

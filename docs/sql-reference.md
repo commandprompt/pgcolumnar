@@ -231,7 +231,8 @@ The key columns can be boolean, integer, floating-point, `numeric`, `date`,
 timestamp, `uuid`, `text`, `varchar` or `char`, or a domain over one of these. A
 `text` key orders by its first 8 bytes. That is the C collation's order, and
 under any other collation an approximation of it.
-Any other type is refused with SQLSTATE 0A000.
+Any other type is refused with SQLSTATE 0A000. A virtual generated column is
+refused with SQLSTATE 22023 because it has no stored value (#2505).
 
 **Holds `AccessExclusiveLock` for the duration**, like PostgreSQL's own `CLUSTER`
 and `VACUUM FULL`, because it rewrites the relation and swaps its file. Reads and
