@@ -13114,6 +13114,7 @@ range_pruning	range_pruning	the overlap qual is pushed down, where it used to be
 range_pruning	range_pruning	the same for a containment probe far to its right	15;16;17;18;19	2026-10-17	columnar_write_state.c: the writer ignores an unbounded range, so its unit records only the largest finite upper bound
 rc_follow	rc_follow	READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiting for an UPDATE that commits, deletes the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000	15;16;17;18;19	2026-12-18	-
+rc_follow	rc_follow	READ COMMITTED DELETE that reaches its own command's deletion of a row again, after a nested command, skips it	15;16;17;18;19	2026-12-18	columnar_tableam.c: pgcolumnar_write_precheck's own-mark answer G1 gives cmax the current command id, not the marking command (CMAXCUR)
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for a DELETE that commits deletes nothing	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for a compact_rewrite that moved the row deletes the moved row once it commits	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for a merge_small_groups that moved the row deletes the moved row once it commits	15;16;17;18;19	2026-12-10	-
@@ -13126,6 +13127,8 @@ rc_follow	rc_follow	READ COMMITTED FOR NO KEY UPDATE waiting for an UPDATE that 
 rc_follow	rc_follow	READ COMMITTED FOR SHARE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE behind a chain of two committed UPDATEs returns the last version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE behind an UPDATE and then a DELETE, both committed, returns nothing	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE that followed an UPDATE to its new version holds no lock on the dead version, and holds the new one	15;16;17;18;19	2026-12-18	columnar_tableam.c: PgColumnarTupleLockLive's follow keeps the group pin it took on the dead version (PgColumnarRowGroupPinGiveBack dropped, NOPINBACK);columnar_tableam.c: PgColumnarTupleLockLive's follow keeps the row tag it took on the dead version (PgColumnarRowTagRelease dropped, NOTAGBACK)
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE that followed an UPDATE to its new version leaves the dead version for a rewrite to retire while it is still open	15;16;17;18;19	2026-12-18	columnar_tableam.c: PgColumnarTupleLockLive's follow keeps the group pin it took on the dead version (PgColumnarRowGroupPinGiveBack dropped, NOPINBACK)
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a DELETE that commits returns nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a compact_rewrite that moved the row returns the moved row once it commits	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a merge_small_groups that moved the row returns the moved row once it commits	15;16;17;18;19	2026-12-10	-
@@ -13142,6 +13145,7 @@ rc_follow	rc_follow	READ COMMITTED UPDATE of a row its BEFORE ROW trigger update
 rc_follow	rc_follow	READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for an UPDATE that commits, updates the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last	15;16;17;18;19	2026-12-18	-
 rc_follow	rc_follow	READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits	15;16;17;18;19	2026-12-18	-
+rc_follow	rc_follow	READ COMMITTED UPDATE that reaches its own command's change of a row again, after a nested command, skips it	15;16;17;18;19	2026-12-18	columnar_tableam.c: pgcolumnar_write_precheck's own-mark answer G1 gives cmax the current command id, not the marking command (CMAXCUR)
 rc_follow	rc_follow	READ COMMITTED UPDATE through a partitioned table waiting for an UPDATE within the partition that commits updates the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a DELETE that commits updates nothing	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a compact_rewrite that moved the row updates the moved row once it commits	15;16;17;18;19	2026-12-10	-
@@ -13160,6 +13164,7 @@ rc_follow	rc_follow	SERIALIZABLE FOR UPDATE waiting for an UPDATE that commits f
 rc_follow	rc_follow	SERIALIZABLE UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiting for an UPDATE that commits, deletes the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE that reaches its own command's deletion of a row again, after a nested command, skips it	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a DELETE that commits deletes nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a compact_rewrite that moved the row deletes the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a merge_small_groups that moved the row deletes the moved row once it commits	15;16;17;18;19	never	-
@@ -13172,6 +13177,8 @@ rc_follow	rc_follow	heap control: READ COMMITTED FOR NO KEY UPDATE waiting for a
 rc_follow	rc_follow	heap control: READ COMMITTED FOR SHARE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE behind a chain of two committed UPDATEs returns the last version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE behind an UPDATE and then a DELETE, both committed, returns nothing	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE that followed an UPDATE to its new version holds no lock on the dead version, and holds the new one	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE that followed an UPDATE to its new version leaves the dead version for a rewrite to retire while it is still open	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a DELETE that commits returns nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a compact_rewrite that moved the row returns the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a merge_small_groups that moved the row returns the moved row once it commits	15;16;17;18;19	never	-
@@ -13188,6 +13195,7 @@ rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a row its BEFORE ROW 
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for an UPDATE that commits, updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE that reaches its own command's change of a row again, after a nested command, skips it	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE through a partitioned table waiting for an UPDATE within the partition that commits updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a DELETE that commits updates nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a compact_rewrite that moved the row updates the moved row once it commits	15;16;17;18;19	never	-

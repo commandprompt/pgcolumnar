@@ -3917,8 +3917,12 @@ static bool pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber
  * so it is read from the latest snapshot itself, not a copy), or when this
  * transaction marks rows, which the own-mark check G1 answers first. So the
  * group's merged marks are kept with the count, this transaction, its
- * subtransaction (an aborted one's flushed marks vanish without a count) and
- * the group's row range. A miss reads them again, after the pin pass E2.
+ * subtransaction and the group's row range. A miss reads them again, after the
+ * pin pass E2. The subtransaction test is belt-and-braces: an aborted
+ * subtransaction's flushed marks vanish, but it took an xid to flush them, and
+ * the abort of a subtransaction with an xid raises the completion count too
+ * (XidCacheRemoveRunningXids, procarray.c, PG 15 to 19), so the count alone
+ * already invalidates the memo (#2471 review).
  */
 static struct
 {

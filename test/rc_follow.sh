@@ -389,9 +389,9 @@ both "READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflict
 # itself. Heap reports TM_SelfModified with cmax the later command, and the executor
 # raises 27000; the write must not take its own later change for another transaction's
 # (40001) or for its own current command's (UPDATE 0).
-# selfarm AM KIND ASQL -> "<a's outcome>|<ROW>"
+# selfarm AM KIND ASQL [ROW] -> "<a's outcome>|<ROW>"
 selfarm() {
-	local am="$1" kind="$2" asql="$3" t out
+	local am="$1" kind="$2" asql="$3" row="${4:-$ROW1}" t out
 	t="rf${N}_${am:0:1}"
 	fresh "$t" "$am" "$kind"
 	send a "\\echo <<s$N>>"
@@ -400,7 +400,7 @@ selfarm() {
 	[ "$(sess_sync a "se$N")" = yes ] || { echo "a never finished"; return; }
 	out="$(span a "s$N" "sd$N")"
 	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
-	echo "$out|$(q "${ROW1//%s/$t}")"
+	echo "$out|$(q "${row//%s/$t}")"
 }
 selfboth() {
 	local name="$1" want="$2"
@@ -416,6 +416,18 @@ selfboth "READ COMMITTED DELETE of a row a function in its WHERE updated in a la
 	"27000|1:0" "" "DELETE FROM %s WHERE id = 1 AND rf_bumped('%s', id);"
 selfboth "READ COMMITTED UPDATE of a row its BEFORE ROW trigger updated in a later command fails with 27000" \
 	"27000|1:0" bump "UPDATE %s SET v = 5 WHERE id = 1;"
+# The other side of the same comparison (#2471 review, B2). nodeModifyTable.c compares
+# tmfd.cmax with the statement's own command id: equal, the row is one this command
+# already changed, and the executor skips it in silence; different, 27000. Here a join
+# reaches row 1 twice, and the join filter runs a nested command (rf_bumped updates row
+# 3000) before each visit, so the command counter has moved on when the second visit
+# finds the statement's own mark. cmax must still be the statement's command, not the
+# current one: one write of row 1, and row 3000 bumped twice (0 + 100 + 100).
+SELFROW="SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || (SELECT v FROM %s WHERE id = 3000) FROM %s WHERE id = 1"
+selfboth "READ COMMITTED UPDATE that reaches its own command's change of a row again, after a nested command, skips it" \
+	"ok:UPDATE 1|1:1:200" "" "UPDATE %s SET v = v + 1 FROM (VALUES (1), (2)) x(k) WHERE %s.id = 1 AND rf_bumped('%s', 3000);" "$SELFROW"
+selfboth "READ COMMITTED DELETE that reaches its own command's deletion of a row again, after a nested command, skips it" \
+	"ok:DELETE 1|0:-1:200" "" "DELETE FROM %s USING (VALUES (1), (2)) x(k) WHERE %s.id = 1 AND rf_bumped('%s', 3000);" "$SELFROW"
 
 # ---- 11. a writer that commits after the precheck (#2425 E4) --------------------------
 # a decides to write row 1, and only then does b write it and commit. The table has no
@@ -534,6 +546,101 @@ check "heap control: READ COMMITTED UPDATE that finds b's open mark in the share
 N=$((N + 1))
 check "READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits" \
 	"$(racepublish pgcolumnar)" "a:yes,yes,ok:UPDATE 1|1:11"
+
+# ---- 12. a followed lock holds nothing on the dead version (#2471 review, B1) -----------
+# b's non-key UPDATE of row 1 commits while a's READ COMMITTED FOR UPDATE waits for it,
+# so a's lock follows to the new version. Heap holds nothing on the version it passed,
+# and neither may columnar: a's lock gives back the row tag (class 114, objid the row
+# number) and the group pin (class 116, objid the group number) it took on the dead
+# version. With a still open:
+#   dead:   a's locks on the dead version, read from pg_locks; on heap, a's tuple
+#           locks on the old ctid; on pgcolumnar, a's row tag on its row number and
+#           its group pin on its group (classid the storage id's low 32 bits);
+#   nowait: a third session's FOR UPDATE NOWAIT of row 1, so a holds the new version;
+#   then the rewrite: on pgcolumnar c runs compact_rewrite(t, 0.0), which takes each
+#   group's pin only if it is free and skips a busy group, and the dead version's
+#   group must be gone from the catalog ("retired"); on heap c runs VACUUM (VERBOSE),
+#   whose report must say it removed the dead version: "tuples: 1 removed", or, when a
+#   read already pruned it to a dead item, "1 dead item identifiers" ("had ... removed",
+#   or "have ..." when VACUUM bypassed the index scan).
+# A row's item pointer encodes its row number as block * 291 + offset - 1.
+# followheld AM -> "<a's wait>|<a>|dead:<n>|nowait:<c>" and, after "#", "<rewrite>|<ROW>"
+followheld() {
+	local am="$1" t w out orow opage otup ogrp sid dead nw rw ret
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	read -r orow opage otup <<<"$(q "SELECT ((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint || ' ' ||
+	        (ctid::text::point)[0]::bigint || ' ' || (ctid::text::point)[1]::bigint FROM $t WHERE id = 1")"
+	if [ "$am" = pgcolumnar ]; then
+		sid="$(q "SELECT pgcolumnar.get_storage_id('$t')")"
+		ogrp="$(q "SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = $sid
+		           AND $orow >= first_row_number AND $orow < first_row_number + row_count")"
+	fi
+	send b "\\echo <<b$N>>"
+	send b "BEGIN; ${U1//%s/$t}"
+	sess_sync b "bd$N" >/dev/null
+	send a "BEGIN;"
+	send a "\\echo <<a$N>>"
+	send a "SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
+	send b "COMMIT;"
+	sess_sync b "be$N" >/dev/null
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	if [ "$am" = pgcolumnar ]; then
+		dead="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'advisory'
+		             AND l.classid::bigint = $sid % 4294967296
+		             AND ((l.objsubid = 114 AND l.objid::bigint = $orow)
+		               OR (l.objsubid = 116 AND l.objid::bigint = ${ogrp:--1}))")"
+	else
+		dead="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'tuple'
+		             AND l.relation = '$t'::regclass AND l.page = $opage AND l.tuple = $otup")"
+	fi
+	send c "\\echo <<c$N>>"
+	send c "SELECT v FROM $t WHERE id = 1 FOR UPDATE NOWAIT;"
+	send c "\\echo <<cd$N>>"
+	sess_sync c "ce$N" >/dev/null
+	nw="$(span c "c$N" "cd$N")"
+	nw="${nw%% *}"
+	send c "\\echo <<r$N>>"
+	if [ "$am" = pgcolumnar ]; then
+		send c "SELECT pgcolumnar.compact_rewrite('$t', 0.0);"
+	else
+		send c "VACUUM (VERBOSE) $t;"
+	fi
+	send c "\\echo <<rd$N>>"
+	[ "$(sess_sync c "re$N")" = yes ] || rw="c never finished"
+	if [ "$am" = pgcolumnar ]; then
+		case "$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = $sid AND group_number = ${ogrp:--1}")" in
+			0) ret=retired ;;
+			*) ret=kept ;;
+		esac
+		[ -n "$ogrp" ] || ret="no group"
+	else
+		case "$(sed -n "/^<<r$N>>\$/,/^<<rd$N>>\$/p" "$W/c.out" |
+		        grep -oE 'tuples: 1 removed|have 1 dead item identifiers|had 1 dead item identifiers removed' | head -1)" in
+			"") ret=kept ;;
+			*) ret=retired ;;
+		esac
+	fi
+	send a "COMMIT;"
+	sess_sync a "ac$N" >/dev/null
+	echo "$w|$out|dead:$dead|nowait:$nw#${rw:+$rw,}$ret|$(q "${ROW1//%s/$t}")"
+}
+FH_LOCKS="READ COMMITTED FOR UPDATE that followed an UPDATE to its new version holds no lock on the dead version, and holds the new one"
+FH_RETIRE="READ COMMITTED FOR UPDATE that followed an UPDATE to its new version leaves the dead version for a rewrite to retire while it is still open"
+N=$((N + 1))
+fh="$(followheld heap)"
+check "heap control: $FH_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "heap control: $FH_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followheld pgcolumnar)"
+check "$FH_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "$FH_RETIRE" "${fh#*#}" "retired|1:1"
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
