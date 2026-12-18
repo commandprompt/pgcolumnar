@@ -561,6 +561,50 @@ check "$PRUNE_NAME" "${got%|*}" "waits|ok:0|1:0:moved"
 check "lazy VACUUM keeps a rewrite's map while a snapshot that predates the rewrite is open, and prunes it once none is" \
 	"$(awk -F'|' '{split($NF, k, ","); print (k[1] > 0 ? "kept" : "pruned: " k[1]) "," (k[2] == 0 ? "pruned" : "kept: " k[2])}' <<<"$got")" "kept,pruned"
 
+# A map answers only for its own group's rows (map_row_count). Group 1 (rows 1..1000)
+# loses row 2 and compact_rewrite retires it, which leaves a map for rows 1..1000. Group 2
+# (rows 1001..2000) is ten days old under a one-day retention. a's FOR UPDATE of row 1001
+# takes its snapshot and stops at the gate; expire then retires group 2, and expire
+# writes no map. a reaches row 1001 through its retired group. The map found for it by
+# row number, the last one at or below it, is group 1's, which ends at row 1000, so no
+# fate is known: 40001. Read past its end (MAPRANGE), group 1's last run would carry
+# row 1001 on past the rows it moved: 54000, a chain longer than 100000 versions, or a
+# lock on some other row. Heap has no retention, so there is no control; a premise
+# reads the maps and the groups expire dropped instead.
+# -> "<a's wait>|<a's outcome>|<maps, first_row:map_row_count>|<groups expire dropped>"
+maprange() {
+	local t="rf${N}_p" w out maps x
+	psql_run "DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar;" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000, ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() FROM generate_series(1, 1000) g;" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(1001, 2000) g;" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() FROM generate_series(2001, 3000) g;" >/dev/null
+	psql_run "DELETE FROM $t WHERE id = 2;" >/dev/null
+	psql_run "SELECT pgcolumnar.compact_rewrite('$t', 0.0);" >/dev/null
+	send g "BEGIN; SELECT pg_advisory_xact_lock(4242);"
+	sess_sync g "g$N" >/dev/null
+	send a "\\echo <<a$N>>"
+	send a "SELECT v FROM $t WHERE id = 1001 AND rf_gate() FOR UPDATE;"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
+	x="$(q "SELECT pgcolumnar.expire('$t')")"
+	maps="$(q "SELECT coalesce(string_agg(first_row || ':' || map_row_count, ',' ORDER BY first_row), 'none')
+	             FROM pgcolumnar.row_forward WHERE map_row_count IS NOT NULL AND storage_id = pgcolumnar.get_storage_id('$t')")"
+	send g "COMMIT;"
+	sess_sync g "ge$N" >/dev/null
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: pgcolumnar arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	echo "$w|$out|$maps|$x"
+}
+N=$((N + 1))
+got="$(maprange)"
+check "premise (map range): compact_rewrite left one map, for group 1's 1000 rows, and expire retired group 2 with none" \
+	"${got#*|*|}" "1:1000|1"
+check "READ COMMITTED FOR UPDATE whose snapshot predates an expire that retired the row's group fails with 40001, not reading an earlier group's map past its rows" \
+	"${got%|*|*}" "waits|40001"
+
 # ---- 10. a row this transaction's own later command changed (#2425 G1) --------------
 # One session. A volatile function in a's statement, or a BEFORE ROW trigger, updates
 # row 1 in a later command of a's transaction, and then a's statement writes row 1

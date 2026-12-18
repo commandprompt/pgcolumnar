@@ -717,6 +717,52 @@ def _g2lock(dsn, t, am):
                 conn.close()
 
 
+# A map answers only for its own group's rows (map_row_count). Group 1 (rows 1..1000)
+# loses row 2 and compact_rewrite retires it, which leaves a map for rows 1..1000. Group
+# 2 (rows 1001..2000) is ten days old under a one-day retention. a's FOR UPDATE of row
+# 1001 takes its snapshot and stops at the gate; expire then retires group 2 and writes
+# no map. The map found for row 1001 by row number is group 1's, which ends at row 1000,
+# so no fate is known: 40001. Read past its end (MAPRANGE), group 1's last run carries
+# row 1001 on past the rows it moved: 54000, or a lock on some other row. Heap has no
+# retention, so no control; a premise reads the maps and the groups expire dropped.
+def _maprange(dsn, t):
+    """maprange -> ("<a's wait>|<a's outcome>", "<maps, first_row:map_row_count>|<groups expire dropped>")."""
+    _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar")
+        conn.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000, "
+                     "ttl_column => 'ts', ttl_interval => '1 day')")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0, now() FROM generate_series(1, 1000) g")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0, now() - interval '10 days' FROM generate_series(1001, 2000) g")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0, now() FROM generate_series(2001, 3000) g")
+        conn.execute(f"DELETE FROM {t} WHERE id = 2")
+        conn.execute(f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+    a, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(3))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, g):
+            conn.execute("SET statement_timeout = '30s'")
+        g.execute("BEGIN")
+        g.execute("SELECT pg_advisory_xact_lock(4242)")
+        got = {}
+        ta = _start(a, [f"SELECT v FROM {t} WHERE id = 1001 AND rf_gate() FOR UPDATE"], got, "a", "pgcolumnar a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        expired = _read(dsn, f"SELECT pgcolumnar.expire('{t}')")
+        maps = _read(dsn, "SELECT coalesce(string_agg(first_row || ':' || map_row_count, ',' ORDER BY first_row), 'none') "
+                          "FROM pgcolumnar.row_forward WHERE map_row_count IS NOT NULL "
+                          f"AND storage_id = pgcolumnar.get_storage_id('{t}')")
+        g.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|no outcome", f"{maps}|{expired}"
+        return f"{wait}|{got.get('a', 'no outcome')}", f"{maps}|{expired}"
+    finally:
+        for conn, th in ((a, ta), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
 def _kept(maps):
     k1, k2 = maps.split(",")
     first = "kept" if k1.isdigit() and int(k1) > 0 else f"pruned: {k1}"
@@ -958,6 +1004,8 @@ def rf(pgc_cluster):
         n += 1
         for am in ("heap", "pgcolumnar"):
             r[("g2lock", am)] = _g2lock(dsn, f"rf{n}_{am[0]}", am)
+        n += 1
+        r["maprange"] = _maprange(dsn, f"rf{n}_p")
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -1036,6 +1084,16 @@ def test_rc_follow_prune(rf, expect):
 def test_rc_follow_prune_keeps_map(rf, expect):
     expect.text(_kept(rf[("prune", "pgcolumnar")][1]), "kept,pruned",
                 "lazy VACUUM keeps a rewrite's map while a snapshot that predates the rewrite is open, and prunes it once none is")
+
+
+def test_rc_follow_map_range_premise(rf, expect):
+    expect.text(rf["maprange"][1], "1:1000|1",
+                "premise (map range): compact_rewrite left one map, for group 1's 1000 rows, and expire retired group 2 with none")
+
+
+def test_rc_follow_map_range(rf, expect):
+    expect.text(rf["maprange"][0], "waits|40001",
+                "READ COMMITTED FOR UPDATE whose snapshot predates an expire that retired the row's group fails with 40001, not reading an earlier group's map past its rows")
 
 
 def test_rc_follow_followed_lock_heap_control(rf, expect):

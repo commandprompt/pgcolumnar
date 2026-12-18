@@ -877,15 +877,17 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   identity. The second writer waits for the first to commit. At `READ COMMITTED`
   it then acts on the row's new version, as on heap (#2425). It rechecks its
   `WHERE` against that version and updates or deletes it. It leaves the row when
-  the first writer deleted it or the new version no longer matches. At
+  the first writer deleted it or the new version no longer matches. This holds
+  whether or not the first writer's `UPDATE` changed a key column (#2425). At
   `REPEATABLE READ` and `SERIALIZABLE` it gets a retryable
   `serialization_failure`, as on heap. So the row is never duplicated and no
   update is lost. A row an `UPDATE` moved to another partition gives
-  `serialization_failure` at every level, as on heap. This holds whether or not
-  the first writer's `UPDATE` changed a key column (#2425). It also holds when an
-  online rewrite moved the row: `compact_rewrite`, `recluster` or
-  `merge_small_groups`. The rewrite records where each row went (#2425). Retry the
-  transaction on this error, as you retry one at `REPEATABLE READ`. Some tables have a
+  `serialization_failure` at every level, as on heap.
+  An online rewrite (`compact_rewrite`, `recluster` or `merge_small_groups`) that
+  moved the row while the writer waited is a separate case. The rewrite records
+  where each row went, so at `READ COMMITTED` the writer acts on the moved row. At
+  `REPEATABLE READ` and `SERIALIZABLE` it gets `serialization_failure` (#2425).
+  Retry the transaction on this error, as you retry one at `REPEATABLE READ`. Some tables have a
   unique index, immediate or deferrable, or an exclusion constraint. On those,
   an `UPDATE` serializes each row as it reaches it, not at the end of the statement.
   Two multi-row `UPDATE`s that reach shared rows in opposite orders can therefore
@@ -1160,8 +1162,16 @@ lock fails with `0A000`.
   lock that starts after the rewrite commits finds the row gone from its old
   place. Each later lock of a moved row gets `40001` for the rest of the
   transaction. That includes the foreign-key check of a child `INSERT`. Heap's
-  foreign-key checks do not fail here. At READ COMMITTED the lock follows the row
-  to its new place, as on heap (#2425).
+  foreign-key checks do not fail here. It also includes `FOR KEY SHARE`, which heap
+  grants, because a rewrite does not change the row (#2523). At READ COMMITTED the
+  lock follows the row to its new place, as on heap (#2425).
+- **A `FOR KEY SHARE` follow can get `40001` from a rewrite.** At READ
+  COMMITTED, `FOR KEY SHARE` follows another transaction's non-key `UPDATE` to
+  the row's new version. If an online rewrite moves that version while the lock
+  is part-way along the chain, the lock gets `40001`. It
+  does not follow the rewrite's record of where the row went, as the other READ
+  COMMITTED locks do. Heap has no such case. The window is narrow. Retry the
+  transaction (#2522).
 - **`xmax` of a locked row reads 0.** Heap shows the locking transaction's id.
   An `UPDATE` by the transaction that locked the row gives the new version that
   transaction's id, as on heap. So `RETURNING (xmax = 0)` after `ON CONFLICT DO
