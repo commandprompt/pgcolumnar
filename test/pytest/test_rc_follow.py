@@ -979,14 +979,15 @@ def _followkey(dsn, t, am, bsql, mode):
 # for g's advisory lock 4244, so b stops in its index entry for the first row it moves.
 # Heap's control is the non-key UPDATE of the same rows, which may stop in the same index
 # or finish; either way a waits for b. paused: on pgcolumnar, b waits for lock 4244 and
-# holds row 1's group pin in AccessExclusive (a premise). class: on pgcolumnar, the lock
+# holds row 1's group pin in AccessExclusive, and has not yet retired the group: its
+# row_group row has no xmax of b's (a premise). class: on pgcolumnar, the lock
 # a waits for; 116 is the group pin.
 PW_U = ("READ COMMITTED UPDATE of a row whose group an open compact_rewrite has pinned but not yet retired "
         "updates the moved row once it commits")
 PW_D = ("READ COMMITTED DELETE of a row whose group an open compact_rewrite has pinned but not yet retired "
         "deletes the moved row once it commits")
 PW_PREMISE = ("premise (pin window): compact_rewrite, stopped in its index entry for the first row it moves, "
-              "holds row 1's group pin")
+              "holds row 1's group pin, and its row_group row is not yet deleted")
 PW_CLASS = ("a READ COMMITTED UPDATE and a DELETE of a row whose group an open compact_rewrite has pinned but not "
             "yet retired wait for the group's pin")
 PW_ARMS = [(PW_U, "UPDATE {t} SET v = v + 10 WHERE id = 1", "waits|ok:UPDATE 1|1:10:moved"),
@@ -997,6 +998,8 @@ B_STOPPED = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advis
 B_PINNED = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' AND granted "
             "AND objsubid = 116 AND mode = 'AccessExclusiveLock' "
             "AND classid::bigint = %s %% 4294967296 AND objid::bigint = %s")
+B_UNRETIRED = ("SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = %s AND group_number = %s "
+               "AND xmax <> (SELECT backend_xid FROM pg_stat_activity WHERE pid = %s)")
 A_CLASS = ("SELECT coalesce(string_agg(CASE WHEN locktype = 'advisory' THEN objsubid::text ELSE locktype END, ','), "
            "'none') FROM pg_locks WHERE pid = %s AND NOT granted")
 
@@ -1033,7 +1036,8 @@ def _pinwin(dsn, t, am, asql):
         if am == "pgcolumnar":
             stopped = watch.execute(B_STOPPED, (b.info.backend_pid,)).fetchone()[0] > 0
             pinned = watch.execute(B_PINNED, (b.info.backend_pid, sid, grp)).fetchone()[0] > 0
-            paused = "yes" if stopped and pinned else "no"
+            unretired = watch.execute(B_UNRETIRED, (sid, grp, b.info.backend_pid)).fetchone()[0] > 0
+            paused = "yes" if stopped and pinned and unretired else "no"
         ta = _start(a, [asql.format(t=t)], got, "a", f"{am} a")
         wait = _watch(watch, a.info.backend_pid, ta)
         if am == "pgcolumnar":

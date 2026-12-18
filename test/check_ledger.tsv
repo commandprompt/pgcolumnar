@@ -13292,7 +13292,7 @@ rc_follow	rc_follow	heap control: SERIALIZABLE UPDATE waiting for an UPDATE that
 rc_follow	rc_follow	lazy VACUUM keeps a rewrite's map while a snapshot that predates the rewrite is open, and prunes it once none is	15;16;17;18;19	2026-12-18	bd9f8575 (#2425 phase B): an online rewrite records no map, so a waiter on a row it moved raises 40001;NOMAP columnar_vacuum.c rewrite_map_write returns before it writes the map;PRUNEALL columnar_metadata.c PgColumnarPruneRowLockCatalog deletes row_forward rows whatever their xmin
 rc_follow	rc_follow	no backend was terminated by a signal	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise (map range): compact_rewrite left one map, for group 1's 1000 rows, and expire retired group 2 with none	15;16;17;18;19	never	-
-rc_follow	rc_follow	premise (pin window): compact_rewrite, stopped in its index entry for the first row it moves, holds row 1's group pin	15;16;17;18;19	never	-
+rc_follow	rc_follow	premise (pin window): compact_rewrite, stopped in its index entry for the first row it moves, holds row 1's group pin, and its row_group row is not yet deleted	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise: an INSERT writes its row group when its statement ends, so no other session can wait on a still-buffered row	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise: the fixture holds 3000 rows in three row groups of 1000	15;16;17;18;19	never	-
 read_stream	read_stream	[off] a fresh session reads enable_read_stream as off	15;16;17;18;19	2026-10-21	columnar_tableam.c: pgcolumnar.enable_read_stream registered as pgcolumnar.enable_read_streamz, so the product's setting is gone

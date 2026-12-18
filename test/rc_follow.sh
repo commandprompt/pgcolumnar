@@ -1005,7 +1005,8 @@ check "$FKH2_RETIRE" "${fh#*#}" "retired|1:1"
 # control is the non-key UPDATE of the same rows, which may stop in the same index or
 # finish; either way a waits for b. a's statement reaches row 1 while b is stopped; g
 # then lets b go, b commits, and a acts on the moved row.
-#   paused: on pgcolumnar, b waits for lock 4244 and holds row 1's group pin in
+#   paused: on pgcolumnar, b waits for lock 4244, has not yet retired row 1's group
+#           (its row_group row has no xmax of b's), and holds row 1's group pin in
 #           AccessExclusive (a premise);
 #   class:  on pgcolumnar, the lock a waits for: 116 is the group pin.
 # pinwin AM ASQL -> "<a's wait>|<a's outcome>|<ROW>#<paused>|<class>"
@@ -1043,6 +1044,9 @@ pinwin() {
 		               WHERE s.application_name = 'rf_b' AND l.locktype = 'advisory' AND l.granted
 		                 AND l.objsubid = 116 AND l.mode = 'AccessExclusiveLock'
 		                 AND l.classid::bigint = $sid % 4294967296 AND l.objid::bigint = ${grp:--1})
+		             AND EXISTS (SELECT 1 FROM pgcolumnar.row_group r
+		               WHERE r.storage_id = $sid AND r.group_number = ${grp:--1}
+		                 AND r.xmax <> (SELECT backend_xid FROM pg_stat_activity WHERE application_name = 'rf_b'))
 		             THEN 'yes' ELSE 'no' END")"
 	fi
 	send a "\\echo <<a$N>>"
@@ -1070,7 +1074,7 @@ pinwin() {
 }
 PW_U="READ COMMITTED UPDATE of a row whose group an open compact_rewrite has pinned but not yet retired updates the moved row once it commits"
 PW_D="READ COMMITTED DELETE of a row whose group an open compact_rewrite has pinned but not yet retired deletes the moved row once it commits"
-PW_PREMISE="premise (pin window): compact_rewrite, stopped in its index entry for the first row it moves, holds row 1's group pin"
+PW_PREMISE="premise (pin window): compact_rewrite, stopped in its index entry for the first row it moves, holds row 1's group pin, and its row_group row is not yet deleted"
 PW_CLASS="a READ COMMITTED UPDATE and a DELETE of a row whose group an open compact_rewrite has pinned but not yet retired wait for the group's pin"
 N=$((N + 1))
 pw="$(pinwin heap "UPDATE %s SET v = v + 10 WHERE id = 1;")"

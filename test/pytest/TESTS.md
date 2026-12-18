@@ -20579,6 +20579,6 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_key_followed_retire` | the same on pgcolumnar: `compact_rewrite` retires the old row's group while the lock is open |
 | `test_rc_follow_pin_window_heap_control` | heap: an UPDATE (`update`) or a DELETE (`delete`) of row 1 while b's non-key UPDATE of the same rows is open acts on b's version once b commits |
 | `test_rc_follow_pin_window` | the same on pgcolumnar, while b's `compact_rewrite` holds row 1's group pin and has not yet retired the group: a acts on the moved row |
-| `test_rc_follow_pin_window_premise` | premise: b's `compact_rewrite`, stopped in its index entry for the first row it moves, holds row 1's group pin |
+| `test_rc_follow_pin_window_premise` | premise: b's `compact_rewrite`, stopped in its index entry for the first row it moves, holds row 1's group pin, and its `row_group` row is not yet deleted, so E1 has nothing to wait on |
 | `test_rc_follow_pin_window_class` | in both arms a waits for the group pin (class 116), not for a lock of the rewrite's writes |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
