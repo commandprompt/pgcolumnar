@@ -101,6 +101,14 @@ BEGIN
 	RETURN 'free';
 EXCEPTION WHEN OTHERS THEN
 	RETURN SQLSTATE;
+END \$\$;
+CREATE OR REPLACE FUNCTION rf_hold(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS \$\$
+BEGIN
+	IF current_setting('rf.pause', true) = 'on' THEN
+		PERFORM pg_advisory_lock_shared(4244);
+		PERFORM pg_advisory_unlock_shared(4244);
+	END IF;
+	RETURN x;
 END \$\$;" >/dev/null
 
 # fresh NAME AM [KIND]: 3000 rows. KIND part: partitioned by id at 2000, both
@@ -981,6 +989,105 @@ N=$((N + 1))
 fh="$(followkey pgcolumnar "$KUH2" "KEY SHARE")"
 check "$FKH2_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
 check "$FKH2_RETIRE" "${fh#*#}" "retired|1:1"
+
+# ---- 15. a writer inside a rewrite's pin window (#2425 E2, #2471 review) ---------------
+# compact_rewrite takes its groups' pins (class 116) in pin_rewrite_groups, holding the
+# storage-row lock and every group lock, and keeps all of them to commit. It retires the
+# old group only after it has written the moved rows and their index entries. A writer
+# that reaches row 1 in between meets no mark and no deleted catalog row: its
+# flushed-mark check (E1) reads the row dirty and finds no xmax, so only its pass through
+# the group's pin (E2, in pgcolumnar_write_live) waits for the rewrite. Without the pass
+# it marks the row, then waits for the storage-row or group lock the rewrite holds, and
+# its flush finds the group retired: 40001, where heap follows the moved row.
+# b's rewrite stops in that window: the table has an index on rf_hold(v), which, with
+# rf.pause set in b only, waits for g's advisory lock 4244. So b stops in its index entry
+# for the first row it moves, after its pins and before it retires the group. Heap's
+# control is the non-key UPDATE of the same rows, which may stop in the same index or
+# finish; either way a waits for b. a's statement reaches row 1 while b is stopped; g
+# then lets b go, b commits, and a acts on the moved row.
+#   paused: on pgcolumnar, b waits for lock 4244 and holds row 1's group pin in
+#           AccessExclusive (a premise);
+#   class:  on pgcolumnar, the lock a waits for: 116 is the group pin.
+# pinwin AM ASQL -> "<a's wait>|<a's outcome>|<ROW>#<paused>|<class>"
+PWPRE="DELETE FROM %s WHERE id BETWEEN 2 AND 900; CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 1; CREATE INDEX %s_h ON %s (rf_hold(v));"
+pinwin() {
+	local am="$1" asql="$2" t i w out paused="-" cls="-" sid="" grp="" got
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	send a "${PWPRE//%s/$t}"
+	sess_sync a "p$N" >/dev/null
+	if [ "$am" = pgcolumnar ]; then
+		sid="$(q "SELECT pgcolumnar.get_storage_id('$t')")"
+		grp="$(q "SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = $sid
+		          AND (SELECT ((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint FROM $t WHERE id = 1)
+		              BETWEEN first_row_number AND first_row_number + row_count - 1")"
+	fi
+	send g "BEGIN; SELECT pg_advisory_xact_lock(4244);"
+	sess_sync g "g$N" >/dev/null
+	send b "\\echo <<b$N>>"
+	send b "SET rf.pause = 'on'; BEGIN; SELECT rf_rewrite('$t') >= 0; INSERT INTO ${t}_ct SELECT ctid FROM $t WHERE id = 1;"
+	send b "\\echo <<bd$N>>"
+	for i in $(seq 1 200); do
+		seen b "bd$N" && break
+		got="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_b' AND l.locktype = 'advisory' AND NOT l.granted
+		             AND l.objid = 4244 AND l.objsubid = 1")"
+		[ "${got:-0}" -gt 0 ] && break
+		sleep 0.05
+	done
+	if [ "$am" = pgcolumnar ]; then
+		paused="$(q "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		               WHERE s.application_name = 'rf_b' AND l.locktype = 'advisory' AND NOT l.granted
+		                 AND l.objid = 4244 AND l.objsubid = 1)
+		             AND EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		               WHERE s.application_name = 'rf_b' AND l.locktype = 'advisory' AND l.granted
+		                 AND l.objsubid = 116 AND l.mode = 'AccessExclusiveLock'
+		                 AND l.classid::bigint = $sid % 4294967296 AND l.objid::bigint = ${grp:--1})
+		             THEN 'yes' ELSE 'no' END")"
+	fi
+	send a "\\echo <<a$N>>"
+	send a "${asql//%s/$t}"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
+	if [ "$am" = pgcolumnar ]; then
+		for i in $(seq 1 100); do
+			cls="$(q "SELECT coalesce(string_agg(CASE WHEN l.locktype = 'advisory' THEN l.objsubid::text ELSE l.locktype END, ','), 'none')
+			          FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rf_a' AND NOT l.granted")"
+			[ "$cls" = 116 ] && break
+			sleep 0.05
+		done
+	fi
+	send g "COMMIT;"
+	sess_sync g "ge$N" >/dev/null
+	[ "$(sess_sync b "bs$N")" = yes ] || w="$w,b never finished"
+	send b "COMMIT; RESET rf.pause;"
+	sess_sync b "be$N" >/dev/null
+	case "$(span b "b$N" "bd$N")" in ok*) ;; *) w="$w,b failed: $(span b "b$N" "bd$N")" ;; esac
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	echo "$w|$out|$(q "$(sed "s/%s/$t/g" <<<"${RWROW//KEY/1}")")#$paused|$cls"
+}
+PW_U="READ COMMITTED UPDATE of a row whose group an open compact_rewrite has pinned but not yet retired updates the moved row once it commits"
+PW_D="READ COMMITTED DELETE of a row whose group an open compact_rewrite has pinned but not yet retired deletes the moved row once it commits"
+PW_PREMISE="premise (pin window): compact_rewrite, stopped in its index entry for the first row it moves, holds row 1's group pin"
+PW_CLASS="a READ COMMITTED UPDATE and a DELETE of a row whose group an open compact_rewrite has pinned but not yet retired wait for the group's pin"
+N=$((N + 1))
+pw="$(pinwin heap "UPDATE %s SET v = v + 10 WHERE id = 1;")"
+check "heap control: $PW_U" "${pw%%#*}" "waits|ok:UPDATE 1|1:10:moved"
+N=$((N + 1))
+pwu="$(pinwin pgcolumnar "UPDATE %s SET v = v + 10 WHERE id = 1;")"
+check "$PW_U" "${pwu%%#*}" "waits|ok:UPDATE 1|1:10:moved"
+N=$((N + 1))
+pw="$(pinwin heap "DELETE FROM %s WHERE id = 1;")"
+check "heap control: $PW_D" "${pw%%#*}" "waits|ok:DELETE 1|0:-1:moved"
+N=$((N + 1))
+pwd_="$(pinwin pgcolumnar "DELETE FROM %s WHERE id = 1;")"
+check "$PW_D" "${pwd_%%#*}" "waits|ok:DELETE 1|0:-1:moved"
+pwu="${pwu#*#}"
+pwd_="${pwd_#*#}"
+check "$PW_PREMISE" "${pwu%|*},${pwd_%|*}" "yes,yes"
+check "$PW_CLASS" "${pwu#*|},${pwd_#*|}" "116,116"
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
