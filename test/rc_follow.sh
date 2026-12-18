@@ -907,7 +907,12 @@ FK_LOCKS="READ COMMITTED FOR UPDATE that followed a key UPDATE to its new versio
 FK_RETIRE="READ COMMITTED FOR UPDATE that followed a key UPDATE to its new version leaves the dead versions for a rewrite to retire while it is still open"
 FKH_LOCKS="READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version holds no lock on the dead versions, and holds the new one"
 FKH_RETIRE="READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version leaves the dead versions for a rewrite to retire while it is still open"
+FKH2_LOCKS="READ COMMITTED FOR KEY SHARE that followed two non-key UPDATEs and then a key UPDATE to the new version holds no lock on the dead versions, and holds the new one"
+FKH2_RETIRE="READ COMMITTED FOR KEY SHARE that followed two non-key UPDATEs and then a key UPDATE to the new version leaves the dead versions for a rewrite to retire while it is still open"
 KUH="$U1 UPDATE %s SET id = 0 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;"
+# The hand-back passes two versions here, so it holds two pins to give back: a
+# give-back of only the first leaves one (#2515 review, B1, HBPINONE).
+KUH2="$U1 $U1 UPDATE %s SET id = 0 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;"
 N=$((N + 1))
 fh="$(followkey heap "$KU2" "UPDATE")"
 check "heap control: $FK_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
@@ -924,6 +929,14 @@ N=$((N + 1))
 fh="$(followkey pgcolumnar "$KUH" "KEY SHARE")"
 check "$FKH_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
 check "$FKH_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey heap "$KUH2" "KEY SHARE")"
+check "heap control: $FKH2_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "heap control: $FKH2_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey pgcolumnar "$KUH2" "KEY SHARE")"
+check "$FKH2_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "$FKH2_RETIRE" "${fh#*#}" "retired|1:1"
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
