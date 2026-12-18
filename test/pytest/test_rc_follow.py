@@ -5,8 +5,8 @@ At READ COMMITTED, heap's UPDATE, DELETE and SELECT ... FOR <mode> that waited f
 writer which then committed an UPDATE of the row follow the update chain to its last
 version, recheck the WHERE against it (EvalPlanQual) and act on it. Every check here
 expects HEAP'S value and runs a heap control on the same steps. #2425's first phase
-follows a user's non-key UPDATE; FOR KEY SHARE behind a key UPDATE and the arms behind
-an online rewrite stay red by design until its later phases. The guards (REPEATABLE
+follows a user's non-key UPDATE, and its phase B a key UPDATE too; the arms behind an
+online rewrite stay red by design until its later phases. The guards (REPEATABLE
 READ, SERIALIZABLE, a move to another partition, a WHERE the new version no longer
 matches, ON CONFLICT DO UPDATE) must keep passing.
 
@@ -195,6 +195,68 @@ ARMS += [
     # 9. ON CONFLICT DO UPDATE; SET reads the target's v, so old (0 + 10) and new (1 + 10) differ
     ("READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflicting row that commits updates the new version",
      "waits|ok:INSERT 0 1|1:11", "", U1, "INSERT INTO {t} AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v", {}),
+]
+
+# 12. behind a key UPDATE (#2425 phase B). heap sets t_ctid on every UPDATE, so a waiter
+# follows a key UPDATE as it follows any other. b moves row 1's key to 0 and back (KU2),
+# so a's WHERE id = 1 still matches the last version, or to 0 only (KU1). Key 0 is free
+# and lies in the first partition, so on a partitioned table KU2 stays inside it.
+KU1 = "UPDATE {t} SET id = 0, v = 1 WHERE id = 1"
+KU2 = ["UPDATE {t} SET id = 0, v = 1 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"]
+KROW = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id IN (0, 1)"
+RTAGS = ("(SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' "
+         "AND objsubid IN (114, 115))")
+ARMS += [
+    ("READ COMMITTED UPDATE waiting for a key UPDATE that commits updates the new version",
+     "waits|ok:UPDATE 1|1:11", "", KU2, AU, {}),
+    ("READ COMMITTED DELETE waiting for a key UPDATE that commits deletes the new version",
+     "waits|ok:DELETE 1|0:-1", "", KU2, AD, {}),
+    ("READ COMMITTED FOR UPDATE waiting for a key UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", KU2, f"{LK} FOR UPDATE", {}),
+    ("READ COMMITTED FOR NO KEY UPDATE waiting for a key UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", KU2, f"{LK} FOR NO KEY UPDATE", {}),
+    ("READ COMMITTED FOR SHARE waiting for a key UPDATE that commits returns the new version",
+     "waits|ok:1|1:1", "", KU2, f"{LK} FOR SHARE", {}),
+    ("READ COMMITTED UPDATE whose WHERE matches both keys, waiting for a key UPDATE that commits, updates the new version",
+     "waits|ok:UPDATE 1|1:11", "", KU1, "UPDATE {t} SET v = v + 10 WHERE id IN (0, 1)", {"row": KROW}),
+    ("READ COMMITTED UPDATE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches",
+     "waits|ok:UPDATE 0|1:1", "", KU1, AU, {"row": KROW}),
+    ("READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches",
+     "waits|ok|1:1", "", KU1, f"{LK} FOR KEY SHARE", {"row": KROW}),
+    ("READ COMMITTED UPDATE through a partitioned table waiting for a key UPDATE within the partition that commits updates the new version",
+     "waits|ok:UPDATE 1|1:11", "part", KU2, AU, {}),
+    ("READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for a key UPDATE that commits, updates the new version",
+     "waits|ok:UPDATE 1|1:11", "trig", KU2, AU, {}),
+    # b's non-key UPDATE first: FOR KEY SHARE does not wait for it and follows its
+    # pointer, then waits on b's key UPDATE of the new version, and follows on once b commits
+    ("READ COMMITTED FOR KEY SHARE waiting for a transaction that updated the row's non-key column and then its key away and back returns the new version",
+     "waits|ok:1|1:1", "", [U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"],
+     f"{LK} FOR KEY SHARE", {}),
+    # The same follow, in a transaction: once its lock returns, a holds the row tags and
+    # gates (ROW_TAG 114, ROW_GATE 115) one FOR KEY SHARE of an unchanged row takes, read
+    # in pre, so none on the version b's non-key UPDATE wrote and its key UPDATE replaced.
+    # Heap holds nothing on the versions its chain walk fails on, and no advisory lock at all.
+    ("READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then waited for a key UPDATE that commits holds row tags on the new version only",
+     "waits|ok:1:as one row|1:1", "", [U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"],
+     [f"{LK} FOR KEY SHARE",
+      f"SELECT v || ':' || CASE WHEN {RTAGS} = current_setting('rf.base')::bigint THEN 'as one row' "
+      f"ELSE {RTAGS} || ' tags, ' || current_setting('rf.base') || ' for one row' END FROM {{t}} WHERE id = 1"],
+     {"pre": ["BEGIN", f"{LK} FOR KEY SHARE", f"SELECT set_config('rf.base', {RTAGS}::text, false)", "COMMIT", "BEGIN"],
+      "post": "COMMIT"}),
+    # a chain: c's key UPDATE waits for b's and follows it; a waits for c and follows both
+    ("READ COMMITTED UPDATE behind a chain of two committed key UPDATEs updates the last version",
+     "waits|ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111", "", KU2, AUG,
+     {"c": ["UPDATE {t} SET id = 2000000 WHERE id = 1", "UPDATE {t} SET id = 1, v = v + 100 WHERE id = 2000000"]}),
+    # guards: REPEATABLE READ and SERIALIZABLE still fail, FOR KEY SHARE included, and a
+    # FOR KEY SHARE at REPEATABLE READ beside a non-key UPDATE still gets the old version
+    ("REPEATABLE READ UPDATE waiting for a key UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", KU2, AU, {"pre": RR, "post": "ROLLBACK"}),
+    ("REPEATABLE READ FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", KU2, f"{LK} FOR KEY SHARE", {"pre": RR, "post": "ROLLBACK"}),
+    ("SERIALIZABLE FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001",
+     "waits|40001|1:1", "", KU2, f"{LK} FOR KEY SHARE", {"pre": SR, "post": "ROLLBACK"}),
+    ("REPEATABLE READ FOR KEY SHARE beside an open non-key UPDATE returns the old version",
+     "none|ok:0|1:1", "", U1, f"{LK} FOR KEY SHARE", {"pre": RR, "post": "ROLLBACK"}),
 ]
 
 
@@ -590,6 +652,110 @@ def _followheld(dsn, t, am):
                 conn.close()
 
 
+
+# 13. a lock that followed a key UPDATE holds nothing on the dead versions (#2515,
+# jdatcmd: give the pins back, as B1 asks of phase 1). The same reads as section 12,
+# behind b's key UPDATE away and back (KU2), so the chain has two dead versions, the old
+# row and the version with id 0, each in its own row group. "dead" counts a's locks on
+# every version but the live one: on pgcolumnar a's row tags (114) on any row but the new
+# version's and its group pins (116) on any group but the new version's group; on heap
+# a's tuple locks on any ctid but the new one. The rewrite must retire the old row's
+# group, as in section 12. The groups b's UPDATEs wrote hold one row each, so the dead
+# versions there leave a group fully deleted: compact_rewrite leaves such a group to
+# pgcolumnar.compact, which takes no pin, so there only "dead" can see a pin a kept. Two
+# shapes: FOR UPDATE waits for b's key UPDATE and follows its pointer
+# (PgColumnarTupleLockLive); FOR KEY SHARE skips b's non-key UPDATE, follows its pointer,
+# waits for b's key UPDATE of that version, and is handed back to follow on
+# (pgcolumnar_follow_forward, #2425 B): a hand-back must give back the group pins the
+# follow took, not only the tags.
+FK_LOCKS = ("READ COMMITTED FOR UPDATE that followed a key UPDATE to its new version holds no lock on the dead "
+            "versions, and holds the new one")
+FK_RETIRE = ("READ COMMITTED FOR UPDATE that followed a key UPDATE to its new version leaves the dead versions for a "
+             "rewrite to retire while it is still open")
+FKH_LOCKS = ("READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version "
+             "holds no lock on the dead versions, and holds the new one")
+FKH_RETIRE = ("READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version "
+              "leaves the dead versions for a rewrite to retire while it is still open")
+FKH2_LOCKS = ("READ COMMITTED FOR KEY SHARE that followed two non-key UPDATEs and then a key UPDATE to the new "
+              "version holds no lock on the dead versions, and holds the new one")
+FKH2_RETIRE = ("READ COMMITTED FOR KEY SHARE that followed two non-key UPDATEs and then a key UPDATE to the new "
+               "version leaves the dead versions for a rewrite to retire while it is still open")
+# handback2: the hand-back passes two versions, so it holds two pins to give back; a
+# give-back of only the first leaves one (#2515 review, B1, HBPINONE).
+FK_ARMS = [
+    (FK_LOCKS, FK_RETIRE, KU2, "UPDATE"),
+    (FKH_LOCKS, FKH_RETIRE, [U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"], "KEY SHARE"),
+    (FKH2_LOCKS, FKH2_RETIRE,
+     [U1, U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"], "KEY SHARE"),
+]
+GROUP_OF = ("SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = %s "
+            "AND %s >= first_row_number AND %s < first_row_number + row_count")
+DEAD_COLUMNAR_ALL = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' "
+                     "AND classid::bigint = %s %% 4294967296 "
+                     "AND ((objsubid = 114 AND objid::bigint <> %s) OR (objsubid = 116 AND objid::bigint <> %s))")
+DEAD_HEAP_ALL = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'tuple' "
+                 "AND relation = %s::regclass AND NOT (page = %s AND tuple = %s)")
+
+
+def _followkey(dsn, t, am, bsql, mode):
+    """-> ("<a's wait>|<a>|dead:<n>|nowait:<c>", "<rewrite>|<row 1>")"""
+    _fresh(dsn, t, am)
+    a, b, c, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b, c):
+            conn.execute("SET statement_timeout = '30s'")
+        orow = watch.execute(OLDPOS.format(t=t)).fetchone()[0]
+        sid = ogrp = None
+        if am == "pgcolumnar":
+            sid = watch.execute("SELECT pgcolumnar.get_storage_id(%s)", (t,)).fetchone()[0]
+            grp = watch.execute(GROUP_OF, (sid, orow, orow)).fetchone()
+            ogrp = grp[0] if grp else None
+        b.execute("BEGIN")
+        for st in _list(bsql):
+            b.execute(st.format(t=t))
+        a.execute("BEGIN")
+        got = {}
+        ta = _start(a, [f"{LK.format(t=t)} FOR {mode}"], got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        b.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|not read", "not read"
+        nrow, npage, ntup = watch.execute(OLDPOS.format(t=t)).fetchone()
+        ngrp = None
+        if am == "pgcolumnar":
+            grp = watch.execute(GROUP_OF, (sid, nrow, nrow)).fetchone()
+            ngrp = grp[0] if grp else None
+            dead = watch.execute(DEAD_COLUMNAR_ALL, (a.info.backend_pid, sid, nrow,
+                                                     -1 if ngrp is None else ngrp)).fetchone()[0]
+        else:
+            dead = watch.execute(DEAD_HEAP_ALL, (a.info.backend_pid, t, npage, ntup)).fetchone()[0]
+        try:
+            c.execute(f"{LK.format(t=t)} FOR UPDATE NOWAIT")
+            nowait = "ok"
+        except psycopg.Error as exc:
+            nowait = _err(exc)
+        if am == "pgcolumnar":
+            c.execute("SELECT pgcolumnar.compact_rewrite(%s, 0.0)", (t,))
+            left = watch.execute("SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = %s "
+                                 "AND group_number = %s", (sid, -1 if ogrp is None else ogrp)).fetchone()[0]
+            ret = "no group" if ogrp is None or ogrp == ngrp else ("retired" if left == 0 else "kept")
+        else:
+            msgs = []
+            c.add_notice_handler(lambda d: msgs.append(d.message_primary or ""))
+            c.execute(f"VACUUM (VERBOSE) {t}")
+            ret = "retired" if any(re.search(r"tuples: [1-9][0-9]* removed|have [1-9][0-9]* dead item identifiers|"
+                                             r"had [1-9][0-9]* dead item identifiers removed", m) for m in msgs) else "kept"
+        a.execute("COMMIT")
+        locks = f"{wait}|{got.get('a', 'no outcome')}|dead:{dead}|nowait:{nowait}"
+        return locks, f"{ret}|{_read(dsn, ROW1.format(t=t))}"
+    finally:
+        for conn, th in ((a, ta), (b, None), (c, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
 @pytest.fixture(scope="module")
 def rf(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -626,6 +792,10 @@ def rf(pgc_cluster):
         n += 2
         for am in ("heap", "pgcolumnar"):
             r[(FH_LOCKS, am)], r[(FH_RETIRE, am)] = _followheld(dsn, f"rf{n}_{am[0]}", am)
+        n += 1
+        for i, (locks, retire, bsql, mode) in enumerate(FK_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(locks, am)], r[(retire, am)] = _followkey(dsn, f"rf{n + i}_{am[0]}", am, bsql, mode)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -700,6 +870,26 @@ def test_rc_follow_followed_retire_heap_control(rf, expect):
 def test_rc_follow_followed_retire(rf, expect):
     expect.text(rf[(FH_RETIRE, "pgcolumnar")], "retired|1:1", FH_RETIRE)
 
+
+
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback", "handback2"])
+def test_rc_follow_key_followed_lock_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")], "waits|ok:1|dead:0|nowait:55P03", f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback", "handback2"])
+def test_rc_follow_key_followed_lock(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")], "waits|ok:1|dead:0|nowait:55P03", arm[0])
+
+
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback", "handback2"])
+def test_rc_follow_key_followed_retire_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[1], "heap")], "retired|1:1", f"heap control: {arm[1]}")
+
+
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback", "handback2"])
+def test_rc_follow_key_followed_retire(rf, expect, arm):
+    expect.text(rf[(arm[1], "pgcolumnar")], "retired|1:1", arm[1])
 
 def test_rc_follow_no_crash(rf, expect):
     expect.text(str(rf["crashes"]), "0", "no backend was terminated by a signal")

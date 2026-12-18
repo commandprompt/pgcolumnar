@@ -881,11 +881,10 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `REPEATABLE READ` and `SERIALIZABLE` it gets a retryable
   `serialization_failure`, as on heap. So the row is never duplicated and no
   update is lost. A row an `UPDATE` moved to another partition gives
-  `serialization_failure` at every level, as on heap. Two cases still give
-  `serialization_failure` at `READ COMMITTED` where heap follows. In the first,
-  the first writer's `UPDATE` changed a key column: a column of a unique index a
-  foreign key can reference. pgColumnar records no link to that new version yet.
-  In the second, an online rewrite moved the row (below). Retry the transaction
+  `serialization_failure` at every level, as on heap. This holds whether or not
+  the first writer's `UPDATE` changed a key column (#2425). One case still gives
+  `serialization_failure` at `READ COMMITTED` where heap follows: an online
+  rewrite moved the row (below). Retry the transaction
   on this error, as you retry one at `REPEATABLE READ`. Some tables have a
   unique index, immediate or deferrable, or an exclusion constraint. On those,
   an `UPDATE` serializes each row as it reaches it, not at the end of the statement.
@@ -1148,14 +1147,6 @@ lock fails with `0A000`.
 
 ### Where the results differ from heap
 
-- **A lock that waited for a key-changing `UPDATE` gets `40001` at READ
-  COMMITTED.** Heap re-reads the row's new version and locks that. pgColumnar
-  does the same after an `UPDATE` that changed no key column (#2425). The lock,
-  and an `UPDATE` or `DELETE` that waited, follow the new version and recheck the
-  `WHERE` against it. An `UPDATE` that changed a column of a unique index leaves
-  no link to its new version yet. There the statement fails with
-  `serialization_failure`, and the application retries it (#683). A row that a
-  waited-for `DELETE` removed is skipped, as on heap.
 - **`FOR KEY SHARE SKIP LOCKED` skips an open update-then-delete chain.**
   Another open transaction runs a non-key `UPDATE` on a row and then deletes it.
   `FOR KEY SHARE SKIP LOCKED` follows to the new version and skips the row.
@@ -1221,12 +1212,8 @@ committed update at `READ COMMITTED`. `currtid2()` returns the ID of the newest
 version too. At `REPEATABLE READ` both raise `40001` for a row another session
 changed.
 
-Two cases differ from heap, because no forward pointer is recorded:
+One case differs from heap, because no forward pointer is recorded:
 
-- An `UPDATE` that changes a key column records no forward pointer yet (#2425).
-  A key column is one in a unique index or primary key. A second positioned
-  `UPDATE` or `DELETE` after it changes nothing. Heap changes or deletes the new
-  version.
 - Another session, or the maintenance daemon, can rewrite the table while the
   cursor is open. `pgcolumnar.compact_rewrite` and `pgcolumnar.recluster` do not
   wait for an open cursor, and they move every row they rewrite without a
@@ -1235,7 +1222,7 @@ Two cases differ from heap, because no forward pointer is recorded:
   Heap's `VACUUM FULL` waits for the cursor instead. In the cursor's own session
   these verbs are refused while the cursor is open.
 
-At `READ COMMITTED` neither raises an error. Check the command's row count
+At `READ COMMITTED` it raises no error. Check the command's row count
 where it matters, especially for a cursor held open for a long time.
 
 ## System columns

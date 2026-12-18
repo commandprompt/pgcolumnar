@@ -122,8 +122,8 @@ STEPS = [
      "a=ok b=ok c=ok", "a=ok b=ok c=ok", False,
      [("b", "UPDATE {t} SET v = 5 WHERE id = 1;"), ("b", "DELETE FROM {t} WHERE id = 1;"),
       ("c&", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")]),
-    ("kfol", "documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here",
-     "a=ok b=ok c=ok", "a=ok b=ok c=40001", False,
+    ("kfol", "FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key, and returns no row once it commits",
+     "a=ok b=ok c=ok", "a=ok b=ok c=ok", False,
      [("b", "UPDATE {t} SET v = 5 WHERE id = 1;"), ("b", "UPDATE {t} SET id = 9001 WHERE id = 1;"),
       ("c&", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")]),
     # #2095 step 4 review, finding 4
@@ -1128,12 +1128,12 @@ def test_dfol(rlc, expect):
 
 def test_kfol_heap_control(rlc, expect):
     expect.text(rlc[("kfol", "heap")], _want("kfol", "heap"),
-                "heap control: documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here")
+                "heap control: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key, and returns no row once it commits")
 
 
 def test_kfol(rlc, expect):
     expect.text(rlc[("kfol", "pgcolumnar")], _want("kfol", "pgcolumnar"),
-                "documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here")
+                "FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key, and returns no row once it commits")
 
 
 def test_capsub_heap_control(rlc, expect):

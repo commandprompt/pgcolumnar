@@ -22,7 +22,7 @@
 # Where the agreed design differs from heap on purpose, the check is marked
 # "documented" and expects the design's result. Under READ COMMITTED, heap follows a
 # committed UPDATE to the new version (EvalPlanQual), and so does pgcolumnar since
-# #2425 for a user's non-key UPDATE. A row an online rewrite moved still gets 40001,
+# #2425 for a user's UPDATE, non-key or key. A row an online rewrite moved still gets 40001,
 # until #2425's rewrite map.
 #
 # Fixture: 3000 rows, id 1..3000, v = 0, in row groups of 1000 (stripe_row_limit) on
