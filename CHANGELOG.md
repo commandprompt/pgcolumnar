@@ -1202,6 +1202,17 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- `export_parquet`, `parallel_export_parquet` and `export_arrow` now compute
+  PostgreSQL 18+ `VIRTUAL` generated columns on export instead of silently
+  writing `NULL` (#2491). pgColumnar stores no column chunks for virtual
+  generated columns (`attgenerated = 'v'`), so direct-storage exporters that
+  read via `PgColumnarReadNextRow` previously wrote all-`NULL` values and
+  all-`NULL` Parquet column statistics for every virtual column. Both export
+  paths now evaluate virtual generation expressions per row through PostgreSQL's
+  executor (`PgColumnarVirtualGenBegin`/`Eval`/`End`), matching `SELECT` across
+  single-table, parallel, partitioned (including reordered leaves), dropped-column
+  and `ADD COLUMN ... DEFAULT` tables, with clean abort on expression errors.
+  `test/export_virtual_generated.sh` and `test_export_virtual_generated.py`.
 - `pgcolumnar.cluster`, `pgcolumnar.cluster_hilbert`, `pgcolumnar.recluster` and
   `pgcolumnar.recluster_hilbert` now refuse PostgreSQL 18+ `VIRTUAL` generated
   columns with SQLSTATE 22023 (#2505). Because virtual generated columns store

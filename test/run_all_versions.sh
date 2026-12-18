@@ -113,6 +113,7 @@ SUITES=(
 	entry_point_privilege
 	estimate_deleted
 	export_sink
+	export_virtual_generated
 	extension_function_search_path
 	fdw_plan_privilege
 	fk_crosscheck

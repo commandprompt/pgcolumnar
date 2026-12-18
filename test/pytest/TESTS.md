@@ -499,6 +499,7 @@ behaviour, the source of that number is named.
 - [451. test_extension_function_search_path.py: every extension function and the SQL the extension runs from C pin search_path](#451-test_extension_function_search_pathpy-every-extension-function-and-the-sql-the-extension-runs-from-c-pin-search_path)
 - [452. test_projection_virtual_generated.py: add_projection refuses a PostgreSQL 18+ virtual generated column](#452-test_projection_virtual_generatedpy-add_projection-refuses-a-postgresql-18-virtual-generated-column)
 - [453. test_cluster_virtual_generated.py: cluster, cluster_hilbert, recluster and recluster_hilbert refuse PG 18+ VIRTUAL generated columns](#453-test_cluster_virtual_generatedpy-cluster-cluster_hilbert-recluster-and-recluster_hilbert-refuse-pg-18-virtual-generated-columns)
+- [454. test_export_virtual_generated.py: Parquet and Arrow export compute PostgreSQL 18+ VIRTUAL generated columns](#454-test_export_virtual_generatedpy-parquet-and-arrow-export-compute-postgresql-18-virtual-generated-columns)
 
 ## 1. How to read a test in here
 
@@ -19955,3 +19956,26 @@ Ledger: 16 rows, all on `15;16;17;18;19`, 9 dated `2026-12-15` (observed red on 
 | `test_virtual_recluster_hilbert_second_col_refuses_22023` | `recluster_hilbert('gv_rh2', 'a', 'v')` refuses with `22023` when the virtual column is second, leaving physical layout untouched |
 | `test_virtual_unsupported_type_reports_22023_before_0A000` | `cluster('gv_u', 'u')` on a `bytea` virtual column reports `22023` (virtual) before `0A000` (unsupported type) |
 | `test_virtual_base_column_still_clusters` | control (PG 18+): `cluster('gv_base', 'a')` on the non-virtual base column of the same table still succeeds and virtual column `v` still evaluates to `a * 2` on all 2000 rows |
+
+## 454. test_export_virtual_generated.py: Parquet and Arrow export compute PostgreSQL 18+ VIRTUAL generated columns
+
+The twin of `test/export_virtual_generated.sh`, with the same 15 check names (#2491). On PostgreSQL 18+, `GENERATED ALWAYS AS (...)` defaults to `VIRTUAL` (`attgenerated = 'v'`). pgColumnar writes no column chunks for virtual generated columns (`src/columnar_write_state.c`), relying on PostgreSQL's rewriter to expand them on `SELECT`. Direct-storage exporters (`export_parquet`, `parallel_export_parquet` and `export_arrow`) bypass the rewriter and read straight from `PgColumnarReadNextRow`, which leaves virtual column slots NULL. Previously every exported Parquet and Arrow file silently carried all-NULL values (and all-NULL Parquet column statistics) for every virtual generated column.
+
+The fix adds `PgColumnarVirtualGenBegin`, `PgColumnarVirtualGenEval` and `PgColumnarVirtualGenEnd` (`src/columnar_index.c`, compiled under `PG_VERSION_NUM >= 180000`, returning `NULL` when a table has no virtual generated columns) and evaluates each virtual generated column via `build_generation_expression` + `ExecPrepareExpr` + `ExecEvalExprSwitchContext` per row in `PgColumnarWriteParquetFileWith` (`src/columnar_parquet.c`) and `pgcolumnar_export_arrow` (`src/columnar_arrow.c`), with cleanup on both normal exit and `PG_CATCH`.
+
+Red on main (`a2dd2c58`) on PostgreSQL 18.7:
+
+| harness | red checks |
+| --- | --- |
+| `test/export_virtual_generated.sh` | 11 of 15 (all 11 virtual export/stats/error arms fail; 3 stored controls and 1 virtual-no-chunk premise pass) |
+| `test/pytest/test_export_virtual_generated.py` | 11 of 15 (same 11 virtual arms fail) |
+
+Ledger: 15 rows on `15;16;17;18;19` (11 dated `2026-12-15` observed red on main `a2dd2c58`, 4 `never`: the 3 `STORED` controls and the 1 virtual-no-chunk premise).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_stored_generated_export_control` | cross-major (15–19) control: `export_parquet`, `parallel_export_parquet` and `export_arrow` export `STORED` generated columns matching `SELECT` |
+| `test_virtual_generated_export` | PostgreSQL 18+: premise that virtual columns store no chunks while base columns do; `export_parquet` (values and FDW-filtered column statistics), `parallel_export_parquet` (single table across multiple row groups and partitioned with a reordered attached leaf), `export_arrow` (`stream` and `file`), `22012` propagation on a failing virtual expression, and `SAVEPOINT` recovery |
+| `test_virtual_generated_export_error_leaves_no_file` | PostgreSQL 18+: failing virtual expression during `export_parquet` or `export_arrow` leaves no output file behind |

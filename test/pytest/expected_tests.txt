@@ -3289,4 +3289,5 @@ guard_tests 967
 # #2503 (OffgridwithJD), merged onto #2499's 4daf523a: 10604 + 20 (test_projection_virtual_generated.py: ten
 # rewrite cases and ten crash-reset cases) = 10624.
 # restated by jdatcmd onto 6ff62e54: 10624 + 16 (this branch's tests) = 10640.
-cluster_tests 10640
+# restated by jdatcmd onto 1bba570e: 10640 + 15 (this branch's tests) = 10655.
+cluster_tests 10655
