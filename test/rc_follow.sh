@@ -414,6 +414,15 @@ both "READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting
 # then waits on b's key UPDATE of the new version, and follows on once b commits.
 both "READ COMMITTED FOR KEY SHARE waiting for a transaction that updated the row's non-key column and then its key away and back returns the new version" \
 	"waits|ok:1|1:1" "" "$U1 UPDATE %s SET id = 0 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;" "$LK FOR KEY SHARE;"
+# The same follow, in a transaction: once its lock returns, a holds the row tags and
+# gates (ROW_TAG 114, ROW_GATE 115) one FOR KEY SHARE of an unchanged row takes, read
+# in APRE, so none on the version b's non-key UPDATE wrote and its key UPDATE replaced.
+# Heap holds nothing on the versions its chain walk fails on, and no advisory lock at all.
+RTAGS="(SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid IN (114, 115))"
+both "READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then waited for a key UPDATE that commits holds row tags on the new version only" \
+	"waits|ok:1:as one row|1:1" "" "$U1 UPDATE %s SET id = 0 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;" \
+	"$LK FOR KEY SHARE; SELECT v || ':' || CASE WHEN $RTAGS = current_setting('rf.base')::bigint THEN 'as one row' ELSE $RTAGS || ' tags, ' || current_setting('rf.base') || ' for one row' END FROM %s WHERE id = 1;" \
+	"BEGIN; $LK FOR KEY SHARE; SELECT set_config('rf.base', $RTAGS::text, false); COMMIT; BEGIN;" "COMMIT;"
 # a chain: c's key UPDATE waits for b's and follows it; a waits for c and follows both
 both "READ COMMITTED UPDATE behind a chain of two committed key UPDATEs updates the last version" \
 	"waits|ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111" "" "$KU2" "$AUG" "" "" "$ROW1" \

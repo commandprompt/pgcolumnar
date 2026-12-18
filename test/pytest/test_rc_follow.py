@@ -203,6 +203,8 @@ ARMS += [
 KU1 = "UPDATE {t} SET id = 0, v = 1 WHERE id = 1"
 KU2 = ["UPDATE {t} SET id = 0, v = 1 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"]
 KROW = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id IN (0, 1)"
+RTAGS = ("(SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' "
+         "AND objsubid IN (114, 115))")
 ARMS += [
     ("READ COMMITTED UPDATE waiting for a key UPDATE that commits updates the new version",
      "waits|ok:UPDATE 1|1:11", "", KU2, AU, {}),
@@ -229,6 +231,17 @@ ARMS += [
     ("READ COMMITTED FOR KEY SHARE waiting for a transaction that updated the row's non-key column and then its key away and back returns the new version",
      "waits|ok:1|1:1", "", [U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"],
      f"{LK} FOR KEY SHARE", {}),
+    # The same follow, in a transaction: once its lock returns, a holds the row tags and
+    # gates (ROW_TAG 114, ROW_GATE 115) one FOR KEY SHARE of an unchanged row takes, read
+    # in pre, so none on the version b's non-key UPDATE wrote and its key UPDATE replaced.
+    # Heap holds nothing on the versions its chain walk fails on, and no advisory lock at all.
+    ("READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then waited for a key UPDATE that commits holds row tags on the new version only",
+     "waits|ok:1:as one row|1:1", "", [U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"],
+     [f"{LK} FOR KEY SHARE",
+      f"SELECT v || ':' || CASE WHEN {RTAGS} = current_setting('rf.base')::bigint THEN 'as one row' "
+      f"ELSE {RTAGS} || ' tags, ' || current_setting('rf.base') || ' for one row' END FROM {{t}} WHERE id = 1"],
+     {"pre": ["BEGIN", f"{LK} FOR KEY SHARE", f"SELECT set_config('rf.base', {RTAGS}::text, false)", "COMMIT", "BEGIN"],
+      "post": "COMMIT"}),
     # a chain: c's key UPDATE waits for b's and follows it; a waits for c and follows both
     ("READ COMMITTED UPDATE behind a chain of two committed key UPDATEs updates the last version",
      "waits|ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111", "", KU2, AUG,

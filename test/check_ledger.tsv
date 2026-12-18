@@ -13103,6 +13103,7 @@ rc_follow	rc_follow	READ COMMITTED DELETE waiting for a recluster that moved the
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for an UPDATE that commits deletes the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then waited for a key UPDATE that commits holds row tags on the new version only	15;16;17;18;19	2026-12-18	phase B mutant: pgcolumnar_follow_forward's handback releases none of the tags it took fresh on the dead versions (i < ntaken && false), so a FOR KEY SHARE keeps a row tag on the version a key UPDATE replaced
 rc_follow	rc_follow	READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED FOR KEY SHARE waiting for a transaction that updated the row's non-key column and then its key away and back returns the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
@@ -13165,6 +13166,7 @@ rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a recluster 
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for an UPDATE that commits deletes the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then waited for a key UPDATE that commits holds row tags on the new version only	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED FOR KEY SHARE waiting for a transaction that updated the row's non-key column and then its key away and back returns the new version	15;16;17;18;19	never	-
