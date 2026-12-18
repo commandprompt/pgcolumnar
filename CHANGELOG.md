@@ -748,6 +748,16 @@ true until the next version shipped.
 
 ### Changed
 
+- **Each session caches a table's storage id (#2518).** So a bulk `DELETE` is
+  about a fifth faster. Every write looked up the storage id by reading the
+  table's metapage through the buffer manager, several times for each row.
+  The id now stays in the session's relcache entry until the table's file
+  changes. On PG 18, a 500k-row `DELETE` went from 607 ms to 467 ms, and a
+  500k-row `UPDATE` from 2309 ms to 2080 ms. A 1000-row `DELETE` reads the
+  table's buffers 3 times instead of 2008. An unlogged table is never cached,
+  because crash recovery changes its storage id in place. New suite
+  `storage_id_cache`, and two arms in `unlogged`.
+
 - **`read_parquet` and the `pgcolumnar_parquet` foreign table bind declared
   columns to file columns by name, not by position (#2109).** Each column of
   the column definition list, or of the foreign table, binds the file column of
