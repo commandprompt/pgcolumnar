@@ -3288,5 +3288,6 @@ guard_tests 967
 # #2499 review (B2, B3): three stale-declaration arms in test_projection_virtual_generated.py, 10601 + 3 = 10604.
 # #2503 (OffgridwithJD), merged onto #2499's 4daf523a: 10604 + 20 (test_projection_virtual_generated.py: ten
 # rewrite cases and ten crash-reset cases) = 10624.
-# restated by jdatcmd onto 6ff62e54: 10624 + 15 (this branch's tests) = 10639.
-cluster_tests 10639
+# restated by jdatcmd onto 6ff62e54: 10624 + 16 (this branch's tests) = 10640.
+# restated by jdatcmd onto 1bba570e: 10640 + 15 (this branch's tests) = 10655.
+cluster_tests 10655
