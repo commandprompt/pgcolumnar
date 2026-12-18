@@ -1242,6 +1242,16 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- A second `UPDATE ... WHERE CURRENT OF` at one cursor position, or a positioned
+  `DELETE` after a positioned `UPDATE`, changed nothing on a columnar table and
+  reported 0 rows, where heap changes the new version (#2513). The write was
+  silently dropped. A positioned statement now follows the row through the
+  forward pointers that non-key UPDATEs record, to the newest version its
+  snapshot can see, as heap follows `t_ctid`. This holds through a cursor
+  declared `FOR UPDATE`, across several UPDATEs, and after another session's
+  committed UPDATE at READ COMMITTED. `currtid2()` returns the newest version's
+  ID too. An UPDATE that changes a key column records its forward pointer too
+  since #2425 phase B, so this also holds after one. See `docs/limitations.md`.
 - `pgcolumnar.expire` no longer drops a row that a running transaction holds a
   row lock on (#2095, step 5). While any row of a group is locked, the group
   is kept for that run, even when all its rows are past retention. A later run

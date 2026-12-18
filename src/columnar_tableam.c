@@ -3269,30 +3269,85 @@ pgcolumnar_tuple_tid_valid(TableScanDesc scan, ItemPointer tid)
 }
 
 /*
+ * pgcolumnar_next_version
+ *		The row number a non-key UPDATE wrote row rowNumber's new version as, or
+ *		0 when none did (#2095, section 6). The pointer is read as heap reads
+ *		t_ctid, whoever wrote it: under a dirty snapshot, so an aborted writer's
+ *		pointer is gone and an open writer's is followed to a version the
+ *		caller's snapshot then judges.
+ */
+static uint64
+pgcolumnar_next_version(uint64 storageId, uint64 rowNumber)
+{
+	SnapshotData dirty;
+	PgColumnarRowForwardFate fate;
+
+	/*
+	 * #2425 M2: found by row number, so a version whose group an online
+	 * rewrite retired still gives its user's pointer. A rewrite's own map is
+	 * not a version: heap's VACUUM FULL cannot run beside an open cursor, and
+	 * a cursor's row a rewrite moved stays as test/current_of.sh pins it.
+	 */
+	InitDirtySnapshot(dirty);
+	if (!PgColumnarRowForwardFind(storageId, rowNumber, &dirty, &fate))
+		return 0;
+	return fate.updateNext;
+}
+
+/*
  * pgcolumnar_tuple_get_latest_tid
  *		The newest version of the row at `tid` that the scan's snapshot can see.
  *		A TID scan asks this for WHERE CURRENT OF, and currtid2() asks it too
- *		(#2100). Unimplemented, both failed with 0A000.
+ *		(#2100), each after table_tuple_get_latest_tid has range-checked the tid
+ *		with tuple_tid_valid.
  *
- *		Heap follows the t_ctid chain from an updated row to its new version.
- *		Columnar keeps no such link: an UPDATE marks the old row number deleted
- *		and inserts the new row elsewhere. So the TID stays where it is, which is
- *		also what heap does when no newer version is visible, and the TID scan
- *		then fetches that row number under its snapshot, as for WHERE ctid = ...
- *		table_tuple_get_latest_tid has range-checked it with tuple_tid_valid.
+ *		As heap_get_latest_tid does (#2513): walk the chain of versions from
+ *		`tid` to its end, and leave `tid` at the last version on it that the
+ *		scan's snapshot (rs_snapshot) can see. A version it cannot see, such as
+ *		one a DELETE or another UPDATE removed, or one written by a later command
+ *		or an open transaction, does not stop the walk, because a later version
+ *		may still be visible; it just never becomes the answer. With no visible
+ *		version past `tid`, `tid` stays where it is.
  *
- *		The cost of having no chain, each pinned by test/current_of.sh: a second
- *		UPDATE ... WHERE CURRENT OF at one cursor position, or one after another
- *		session updated the row and committed (READ COMMITTED), finds the old row
- *		number deleted and changes nothing; currtid2() returns the TID it is
- *		given. Keeping a forward map would cost memory on every UPDATE to serve a
- *		cursor that rarely exists.
+ *		The chain is the forward pointers a non-key UPDATE records (#2095,
+ *		section 6), read from the row_forward catalog only. Both callers begin
+ *		the TID scan first, and scan_begin flushes this backend's delete marks
+ *		for the relation, so the catalog holds this transaction's own pointers
+ *		too: none is left only in the delete-vector buffer (measured: a walk
+ *		that also read the buffer changed no result). It flushed the write
+ *		buffer as well, so every version is on disk, and PgColumnarRowIsLive
+ *		answers for it as the fetch that follows will. Row numbers only grow,
+ *		so a pointer that does not move forward ends the walk, as a bogus
+ *		t_ctid ends heap's.
+ *
+ *		A key UPDATE records no pointer yet (#2425, phase B). Its old version
+ *		ends the chain, and a second UPDATE ... WHERE CURRENT OF after it
+ *		changes nothing. Pinned in test/current_of.sh and listed in
+ *		docs/limitations.md.
  */
+#define PGCOLUMNAR_LATEST_TID_MAX_HOPS 100000
+
 static void
 pgcolumnar_tuple_get_latest_tid(TableScanDesc scan, ItemPointer tid)
 {
-	(void) scan;
-	(void) tid;
+	Relation	rel = scan->rs_rd;
+	Snapshot	snapshot = scan->rs_snapshot;
+	uint64		storageId = PgColumnarStorageId(rel);
+	uint64		row = PgColumnarItemPointerToRowNumber(tid);
+	int			hops;
+
+	for (hops = 0; hops < PGCOLUMNAR_LATEST_TID_MAX_HOPS; hops++)
+	{
+		uint64		next;
+
+		CHECK_FOR_INTERRUPTS();
+		next = pgcolumnar_next_version(storageId, row);
+		if (next <= row)
+			break;
+		row = next;
+		if (PgColumnarRowIsLive(rel, snapshot, row))
+			PgColumnarRowNumberToItemPointer(row, tid);
+	}
 }
 
 /*
@@ -3865,8 +3920,12 @@ static bool pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber
  * so it is read from the latest snapshot itself, not a copy), or when this
  * transaction marks rows, which the own-mark check G1 answers first. So the
  * group's merged marks are kept with the count, this transaction, its
- * subtransaction (an aborted one's flushed marks vanish without a count) and
- * the group's row range. A miss reads them again, after the pin pass E2.
+ * subtransaction and the group's row range. A miss reads them again, after the
+ * pin pass E2. The subtransaction test is belt-and-braces: an aborted
+ * subtransaction's flushed marks vanish, but it took an xid to flush them, and
+ * the abort of a subtransaction with an xid raises the completion count too
+ * (XidCacheRemoveRunningXids, procarray.c, PG 15 to 19), so the count alone
+ * already invalidates the memo (#2471 review).
  */
 static struct
 {
@@ -4683,7 +4742,9 @@ pgcolumnar_follow_release(Relation rel, const FollowTaken *taken, int ntaken,
  *		with FIND_LAST_VERSION a key UPDATE sets *restart to the version it
  *		replaced, and the caller follows its pointer (#2425 B), as
  *		heapam_tuple_lock follows t_ctid after heap_lock_tuple's TM_Updated.
- *		*restart is 0 otherwise.
+ *		*restart is 0 otherwise. Then *handPins holds the group pins this call
+ *		took on the versions it passed, *nHandPins of them, for the caller to
+ *		give back once it has read *restart's fate (#2515).
  */
 /*
  * pgcolumnar_version_in_place
@@ -4824,15 +4885,21 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						  uint64 forward, TransactionId writer, LockTupleMode mode,
 						  LockWaitPolicy wait_policy, uint8 flags,
 						  TM_FailureData *tmfd, TupleTableSlot *slot,
-						  uint64 *restart)
+						  uint64 *restart, PgColumnarPinTaken **handPins,
+						  int *nHandPins)
 {
 	int			hops;
 	FollowTaken *taken = NULL;	/* rows whose tag/gates this call took fresh */
 	int			ntaken = 0;
 	int			maxtaken = 0;
+	PgColumnarPinTaken *pins = NULL;	/* each pin acquisition this call made */
+	int			npins = 0;
+	int			maxpins = 0;
 	TM_Result	result;
 
 	*restart = 0;
+	*handPins = NULL;
+	*nHandPins = 0;
 	for (hops = 0; hops < 100000; hops++)
 	{
 		TM_Result	r;
@@ -4870,7 +4937,16 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		 * for the pin gives back this version's fresh tag and takes it again
 		 * (#2461), so it joins the list only once the pin is held.
 		 */
-		r = PgColumnarRowGroupPin(rel, forward, mode, wait_policy, &fresh);
+		if (npins == maxpins)
+		{
+			maxpins = Max(8, maxpins * 2);
+			pins = pins == NULL ? palloc(sizeof(PgColumnarPinTaken) * maxpins)
+				: repalloc(pins, sizeof(PgColumnarPinTaken) * maxpins);
+		}
+		r = PgColumnarRowGroupPinTaken(rel, forward, mode, wait_policy, &fresh,
+									   &pins[npins]);
+		if (pins[npins].held)
+			npins++;
 		if (fresh != 0)
 		{
 			if (ntaken == maxtaken)
@@ -5037,19 +5113,26 @@ handback:
 	 * #2425 B: the chain goes on past a committed key UPDATE, and the caller
 	 * follows it from *restart. The versions this call passed are dead, so
 	 * it holds nothing on them, as heap's chain walk holds nothing on the
-	 * versions it fails on.
+	 * versions it fails on: their tags go now, and their group pins (#2515)
+	 * go to the caller, which gives them back after it reads *restart's
+	 * fate, as it gives back the first row's.
 	 */
 	{
 		int			i;
 
 		for (i = 0; i < ntaken; i++)
 			PgColumnarRowTagRelease(rel, taken[i].row, mode, taken[i].fresh);
+		*handPins = pins;
+		*nHandPins = npins;
+		pins = NULL;
 	}
 
 done:
 	/* step 4 approval, nit 1: every return frees the list of fresh tags */
 	if (taken != NULL)
 		pfree(taken);
+	if (pins != NULL)
+		pfree(pins);
 	return result;
 }
 
@@ -5097,6 +5180,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	int			hops = 0;
 	uint64		deadRow;		/* the version the follow goes on from */
 	uint64		restart;
+	PgColumnarPinTaken *handPins = NULL;	/* a hand-back's pins, #2515 */
+	int			nHandPins = 0;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
 	tmfd->xmax = InvalidTransactionId;
@@ -5332,7 +5417,8 @@ next_version:
 	{
 		result = pgcolumnar_follow_forward(rel, storageId, rowNumber, forward,
 										   followWriter, mode, wait_policy,
-										   flags, tmfd, slot, &restart);
+										   flags, tmfd, slot, &restart,
+										   &handPins, &nHandPins);
 
 		/*
 		 * #2425 B: a later version's committed key UPDATE. The lock goes on
@@ -5401,6 +5487,17 @@ follow_chain:
 		if (fresh != 0)
 			PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
 		PgColumnarRowGroupPinGiveBack(&pinTaken);
+		if (handPins != NULL)
+		{
+			int			i;
+
+			/* #2515: and the pins a hand-back took on the versions it passed */
+			for (i = 0; i < nHandPins; i++)
+				PgColumnarRowGroupPinGiveBack(&handPins[i]);
+			pfree(handPins);
+			handPins = NULL;
+			nHandPins = 0;
+		}
 
 		/* nit 8: never grant past a chain this long */
 		if (++hops >= 100000)

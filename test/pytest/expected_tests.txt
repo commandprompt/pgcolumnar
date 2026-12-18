@@ -3291,10 +3291,16 @@ guard_tests 967
 # restated by jdatcmd onto 6ff62e54: 10624 + 16 (this branch's tests) = 10640.
 # restated by jdatcmd onto 1bba570e: 10640 + 15 (this branch's tests) = 10655.
 # restated by jdatcmd onto e212fc99: 10655 + 502 (this branch's tests) = 11157.
+# #2513 (OffgridwithJD): 11157 + 17 (test_current_of.py: ten chain tests, heap and columnar for five chains, the
+# flushed-pointer arm, currtid2 from RETURNING 2, the key-UPDATE pair 2, the REPEATABLE READ DELETE pair 2) = 11174.
+# #2514 review B1: + 2 (test_chain_four_updates_heap and _columnar) = 11176.
 # test/2425-rc-follow-arms (OffgridwithJD), merged onto 95eeb252: 11157 + 85 (test_rc_follow.py) = 11242.
 # #2425 phase 1: 11242 + 10 (test_rc_follow.py: three own-mark arms and two race arms, each with heap's control) = 11252.
-# #2425 phase B: 11252 + 32 (test_rc_follow.py: sixteen key-UPDATE arms, each with heap's control) = 11284.
-# #2425 phase B, the follow's dead-version tag: 11284 + 2 (test_rc_follow.py: one arm with heap's control) = 11286.
-# #2425 phase M: 11286 + 23 (test_rc_follow.py: ten rewrite-map arms and two REPEATABLE READ guards, each with heap's
-# control, and the map-prune check) = 11309.
-cluster_tests 11309
+# test/2425-rc-follow-arms merged onto 8d8373b6: 11176 + 85 + 10 (this branch's test_rc_follow.py) = 11271.
+# #2471 review B1, B2: 11271 + 8 (test_rc_follow.py: two own-command skip arms after a nested command, and the followed-lock and retire checks, each with heap's control) = 11279.
+# #2425 phase B: 11279 + 32 (test_rc_follow.py: sixteen key-UPDATE arms, each with heap's control) = 11311.
+# #2425 phase B, the follow's dead-version tag: 11311 + 2 (test_rc_follow.py: one arm with heap's control) = 11313.
+# #2515 review (jdatcmd): 11313 + 8 (test_rc_follow.py: a key-UPDATE follow and a hand-back hold nothing on the dead versions, the lock and retire checks of each, with heap's controls) = 11321.
+# #2425 phase M: 11321 + 23 (test_rc_follow.py: ten rewrite-map arms and two REPEATABLE READ guards, each with heap's
+# control, and the map-prune check) = 11344. Merged onto phase B fd558db6: base bd9f8575 11286, + 35 (phase B since) + 23 (phase M) = 11344.
+cluster_tests 11344

@@ -1205,26 +1205,25 @@ its positioned update is refused (`24000`) and changes no row. Heap's Tid Range 
 is updatable. Left to the planner, such a cursor often reads the range with the
 custom scan and a `ctid` filter instead, which is updatable.
 
-A heap row records where its updated version went. A columnar row does not, and
-an online rewrite moves columnar rows without leaving a forward pointer either.
-Four cases differ from heap because of that:
+A positioned statement follows the row to its newest version, as heap does
+(#2513). A non-key `UPDATE` records where the row's new version went. So a second
+positioned `UPDATE` or `DELETE` at the same cursor position changes the new
+version. This also holds after several updates, and after another session's
+committed update at `READ COMMITTED`. `currtid2()` returns the ID of the newest
+version too. At `REPEATABLE READ` both raise `40001` for a row another session
+changed.
 
-- A second positioned `UPDATE` or `DELETE` after a positioned `UPDATE`, at the same
-  cursor position, changes nothing. Heap changes or deletes the new version.
-- At `READ COMMITTED`, if another session updates the row after the `FETCH` and
-  commits, the positioned `UPDATE` changes nothing. Heap changes the committed
-  version. At `REPEATABLE READ` both raise `40001`.
+One case differs from heap, because no forward pointer is recorded:
+
 - Another session, or the maintenance daemon, can rewrite the table while the
   cursor is open. `pgcolumnar.compact_rewrite` and `pgcolumnar.recluster` do not
-  wait for an open cursor, and they move every row they rewrite. At
-  `READ COMMITTED` the positioned `UPDATE` then changes nothing, and the row keeps
-  its value. At `REPEATABLE READ` it raises `40001`. Heap's `VACUUM FULL` waits for
-  the cursor instead. In the cursor's own session these verbs are refused while
-  the cursor is open.
-- `currtid2()` returns the row ID it is given. Heap returns the ID of the newest
-  version.
+  wait for an open cursor, and they move every row they rewrite without a
+  forward pointer. At `READ COMMITTED` the positioned `UPDATE` then changes
+  nothing, and the row keeps its value. At `REPEATABLE READ` it raises `40001`.
+  Heap's `VACUUM FULL` waits for the cursor instead. In the cursor's own session
+  these verbs are refused while the cursor is open.
 
-At `READ COMMITTED` none of these raises an error. Check the command's row count
+At `READ COMMITTED` it raises no error. Check the command's row count
 where it matters, especially for a cursor held open for a long time.
 
 ## System columns
