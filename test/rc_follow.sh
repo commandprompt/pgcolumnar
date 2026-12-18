@@ -74,11 +74,33 @@ CREATE OR REPLACE FUNCTION rf_pass() RETURNS trigger LANGUAGE plpgsql AS \$\$
 BEGIN
 	IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
 	RETURN NEW;
+END \$\$;
+CREATE OR REPLACE FUNCTION rf_bump(t regclass, i int) RETURNS int LANGUAGE plpgsql VOLATILE AS \$\$
+BEGIN
+	EXECUTE format('UPDATE %s SET v = v + 100 WHERE id = %s', t, i);
+	RETURN 7;
+END \$\$;
+CREATE OR REPLACE FUNCTION rf_bumped(t regclass, i int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS \$\$
+BEGIN
+	RETURN rf_bump(t, i) = 7;
+END \$\$;
+CREATE OR REPLACE FUNCTION rf_bumptrig() RETURNS trigger LANGUAGE plpgsql AS \$\$
+BEGIN
+	IF pg_trigger_depth() < 2 THEN
+		EXECUTE format('UPDATE %s SET v = v + 100 WHERE id = %s', TG_RELID::regclass, NEW.id);
+	END IF;
+	RETURN NEW;
+END \$\$;
+CREATE OR REPLACE FUNCTION rf_pause() RETURNS int LANGUAGE plpgsql VOLATILE AS \$\$
+BEGIN
+	PERFORM pg_advisory_xact_lock(4243);
+	RETURN 0;
 END \$\$;" >/dev/null
 
 # fresh NAME AM [KIND]: 3000 rows. KIND part: partitioned by id at 2000, both
 # partitions on AM; trig: a BEFORE ROW UPDATE OR DELETE trigger that returns the row
-# unchanged.
+# unchanged; bump: a BEFORE ROW UPDATE trigger that updates the row itself (rf_bumptrig);
+# nopk: no primary key.
 fresh() {
 	local t="$1" am="$2" kind="${3:-}" opt=""
 	psql_run "DROP TABLE IF EXISTS ${t}_ct; DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
@@ -88,12 +110,14 @@ fresh() {
 		          CREATE TABLE ${t}_2 PARTITION OF $t FOR VALUES FROM (2000) TO (20000) USING $am;" >/dev/null
 		[ "$am" = pgcolumnar ] && opt="SELECT pgcolumnar.set_options('${t}_1', stripe_row_limit => 1000); SELECT pgcolumnar.set_options('${t}_2', stripe_row_limit => 1000);"
 	else
-		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;" >/dev/null
+		if [ "$kind" = nopk ]; then psql_run "CREATE TABLE $t (id int, v int) USING $am;" >/dev/null
+		else psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;" >/dev/null; fi
 		[ "$am" = pgcolumnar ] && opt="SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);"
 	fi
 	psql_run "$opt INSERT INTO $t SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
 	case "$kind" in
 		trig) psql_run "CREATE TRIGGER ${t}_t BEFORE UPDATE OR DELETE ON $t FOR EACH ROW EXECUTE FUNCTION rf_pass();" >/dev/null ;;
+		bump) psql_run "CREATE TRIGGER ${t}_t BEFORE UPDATE ON $t FOR EACH ROW EXECUTE FUNCTION rf_bumptrig();" >/dev/null ;;
 	esac
 	return 0
 }
@@ -358,6 +382,158 @@ both "READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiti
 # SET reads the target's v, so the old version (0 + 10) and the new one (1 + 10) differ.
 both "READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflicting row that commits updates the new version" \
 	"waits|ok:INSERT 0 1|1:11" "" "$U1" "INSERT INTO %s AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v;"
+
+# ---- 10. a row this transaction's own later command changed (#2425 G1) --------------
+# One session. A volatile function in a's statement, or a BEFORE ROW trigger, updates
+# row 1 in a later command of a's transaction, and then a's statement writes row 1
+# itself. Heap reports TM_SelfModified with cmax the later command, and the executor
+# raises 27000; the write must not take its own later change for another transaction's
+# (40001) or for its own current command's (UPDATE 0).
+# selfarm AM KIND ASQL -> "<a's outcome>|<ROW>"
+selfarm() {
+	local am="$1" kind="$2" asql="$3" t out
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am" "$kind"
+	send a "\\echo <<s$N>>"
+	send a "${asql//%s/$t}"
+	send a "\\echo <<sd$N>>"
+	[ "$(sess_sync a "se$N")" = yes ] || { echo "a never finished"; return; }
+	out="$(span a "s$N" "sd$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	echo "$out|$(q "${ROW1//%s/$t}")"
+}
+selfboth() {
+	local name="$1" want="$2"
+	shift 2
+	N=$((N + 1))
+	check "heap control: $name" "$(selfarm heap "$@")" "$want"
+	N=$((N + 1))
+	check "$name" "$(selfarm pgcolumnar "$@")" "$want"
+}
+selfboth "READ COMMITTED UPDATE of a row a function in its SET updated in a later command fails with 27000" \
+	"27000|1:0" "" "UPDATE %s SET v = rf_bump('%s', id) WHERE id = 1;"
+selfboth "READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000" \
+	"27000|1:0" "" "DELETE FROM %s WHERE id = 1 AND rf_bumped('%s', id);"
+selfboth "READ COMMITTED UPDATE of a row its BEFORE ROW trigger updated in a later command fails with 27000" \
+	"27000|1:0" bump "UPDATE %s SET v = 5 WHERE id = 1;"
+
+# ---- 11. a writer that commits after the precheck (#2425 E4) --------------------------
+# a decides to write row 1, and only then does b write it and commit. The table has no
+# primary key: with one, a's unique serialization holds the row's identity lock from
+# before its publish, and b's UPDATE waits for a instead. On pgcolumnar
+# pgcolumnar.row_lock_count_hold = 'publish' pauses a after its precheck found row 1
+# live and before it publishes its mark; on heap rf_pause() in a's SET waits for g's
+# advisory lock 4243, after a read row 1 and before heap_update. Either way a then waits
+# for b and, once b commits, acts on b's version, as heap does: 0 + 1 (b) + 10 (a).
+# paused NAME: NAME waits in its hold (Extension) or on an advisory lock
+paused() {
+	local i got
+	for i in $(seq 1 200); do
+		got="$(q "SELECT count(*) FROM pg_stat_activity s WHERE s.application_name = 'rf_$1'
+		           AND (s.wait_event_type = 'Extension' OR EXISTS (SELECT 1 FROM pg_locks l
+		                WHERE l.pid = s.pid AND l.locktype = 'advisory' AND NOT l.granted))")"
+		[ "${got:-0}" -gt 0 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+# onxid NAME: NAME waits for another transaction (an ungranted transactionid lock)
+onxid() {
+	local i got
+	for i in $(seq 1 300); do
+		got="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_$1' AND l.locktype = 'transactionid' AND NOT l.granted")"
+		[ "${got:-0}" -gt 0 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+HOLDA="SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'publish';"
+UNHOLD="RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+AUP="UPDATE %s SET v = v + 10 + rf_pause() WHERE id = 1;"
+# The wait in the flushed-mark check, and a third writer that saw a's mark. b's UPDATE
+# ends, so its mark is in the catalog and its shared entry is gone: a publishes and then
+# waits for b. c's UPDATE comes now and waits too, on pgcolumnar for a, whose shared mark
+# it sees. b commits: a withdraws its mark and follows to b's version; c, once a commits,
+# must read row 1 again rather than act on a's withdrawn mark, and follows to a's.
+# -> "a:<paused>,<a waits on a transaction>,<a>|c:<c's wait>,<c>|<ROW>"
+racewait() {
+	local am="$1" t pa xa cw ao co
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am" nopk
+	[ "$am" = heap ] && { send g "BEGIN; SELECT pg_advisory_xact_lock(4243);"; sess_sync g "g$N" >/dev/null; }
+	[ "$am" = pgcolumnar ] && send a "$HOLDA"
+	send a "\\echo <<a$N>>"
+	send a "${AUP//%s/$t}"
+	send a "\\echo <<ad$N>>"
+	pa="$(paused a)"
+	send b "BEGIN; ${U1//%s/$t}"
+	sess_sync b "bd$N" >/dev/null
+	[ "$am" = heap ] && { send g "COMMIT;"; sess_sync g "ge$N" >/dev/null; }
+	xa="$(onxid a)"
+	send c "\\echo <<c$N>>"
+	send c "UPDATE $t SET v = v + 100 WHERE id = 1;"
+	send c "\\echo <<cd$N>>"
+	cw="$(observe c "cd$N")"
+	send b "COMMIT;"
+	sess_sync b "be$N" >/dev/null
+	sess_sync a "ae$N" >/dev/null
+	sess_sync c "ce$N" >/dev/null
+	ao="$(span a "a$N" "ad$N")"
+	case "$ao" in ok*) ;; *) echo "note: $am arm $N: a's error: $ao" >&2; ao="${ao%% *}" ;; esac
+	co="$(span c "c$N" "cd$N")"
+	case "$co" in ok*) ;; *) echo "note: $am arm $N: c's error: $co" >&2; co="${co%% *}" ;; esac
+	send a "$UNHOLD"
+	sess_sync a "au$N" >/dev/null
+	echo "a:$pa,$xa,$ao|c:$cw,$co|$(q "${ROW1//%s/$t}")"
+}
+N=$((N + 1))
+check "heap control: READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last" \
+	"$(racewait heap)" "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111"
+N=$((N + 1))
+check "READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last" \
+	"$(racewait pgcolumnar)" "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111"
+# The wait in the publish: b's mark is still in the shared table when a publishes. g
+# holds FOR KEY SHARE on row 3000, so b's UPDATE tests row 1's tag and, on pgcolumnar,
+# pauses for row_lock_hold_ms at the 'test' hold, after its publish and before its
+# statement ends. a's pause ends inside b's: a publishes, finds b's mark and waits for b.
+# -> "a:<paused>,<a waits on a transaction>,<a>|<ROW>"
+racepublish() {
+	local am="$1" t pa xa ao
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am" nopk
+	send g "BEGIN; SELECT v FROM $t WHERE id = 3000 FOR KEY SHARE;"
+	[ "$am" = heap ] && send g "SELECT pg_advisory_xact_lock(4243);"
+	sess_sync g "g$N" >/dev/null
+	[ "$am" = pgcolumnar ] && send a "$HOLDA"
+	send a "\\echo <<a$N>>"
+	send a "${AUP//%s/$t}"
+	send a "\\echo <<ad$N>>"
+	pa="$(paused a)"
+	[ "$am" = pgcolumnar ] && send b "SET pgcolumnar.row_lock_hold_ms = 6000; SET pgcolumnar.row_lock_count_hold = 'test';"
+	send b "BEGIN; ${U1//%s/$t}"
+	[ "$am" = heap ] && sess_sync b "bd$N" >/dev/null
+	[ "$am" = pgcolumnar ] && [ "$(paused b)" != yes ] && pa="$pa,b never paused"
+	if [ "$am" = heap ]; then send g "COMMIT;"; sess_sync g "ge$N" >/dev/null; fi
+	xa="$(onxid a)"
+	send b "COMMIT;"
+	sess_sync b "be$N" >/dev/null
+	sess_sync a "ae$N" >/dev/null
+	ao="$(span a "a$N" "ad$N")"
+	case "$ao" in ok*) ;; *) echo "note: $am arm $N: a's error: $ao" >&2; ao="${ao%% *}" ;; esac
+	send a "$UNHOLD"
+	sess_sync a "au$N" >/dev/null
+	send b "$UNHOLD"
+	sess_sync b "bu$N" >/dev/null
+	[ "$am" = pgcolumnar ] && { send g "COMMIT;"; sess_sync g "ge$N" >/dev/null; }
+	echo "a:$pa,$xa,$ao|$(q "${ROW1//%s/$t}")"
+}
+N=$((N + 1))
+check "heap control: READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits" \
+	"$(racepublish heap)" "a:yes,yes,ok:UPDATE 1|1:11"
+N=$((N + 1))
+check "READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits" \
+	"$(racepublish pgcolumnar)" "a:yes,yes,ok:UPDATE 1|1:11"
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a

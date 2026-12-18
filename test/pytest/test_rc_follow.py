@@ -67,6 +67,27 @@ CREATE OR REPLACE FUNCTION rf_pass() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
     RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION rf_bump(t regclass, i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    EXECUTE format('UPDATE %s SET v = v + 100 WHERE id = %s', t, i);
+    RETURN 7;
+END $$;
+CREATE OR REPLACE FUNCTION rf_bumped(t regclass, i int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    RETURN rf_bump(t, i) = 7;
+END $$;
+CREATE OR REPLACE FUNCTION rf_bumptrig() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF pg_trigger_depth() < 2 THEN
+        EXECUTE format('UPDATE %s SET v = v + 100 WHERE id = %s', TG_RELID::regclass, NEW.id);
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION rf_pause() RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(4243);
+    RETURN 0;
 END $$;"""
 
 # (name, expected = heap's value, kind, b's SQL, a's SQL, options)
@@ -176,6 +197,35 @@ ARMS += [
 ]
 
 
+# 10. a row this transaction's own later command changed (#2425 G1). One session: a
+# volatile function in the statement, or a BEFORE ROW trigger, updates row 1 in a later
+# command, then the statement writes row 1. Heap reports TM_SelfModified with cmax the
+# later command, and the executor raises 27000. (name, expected, kind, a's SQL)
+SELF_ARMS = [
+    ("READ COMMITTED UPDATE of a row a function in its SET updated in a later command fails with 27000",
+     "27000|1:0", "", "UPDATE {t} SET v = rf_bump('{t}', id) WHERE id = 1"),
+    ("READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000",
+     "27000|1:0", "", "DELETE FROM {t} WHERE id = 1 AND rf_bumped('{t}', id)"),
+    ("READ COMMITTED UPDATE of a row its BEFORE ROW trigger updated in a later command fails with 27000",
+     "27000|1:0", "bump", "UPDATE {t} SET v = 5 WHERE id = 1"),
+]
+
+# 11. a writer that commits after the precheck (#2425 E4). On pgcolumnar the 'publish'
+# hold pauses a after its precheck found row 1 live, before it publishes its mark; on
+# heap rf_pause() in a's SET waits for g's advisory lock 4243, after a read row 1 and
+# before heap_update. Then b writes row 1 and commits, and a acts on b's version.
+RACE_WAIT = ("READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting "
+             "on it, updates b's version, and the third updates the last")
+RACE_PUBLISH = ("READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's "
+                "version once b commits")
+HOLDA = ["SET pgcolumnar.row_lock_hold_ms = 3000", "SET pgcolumnar.row_lock_count_hold = 'publish'"]
+UNHOLD = ["RESET pgcolumnar.row_lock_hold_ms", "RESET pgcolumnar.row_lock_count_hold"]
+AUP = "UPDATE {t} SET v = v + 10 + rf_pause() WHERE id = 1"
+PAUSED = ("SELECT count(*) FROM pg_stat_activity s WHERE s.pid = %s AND (s.wait_event_type = 'Extension' "
+          "OR EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = s.pid AND l.locktype = 'advisory' AND NOT l.granted))")
+ONXID = "SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'transactionid' AND NOT granted"
+
+
 def _list(sql):
     return sql if isinstance(sql, list) else [sql]
 
@@ -204,7 +254,7 @@ def _quiet(dsn, sql):
 
 
 def _fresh(dsn, t, am, kind=""):
-    """3000 rows; kind part (partitioned at 2000) or trig, as the shell's fresh()."""
+    """3000 rows; kind part (partitioned at 2000), trig, bump or nopk, as the shell's fresh()."""
     _quiet(dsn, f"DROP TABLE IF EXISTS {t}_ct")
     _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -216,12 +266,15 @@ def _fresh(dsn, t, am, kind=""):
                 conn.execute(f"SELECT pgcolumnar.set_options('{t}_1', stripe_row_limit => 1000)")
                 conn.execute(f"SELECT pgcolumnar.set_options('{t}_2', stripe_row_limit => 1000)")
         else:
-            conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+            pk = "" if kind == "nopk" else " PRIMARY KEY"
+            conn.execute(f"CREATE TABLE {t} (id int{pk}, v int) USING {am}")
             if am == "pgcolumnar":
                 conn.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
         conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
         if kind == "trig":
             conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION rf_pass()")
+        if kind == "bump":
+            conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION rf_bumptrig()")
 
 
 def _outcome(cur):
@@ -344,6 +397,99 @@ def _scenario(dsn, t, am, kind, bsql, asql, opt):
                 conn.close()
 
 
+def _self(dsn, t, am, kind, asql):
+    """-> "<a's outcome>|<row 1>", one session."""
+    _fresh(dsn, t, am, kind)
+    with psycopg.connect(dsn, autocommit=True) as a:
+        a.execute("SET statement_timeout = '30s'")
+        try:
+            out = _outcome(a.execute(asql.format(t=t)))
+        except psycopg.Error as exc:
+            _note(f"{am} a", exc)
+            out = _err(exc)
+    return f"{out}|{_read(dsn, ROW1.format(t=t))}"
+
+
+def _poll(watch, sql, pid, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if watch.execute(sql, (pid,)).fetchone()[0] > 0:
+            return "yes"
+        time.sleep(0.05)
+    return "timeout"
+
+
+def _race(dsn, t, am, publish):
+    """racewait (publish False) -> "a:<paused>,<a waits on a transaction>,<a>|c:<c's wait>,<c>|<row 1>"
+    racepublish (publish True) -> "a:<paused>,<a waits on a transaction>,<a>|<row 1>"
+
+    racewait: b's UPDATE ends, so its mark is in the catalog: a publishes, then waits for
+    b; c's UPDATE then waits too, on pgcolumnar for a, whose shared mark it sees; b
+    commits; a withdraws its mark and follows to b's version; c, once a commits, reads
+    row 1 again and follows to a's. racepublish: g holds FOR KEY SHARE on row 3000, so
+    b's UPDATE tests row 1's tag and, on pgcolumnar, pauses at the 'test' hold with its
+    mark still in the shared table; a's pause ends inside b's, so a's publish finds b's
+    mark and waits for b. No primary key: with one, a's unique serialization holds the
+    row's identity lock from before its publish, and b's UPDATE waits for a instead."""
+    _fresh(dsn, t, am, "nopk")
+    a, b, c, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(5))
+    ta = tb = tc = threading.Thread(target=lambda: None)
+    tc.start()
+    try:
+        for conn in (a, b, c, g):
+            conn.execute("SET statement_timeout = '30s'")
+        if publish:
+            g.execute("BEGIN")
+            g.execute(f"SELECT v FROM {t} WHERE id = 3000 FOR KEY SHARE")
+        if am == "heap":
+            if not publish:
+                g.execute("BEGIN")
+            g.execute("SELECT pg_advisory_xact_lock(4243)")
+        else:
+            for st in HOLDA:
+                a.execute(st)
+        got = {}
+        ta = _start(a, [AUP.format(t=t)], got, "a", f"{am} a")
+        pa = _poll(watch, PAUSED, a.info.backend_pid, 10)
+        if publish and am == "pgcolumnar":
+            b.execute("SET pgcolumnar.row_lock_hold_ms = 6000")
+            b.execute("SET pgcolumnar.row_lock_count_hold = 'test'")
+        b.execute("BEGIN")
+        tb = _start(b, [U1.format(t=t)], got, "b", f"{am} b")
+        if am == "heap":
+            tb.join(30)
+            g.execute("COMMIT")
+        elif publish:
+            if _poll(watch, PAUSED, b.info.backend_pid, 10) != "yes":
+                pa += ",b never paused"
+        else:
+            tb.join(30)
+        xa = _poll(watch, ONXID, a.info.backend_pid, 15)
+        cw = ""
+        if not publish:
+            tc = _start(c, [f"UPDATE {t} SET v = v + 100 WHERE id = 1"], got, "c", f"{am} c")
+            cw = _watch(watch, c.info.backend_pid, tc)
+        tb.join(30)
+        b.execute("COMMIT")
+        ta.join(60)
+        tc.join(60)
+        if ta.is_alive() or tc.is_alive():
+            return f"a:{pa},{xa},never finished|not read"
+        for st in UNHOLD:
+            a.execute(st)
+            b.execute(st)
+        if publish and am == "pgcolumnar":
+            g.execute("COMMIT")
+        row = _read(dsn, ROW1.format(t=t))
+        if publish:
+            return f"a:{pa},{xa},{got.get('a', 'no outcome')}|{row}"
+        return f"a:{pa},{xa},{got.get('a', 'no outcome')}|c:{cw},{got.get('c', 'no outcome')}|{row}"
+    finally:
+        for conn, th in ((a, ta), (b, tb), (c, tc), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
 @pytest.fixture(scope="module")
 def rf(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -369,6 +515,14 @@ def rf(pgc_cluster):
         for i, (name, _want, kind, bsql, asql, opt) in enumerate(ARMS):
             for am in ("heap", "pgcolumnar"):
                 r[(name, am)] = _scenario(dsn, f"rf{i}_{am[0]}", am, kind, bsql, asql, opt)
+        n = len(ARMS)
+        for i, (name, _want, kind, asql) in enumerate(SELF_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _self(dsn, f"rf{n + i}_{am[0]}", am, kind, asql)
+        n += len(SELF_ARMS)
+        for i, (name, publish) in enumerate(((RACE_WAIT, False), (RACE_PUBLISH, True))):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _race(dsn, f"rf{n + i}_{am[0]}", am, publish)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -396,6 +550,32 @@ def test_rc_follow_heap_control(rf, expect, arm):
 @pytest.mark.parametrize("arm", ARMS, ids=[f"arm{i:02d}" for i in range(len(ARMS))])
 def test_rc_follow_pgcolumnar(rf, expect, arm):
     expect.text(rf[(arm[0], "pgcolumnar")], arm[1], arm[0])
+
+
+@pytest.mark.parametrize("arm", SELF_ARMS, ids=[f"self{i}" for i in range(len(SELF_ARMS))])
+def test_rc_follow_self_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")], arm[1], f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", SELF_ARMS, ids=[f"self{i}" for i in range(len(SELF_ARMS))])
+def test_rc_follow_self_pgcolumnar(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")], arm[1], arm[0])
+
+
+def test_rc_follow_race_wait_heap_control(rf, expect):
+    expect.text(rf[(RACE_WAIT, "heap")], "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111", f"heap control: {RACE_WAIT}")
+
+
+def test_rc_follow_race_wait(rf, expect):
+    expect.text(rf[(RACE_WAIT, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111", RACE_WAIT)
+
+
+def test_rc_follow_race_publish_heap_control(rf, expect):
+    expect.text(rf[(RACE_PUBLISH, "heap")], "a:yes,yes,ok:UPDATE 1|1:11", f"heap control: {RACE_PUBLISH}")
+
+
+def test_rc_follow_race_publish(rf, expect):
+    expect.text(rf[(RACE_PUBLISH, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|1:11", RACE_PUBLISH)
 
 
 def test_rc_follow_no_crash(rf, expect):
