@@ -409,7 +409,7 @@ behaviour, the source of that number is named.
 - [361. test_architecture_map.py: the module map names every source file and every catalog](#361-test_architecture_mappy-the-module-map-names-every-source-file-and-every-catalog)
 - [362. test_objstore_chunked_framing.py: a chunk size that wraps the response bound is refused, and the backend survives](#362-test_objstore_chunked_framingpy-a-chunk-size-that-wraps-the-response-bound-is-refused-and-the-backend-survives)
 - [363. test_arrow_import_encoding.py: import_arrow refuses text that is not valid in the database encoding](#363-test_arrow_import_encodingpy-import_arrow-refuses-text-that-is-not-valid-in-the-database-encoding)
-- [364. test_ci_cluster_timeout.py: the pytest cluster jobs have a timeout with room above their measured time](#364-test_ci_cluster_timeoutpy-the-pytest-cluster-jobs-have-a-timeout-with-room-above-their-measured-time)
+- [364. test_ci_cluster_timeout.py: the pytest cluster jobs and the coverage job have a timeout with room above their measured time](#364-test_ci_cluster_timeoutpy-the-pytest-cluster-jobs-and-the-coverage-job-have-a-timeout-with-room-above-their-measured-time)
 - [365. test_rewrite_snapshot.py: a rewrite inside a REPEATABLE READ transaction does not change what it sees](#365-test_rewrite_snapshotpy-a-rewrite-inside-a-repeatable-read-transaction-does-not-change-what-it-sees)
 - [366. test_vacuum_retire_visibility.py: a reader during lazy VACUUM's retirement does not bring back a deleted row as NULLs](#366-test_vacuum_retire_visibilitypy-a-reader-during-lazy-vacuums-retirement-does-not-bring-back-a-deleted-row-as-nulls)
 - [367. test_vacuum_retire_snapshot.py: a group lazy VACUUM retires stays retired when another session reads it meanwhile](#367-test_vacuum_retire_snapshotpy-a-group-lazy-vacuum-retires-stays-retired-when-another-session-reads-it-meanwhile)
@@ -15942,7 +15942,7 @@ Each refusal reads `<what import_arrow returned, or SQLSTATE message>|<rows stor
 | `test_valid_json_still_imports` | control, parametrized by `json` and `jsonb`: valid JSON holding multibyte UTF-8 imports and reads back |
 | `test_a_nul_byte_is_refused_not_cut` | a value holding a NUL byte is refused with 22021 naming `0x00`. On main before the fix both rows imported |
 
-## 364. test_ci_cluster_timeout.py: the pytest cluster jobs have a timeout with room above their measured time
+## 364. test_ci_cluster_timeout.py: the pytest cluster jobs and the coverage job have a timeout with room above their measured time
 
 The `pytest-cluster` job in `ci.yml` and in `nightly.yml` runs the cluster half of the corpus serially under `timeout-minutes` (#2232). At 40 minutes, PG 17 on #2228 (run 46017483389, attempt 1) was cancelled after 40.25 minutes with every test up to 96% passing. On 2026-11-27 the nightly's PG 18 legs took 39.8 minutes (run 46040381293, x86_64) and 38.9 (run 46032807880, aarch64). Counting the cancelled leg as a lower bound, the slowest job is at least 41 minutes.
 
@@ -15957,12 +15957,20 @@ Removal proof, each failing a test here:
 - the reader without the trailing-comment allowance: `got 'None' want '60'`;
 - the reader taking the first of two keys: `got '60' want 'None'`.
 
+The nightly's `coverage report (PG 18)` job runs the cluster corpus once more, serially, under `--coverage`, and keeps the same rule against its own measurement (#2517). At 90 minutes it was cancelled on 2026-12-18 at 90.27 minutes (run 50292755361, `8d8373b6`). The slowest that finished took 84.7 minutes (run 50054491556). One commit, `238eeb69`, took from 63.9 to 82.6 minutes on four nights. So `COVERAGE_MEASURED_MAX_MINUTES` is 91, the bounds are 137 and 182, and the job uses 150.
+
+Removal proof for the coverage job:
+
+- main's 90: `got '90 < 137' want 'yes'`;
+- 136 or 183: `got '136 < 137'`, `got '183 > 182'`; 137 and 182 pass.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_the_reader_takes_only_the_jobs_own_timeout` | on a fixture: the job-level `timeout-minutes` is read, with or without a trailing comment; a comment line, a step's timeout and the next job's are not; a job without one, a missing job, and a job that gives the key twice read as none |
 | `test_each_cluster_job_timeout_has_its_margin` | `ci.yml` and `nightly.yml`: the pytest-cluster job has exactly one timeout of its own, between 1.5 and 2 times `MEASURED_MAX_MINUTES` |
+| `test_the_coverage_job_timeout_has_its_margin` | `nightly.yml`: the coverage job has exactly one timeout of its own, between 1.5 and 2 times `COVERAGE_MEASURED_MAX_MINUTES` |
 
 ## 365. test_rewrite_snapshot.py: a rewrite inside a REPEATABLE READ transaction does not change what it sees
 
