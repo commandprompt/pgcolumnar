@@ -15,10 +15,10 @@
 # result must equal the heap result: the row the cursor last returned is the row
 # that changed, and only that row.
 #
-# Columnar keeps no forward pointer from an updated row to its new version, so the
-# TID stays where it is. Where heap would follow the chain, columnar finds the old
-# row deleted and changes nothing. Those differences are pinned below and listed in
-# docs/limitations.md.
+# A positioned statement follows the row to its newest version, as heap does (#2513):
+# a non-key UPDATE records a forward pointer, and tuple_get_latest_tid walks them. A
+# key UPDATE records none yet (#2425 phase B), and an online rewrite moves rows
+# without one. Those differences are pinned below and listed in docs/limitations.md.
 #
 # Usage:  test/current_of.sh [PG_CONFIG]
 # Written fresh for pgColumnar.
@@ -296,30 +296,34 @@ for t in h c; do
 	q "UPDATE $t SET v = id::text WHERE v = 'loop';" >/dev/null
 done
 
-# --- where columnar differs from heap: it keeps no forward pointer ------------------------
+# --- the newest version: a non-key UPDATE leaves a forward pointer (#2513) ---------------
 # D1. A second UPDATE ... WHERE CURRENT OF at the same position. Heap follows the
-# first UPDATE's new version and changes it again; columnar finds the row number it
-# points at deleted, so the second UPDATE changes nothing, without an error.
+# first UPDATE's new version and changes it again. Columnar follows the forward pointer
+# the first UPDATE recorded; before #2513 it found the old row number deleted and
+# changed nothing, without an error.
 check "premise: on heap, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again" \
 	"$(positioned h index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "FETCH 42 FROM x;" update2)" \
 	"fetched:42|changed:42,42"
-check "on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes nothing, without an error" \
+check "on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again, as heap does (#2513)" \
 	"$(positioned c index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "FETCH 42 FROM x;" update2)" \
-	"fetched:42|changed:42"
+	"fetched:42|changed:42,42"
 # The same holds for a positioned DELETE after a positioned UPDATE.
 check "premise: on heap, a positioned DELETE after a positioned UPDATE at one position deletes the new version" \
 	"$(positioned h index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "FETCH 43 FROM x;" updel)" \
 	"fetched:43|changed:43,43"
-check "on columnar, a positioned DELETE after a positioned UPDATE at one position deletes nothing, without an error" \
+check "on columnar, a positioned DELETE after a positioned UPDATE at one position deletes the new version, as heap does (#2513)" \
 	"$(positioned c index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "FETCH 43 FROM x;" updel)" \
-	"fetched:43|changed:43"
+	"fetched:43|changed:43,43"
 
 # D2. Another session updates the fetched row and commits before the positioned
-# UPDATE runs, at READ COMMITTED. Heap follows the committed version. The other
+# UPDATE runs, at READ COMMITTED. Both follow the committed version: columnar reads the
+# other session's forward pointer from the catalog (#2513). The other
 # session runs from psql's \! between the FETCH and the UPDATE, so the order is
 # fixed, not timed.
-concurrent() {	# concurrent TABLE [ISOLATION] -> "changed:<ids>|rows77:<v of each row with id 77>" or "error:<SQLSTATE>"
-	local t=$1 iso=${2:-READ COMMITTED} out err other
+concurrent() {	# concurrent TABLE [ISOLATION [OP]] -> "changed:<ids>|rows77:<v of each row with id 77>" or "error:<SQLSTATE>"
+	local t=$1 iso=${2:-READ COMMITTED} op=${3:-update} out err other stmt
+	stmt="UPDATE $t SET v = 'cur' WHERE CURRENT OF x RETURNING 'R:' || id;"
+	[ "$op" = delete ] && stmt="DELETE FROM $t WHERE CURRENT OF x RETURNING 'R:' || id;"
 	other="env PATH='$PGC_BINDIR:$PATH' psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -X -qAt -c \"UPDATE $t SET v = 'other' WHERE id = 77\""
 	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
 		-X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
@@ -328,7 +332,7 @@ ${SHAPE[index]}
 DECLARE x CURSOR FOR SELECT id, v FROM $t WHERE id > 0 ORDER BY id;
 FETCH 77 FROM x;
 \! $other
-UPDATE $t SET v = 'cur' WHERE CURRENT OF x RETURNING 'R:' || id;
+$stmt
 COMMIT;
 SQL
 )"
@@ -340,12 +344,19 @@ SQL
 }
 check "premise: on heap, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes its new version" \
 	"$(concurrent h)" "changed:77|rows77:cur"
-check "on columnar, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes nothing, and the other session's value stays" \
-	"$(concurrent c)" "changed:|rows77:other"
+check "on columnar, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes its new version, as heap does (#2513)" \
+	"$(concurrent c)" "changed:77|rows77:cur"
 for t in h c; do
 	check "on $t, at REPEATABLE READ, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the other session's value stays" \
 		"$(concurrent $t 'REPEATABLE READ')" "error:40001|rows77:other"
 done
+# The snapshot cannot see the other session's version, so the walk must not take it:
+# the DELETE then finds the old version changed and fails, as heap does. Taking the
+# invisible version would delete nothing, without an error.
+check "premise: on heap, at REPEATABLE READ, after another session updates the fetched row and commits, DELETE ... WHERE CURRENT OF fails to serialize (40001)" \
+	"$(concurrent h 'REPEATABLE READ' delete)" "error:40001|rows77:other"
+check "on columnar, at REPEATABLE READ, after another session updates the fetched row and commits, DELETE ... WHERE CURRENT OF fails to serialize (40001), as heap does (#2513)" \
+	"$(concurrent c 'REPEATABLE READ' delete)" "error:40001|rows77:other"
 
 # --- another session's online rewrite, between the FETCH and the UPDATE (D4) ---------
 # compact_rewrite and recluster take SHARE UPDATE EXCLUSIVE, which does not wait for
@@ -418,7 +429,7 @@ check "on columnar, currtid2 refuses an offset past the last a columnar block ho
 q "GRANT USAGE ON SCHEMA public TO co_peon;" >/dev/null
 check "on columnar, currtid2 by a role that may not read the table is refused (42501)" \
 	"$(sqlstate co_peon "SELECT currtid2('c', '(0,1)');")" "42501"
-# D3. currtid2 does not move forward past an UPDATE: the old ctid comes back.
+# D3. currtid2 moves forward past an UPDATE to the new version's ctid (#2513).
 q "CREATE TABLE co_old (t text, old tid);
    INSERT INTO co_old SELECT 'h', ctid FROM h WHERE id = 900;
    INSERT INTO co_old SELECT 'c', ctid FROM c WHERE id = 900;
@@ -426,8 +437,8 @@ q "CREATE TABLE co_old (t text, old tid);
    UPDATE c SET v = 'moved' WHERE id = 900;" >/dev/null
 check "premise: on heap, currtid2 of an updated row's old ctid returns its new ctid" \
 	"$(q "SELECT currtid2('h', old) = (SELECT ctid FROM h WHERE id = 900) FROM co_old WHERE t = 'h';")" "t"
-check "on columnar, currtid2 of an updated row's old ctid returns that old ctid" \
-	"$(q "SELECT currtid2('c', old) = old FROM co_old WHERE t = 'c';" 2>&1)" "t"
+check "on columnar, currtid2 of an updated row's old ctid returns its new ctid, as heap does (#2513)" \
+	"$(q "SELECT currtid2('c', old) = (SELECT ctid FROM c WHERE id = 900) FROM co_old WHERE t = 'c';" 2>&1)" "t"
 q "UPDATE h SET v = id::text WHERE v = 'moved'; UPDATE c SET v = id::text WHERE v = 'moved';" >/dev/null
 
 # --- a small table (#2464) -----------------------------------------------------------
@@ -525,6 +536,115 @@ check "on columnar, the small table's plain SELECT still uses the custom scan (#
 	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At \
 	   -c "EXPLAIN (COSTS OFF) SELECT id FROM sc WHERE id > 3" | grep -oE 'Custom Scan \(PgColumnarScan\)' | head -1)" \
 	"Custom Scan (PgColumnarScan)"
+
+# --- the chain of versions (#2513) -----------------------------------------------------
+# tuple_get_latest_tid walks the forward pointers a non-key UPDATE records, from the
+# cursor's row to the last version the statement's snapshot can see, as
+# heap_get_latest_tid walks t_ctid. Each shape runs on a heap table vh and a columnar
+# table vc with the same rows; id is the primary key, so SET id = ... is a key UPDATE.
+psql_run "CREATE TABLE vh (id int PRIMARY KEY, v int) USING heap WITH (autovacuum_enabled = off);
+CREATE TABLE vc (id int PRIMARY KEY, v int) USING pgcolumnar;
+INSERT INTO vh SELECT g, 0 FROM generate_series(1, 10) g;
+INSERT INTO vc SELECT g, 0 FROM generate_series(1, 10) g;
+ANALYZE vh; ANALYZE vc;" >/dev/null
+
+# chain TABLE CURSOR_SUFFIX STEP... -> "counts:<rows each counted step changed>|row:<id=v of rows 4 and 40>"
+#   or "error:<SQLSTATE>". One transaction, rolled back: a cursor over id = 4 fetches the
+#   row, then each STEP runs in order. uN is UPDATE ... SET v = N WHERE CURRENT OF, d is
+#   DELETE ... WHERE CURRENT OF, k is the key UPDATE SET id = 40 WHERE CURRENT OF, and
+#   fwd counts the table's rows in pgcolumnar.row_forward. Any other step is SQL run as
+#   is and not counted.
+chain() {
+	local t=$1 suffix=$2 sql="" i=0 st out err counts="" n
+	shift 2
+	for st in "$@"; do
+		case "$st" in
+			u[0-9]*) i=$((i + 1)); sql+="UPDATE $t SET v = ${st#u} WHERE CURRENT OF k RETURNING 'S$i:' || id;"$'\n' ;;
+			d) i=$((i + 1)); sql+="DELETE FROM $t WHERE CURRENT OF k RETURNING 'S$i:' || id;"$'\n' ;;
+			k) i=$((i + 1)); sql+="UPDATE $t SET id = 40 WHERE CURRENT OF k RETURNING 'S$i:' || id;"$'\n' ;;
+			fwd) i=$((i + 1)); sql+="SELECT 'S$i:' FROM pgcolumnar.row_forward WHERE storage_id = pgcolumnar.get_storage_id('$t');"$'\n' ;;
+			*) sql+="$st;"$'\n' ;;
+		esac
+	done
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
+BEGIN;
+DECLARE k CURSOR FOR SELECT id, v FROM $t WHERE id = 4 $suffix;
+FETCH 1 FROM k;
+$sql
+SELECT 'V:' || coalesce(string_agg(id || '=' || v, ',' ORDER BY id), 'gone') FROM $t WHERE id IN (4, 40);
+ROLLBACK;
+SQL
+)"
+	err="$(grep -oE '^ERROR:  [0-9A-Z]{5}' <<<"$out" | head -1 | cut -c9-)"
+	[ -n "$err" ] && { echo "error:$err"; return; }
+	for n in $(seq 1 "$i"); do counts+="${counts:+,}$(grep -c "^S$n:" <<<"$out")"; done
+	echo "counts:$counts|row:$(grep '^V:' <<<"$out" | cut -c3-)"
+}
+
+check "premise: on heap, a second UPDATE ... WHERE CURRENT OF after an UPDATE changes the new version" \
+	"$(chain vh "" u1 u2)" "counts:1,1|row:4=2"
+check "on columnar, a second UPDATE ... WHERE CURRENT OF after an UPDATE changes the new version, as heap does (#2513)" \
+	"$(chain vc "" u1 u2)" "counts:1,1|row:4=2"
+check "premise: on heap, through a cursor declared FOR UPDATE, a second UPDATE ... WHERE CURRENT OF after an UPDATE changes the new version" \
+	"$(chain vh "FOR UPDATE" u1 u2)" "counts:1,1|row:4=2"
+check "on columnar, through a cursor declared FOR UPDATE, a second UPDATE ... WHERE CURRENT OF after an UPDATE changes the new version, as heap does (#2513)" \
+	"$(chain vc "FOR UPDATE" u1 u2)" "counts:1,1|row:4=2"
+check "premise: on heap, a DELETE ... WHERE CURRENT OF after an UPDATE deletes the new version" \
+	"$(chain vh "" u1 d)" "counts:1,1|row:gone"
+check "on columnar, a DELETE ... WHERE CURRENT OF after an UPDATE deletes the new version, as heap does (#2513)" \
+	"$(chain vc "" u1 d)" "counts:1,1|row:gone"
+# Two hops: the third UPDATE's walk passes the first new version, which the second
+# UPDATE removed, to the second new version.
+check "premise: on heap, three UPDATEs ... WHERE CURRENT OF in a row each change the newest version" \
+	"$(chain vh "" u1 u2 u3)" "counts:1,1,1|row:4=3"
+check "on columnar, three UPDATEs ... WHERE CURRENT OF in a row each change the newest version, as heap does (#2513)" \
+	"$(chain vc "" u1 u2 u3)" "counts:1,1,1|row:4=3"
+# Three hops: a walk that gives up after two would leave the fourth UPDATE on a
+# removed version, and it would change nothing (#2514 review, B1).
+check "premise: on heap, four UPDATEs ... WHERE CURRENT OF in a row each change the newest version" \
+	"$(chain vh "" u1 u2 u3 u4)" "counts:1,1,1,1|row:4=4"
+check "on columnar, four UPDATEs ... WHERE CURRENT OF in a row each change the newest version, as heap does (#2513)" \
+	"$(chain vc "" u1 u2 u3 u4)" "counts:1,1,1,1|row:4=4"
+# The rolled-back UPDATE's pointer goes with its savepoint, so the old version is the
+# target again; the next UPDATE's own pointer then leads the third to its version.
+check "premise: on heap, after an UPDATE ... WHERE CURRENT OF rolled back to a savepoint, the next one changes the old version and a third the newest" \
+	"$(chain vh "" "SAVEPOINT s" u1 "ROLLBACK TO SAVEPOINT s" u2 u3)" "counts:1,1,1|row:4=3"
+check "on columnar, after an UPDATE ... WHERE CURRENT OF rolled back to a savepoint, the next one changes the old version and a third the newest, as heap does (#2513)" \
+	"$(chain vc "" "SAVEPOINT s" u1 "ROLLBACK TO SAVEPOINT s" u2 u3)" "counts:1,1,1|row:4=3"
+# The pointers are flushed: between the UPDATEs each one before is in the catalog, so
+# the walk reads pgcolumnar.row_forward, not a buffer. The first UPDATE's statement
+# flushed it, and a TID scan's begin flushes this backend's marks of the table too.
+check "on columnar, three UPDATEs ... WHERE CURRENT OF in a row each change the newest version with each earlier one's forward pointer flushed to pgcolumnar.row_forward (#2513)" \
+	"$(chain vc "" fwd u1 fwd u2 fwd u3)" "counts:0,1,1,1,2,1|row:4=3"
+# currtid2 from a function in the UPDATE's own RETURNING list. The function's statement
+# runs at a later command, so its latest snapshot sees the new version. The pointer is
+# flushed only by currtid2's own scan, at that later command, so a snapshot read of the
+# catalog would miss it; the walk reads pointers under a dirty snapshot, as heap reads
+# t_ctid, whoever wrote it.
+psql_run "CREATE TABLE co_saved (t text, old tid);
+INSERT INTO co_saved SELECT 'vh', ctid FROM vh WHERE id = 3;
+INSERT INTO co_saved SELECT 'vc', ctid FROM vc WHERE id = 3;
+CREATE FUNCTION co_latest(rel text) RETURNS tid LANGUAGE plpgsql AS
+\$\$ BEGIN RETURN (SELECT currtid2(rel, old) FROM co_saved WHERE t = rel); END \$\$;" >/dev/null
+in_returning() {	# in_returning TABLE -> "t" when currtid2 in RETURNING gave the new version's ctid
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
+BEGIN;
+UPDATE $1 SET v = 7 WHERE id = 3 RETURNING co_latest('$1') = ctid;
+ROLLBACK;
+SQL
+}
+check "premise: on heap, currtid2 called from the RETURNING list of the UPDATE that moved the row returns its new ctid" \
+	"$(in_returning vh)" "t"
+check "on columnar, currtid2 called from the RETURNING list of the UPDATE that moved the row returns its new ctid, as heap does (#2513)" \
+	"$(in_returning vc)" "t"
+# A key UPDATE records no forward pointer yet (#2425 phase B), so the walk stops at
+# the old version, which the key UPDATE removed: the second UPDATE changes nothing.
+check "premise: on heap, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version" \
+	"$(chain vh "" k u2)" "counts:1,1|row:40=2"
+check "documented: on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes nothing until #2425 phase B records its forward pointer; heap changes the new version" \
+	"$(chain vc "" k u2)" "counts:1,0|row:40=0"
 
 check_num "no backend was terminated by a signal during the cursors" \
 	"$(grep -c 'terminated by signal' "$PGC_LOGFILE")" "0"

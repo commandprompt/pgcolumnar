@@ -10,9 +10,10 @@ the cursor's current row from its scan node's scan slot (tts_tid), so each plan
 shape runs the same cursor on a heap table h and a columnar table c, and the row
 the cursor last returned must be the row that changed, and only it.
 
-Columnar keeps no forward pointer from an updated row to its new version, so the
-TID stays where it is. Where heap would follow the chain, columnar finds the old
-row deleted and changes nothing. Those differences are pinned below.
+A positioned statement follows the row to its newest version, as heap does (#2513):
+a non-key UPDATE records a forward pointer, and tuple_get_latest_tid walks them. A
+key UPDATE records none yet (#2425 phase B), and an online rewrite moves rows
+without one. Those differences are pinned below.
 """
 import functools
 import re
@@ -116,9 +117,11 @@ def _sqlstate(dsn, sql):
         return e.sqlstate
 
 
-def _concurrent(dsn, t, iso="READ COMMITTED"):
+def _concurrent(dsn, t, iso="READ COMMITTED", op="update"):
     """The shell's concurrent: another session updates row 77 and commits between
-    the FETCH and the positioned UPDATE."""
+    the FETCH and the positioned UPDATE, or DELETE with op="delete"."""
+    stmt = (f"DELETE FROM {t} WHERE CURRENT OF x RETURNING id" if op == "delete"
+            else f"UPDATE {t} SET v = 'cur' WHERE CURRENT OF x RETURNING id")
     err, changed = None, []
     try:
         with psycopg.connect(dsn) as a:
@@ -129,7 +132,7 @@ def _concurrent(dsn, t, iso="READ COMMITTED"):
             a.execute("FETCH 77 FROM x").fetchall()
             with psycopg.connect(dsn, autocommit=True) as b:
                 b.execute(f"UPDATE {t} SET v = 'other' WHERE id = 77")
-            changed = [r[0] for r in a.execute(f"UPDATE {t} SET v = 'cur' WHERE CURRENT OF x RETURNING id").fetchall()]
+            changed = [r[0] for r in a.execute(stmt).fetchall()]
             a.commit()
     except psycopg.Error as e:
         err = e.sqlstate
@@ -223,8 +226,8 @@ def _pos(dsn, t, shape, sel, fetches, op):
 
 
 @functools.lru_cache(maxsize=None)
-def _conc(dsn, t, iso="READ COMMITTED"):
-    return _concurrent(dsn, t, iso)
+def _conc(dsn, t, iso="READ COMMITTED", op="update"):
+    return _concurrent(dsn, t, iso, op)
 
 
 @functools.lru_cache(maxsize=None)
@@ -237,7 +240,7 @@ def _currtid2_after_update(dsn):
         c.execute("UPDATE c SET v = 'moved' WHERE id = 900")
         h = c.execute("SELECT currtid2('h', old) = (SELECT ctid FROM h WHERE id = 900) FROM co_old WHERE t = 'h'").fetchone()[0]
         try:
-            cc = "t" if c.execute("SELECT currtid2('c', old) = old FROM co_old WHERE t = 'c'").fetchone()[0] else "f"
+            cc = "t" if c.execute("SELECT currtid2('c', old) = (SELECT ctid FROM c WHERE id = 900) FROM co_old WHERE t = 'c'").fetchone()[0] else "f"
         except psycopg.Error as e:
             cc = f"error:{e.sqlstate}"
         c.execute("UPDATE h SET v = id::text WHERE v = 'moved'")
@@ -503,15 +506,15 @@ def test_plpgsql_loop(co, expect, t):
                 f"on {t}, a PL/pgSQL loop over a cursor updates exactly rows 10, 11 and 12 through WHERE CURRENT OF")
 
 
-# ---- where columnar differs from heap: it keeps no forward pointer
+# ---- the newest version: a non-key UPDATE leaves a forward pointer (#2513)
 def test_second_update_heap(co, expect):
     expect.text(_pos(co["dsn"], "h", "index", IDX, "FETCH 42 FROM x;", "update2"), "fetched:42|changed:42,42",
                 "premise: on heap, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again")
 
 
 def test_second_update_columnar(co, expect):
-    expect.text(_pos(co["dsn"], "c", "index", IDX, "FETCH 42 FROM x;", "update2"), "fetched:42|changed:42",
-                "on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes nothing, without an error")
+    expect.text(_pos(co["dsn"], "c", "index", IDX, "FETCH 42 FROM x;", "update2"), "fetched:42|changed:42,42",
+                "on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again, as heap does (#2513)")
 
 
 def test_update_then_delete_heap(co, expect):
@@ -520,8 +523,8 @@ def test_update_then_delete_heap(co, expect):
 
 
 def test_update_then_delete_columnar(co, expect):
-    expect.text(_pos(co["dsn"], "c", "index", IDX, "FETCH 43 FROM x;", "updel"), "fetched:43|changed:43",
-                "on columnar, a positioned DELETE after a positioned UPDATE at one position deletes nothing, without an error")
+    expect.text(_pos(co["dsn"], "c", "index", IDX, "FETCH 43 FROM x;", "updel"), "fetched:43|changed:43,43",
+                "on columnar, a positioned DELETE after a positioned UPDATE at one position deletes the new version, as heap does (#2513)")
 
 
 def test_concurrent_heap(co, expect):
@@ -531,9 +534,9 @@ def test_concurrent_heap(co, expect):
 
 
 def test_concurrent_columnar(co, expect):
-    expect.text(_conc(co["dsn"], "c"), "changed:|rows77:other",
+    expect.text(_conc(co["dsn"], "c"), "changed:77|rows77:cur",
                 "on columnar, after another session updates the fetched row and commits, "
-                "UPDATE ... WHERE CURRENT OF changes nothing, and the other session's value stays")
+                "UPDATE ... WHERE CURRENT OF changes its new version, as heap does (#2513)")
 
 
 @pytest.mark.parametrize("t", ["h", "c"])
@@ -541,6 +544,21 @@ def test_concurrent_repeatable_read(co, expect, t):
     expect.text(_conc(co["dsn"], t, "REPEATABLE READ"), "error:40001|rows77:other",
                 f"on {t}, at REPEATABLE READ, after another session updates the fetched row and commits, "
                 "UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the other session's value stays")
+
+
+# The snapshot cannot see the other session's version, so the walk must not take it:
+# the DELETE then finds the old version changed and fails, as heap does. Taking the
+# invisible version would delete nothing, without an error.
+def test_concurrent_repeatable_read_delete_heap(co, expect):
+    expect.text(_conc(co["dsn"], "h", "REPEATABLE READ", "delete"), "error:40001|rows77:other",
+                "premise: on heap, at REPEATABLE READ, after another session updates the fetched row and commits, "
+                "DELETE ... WHERE CURRENT OF fails to serialize (40001)")
+
+
+def test_concurrent_repeatable_read_delete_columnar(co, expect):
+    expect.text(_conc(co["dsn"], "c", "REPEATABLE READ", "delete"), "error:40001|rows77:other",
+                "on columnar, at REPEATABLE READ, after another session updates the fetched row and commits, "
+                "DELETE ... WHERE CURRENT OF fails to serialize (40001), as heap does (#2513)")
 
 
 # ---- another session's online rewrite, between the FETCH and the UPDATE (D4)
@@ -622,7 +640,7 @@ def test_currtid2_heap_after_update(co, expect):
 
 def test_currtid2_columnar_after_update(co, expect):
     expect.text(_currtid2_after_update(co["dsn"])[1], "t",
-                "on columnar, currtid2 of an updated row's old ctid returns that old ctid")
+                "on columnar, currtid2 of an updated row's old ctid returns its new ctid, as heap does (#2513)")
 
 
 # ---- a small table (#2464): the UPDATE's scan must be the Tid Scan, as on heap
@@ -740,6 +758,170 @@ def test_small_select_keeps_the_custom_scan(small, expect):
     expect.text("Custom Scan (PgColumnarScan)" if "Custom Scan (PgColumnarScan)" in plan else plan,
                 "Custom Scan (PgColumnarScan)",
                 "on columnar, the small table's plain SELECT still uses the custom scan (#2464)")
+
+
+
+# ---- the chain of versions (#2513)
+# tuple_get_latest_tid walks the forward pointers a non-key UPDATE records, from the
+# cursor's row to the last version the statement's snapshot can see, as
+# heap_get_latest_tid walks t_ctid. Each shape runs on a heap table vh and a columnar
+# table vc with the same rows; id is the primary key, so SET id = ... is a key UPDATE.
+@pytest.fixture(scope="module")
+def vt(co):
+    with psycopg.connect(co["dsn"], autocommit=True) as c:
+        c.execute("CREATE TABLE vh (id int PRIMARY KEY, v int) USING heap WITH (autovacuum_enabled = off)")
+        c.execute("CREATE TABLE vc (id int PRIMARY KEY, v int) USING pgcolumnar")
+        for t in ("vh", "vc"):
+            c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 10) g")
+            c.execute(f"ANALYZE {t}")
+        c.execute("CREATE TABLE co_saved (t text, old tid)")
+        for t in ("vh", "vc"):
+            c.execute(f"INSERT INTO co_saved SELECT '{t}', ctid FROM {t} WHERE id = 3")
+        c.execute("CREATE FUNCTION co_latest(rel text) RETURNS tid LANGUAGE plpgsql AS "
+                  "$$ BEGIN RETURN (SELECT currtid2(rel, old) FROM co_saved WHERE t = rel); END $$")
+    return co["dsn"]
+
+
+def _chain(dsn, t, suffix, *steps):
+    """The shell's chain: "counts:<rows each counted step changed>|row:<id=v of rows 4
+    and 40>", or "error:<SQLSTATE>". uN is UPDATE ... SET v = N WHERE CURRENT OF, d is
+    DELETE ... WHERE CURRENT OF, k is the key UPDATE SET id = 40, and fwd counts the
+    table's rows in pgcolumnar.row_forward. Any other step is SQL run as is."""
+    counts = []
+    try:
+        with psycopg.connect(dsn) as c:	# one transaction, rolled back
+            c.execute(f"DECLARE k CURSOR FOR SELECT id, v FROM {t} WHERE id = 4 {suffix}")
+            c.execute("FETCH 1 FROM k").fetchall()
+            for st in steps:
+                if re.fullmatch(r"u\d+", st):
+                    counts.append(len(c.execute(f"UPDATE {t} SET v = {st[1:]} WHERE CURRENT OF k RETURNING id").fetchall()))
+                elif st == "d":
+                    counts.append(len(c.execute(f"DELETE FROM {t} WHERE CURRENT OF k RETURNING id").fetchall()))
+                elif st == "k":
+                    counts.append(len(c.execute(f"UPDATE {t} SET id = 40 WHERE CURRENT OF k RETURNING id").fetchall()))
+                elif st == "fwd":
+                    counts.append(c.execute("SELECT count(*) FROM pgcolumnar.row_forward "
+                                            f"WHERE storage_id = pgcolumnar.get_storage_id('{t}')").fetchone()[0])
+                else:
+                    c.execute(st)
+            row = c.execute(f"SELECT coalesce(string_agg(id || '=' || v, ',' ORDER BY id), 'gone') FROM {t} "
+                            "WHERE id IN (4, 40)").fetchone()[0]
+            c.rollback()
+    except psycopg.Error as e:
+        return f"error:{e.sqlstate}"
+    return f"counts:{','.join(map(str, counts))}|row:{row}"
+
+
+def test_chain_second_update_heap(vt, expect):
+    expect.text(_chain(vt, "vh", "", "u1", "u2"), "counts:1,1|row:4=2",
+                "premise: on heap, a second UPDATE ... WHERE CURRENT OF after an UPDATE changes the new version")
+
+
+def test_chain_second_update_columnar(vt, expect):
+    expect.text(_chain(vt, "vc", "", "u1", "u2"), "counts:1,1|row:4=2",
+                "on columnar, a second UPDATE ... WHERE CURRENT OF after an UPDATE changes the new version, as heap does (#2513)")
+
+
+def test_chain_for_update_heap(vt, expect):
+    expect.text(_chain(vt, "vh", "FOR UPDATE", "u1", "u2"), "counts:1,1|row:4=2",
+                "premise: on heap, through a cursor declared FOR UPDATE, a second UPDATE ... WHERE CURRENT OF after an UPDATE changes the new version")
+
+
+def test_chain_for_update_columnar(vt, expect):
+    expect.text(_chain(vt, "vc", "FOR UPDATE", "u1", "u2"), "counts:1,1|row:4=2",
+                "on columnar, through a cursor declared FOR UPDATE, a second UPDATE ... WHERE CURRENT OF after an UPDATE changes the new version, as heap does (#2513)")
+
+
+def test_chain_delete_after_update_heap(vt, expect):
+    expect.text(_chain(vt, "vh", "", "u1", "d"), "counts:1,1|row:gone",
+                "premise: on heap, a DELETE ... WHERE CURRENT OF after an UPDATE deletes the new version")
+
+
+def test_chain_delete_after_update_columnar(vt, expect):
+    expect.text(_chain(vt, "vc", "", "u1", "d"), "counts:1,1|row:gone",
+                "on columnar, a DELETE ... WHERE CURRENT OF after an UPDATE deletes the new version, as heap does (#2513)")
+
+
+# Two hops: the third UPDATE's walk passes the first new version, which the second
+# UPDATE removed, to the second new version.
+def test_chain_three_updates_heap(vt, expect):
+    expect.text(_chain(vt, "vh", "", "u1", "u2", "u3"), "counts:1,1,1|row:4=3",
+                "premise: on heap, three UPDATEs ... WHERE CURRENT OF in a row each change the newest version")
+
+
+def test_chain_three_updates_columnar(vt, expect):
+    expect.text(_chain(vt, "vc", "", "u1", "u2", "u3"), "counts:1,1,1|row:4=3",
+                "on columnar, three UPDATEs ... WHERE CURRENT OF in a row each change the newest version, as heap does (#2513)")
+
+
+# Three hops: a walk that gives up after two would leave the fourth UPDATE on a
+# removed version, and it would change nothing (#2514 review, B1).
+def test_chain_four_updates_heap(vt, expect):
+    expect.text(_chain(vt, "vh", "", "u1", "u2", "u3", "u4"), "counts:1,1,1,1|row:4=4",
+                "premise: on heap, four UPDATEs ... WHERE CURRENT OF in a row each change the newest version")
+
+
+def test_chain_four_updates_columnar(vt, expect):
+    expect.text(_chain(vt, "vc", "", "u1", "u2", "u3", "u4"), "counts:1,1,1,1|row:4=4",
+                "on columnar, four UPDATEs ... WHERE CURRENT OF in a row each change the newest version, as heap does (#2513)")
+
+
+# The rolled-back UPDATE's pointer goes with its savepoint, so the old version is the
+# target again; the next UPDATE's own pointer then leads the third to its version.
+def test_chain_savepoint_heap(vt, expect):
+    expect.text(_chain(vt, "vh", "", "SAVEPOINT s", "u1", "ROLLBACK TO SAVEPOINT s", "u2", "u3"), "counts:1,1,1|row:4=3",
+                "premise: on heap, after an UPDATE ... WHERE CURRENT OF rolled back to a savepoint, the next one changes the old version and a third the newest")
+
+
+def test_chain_savepoint_columnar(vt, expect):
+    expect.text(_chain(vt, "vc", "", "SAVEPOINT s", "u1", "ROLLBACK TO SAVEPOINT s", "u2", "u3"), "counts:1,1,1|row:4=3",
+                "on columnar, after an UPDATE ... WHERE CURRENT OF rolled back to a savepoint, the next one changes the old version and a third the newest, as heap does (#2513)")
+
+
+# The pointers are flushed: between the UPDATEs each one before is in the catalog, so
+# the walk reads pgcolumnar.row_forward, not a buffer. The first UPDATE's statement
+# flushed it, and a TID scan's begin flushes this backend's marks of the table too.
+def test_chain_pointers_are_flushed(vt, expect):
+    expect.text(_chain(vt, "vc", "", "fwd", "u1", "fwd", "u2", "fwd", "u3"), "counts:0,1,1,1,2,1|row:4=3",
+                "on columnar, three UPDATEs ... WHERE CURRENT OF in a row each change the newest version with each earlier one's forward pointer flushed to pgcolumnar.row_forward (#2513)")
+
+
+# currtid2 from a function in the UPDATE's own RETURNING list. The function's statement
+# runs at a later command, so its latest snapshot sees the new version. The pointer is
+# flushed only by currtid2's own scan, at that later command, so a snapshot read of the
+# catalog would miss it; the walk reads pointers under a dirty snapshot, as heap reads
+# t_ctid, whoever wrote it.
+def _in_returning(dsn, t):
+    try:
+        with psycopg.connect(dsn) as c:
+            got = c.execute(f"UPDATE {t} SET v = 7 WHERE id = 3 RETURNING co_latest('{t}') = ctid").fetchone()[0]
+            c.rollback()
+    except psycopg.Error as e:
+        return f"error:{e.sqlstate}"
+    return "t" if got is True else "f" if got is False else str(got)
+
+
+def test_currtid2_in_returning_heap(vt, expect):
+    expect.text(_in_returning(vt, "vh"), "t",
+                "premise: on heap, currtid2 called from the RETURNING list of the UPDATE that moved the row returns its new ctid")
+
+
+def test_currtid2_in_returning_columnar(vt, expect):
+    expect.text(_in_returning(vt, "vc"), "t",
+                "on columnar, currtid2 called from the RETURNING list of the UPDATE that moved the row returns its new ctid, as heap does (#2513)")
+
+
+# A key UPDATE records no forward pointer yet (#2425 phase B), so the walk stops at
+# the old version, which the key UPDATE removed: the second UPDATE changes nothing.
+def test_chain_after_key_update_heap(vt, expect):
+    expect.text(_chain(vt, "vh", "", "k", "u2"), "counts:1,1|row:40=2",
+                "premise: on heap, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version")
+
+
+def test_chain_after_key_update_columnar(vt, expect):
+    expect.text(_chain(vt, "vc", "", "k", "u2"), "counts:1,0|row:40=0",
+                "documented: on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes nothing "
+                "until #2425 phase B records its forward pointer; heap changes the new version")
 
 
 def test_no_backend_crashed_during_the_cursors(co, expect):
