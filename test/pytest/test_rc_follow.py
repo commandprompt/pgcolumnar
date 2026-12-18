@@ -676,9 +676,17 @@ FKH_LOCKS = ("READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and th
              "holds no lock on the dead versions, and holds the new one")
 FKH_RETIRE = ("READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version "
               "leaves the dead versions for a rewrite to retire while it is still open")
+FKH2_LOCKS = ("READ COMMITTED FOR KEY SHARE that followed two non-key UPDATEs and then a key UPDATE to the new "
+              "version holds no lock on the dead versions, and holds the new one")
+FKH2_RETIRE = ("READ COMMITTED FOR KEY SHARE that followed two non-key UPDATEs and then a key UPDATE to the new "
+               "version leaves the dead versions for a rewrite to retire while it is still open")
+# handback2: the hand-back passes two versions, so it holds two pins to give back; a
+# give-back of only the first leaves one (#2515 review, B1, HBPINONE).
 FK_ARMS = [
     (FK_LOCKS, FK_RETIRE, KU2, "UPDATE"),
     (FKH_LOCKS, FKH_RETIRE, [U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"], "KEY SHARE"),
+    (FKH2_LOCKS, FKH2_RETIRE,
+     [U1, U1, "UPDATE {t} SET id = 0 WHERE id = 1", "UPDATE {t} SET id = 1 WHERE id = 0"], "KEY SHARE"),
 ]
 GROUP_OF = ("SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = %s "
             "AND %s >= first_row_number AND %s < first_row_number + row_count")
@@ -864,22 +872,22 @@ def test_rc_follow_followed_retire(rf, expect):
 
 
 
-@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback"])
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback", "handback2"])
 def test_rc_follow_key_followed_lock_heap_control(rf, expect, arm):
     expect.text(rf[(arm[0], "heap")], "waits|ok:1|dead:0|nowait:55P03", f"heap control: {arm[0]}")
 
 
-@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback"])
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback", "handback2"])
 def test_rc_follow_key_followed_lock(rf, expect, arm):
     expect.text(rf[(arm[0], "pgcolumnar")], "waits|ok:1|dead:0|nowait:55P03", arm[0])
 
 
-@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback"])
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback", "handback2"])
 def test_rc_follow_key_followed_retire_heap_control(rf, expect, arm):
     expect.text(rf[(arm[1], "heap")], "retired|1:1", f"heap control: {arm[1]}")
 
 
-@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback"])
+@pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback", "handback2"])
 def test_rc_follow_key_followed_retire(rf, expect, arm):
     expect.text(rf[(arm[1], "pgcolumnar")], "retired|1:1", arm[1])
 

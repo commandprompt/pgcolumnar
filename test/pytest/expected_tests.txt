@@ -3301,4 +3301,5 @@ guard_tests 967
 # #2425 phase B: 11279 + 32 (test_rc_follow.py: sixteen key-UPDATE arms, each with heap's control) = 11311.
 # #2425 phase B, the follow's dead-version tag: 11311 + 2 (test_rc_follow.py: one arm with heap's control) = 11313.
 # #2515 review (jdatcmd): 11313 + 8 (test_rc_follow.py: a key-UPDATE follow and a hand-back hold nothing on the dead versions, the lock and retire checks of each, with heap's controls) = 11321.
-cluster_tests 11321
+# #2515 review B1 (handback2): rc_follow's section 13 gains a hand-back past two versions, 4 tests (lock and retire, each with a heap control): 11321 + 4 = 11325.
+cluster_tests 11325
