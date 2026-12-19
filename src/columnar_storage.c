@@ -233,10 +233,15 @@ PgColumnarReadMetapage(Relation rel, PgColumnarMetapage *meta)
  * The storage id changes only with the relation's file: a rewrite, TRUNCATE
  * or a new file of any kind writes a new metapage into a new file. Every such
  * change sends a relcache invalidation, which frees rd_amcache before this
- * backend next opens the relation; the physical id in the entry also catches
- * a change this backend makes itself before that (the old file's answer stays
- * right for the old file). A TRUNCATE rolled back to a savepoint gives the old
- * file back, and its invalidation clears the entry too.
+ * backend next opens the relation. That invalidation is what keeps the entry
+ * right, and test/storage_id_cache.sh tests it. A TRUNCATE rolled back to a
+ * savepoint gives the old file back, and its invalidation clears the entry too.
+ *
+ * The physical id kept in the entry is a backstop, not the mechanism. It
+ * covers a change of file this backend makes itself, if anything reads the
+ * storage id before the backend processes that change's invalidation. No
+ * test reaches that window: a mutant without the comparison passes every arm
+ * (TESTS.md section 462, NOLOC).
  *
  * The one change in place: crash recovery resets an unlogged relation to its
  * init fork, which names no storage, and the first writer then moves it to a
