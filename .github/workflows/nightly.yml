@@ -406,7 +406,9 @@ jobs:
   coverage:
     name: coverage report (PG 18)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # 1.5 to 2 times the slowest measured job (#2517): see
+    # COVERAGE_MEASURED_MAX_MINUTES in test/pytest/test_ci_cluster_timeout.py.
+    timeout-minutes: 150
     # A FIRE DRILL SKIPS THE HEAVY GATES. The drill exists to prove the reporter
     # fires, and a proof that costs a full deep gate is one nobody re-runs -- which
     # is how a notifier goes back to never having been seen to fire. `skipped` is

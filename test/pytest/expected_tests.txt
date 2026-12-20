@@ -413,7 +413,7 @@
 # which the per-suite guards parametrise over) = 967. Its pytest twin adds none: the guard
 # files parametrise over the SHELL corpus, so collection is 967 either side of the twin,
 # measured both ways.
-guard_tests 967
+guard_tests 968
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3308,4 +3308,9 @@ guard_tests 967
 # #2515 review B1 (handback2): rc_follow's section 13 gains a hand-back past two versions, 4 tests (lock and retire, each with a heap control): 11321 + 4 = 11325.
 # Merged phase B 326404c0 into phase M: 11347 + 4 (phase B's handback2) = 11351.
 # #2516 review B2 (MAPRANGE): 11351 + 2 (test_rc_follow.py: a map's range, its premise and the check) = 11353.
-cluster_tests 11353
+# #2518 (jdatcmd): 11176 + 12 (test_storage_id_cache.py) + 2 (test_unlogged.py: the storage id arm and its heap
+# control) = 11190.
+# #2526 (OffgridwithJD): 11190 + 49 (test_rr_key_share.py: eleven arms on heap and columnar at REPEATABLE READ and
+# SERIALIZABLE 44, the two READ COMMITTED controls on both 4, the crash check 1) = 11239.
+# Merged #2526's tests onto #2516 855ecc45: 11353 + 14 (#2518: 12 + 2) + 49 (#2526) = 11416.
+cluster_tests 11416

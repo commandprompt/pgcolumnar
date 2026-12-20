@@ -409,7 +409,7 @@ behaviour, the source of that number is named.
 - [361. test_architecture_map.py: the module map names every source file and every catalog](#361-test_architecture_mappy-the-module-map-names-every-source-file-and-every-catalog)
 - [362. test_objstore_chunked_framing.py: a chunk size that wraps the response bound is refused, and the backend survives](#362-test_objstore_chunked_framingpy-a-chunk-size-that-wraps-the-response-bound-is-refused-and-the-backend-survives)
 - [363. test_arrow_import_encoding.py: import_arrow refuses text that is not valid in the database encoding](#363-test_arrow_import_encodingpy-import_arrow-refuses-text-that-is-not-valid-in-the-database-encoding)
-- [364. test_ci_cluster_timeout.py: the pytest cluster jobs have a timeout with room above their measured time](#364-test_ci_cluster_timeoutpy-the-pytest-cluster-jobs-have-a-timeout-with-room-above-their-measured-time)
+- [364. test_ci_cluster_timeout.py: the pytest cluster jobs and the coverage job have a timeout with room above their measured time](#364-test_ci_cluster_timeoutpy-the-pytest-cluster-jobs-and-the-coverage-job-have-a-timeout-with-room-above-their-measured-time)
 - [365. test_rewrite_snapshot.py: a rewrite inside a REPEATABLE READ transaction does not change what it sees](#365-test_rewrite_snapshotpy-a-rewrite-inside-a-repeatable-read-transaction-does-not-change-what-it-sees)
 - [366. test_vacuum_retire_visibility.py: a reader during lazy VACUUM's retirement does not bring back a deleted row as NULLs](#366-test_vacuum_retire_visibilitypy-a-reader-during-lazy-vacuums-retirement-does-not-bring-back-a-deleted-row-as-nulls)
 - [367. test_vacuum_retire_snapshot.py: a group lazy VACUUM retires stays retired when another session reads it meanwhile](#367-test_vacuum_retire_snapshotpy-a-group-lazy-vacuum-retires-stays-retired-when-another-session-reads-it-meanwhile)
@@ -508,6 +508,8 @@ behaviour, the source of that number is named.
 - [460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#460-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
 - [461. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#461-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
 - [462. test_rc_follow.py: READ COMMITTED follows the update chain, as heap does ](#462-test_rc_followpy-read-committed-follows-the-update-chain-as-heap-does)
+- [463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage](#463-test_storage_id_cachepy-each-session-caches-a-tables-storage-id-and-the-cache-follows-every-change-of-the-tables-storage)
+- [464. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results](#464-test_rr_key_sharepy-for-key-share-and-a-foreign-key-check-at-repeatable-read-after-a-concurrent-non-key-update-give-heaps-results)
 
 ## 1. How to read a test in here
 
@@ -15943,7 +15945,7 @@ Each refusal reads `<what import_arrow returned, or SQLSTATE message>|<rows stor
 | `test_valid_json_still_imports` | control, parametrized by `json` and `jsonb`: valid JSON holding multibyte UTF-8 imports and reads back |
 | `test_a_nul_byte_is_refused_not_cut` | a value holding a NUL byte is refused with 22021 naming `0x00`. On main before the fix both rows imported |
 
-## 364. test_ci_cluster_timeout.py: the pytest cluster jobs have a timeout with room above their measured time
+## 364. test_ci_cluster_timeout.py: the pytest cluster jobs and the coverage job have a timeout with room above their measured time
 
 The `pytest-cluster` job in `ci.yml` and in `nightly.yml` runs the cluster half of the corpus serially under `timeout-minutes` (#2232). At 40 minutes, PG 17 on #2228 (run 46017483389, attempt 1) was cancelled after 40.25 minutes with every test up to 96% passing. On 2026-11-27 the nightly's PG 18 legs took 39.8 minutes (run 46040381293, x86_64) and 38.9 (run 46032807880, aarch64). Counting the cancelled leg as a lower bound, the slowest job is at least 41 minutes.
 
@@ -15958,12 +15960,20 @@ Removal proof, each failing a test here:
 - the reader without the trailing-comment allowance: `got 'None' want '60'`;
 - the reader taking the first of two keys: `got '60' want 'None'`.
 
+The nightly's `coverage report (PG 18)` job runs the cluster corpus once more, serially, under `--coverage`, and keeps the same rule against its own measurement (#2517). At 90 minutes it was cancelled on 2026-12-18 at 90.27 minutes (run 50292755361, `8d8373b6`). The slowest that finished took 84.7 minutes (run 50054491556). One commit, `238eeb69`, took from 63.9 to 82.6 minutes on four nights. So `COVERAGE_MEASURED_MAX_MINUTES` is 91, the bounds are 137 and 182, and the job uses 150.
+
+Removal proof for the coverage job:
+
+- main's 90: `got '90 < 137' want 'yes'`;
+- 136 or 183: `got '136 < 137'`, `got '183 > 182'`; 137 and 182 pass.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_the_reader_takes_only_the_jobs_own_timeout` | on a fixture: the job-level `timeout-minutes` is read, with or without a trailing comment; a comment line, a step's timeout and the next job's are not; a job without one, a missing job, and a job that gives the key twice read as none |
 | `test_each_cluster_job_timeout_has_its_margin` | `ci.yml` and `nightly.yml`: the pytest-cluster job has exactly one timeout of its own, between 1.5 and 2 times `MEASURED_MAX_MINUTES` |
+| `test_the_coverage_job_timeout_has_its_margin` | `nightly.yml`: the coverage job has exactly one timeout of its own, between 1.5 and 2 times `COVERAGE_MEASURED_MAX_MINUTES` |
 
 ## 365. test_rewrite_snapshot.py: a rewrite inside a REPEATABLE READ transaction does not change what it sees
 
@@ -16549,7 +16559,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build: 
 
 ## 379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them
 
-The twin of `test/unlogged.sh`, with the same 37 check names (#2105). `set_new_filelocator` refused `RELPERSISTENCE_UNLOGGED`, so `CREATE UNLOGGED TABLE ... USING pgcolumnar`, `SET UNLOGGED` and `SET ACCESS METHOD pgcolumnar` on an unlogged heap table failed. It now writes an init fork whose metapage names storage id 0 with `unloggedReset` set, WAL-logged. After a crash the main fork is that page, so the table reads empty although its old catalog rows survive in the logged catalogs, and its first write moves it to a fresh storage id (`PgColumnarPrepareUnloggedWrite`): it deletes the old rows and load fingerprints and records the declared projections again. A private primary, because the arms stop it cleanly and immediately. WAL is counted with `pg_waldump --relation --fork` over the table's own file.
+The twin of `test/unlogged.sh`, with the same 39 check names (#2105, and two from #2518). `set_new_filelocator` refused `RELPERSISTENCE_UNLOGGED`, so `CREATE UNLOGGED TABLE ... USING pgcolumnar`, `SET UNLOGGED` and `SET ACCESS METHOD pgcolumnar` on an unlogged heap table failed. It now writes an init fork whose metapage names storage id 0 with `unloggedReset` set, WAL-logged. After a crash the main fork is that page, so the table reads empty although its old catalog rows survive in the logged catalogs, and its first write moves it to a fresh storage id (`PgColumnarPrepareUnloggedWrite`): it deletes the old rows and load fingerprints and records the declared projections again. A private primary, because the arms stop it cleanly and immediately. WAL is counted with `pg_waldump --relation --fork` over the table's own file.
 
 Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 are red; the two premises and the logged-table control stay green. With no init fork, 14 are red; with an init fork that names the main fork's storage id and no reset flag, 12; with the move keeping the old storage and load fingerprints, 3 (the old rows, the dedup reload and the second cycle); with an aborted move taken as finished, 2 (the projection after the rolled-back first write, and the old rows); with page writes that skip WAL for a relation created in the transaction, 1 (the table made `SET LOGGED` loses its rows in the crash).
 
@@ -16590,6 +16600,8 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_partitions_take_rows` | the parent takes rows into the partitions after the crash |
 | `test_second_crash` | a second immediate stop empties the table again |
 | `test_second_crash_takes_rows` | it takes rows again, with its index and projection, and the storage of the first cycle is deleted |
+| `test_heap_first_write_after_crash` | heap control: after the second crash a session's first write to a reset unlogged heap table succeeds |
+| `test_storage_id_then_write_after_crash` | after the second crash, one session asks for the reset table's storage id (0), then writes, which moves the table to a fresh storage in place; the write succeeds, the session's next `get_storage_id` is not 0, and the rows are there. Added with the storage id cache (#2518, section 462): a session that cached the 0 handed it to the catalog writers (`XX000`) |
 | `test_premise_the_crash_emptied_uc` | premise: the second crash emptied `uc` before anything wrote to it |
 | `test_concurrent_first_writers_all_commit` | eight sessions, held behind an advisory lock and released together, write first into the reset table; every one commits and none errors. Without the reset lock (advisory class 111) 7 of 8 failed |
 | `test_concurrent_first_writers_keep_every_row` | all 8000 rows of the eight sessions are there exactly once; without the reset lock none were |
@@ -20576,3 +20588,67 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_key_followed_retire_heap_control` | heap: `VACUUM` removes the dead versions while the lock is open |
 | `test_rc_follow_key_followed_retire` | the same on pgcolumnar: `compact_rewrite` retires the old row's group while the lock is open |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
+
+## 463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage
+
+The twin of `test/storage_id_cache.sh`, with the same 12 check names (#2518). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
+
+Each arm holds one session open with a warm cache while the table gets a new storage. The three ways: VACUUM FULL in the same session, VACUUM FULL in another session, and a `TRUNCATE` rolled back to a savepoint. Its next `DELETE` must delete the row from the storage the table has now. A fourth arm reads after another session's `TRUNCATE` and `INSERT`. Each arm runs on a heap table as the control. The last arm shows the cache itself: `pg_stat_get_xact_blocks_fetched` counts a 1000-row `DELETE`'s buffer reads of the table. The arm for a reset unlogged table is in `test_unlogged.py` (section 379), which already stops the server.
+
+Removal proof, PG 18, both harnesses with the same names. With these tests on main's code (`f36d4166`), 11 of 12 pass in each harness. The buffer-read arm is red: 2008 reads in the shell suite and 2012 in pytest. With the cache, 3.
+
+Mutants of the cache, PG 18, both harnesses with the same names:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| STATIC | one cache per session, keyed by the relation's OID and never cleared | 3: the two VACUUM FULL arms and the read after `TRUNCATE`; and the unlogged arm in section 379 |
+| UNLOGGED | unlogged tables are cached too | 1: the unlogged arm in section 379 (`XX000`) |
+| NOLOC | the entry is used without comparing the file it was read from | none: it relies on the invalidation alone, which frees the entry on every change of the file. The file comparison is a second guard, and no arm can reach a change of file without an invalidation |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_same_session_heap` | heap control: a `DELETE` after VACUUM FULL in the same session deletes the row |
+| `test_rewrite_gives_new_storage` | premise: VACUUM FULL gives a columnar table a new storage id, each read on a fresh connection |
+| `test_same_session` | a `DELETE` after VACUUM FULL in the same session deletes the row from the new storage |
+| `test_other_session_heap` | heap control: a `DELETE` after another session's VACUUM FULL deletes the row |
+| `test_other_session` | a `DELETE` after another session's VACUUM FULL deletes the row from the new storage |
+| `test_savepoint_heap` | heap control: a `DELETE` after a `TRUNCATE` rolled back to a savepoint deletes the row |
+| `test_savepoint` | a `DELETE` after a `TRUNCATE` rolled back to a savepoint deletes the row from the old storage |
+| `test_reread_heap` | heap control: a read after another session's `TRUNCATE` and `INSERT` sees the new rows |
+| `test_reread` | a read after another session's `TRUNCATE` and `INSERT` sees the new storage's rows |
+| `test_bulk_delete_deleted` | premise: the 1000-row `DELETE` deleted 1000 rows |
+| `test_bulk_delete_reads_few_buffers` | a 1000-row `DELETE` reads the table's buffers fewer than 200 times |
+| `test_storage_id_cache_no_crash` | no backend was terminated by a signal |
+
+## 464. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results
+
+The twin of `test/rr_key_share.sh`, with the same 49 check names (#2526). Connection a takes its snapshot. Another connection then commits a non-key `UPDATE` of a row, and a runs `SELECT ... FOR KEY SHARE` on it, or a child `INSERT` whose foreign-key check locks it the same way. A key share lock does not conflict with a non-key `UPDATE`. So heap locks the version a's snapshot sees, returns it, and carries the lock to the row's new version (`heap_lock_updated_tuple`). Columnar raises `40001` at `REPEATABLE READ` and `SERIALIZABLE`.
+
+While a is still open, connection b runs a statement on a thread against the row's new version. A wait is a `Lock` wait event on b's backend in `pg_stat_activity`, polled at most 100 times. Heap makes b's `DELETE` and key `UPDATE` wait for a, and lets b's non-key `UPDATE` through. After a's child `INSERT`, b's `DELETE` of the parent fails `23503`, both when b starts after a commits and when b starts before and waits. When a's own statement fails, the arm does not run b and reports `-` for b's part, so it is red and not skipped.
+
+The controls raise `40001` on both tables: the concurrent change was a key `UPDATE` or a `DELETE`, or the lock is `FOR SHARE`. At `READ COMMITTED` both tables lock the new version and return it. Every expected value was measured on heap first, on PG 18.
+
+On main's code (`fa08d1ec`), PG 18 and PG 15, both harnesses: the seven columnar arms at each of `REPEATABLE READ` and `SERIALIZABLE` are red, 14 in all. Every heap control, every columnar control and the crash check pass, 35 in all.
+
+### Every test
+
+Each test runs on heap and on columnar at `REPEATABLE READ` and at `SERIALIZABLE`, except the `READ COMMITTED` pair and the crash check. A heap run's name starts `heap control: `, and a columnar control's starts `control: `.
+
+| test | what it holds |
+| --- | --- |
+| `test_key_share_returns_old_row` | `FOR KEY SHARE` after another session's committed non-key `UPDATE` returns the old row |
+| `test_child_insert_commits` | a child `INSERT` after another session's committed non-key `UPDATE` of the parent commits |
+| `test_delete_waits_for_locker` | after that `FOR KEY SHARE`, another session's `DELETE` of the row waits for the locker and then deletes it |
+| `test_key_update_waits_for_locker` | after that `FOR KEY SHARE`, another session's key `UPDATE` of the row waits for the locker and then updates it |
+| `test_non_key_update_does_not_wait` | after that `FOR KEY SHARE`, another session's non-key `UPDATE` of the row does not wait |
+| `test_parent_delete_after_child_commit_fails` | after that child `INSERT` commits, another session's `DELETE` of the parent fails `23503` |
+| `test_parent_delete_during_child_insert_waits_then_fails` | a `DELETE` of the parent started before that child `INSERT` commits waits, then fails `23503` |
+| `test_control_key_update_raises` | control: `FOR KEY SHARE` after another session's committed key `UPDATE` raises `40001` |
+| `test_control_delete_raises` | control: `FOR KEY SHARE` after another session's committed `DELETE` raises `40001` |
+| `test_control_for_share_raises` | control: `FOR SHARE` after another session's committed non-key `UPDATE` raises `40001` |
+| `test_control_child_after_key_update_raises` | control: a child `INSERT` after another session's committed key `UPDATE` of the parent raises `40001` |
+| `test_read_committed_key_share_new_row` | control: at `READ COMMITTED`, `FOR KEY SHARE` after another session's committed non-key `UPDATE` returns the new row |
+| `test_read_committed_child_insert_commits` | control: at `READ COMMITTED`, a child `INSERT` after another session's committed non-key `UPDATE` of the parent commits |
+| `test_rr_key_share_no_crash` | no backend was terminated by a signal |

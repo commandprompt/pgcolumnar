@@ -1,0 +1,181 @@
+"""Each backend caches a table's storage id (#2518).
+
+PgColumnarStorageId read the metapage through the buffer manager on every
+call, and a DELETE called it several times a row. The cache lives in
+rd_amcache, which a relcache invalidation frees, keyed on the table's file as
+well. One connection stays open with a warm cache while the table gets a new
+storage: a rewrite on that connection, a rewrite on another, and a TRUNCATE
+rolled back to a savepoint. Its next statement must reach the storage as it is
+now. Each arm has a heap control. The last arm shows the cache itself.
+
+Independent of test/storage_id_cache.sh: same public seam (rows deleted or
+read after the storage changes, and the transaction's buffer reads), own
+tables, own row ids.
+"""
+
+import psycopg
+import pytest
+
+DB = "pgc_sic"
+
+
+def _one(conn, sql):
+    row = conn.execute(sql).fetchone()
+    return row[0] if row else None
+
+
+def _fresh(conn, table, am):
+    conn.execute(f"DROP TABLE IF EXISTS {table}")
+    conn.execute(f"CREATE TABLE {table} (id int, v int) USING {am}")
+    conn.execute(f"INSERT INTO {table} SELECT g, g FROM generate_series(1, 120) g")
+
+
+def _rows(conn, table):
+    return _one(
+        conn,
+        f"SELECT count(*) || '|' || coalesce((SELECT string_agg(g::text, ',' ORDER BY g) "
+        f"FROM generate_series(1, 12) g WHERE NOT EXISTS "
+        f"(SELECT 1 FROM {table} WHERE id = g)), '') FROM {table}",
+    )
+
+
+def _same(a, am):
+    t = f"sicp_same_{am[0]}"
+    _fresh(a, t, am)
+    a.execute(f"DELETE FROM {t} WHERE id = 7")
+    a.execute(f"VACUUM FULL {t}")
+    a.execute(f"DELETE FROM {t} WHERE id = 8")
+    return _rows(a, t)
+
+
+def _other(a, b, am):
+    t = f"sicp_other_{am[0]}"
+    _fresh(a, t, am)
+    a.execute(f"DELETE FROM {t} WHERE id = 9")
+    b.execute(f"VACUUM FULL {t}")
+    a.execute(f"DELETE FROM {t} WHERE id = 10")
+    return _rows(b, t)
+
+
+def _savepoint(a, am):
+    t = f"sicp_sp_{am[0]}"
+    _fresh(a, t, am)
+    with a.transaction():
+        a.execute(f"DELETE FROM {t} WHERE id = 11")
+        try:
+            with a.transaction():
+                a.execute(f"TRUNCATE {t}")
+                raise RuntimeError("roll back to the savepoint")
+        except RuntimeError:
+            pass
+        a.execute(f"DELETE FROM {t} WHERE id = 12")
+    return _rows(a, t)
+
+
+def _reread(a, b, am):
+    t = f"sicp_read_{am[0]}"
+    _fresh(a, t, am)
+    before = _one(a, f"SELECT count(*) FROM {t}")
+    b.execute(f"TRUNCATE {t}")
+    b.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 5) g")
+    return f"{before}|{_one(a, f'SELECT count(*) FROM {t}')}"
+
+
+@pytest.fixture(scope="module")
+def sic(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+        conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        conn.execute(f"CREATE DATABASE {DB}")
+    log = pgc_cluster.datadir / "server.log"
+    crashes = log.read_text(errors="replace").count("terminated by signal")
+    r = {}
+    try:
+        dsn = pgc_cluster.dsn(dbname=DB)
+        with psycopg.connect(dsn, autocommit=True) as a, psycopg.connect(dsn, autocommit=True) as b:
+            a.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+            for am in ("heap", "pgcolumnar"):
+                r[f"same {am}"] = _same(a, am)
+                r[f"other {am}"] = _other(a, b, am)
+                r[f"savepoint {am}"] = _savepoint(a, am)
+                r[f"reread {am}"] = _reread(a, b, am)
+            # the premise reads each id on a fresh connection, so no cache is asked
+            b.execute("CREATE TABLE sicp_probe (id int) USING pgcolumnar")
+            b.execute("INSERT INTO sicp_probe VALUES (1)")
+            with psycopg.connect(dsn, autocommit=True) as c:
+                before = _one(c, "SELECT pgcolumnar.get_storage_id('sicp_probe')")
+            b.execute("VACUUM FULL sicp_probe")
+            with psycopg.connect(dsn, autocommit=True) as c:
+                after = _one(c, "SELECT pgcolumnar.get_storage_id('sicp_probe')")
+            r["new sid"] = "new" if before is not None and before != after else f"same: {before}"
+
+            a.execute("CREATE TABLE sicp_reads (id int, v int) USING pgcolumnar")
+            a.execute("INSERT INTO sicp_reads SELECT g, g FROM generate_series(1, 2000) g")
+            with a.transaction():
+                a.execute("DELETE FROM sicp_reads WHERE id <= 1000")
+                r["reads"] = _one(a, "SELECT pg_stat_get_xact_blocks_fetched('sicp_reads'::regclass)")
+            r["left"] = _one(a, "SELECT count(*) FROM sicp_reads")
+        r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+            conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+
+
+def test_same_session_heap(sic, expect):
+    expect.text(sic["same heap"], "118|7,8",
+                "heap control: a DELETE after VACUUM FULL in the same session deletes the row")
+
+
+def test_rewrite_gives_new_storage(sic, expect):
+    expect.text(sic["new sid"], "new",
+                "premise: VACUUM FULL gives a columnar table a new storage id")
+
+
+def test_same_session(sic, expect):
+    expect.text(sic["same pgcolumnar"], "118|7,8",
+                "a DELETE after VACUUM FULL in the same session deletes the row from the new storage")
+
+
+def test_other_session_heap(sic, expect):
+    expect.text(sic["other heap"], "118|9,10",
+                "heap control: a DELETE after another session's VACUUM FULL deletes the row")
+
+
+def test_other_session(sic, expect):
+    expect.text(sic["other pgcolumnar"], "118|9,10",
+                "a DELETE after another session's VACUUM FULL deletes the row from the new storage")
+
+
+def test_savepoint_heap(sic, expect):
+    expect.text(sic["savepoint heap"], "118|11,12",
+                "heap control: a DELETE after a TRUNCATE rolled back to a savepoint deletes the row")
+
+
+def test_savepoint(sic, expect):
+    expect.text(sic["savepoint pgcolumnar"], "118|11,12",
+                "a DELETE after a TRUNCATE rolled back to a savepoint deletes the row from the old storage")
+
+
+def test_reread_heap(sic, expect):
+    expect.text(sic["reread heap"], "120|5",
+                "heap control: a read after another session's TRUNCATE and INSERT sees the new rows")
+
+
+def test_reread(sic, expect):
+    expect.text(sic["reread pgcolumnar"], "120|5",
+                "a read after another session's TRUNCATE and INSERT sees the new storage's rows")
+
+
+def test_bulk_delete_deleted(sic, expect):
+    expect.num(sic["left"], 1000, "premise: the 1000-row DELETE deleted 1000 rows")
+
+
+def test_bulk_delete_reads_few_buffers(sic, expect):
+    reads = sic["reads"]
+    print(f"-- buffer reads for a 1000-row DELETE: {reads}")
+    expect.text("under" if reads is not None and reads < 200 else f"reads: {reads}", "under",
+                "a 1000-row DELETE reads the table's buffers fewer than 200 times, as the storage id is cached")
+
+
+def test_storage_id_cache_no_crash(sic, expect):
+    expect.num(sic["crashes"], 0, "no backend was terminated by a signal")

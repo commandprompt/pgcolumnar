@@ -385,6 +385,7 @@ SUITES=(
 	row_locking_conc
 	row_number_giveback
 	row_triggers
+	rr_key_share
 	savepoint_flush
 	scan_decode_cost
 	scan_direction
@@ -402,6 +403,7 @@ SUITES=(
 	sorted_projection
 	statement_self_visibility
 	stats_privilege
+	storage_id_cache
 	storage_row_repair
 	system_columns
 	tablesample
