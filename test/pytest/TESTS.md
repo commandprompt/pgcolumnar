@@ -20624,13 +20624,23 @@ Mutants of the cache, PG 18, both harnesses with the same names:
 
 ## 464. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results
 
-The twin of `test/rr_key_share.sh`, with the same 49 check names (#2526). Connection a takes its snapshot. Another connection then commits a non-key `UPDATE` of a row, and a runs `SELECT ... FOR KEY SHARE` on it, or a child `INSERT` whose foreign-key check locks it the same way. A key share lock does not conflict with a non-key `UPDATE`. So heap locks the version a's snapshot sees, returns it, and carries the lock to the row's new version (`heap_lock_updated_tuple`). Columnar raises `40001` at `REPEATABLE READ` and `SERIALIZABLE`.
+The twin of `test/rr_key_share.sh`, with the same 49 check names (#2526). Connection a takes its snapshot. Another connection then commits a non-key `UPDATE` of a row, and a runs `SELECT ... FOR KEY SHARE` on it, or a child `INSERT` whose foreign-key check locks it the same way. A key share lock does not conflict with a non-key `UPDATE`. So heap locks the version a's snapshot sees, returns it, and carries the lock to the row's new version (`heap_lock_updated_tuple`). Columnar raised `40001` at `REPEATABLE READ` and `SERIALIZABLE`. Since the fix, `tuple_lock` reads the row's fate when a `FOR KEY SHARE` finds it gone at the latest snapshot. When a committed non-key `UPDATE` replaced it, the lock keeps its tag and pin on the version a sees, follows the forward pointer to the new version as for an open non-key `UPDATE`, and returns `TM_Ok` with a's row.
 
 While a is still open, connection b runs a statement on a thread against the row's new version. A wait is a `Lock` wait event on b's backend in `pg_stat_activity`, polled at most 100 times. Heap makes b's `DELETE` and key `UPDATE` wait for a, and lets b's non-key `UPDATE` through. After a's child `INSERT`, b's `DELETE` of the parent fails `23503`, both when b starts after a commits and when b starts before and waits. When a's own statement fails, the arm does not run b and reports `-` for b's part, so it is red and not skipped.
 
 The controls raise `40001` on both tables: the concurrent change was a key `UPDATE` or a `DELETE`, or the lock is `FOR SHARE`. At `READ COMMITTED` both tables lock the new version and return it. Every expected value was measured on heap first, on PG 18.
 
 On main's code (`fa08d1ec`), PG 18 and PG 15, both harnesses: the seven columnar arms at each of `REPEATABLE READ` and `SERIALIZABLE` are red, 14 in all. Every heap control, every columnar control and the crash check pass, 35 in all.
+
+The fix sits on #2516 (`855ecc45`). On that code with these tests, PG 18 debug and PG 15, both harnesses: the same 14 are red and 35 pass. With the fix all 49 pass. Mutants of the fix, PG 18 debug, both harnesses with the same names red:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| NEWROW | the lock follows to the new version and returns it, as at `READ COMMITTED` | 2: the old-row arm at each level |
+| NOCARRY | the lock is not carried to the new version | 6: b's `DELETE` and key `UPDATE` wait, and the parent `DELETE` during the child `INSERT` waits, at each level. Under it that `DELETE` removes the parent the child refers to |
+| STRONGCARRY | `FOR SHARE` takes the same path | 2: the `FOR SHARE` control at each level |
+
+One mutant survives. NEWROWSLOT fills the lock's slot with the new version but keeps the old version's lock. No arm sees it. `LockRows` reads the lock's slot only for EvalPlanQual, which runs only after a lock sets `traversed`, and that never happens at `REPEATABLE READ`. It returns the row the scan read. The foreign-key check reads no column of the row.
 
 ### Every test
 

@@ -1251,6 +1251,13 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- At REPEATABLE READ and SERIALIZABLE, `SELECT ... FOR KEY SHARE` of a row
+  another session changed after the snapshot with a committed non-key `UPDATE`
+  failed with `40001`, and so did a child `INSERT`, whose foreign-key check takes
+  that lock (#2526). Heap locks the version the snapshot sees and returns it.
+  Columnar now does the same, and carries the lock to the new version, so
+  another session's `DELETE` or key `UPDATE` of it waits. A key `UPDATE`, a
+  `DELETE` or a stronger lock mode still gives `40001`, as on heap.
 - A second `UPDATE ... WHERE CURRENT OF` at one cursor position, or a positioned
   `DELETE` after a positioned `UPDATE`, changed nothing on a columnar table and
   reported 0 rows, where heap changes the new version (#2513). The write was

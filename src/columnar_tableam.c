@@ -5413,6 +5413,31 @@ next_version:
 		deadRow = rowNumber;
 		goto follow_chain;
 	}
+
+	/*
+	 * #2526: at REPEATABLE READ and SERIALIZABLE a FOR KEY SHARE, as a foreign
+	 * key check takes, of a row a committed UPDATE that changed no key column
+	 * replaced. The two do not conflict, so heap_lock_tuple locks the version
+	 * the caller's snapshot sees and returns it, and carries the lock to the
+	 * newer versions (heap_lock_updated_tuple), so a later DELETE or key
+	 * UPDATE of them waits for this transaction. Do the same: keep the tag and
+	 * pin on this version, follow to the new one as for an open non-key UPDATE
+	 * (K2), and fill the slot from the caller's snapshot below. A key UPDATE,
+	 * a DELETE, a move or a stronger mode still fails.
+	 */
+	if (!live && mode == LockTupleKeyShare)
+	{
+		uint64		next;
+
+		if (pgcolumnar_row_fate(storageId, rowNumber, kind, &next) ==
+			PGCOLUMNAR_ROW_MARK_NOKEY && next != 0)
+		{
+			live = true;
+			follow = true;
+			forward = next;
+			followWriter = InvalidTransactionId;	/* committed */
+		}
+	}
 	if (!live)
 		return pgcolumnar_gone_result(storageId, rowNumber, kind, flags, tmfd);
 

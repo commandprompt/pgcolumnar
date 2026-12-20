@@ -5,7 +5,7 @@
 # share lock does not conflict with a non-key UPDATE, so heap locks the version
 # the snapshot sees, returns it, and carries the lock to the row's new version
 # (heap_lock_updated_tuple). A foreign-key check of a child INSERT takes the
-# same lock and succeeds. Columnar raises 40001 for both.
+# same lock and succeeds. Columnar raised 40001 for both until #2526.
 #
 # Session a holds the snapshot and takes the lock. The change commits from a
 # third connection. Session b then runs a DELETE or UPDATE against the new

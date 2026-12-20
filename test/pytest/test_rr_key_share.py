@@ -5,7 +5,7 @@ changed after the snapshot with a committed non-key UPDATE. A key share lock
 does not conflict with that UPDATE, so heap locks the version the snapshot
 sees, returns it, and carries the lock to the new version
 (heap_lock_updated_tuple). A foreign-key check of a child INSERT takes the same
-lock and succeeds. Columnar raises 40001 for both.
+lock and succeeds. Columnar raised 40001 for both until #2526.
 
 While a is open, connection b runs a DELETE or UPDATE of the new version on a
 thread. Heap makes b's DELETE and key UPDATE wait for a and lets its non-key
