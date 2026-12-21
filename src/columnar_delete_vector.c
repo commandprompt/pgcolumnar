@@ -56,8 +56,9 @@ typedef struct DeleteVectorChunkBuffer
 	char	   *key_updated;
 
 	/*
-	 * The forward pointers of this chunk's non-key UPDATEs (#2095, 4c): pairs
-	 * of (offset in the group, new row number), nForward of them.
+	 * The forward pointers of this chunk's UPDATEs (#2095, 4c; key UPDATEs
+	 * too since #2425 B): pairs of (offset in the group, new row number),
+	 * nForward of them.
 	 */
 	int64	   *forward;
 	uint32		nForward;
@@ -485,9 +486,10 @@ PgColumnarUnmarkRowDeleted(Relation rel, uint64 rowNumber)
 
 /*
  * PgColumnarMarkRowForward
- *		Record that this transaction's non-key UPDATE of oldRow wrote its new
- *		version as newRow (#2095, section 6). The mark of oldRow is in this
- *		backend's buffer: tuple_update made it.
+ *		Record that this transaction's UPDATE of oldRow wrote its new version as
+ *		newRow (#2095, section 6; a key UPDATE too since #2425 B). The mark of
+ *		oldRow is in this backend's buffer, or already flushed: tuple_update
+ *		made it. A pointer whose mark was flushed goes with the next flush.
  */
 void
 PgColumnarMarkRowForward(Relation rel, uint64 oldRow, uint64 newRow)
@@ -892,7 +894,8 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 			int64	   *pairs = palloc(sizeof(int64) * 2 * chunk->nForward);
 
 			memcpy(pairs, chunk->forward, sizeof(int64) * 2 * chunk->nForward);
-			PgColumnarRowForwardInsert(buf->storageId, chunk->stripeId, pairs,
+			PgColumnarRowForwardInsert(buf->storageId, chunk->stripeId,
+									   chunk->startRowNumber, pairs,
 									   (int) chunk->nForward);
 			pfree(pairs);
 		}

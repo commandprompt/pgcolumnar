@@ -14,6 +14,8 @@
 #define PGCOLUMNAR_ROW_MARK_UPDATE	2
 #define PGCOLUMNAR_ROW_MARK_MOVE	3	/* moved to another partition */
 #define PGCOLUMNAR_ROW_MARK_NOKEY	4	/* an UPDATE that changed no key column (K2) */
+/* never a mark: an online rewrite moved the row (#2425 M4), from pgcolumnar_row_fate */
+#define PGCOLUMNAR_ROW_MARK_REWRITTEN	5
 
 extern int	pgcolumnar_row_lock_marks;
 

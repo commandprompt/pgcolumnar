@@ -3179,11 +3179,13 @@ CREATE UNIQUE INDEX row_lock_record_pkey
 CREATE TABLE pgcolumnar.row_forward (
 	storage_id bigint NOT NULL,
 	group_number bigint NOT NULL,
+	first_row bigint NOT NULL,
 	offsets integer[] NOT NULL,
-	rows bigint[] NOT NULL
+	rows bigint[] NOT NULL,
+	map_row_count bigint
 );
 CREATE INDEX row_forward_idx
-	ON pgcolumnar.row_forward USING btree (storage_id, group_number);
+	ON pgcolumnar.row_forward USING btree (storage_id, first_row);
 
 CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
 											   OUT overflow_flushes bigint)

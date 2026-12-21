@@ -853,6 +853,92 @@ static void refuse_rewrite_with_pending_triggers(Relation rel);
 static void refuse_table_in_use(Relation rel, const char *what);
 
 /*
+ * #2425 M1: THE REWRITE MAP. An online rewrite moves each live row of the
+ * groups it retires to a new row number, a non-key UPDATE by the system. It
+ * records each (old row, new row) pair as it writes, and before it retires a
+ * group it stores the group's map in row_forward (PgColumnarRowForwardWriteMap),
+ * so a READ COMMITTED writer or locker whose snapshot still saw the old row
+ * follows it, as heap follows t_ctid. Nothing is kept without the catalog (the
+ * upgrade window).
+ */
+typedef struct RewriteMap
+{
+	bool		on;
+	int64	   *pairs;
+	Size		n;
+	Size		max;
+	bool		sorted;
+} RewriteMap;
+
+static void
+rewrite_map_begin(RewriteMap *m)
+{
+	memset(m, 0, sizeof(*m));
+	m->on = PgColumnarRowForwardPresent();
+}
+
+static void
+rewrite_map_add(RewriteMap *m, uint64 oldRow, uint64 newRow)
+{
+	if (!m->on)
+		return;
+	if (m->n == m->max)
+	{
+		m->max = Max(1024, m->max * 2);
+		m->pairs = m->pairs == NULL
+			? MemoryContextAllocHuge(CurrentMemoryContext, sizeof(int64) * 2 * m->max)
+			: repalloc_huge(m->pairs, sizeof(int64) * 2 * m->max);
+	}
+	m->pairs[2 * m->n] = (int64) oldRow;
+	m->pairs[2 * m->n + 1] = (int64) newRow;
+	m->n++;
+	m->sorted = false;
+}
+
+static int
+rewrite_pair_cmp(const void *a, const void *b)
+{
+	const int64 *x = (const int64 *) a;
+	const int64 *y = (const int64 *) b;
+
+	return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0;
+}
+
+/* store the map of one group, before it is retired; snap is the rewrite's */
+static void
+rewrite_map_write(RewriteMap *m, uint64 storageId, uint64 groupNumber,
+				  uint64 firstRow, uint64 rowCount, Snapshot snap)
+{
+	Size		lo = 0;
+	Size		hi;
+
+	if (!m->on)
+		return;
+	if (!m->sorted && m->n > 1)
+		qsort(m->pairs, m->n, sizeof(int64) * 2, rewrite_pair_cmp);
+	m->sorted = true;
+
+	/* the group's pairs: old rows in [firstRow, firstRow + rowCount) */
+	while (lo < m->n && (uint64) m->pairs[2 * lo] < firstRow)
+		lo++;
+	hi = lo;
+	while (hi < m->n && (uint64) m->pairs[2 * hi] < firstRow + rowCount)
+		hi++;
+	PgColumnarRowForwardWriteMap(storageId, groupNumber, firstRow, rowCount,
+								 m->pairs + 2 * lo, (int) (hi - lo),
+								 PgColumnarCatalogSnapshot(snap));
+}
+
+static void
+rewrite_map_end(RewriteMap *m)
+{
+	if (m->pairs != NULL)
+		pfree(m->pairs);
+	m->pairs = NULL;
+	m->n = m->max = 0;
+}
+
+/*
  * Rewrite one group's live rows into a fresh group and retire the old group.
  * Returns the number of live rows moved. Caller holds ShareUpdateExclusiveLock
  * on rel and has opened the indexes in ris.
@@ -870,6 +956,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	PgColumnarReadState *rs;
 	uint64		oldRn;
 	volatile int64 moved = 0;
+	RewriteMap	map;
 
 	/*
 	 * The caller already holds this group's chunk-group lock, which serializes
@@ -895,6 +982,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, &groupNumber, 1));
 	ws = PgColumnarGetWriteState(rel);
+	rewrite_map_begin(&map);
 
 	/*
 	 * Stream the group rather than fetching its rows one at a time.
@@ -934,6 +1022,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 			newRn = PgColumnarWriteRow(ws, rel, values, isnull);
 			PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
 			PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
+			rewrite_map_add(&map, oldRn, newRn);
 			moved++;
 		}
 
@@ -953,6 +1042,8 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	 * map bits must go with the group. Without this an index-only scan answers
 	 * from the index for a TID whose group no longer exists. */
 	PgColumnarVMClearForRowRange(rel, firstRow, rowCount);
+	rewrite_map_write(&map, storageId, groupNumber, firstRow, rowCount, snap);
+	rewrite_map_end(&map);
 	PgColumnarRetireGroup(storageId, groupNumber);
 
 	PopActiveSnapshot();
@@ -1240,6 +1331,8 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	PgColumnarIndexInsertState *ris;
 	uint64		rowNumber;
 	int			stripeMark;
+	AttrNumber	oldAtt = (AttrNumber) (natts + 2);	/* #2425 M1: the old row number */
+	RewriteMap	map;
 
 	refuse_rewrite_with_pending_triggers(rel);
 
@@ -1360,10 +1453,11 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 		pfree(groups);
 	}
 
-	augdesc = CreateTemplateTupleDesc(natts + 1);
+	augdesc = CreateTemplateTupleDesc(natts + 2);
 	for (i = 1; i <= natts; i++)
 		TupleDescCopyEntry(augdesc, (AttrNumber) i, tupdesc, (AttrNumber) i);
 	TupleDescInitEntry(augdesc, keyAtt, "__curvekey", BYTEAOID, -1, 0);
+	TupleDescInitEntry(augdesc, oldAtt, "__oldrow", INT8OID, -1, 0);
 #if PG_VERSION_NUM >= 190000
 	/* PG19 requires a manually-built TupleDesc to be finalized before use, which
 	 * computes firstNonCachedOffsetAttr (asserted by the tuple routines) after the
@@ -1407,6 +1501,8 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 					 atts, ncols, tupdesc);
 		putSlot->tts_values[natts] = PointerGetDatum(ckey);
 		putSlot->tts_isnull[natts] = false;
+		putSlot->tts_values[oldAtt - 1] = Int64GetDatum((int64) rowNumber);
+		putSlot->tts_isnull[oldAtt - 1] = false;
 		ExecStoreVirtualTuple(putSlot);
 		tuplesort_puttupleslot(tsort, putSlot);
 		ExecClearTuple(putSlot);
@@ -1440,6 +1536,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	 * only the tail from here on belongs to us.
 	 */
 	stripeMark = PgColumnarWriteStateStripeCount(writeState);
+	rewrite_map_begin(&map);
 	PG_TRY();
 	{
 		while (tuplesort_gettupleslot(tsort, true, false, augSlot, NULL))
@@ -1454,6 +1551,8 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 										augSlot->tts_isnull);
 			PgColumnarIndexInsertRow(ris, rel, augSlot->tts_values,
 								   augSlot->tts_isnull, newRn);
+			rewrite_map_add(&map, (uint64) DatumGetInt64(augSlot->tts_values[oldAtt - 1]),
+							newRn);
 		}
 		PgColumnarFlushWriteStateForRelation(relid);
 	}
@@ -1479,8 +1578,11 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	{
 		PgColumnarVMClearForRowRange(rel, oldGroups[i].firstRowNumber,
 									 oldGroups[i].rowCount);
+		rewrite_map_write(&map, storageId, oldGroups[i].groupNumber,
+						  oldGroups[i].firstRowNumber, oldGroups[i].rowCount, snap);
 		PgColumnarRetireGroup(storageId, oldGroups[i].groupNumber);
 	}
+	rewrite_map_end(&map);
 
 	/* record how far the reordered run reaches (#311) and BY WHAT (#415) */
 	record_online_sorted_extent(rel, storageId, writeState, stripeMark,
@@ -1842,10 +1944,12 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 	PgColumnarReadState *rs;
 	uint64		oldRn;
 	int			i;
+	RewriteMap	map;
 
 	snap = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snap);
 	refuse_rewrite_past_snapshot(rel, storageId, snap, groups, k);
+	rewrite_map_begin(&map);
 
 	/*
 	 * The groups written below record the newest source among the run's groups
@@ -1867,6 +1971,7 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 			newRn = PgColumnarWriteRow(ws, rel, values, isnull);
 			PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
 			PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
+			rewrite_map_add(&map, oldRn, newRn);
 		}
 		PgColumnarEndRead(rs);
 		PgColumnarFlushWriteStateForRelation(relid);
@@ -1880,8 +1985,10 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 	for (i = 0; i < k; i++)
 	{
 		PgColumnarVMClearForRowRange(rel, firstRows[i], rowCounts[i]);
+		rewrite_map_write(&map, storageId, groups[i], firstRows[i], rowCounts[i], snap);
 		PgColumnarRetireGroup(storageId, groups[i]);
 	}
+	rewrite_map_end(&map);
 
 	PopActiveSnapshot();
 	UnregisterSnapshot(snap);

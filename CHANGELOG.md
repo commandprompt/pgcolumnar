@@ -32,9 +32,8 @@ true until the next version shipped.
 
   Row locks need `pgcolumnar` in `shared_preload_libraries`. Where the results
   differ from heap is in `docs/limitations.md`, "Row locking". The main
-  difference: at READ COMMITTED, some locks get `40001` instead of the new
-  version (#683, #2425). Those are locks that waited for an `UPDATE` that changed
-  a key column of the row, or for an online rewrite that moved it. The settings
+  difference: at REPEATABLE READ, a lock of a row an online rewrite moved gets
+  `40001` (#683, #2425). The settings
   `pgcolumnar.row_lock_marks` and `pgcolumnar.row_lock_count_entries` are new. So
   are `pgcolumnar.row_lock_mark_usage()` and `pgcolumnar.row_lock_holder_usage()`.
 - With no access key pair, an `s3://` read can take temporary credentials from
@@ -758,9 +757,13 @@ true until the next version shipped.
   table, and through a BEFORE ROW trigger. Before, each of these raised `40001`
   ("columnar: could not serialize access due to concurrent update or delete of
   the same row"). A waited-for `DELETE` made an `UPDATE` or `DELETE` raise it
-  too, where heap reports 0 rows. Release note: `40001` remains in two cases
-  where heap follows. One is an `UPDATE` that changed a key column. The other
-  is a row an online rewrite moved (`docs/limitations.md`, "Row locking"). At
+  too, where heap reports 0 rows. The waited-for `UPDATE` may change a key
+  column too: it now records a link to its new version, as heap's `t_ctid` does,
+  so the waiter follows it (#2425 phase B). A `FOR KEY SHARE` still waits for such
+  an `UPDATE`, and at REPEATABLE READ still gets `40001` after it, as on heap.
+  An online rewrite (`compact_rewrite`, `recluster`, `merge_small_groups`) now
+  records where each row went, so the waiter follows a moved row too (#2425
+  phase M). A row deleted and then compacted reports deleted. At
   REPEATABLE READ and SERIALIZABLE the `40001` now comes from the executor, with
   heap's message ("could not serialize access due to concurrent update"). A
   statement whose BEFORE ROW trigger, or a volatile function, changed the row in
@@ -1247,9 +1250,8 @@ true until the next version shipped.
   snapshot can see, as heap follows `t_ctid`. This holds through a cursor
   declared `FOR UPDATE`, across several UPDATEs, and after another session's
   committed UPDATE at READ COMMITTED. `currtid2()` returns the newest version's
-  ID too. After an UPDATE that changes a key column, the second positioned
-  statement still changes nothing, because such an UPDATE records no forward
-  pointer yet (#2425). See `docs/limitations.md`.
+  ID too. An UPDATE that changes a key column records its forward pointer too
+  since #2425 phase B, so this also holds after one. See `docs/limitations.md`.
 - `pgcolumnar.expire` no longer drops a row that a running transaction holds a
   row lock on (#2095, step 5). While any row of a group is locked, the group
   is kept for that run, even when all its rows are past retention. A later run

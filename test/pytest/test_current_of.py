@@ -11,9 +11,9 @@ shape runs the same cursor on a heap table h and a columnar table c, and the row
 the cursor last returned must be the row that changed, and only it.
 
 A positioned statement follows the row to its newest version, as heap does (#2513):
-a non-key UPDATE records a forward pointer, and tuple_get_latest_tid walks them. A
-key UPDATE records none yet (#2425 phase B), and an online rewrite moves rows
-without one. Those differences are pinned below.
+every UPDATE records a forward pointer (a key UPDATE too since #2425 phase B), and
+tuple_get_latest_tid walks them. An online rewrite moves rows without one; that
+difference is pinned below.
 """
 import functools
 import re
@@ -177,9 +177,10 @@ def _cursor_plan(dsn, sets, sel):
     return plan
 
 
-def _rewrite_beside(dsn, t, am, iso, other):
+def _rewrite_beside(dsn, t, am, iso, other, pre=None):
     """The shell's rewrite_beside: another session runs `other` (lock_timeout 2s)
-    between the FETCH of row 7 and the positioned UPDATE.
+    between the FETCH of row 7 and the positioned UPDATE, after `pre`, when given,
+    as its own transaction.
     -> (other's result: "rewrote", a SQLSTATE, or its value; the rest)."""
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute(f"DROP TABLE IF EXISTS {t}")
@@ -199,6 +200,8 @@ def _rewrite_beside(dsn, t, am, iso, other):
             try:
                 with psycopg.connect(dsn, autocommit=True) as b:
                     b.execute("SET lock_timeout = '2s'")
+                    if pre is not None:
+                        b.execute(pre)
                     cur = b.execute(other)
                     v = cur.fetchone()[0] if cur.description is not None else None
                     res = "rewrote" if isinstance(v, int) and v > 0 else str(v)
@@ -216,8 +219,8 @@ def _rewrite_beside(dsn, t, am, iso, other):
 
 
 @functools.lru_cache(maxsize=None)
-def _rw(dsn, t, am, iso, other):
-    return _rewrite_beside(dsn, t, am, iso, other)
+def _rw(dsn, t, am, iso, other, pre=None):
+    return _rewrite_beside(dsn, t, am, iso, other, pre)
 
 
 @functools.lru_cache(maxsize=None)
@@ -587,6 +590,34 @@ def test_rewrite_beside_columnar(co, expect, verb):
                 "UPDATE ... WHERE CURRENT OF changes nothing, without an error, and the row keeps its value")
 
 
+# The other session updates the fetched row and then rewrites. Row 7's old version is
+# in a group the rewrite retires, and the UPDATE's forward pointer outlives the group
+# (#2425 M3), so the walk still finds the new version, as heap's t_ctid does.
+def test_update_then_rewrite_beside_heap(co, expect):
+    other, rest = _rw(co["dsn"], "hr", "heap", "READ COMMITTED", "VACUUM FULL hr",
+                      "UPDATE hr SET v = 'other' WHERE id = 7")
+    expect.text(f"{other}|{rest}", "other:55P03|changed:7|row7:cur",
+                "premise: on heap, after another session updates the fetched row and its VACUUM FULL times out on the "
+                "open cursor (55P03), UPDATE ... WHERE CURRENT OF changes the new version")
+
+
+def test_update_then_rewrite_beside_ran(co, expect):
+    other, _ = _rw(co["dsn"], "cr", "pgcolumnar", "READ COMMITTED", "SELECT pgcolumnar.compact_rewrite('cr', 0.0)",
+                   "UPDATE cr SET v = 'other' WHERE id = 7")
+    expect.text(other, "other:rewrote",
+                "premise: another session's UPDATE of the fetched row and then pgcolumnar.compact_rewrite run beside "
+                "the open cursor, and the rewrite rewrites")
+
+
+def test_update_then_rewrite_beside_columnar(co, expect):
+    _, rest = _rw(co["dsn"], "cr", "pgcolumnar", "READ COMMITTED", "SELECT pgcolumnar.compact_rewrite('cr', 0.0)",
+                  "UPDATE cr SET v = 'other' WHERE id = 7")
+    expect.text(rest, "changed:7|row7:cur",
+                "on columnar, at READ COMMITTED, after another session updates the fetched row and then a "
+                "pgcolumnar.compact_rewrite retires the old version's group, UPDATE ... WHERE CURRENT OF changes the "
+                "new version, as heap does (#2425 phase M)")
+
+
 @pytest.mark.parametrize("verb", VERBS)
 def test_rewrite_beside_repeatable_read_ran(co, expect, verb):
     other, _ = _rw(co["dsn"], "cr", "pgcolumnar", "REPEATABLE READ", f"SELECT pgcolumnar.{verb}")
@@ -911,17 +942,17 @@ def test_currtid2_in_returning_columnar(vt, expect):
                 "on columnar, currtid2 called from the RETURNING list of the UPDATE that moved the row returns its new ctid, as heap does (#2513)")
 
 
-# A key UPDATE records no forward pointer yet (#2425 phase B), so the walk stops at
-# the old version, which the key UPDATE removed: the second UPDATE changes nothing.
+# A key UPDATE records its forward pointer too since #2425 phase B, so the walk goes on
+# to the new version and the second UPDATE changes it, as heap's does.
 def test_chain_after_key_update_heap(vt, expect):
     expect.text(_chain(vt, "vh", "", "k", "u2"), "counts:1,1|row:40=2",
                 "premise: on heap, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version")
 
 
 def test_chain_after_key_update_columnar(vt, expect):
-    expect.text(_chain(vt, "vc", "", "k", "u2"), "counts:1,0|row:40=0",
-                "documented: on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes nothing "
-                "until #2425 phase B records its forward pointer; heap changes the new version")
+    expect.text(_chain(vt, "vc", "", "k", "u2"), "counts:1,1|row:40=2",
+                "on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version, "
+                "as heap does (#2425 phase B)")
 
 
 def test_no_backend_crashed_during_the_cursors(co, expect):

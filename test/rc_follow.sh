@@ -9,10 +9,9 @@
 # rewrite's move alike.
 #
 # Every check here expects HEAP'S value, and each runs a heap control on the same
-# steps. #2425's first phase follows a user's non-key UPDATE, so those arms pass.
-# Still red by design until its later phases: FOR KEY SHARE behind a key UPDATE
-# (a key UPDATE leaves no forward pointer yet) and every arm behind an online
-# rewrite (the rewrite map). The guards, where heap raises 40001 too (REPEATABLE
+# steps. #2425's first phase follows a user's non-key UPDATE, and its phase B a key
+# UPDATE too, so those arms pass. Still red by design until its later phases: every
+# arm behind an online rewrite (the rewrite map). The guards, where heap raises 40001 too (REPEATABLE
 # READ, SERIALIZABLE, a move to another partition) or skips the row (a waited-for
 # DELETE, a new version the WHERE no longer matches), must keep passing.
 #
@@ -95,6 +94,13 @@ CREATE OR REPLACE FUNCTION rf_pause() RETURNS int LANGUAGE plpgsql VOLATILE AS \
 BEGIN
 	PERFORM pg_advisory_xact_lock(4243);
 	RETURN 0;
+END \$\$;
+CREATE OR REPLACE FUNCTION rf_try(sql text) RETURNS text LANGUAGE plpgsql VOLATILE AS \$\$
+BEGIN
+	EXECUTE sql;
+	RETURN 'free';
+EXCEPTION WHEN OTHERS THEN
+	RETURN SQLSTATE;
 END \$\$;" >/dev/null
 
 # fresh NAME AM [KIND]: 3000 rows. KIND part: partitioned by id at 2000, both
@@ -383,6 +389,222 @@ both "READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiti
 both "READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflicting row that commits updates the new version" \
 	"waits|ok:INSERT 0 1|1:11" "" "$U1" "INSERT INTO %s AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v;"
 
+# ---- 12. behind a key UPDATE (#2425 phase B) ------------------------------------------
+# heap sets t_ctid on every UPDATE, so a waiter follows a key UPDATE as it follows any
+# other. b moves row 1's key to 0 and back (KU2), so a's WHERE id = 1 still matches the
+# last version, or moves it to 0 only (KU1). Key 0 is free and lies in the first
+# partition, so on a partitioned table KU2 stays inside it.
+KU1="UPDATE %s SET id = 0, v = 1 WHERE id = 1;"
+KU2="UPDATE %s SET id = 0, v = 1 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;"
+KROW="SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id IN (0, 1)"
+both "READ COMMITTED UPDATE waiting for a key UPDATE that commits updates the new version" \
+	"waits|ok:UPDATE 1|1:11" "" "$KU2" "$AU"
+both "READ COMMITTED DELETE waiting for a key UPDATE that commits deletes the new version" \
+	"waits|ok:DELETE 1|0:-1" "" "$KU2" "$AD"
+both "READ COMMITTED FOR UPDATE waiting for a key UPDATE that commits returns the new version" \
+	"waits|ok:1|1:1" "" "$KU2" "$LK FOR UPDATE;"
+both "READ COMMITTED FOR NO KEY UPDATE waiting for a key UPDATE that commits returns the new version" \
+	"waits|ok:1|1:1" "" "$KU2" "$LK FOR NO KEY UPDATE;"
+both "READ COMMITTED FOR SHARE waiting for a key UPDATE that commits returns the new version" \
+	"waits|ok:1|1:1" "" "$KU2" "$LK FOR SHARE;"
+both "READ COMMITTED UPDATE whose WHERE matches both keys, waiting for a key UPDATE that commits, updates the new version" \
+	"waits|ok:UPDATE 1|1:11" "" "$KU1" "UPDATE %s SET v = v + 10 WHERE id IN (0, 1);" "" "" "$KROW"
+both "READ COMMITTED UPDATE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches" \
+	"waits|ok:UPDATE 0|1:1" "" "$KU1" "$AU" "" "" "$KROW"
+both "READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits skips the new version whose key its WHERE no longer matches" \
+	"waits|ok|1:1" "" "$KU1" "$LK FOR KEY SHARE;" "" "" "$KROW"
+both "READ COMMITTED UPDATE through a partitioned table waiting for a key UPDATE within the partition that commits updates the new version" \
+	"waits|ok:UPDATE 1|1:11" part "$KU2" "$AU"
+both "READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for a key UPDATE that commits, updates the new version" \
+	"waits|ok:UPDATE 1|1:11" trig "$KU2" "$AU"
+# b's non-key UPDATE first: FOR KEY SHARE does not wait for it and follows its pointer,
+# then waits on b's key UPDATE of the new version, and follows on once b commits.
+both "READ COMMITTED FOR KEY SHARE waiting for a transaction that updated the row's non-key column and then its key away and back returns the new version" \
+	"waits|ok:1|1:1" "" "$U1 UPDATE %s SET id = 0 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;" "$LK FOR KEY SHARE;"
+# The same follow, in a transaction: once its lock returns, a holds the row tags and
+# gates (ROW_TAG 114, ROW_GATE 115) one FOR KEY SHARE of an unchanged row takes, read
+# in APRE, so none on the version b's non-key UPDATE wrote and its key UPDATE replaced.
+# Heap holds nothing on the versions its chain walk fails on, and no advisory lock at all.
+RTAGS="(SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid IN (114, 115))"
+both "READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then waited for a key UPDATE that commits holds row tags on the new version only" \
+	"waits|ok:1:as one row|1:1" "" "$U1 UPDATE %s SET id = 0 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;" \
+	"$LK FOR KEY SHARE; SELECT v || ':' || CASE WHEN $RTAGS = current_setting('rf.base')::bigint THEN 'as one row' ELSE $RTAGS || ' tags, ' || current_setting('rf.base') || ' for one row' END FROM %s WHERE id = 1;" \
+	"BEGIN; $LK FOR KEY SHARE; SELECT set_config('rf.base', $RTAGS::text, false); COMMIT; BEGIN;" "COMMIT;"
+# a chain: c's key UPDATE waits for b's and follows it; a waits for c and follows both
+both "READ COMMITTED UPDATE behind a chain of two committed key UPDATEs updates the last version" \
+	"waits|ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111" "" "$KU2" "$AUG" "" "" "$ROW1" \
+	"UPDATE %s SET id = 2000000 WHERE id = 1; UPDATE %s SET id = 1, v = v + 100 WHERE id = 2000000;"
+# guards: REPEATABLE READ and SERIALIZABLE still fail, FOR KEY SHARE included, and a
+# FOR KEY SHARE at REPEATABLE READ beside a non-key UPDATE still gets the old version
+both "REPEATABLE READ UPDATE waiting for a key UPDATE that commits fails with 40001" \
+	"waits|40001|1:1" "" "$KU2" "$AU" "$RR" "ROLLBACK;"
+both "REPEATABLE READ FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001" \
+	"waits|40001|1:1" "" "$KU2" "$LK FOR KEY SHARE;" "$RR" "ROLLBACK;"
+both "SERIALIZABLE FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001" \
+	"waits|40001|1:1" "" "$KU2" "$LK FOR KEY SHARE;" "$SR" "ROLLBACK;"
+both "REPEATABLE READ FOR KEY SHARE beside an open non-key UPDATE returns the old version" \
+	"none|ok:0|1:1" "" "$U1" "$LK FOR KEY SHARE;" "$RR" "ROLLBACK;"
+
+# ---- 14. the rewrite map (#2425 phase M) ----------------------------------------------
+# An online rewrite records where each row of a group it retires went, and the kind of
+# mark of each row it did not move (G2), in row_forward, found by row number; a
+# retirement keeps the group's rows there, and lazy VACUUM prunes them once no snapshot
+# can need them. b writes and rewrites in one transaction and stays open; a waits for
+# b and follows the chain once b commits. %s_ct holds what each rewrite returned, so
+# "rewrote" says the rewrite retired row 1's group; heap's control has no group and
+# runs a non-key UPDATE of the same rows instead.
+MPRE="DELETE FROM %s WHERE id BETWEEN 2 AND 900; CREATE TABLE %s_ct (c bigint);"
+MROW="SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || (SELECT CASE WHEN rf_isheap('RWT') OR bool_and(c > 0) THEN 'rewrote' ELSE 'not rewritten' END FROM %s_ct) FROM %s WHERE id IN (1, 9001)"
+# G2: a row deleted and then compacted is gone, as on heap: no row, no error
+both "READ COMMITTED UPDATE waiting for a transaction that deleted the row and then compacted its group updates nothing" \
+	"waits|ok:UPDATE 0|0:-1:rewrote" "" "$AD INSERT INTO %s_ct SELECT rf_rewrite('%s');" "$AU" "$MPRE" "" "${MROW//RWT/%s}"
+both "READ COMMITTED FOR UPDATE waiting for a transaction that deleted the row and then compacted its group returns nothing" \
+	"waits|ok|0:-1:rewrote" "" "$AD INSERT INTO %s_ct SELECT rf_rewrite('%s');" "$LK FOR UPDATE;" "$MPRE" "" "${MROW//RWT/%s}"
+# the map keeps a mark's kind: a row moved to another partition still gets heap's 40001
+both "READ COMMITTED UPDATE waiting for a transaction that moved the row to another partition and then compacted the old partition fails with 40001" \
+	"waits|40001|1:0:rewrote" part "UPDATE %s SET id = 9001 WHERE id = 1; INSERT INTO %s_ct SELECT rf_rewrite('%s_1');" "$AU" "$MPRE" "" "${MROW//RWT/%s_1}"
+# chains through a retired group: a user's pointer out of it (M3), and into a rewrite's map
+both "READ COMMITTED UPDATE waiting for a transaction that updated the row, ran compact_rewrite and updated it again updates the last version" \
+	"waits|ok:UPDATE 1|1:111:rewrote" "" "$U1 INSERT INTO %s_ct SELECT rf_rewrite('%s'); UPDATE %s SET v = v + 100 WHERE id = 1;" "$AU" "$MPRE" "" "${MROW//RWT/%s}"
+both "READ COMMITTED UPDATE waiting for a transaction that updated the row, ran recluster and updated it again updates the last version" \
+	"waits|ok:UPDATE 1|1:111:rewrote" "" "$U1 INSERT INTO %s_ct SELECT rf_recluster('%s'); UPDATE %s SET v = v + 100 WHERE id = 1;" "$AU" "$MPRE" "" "${MROW//RWT/%s}"
+# a rewrite of a rewrite: two maps in a row
+RW2ROW="SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || CASE WHEN (SELECT count(DISTINCT c) FROM %s_ct) = 3 THEN 'moved twice' ELSE (SELECT count(DISTINCT c) FROM %s_ct) || ' places' END FROM %s WHERE id = 1"
+RW2="SELECT rf_rewrite('%s') >= 0; INSERT INTO %s_ct SELECT ctid FROM %s WHERE id = 1; DELETE FROM %s WHERE id BETWEEN 901 AND 950; SELECT rf_rewrite('%s') >= 0; INSERT INTO %s_ct SELECT ctid FROM %s WHERE id = 1;"
+both "READ COMMITTED FOR UPDATE waiting for a transaction whose two compact_rewrites moved the row twice returns the twice-moved row" \
+	"waits|ok:0|1:0:moved twice" "" "$RW2" "$LK FOR UPDATE;" "$RWPRE" "" "$RW2ROW"
+# guards: REPEATABLE READ still fails behind a rewrite, as heap fails behind an UPDATE
+RWBS="SELECT rf_rewrite('%s') >= 0; INSERT INTO %s_ct SELECT ctid FROM %s WHERE id = 1;"
+both "REPEATABLE READ FOR UPDATE waiting for a compact_rewrite that moved the row fails with 40001" \
+	"waits|40001|1:0:moved" "" "$RWBS" "$LK FOR UPDATE;" "$RWPRE $RR" "ROLLBACK;" "${RWROW//KEY/1}"
+both "REPEATABLE READ UPDATE waiting for a compact_rewrite that moved the row fails with 40001" \
+	"waits|40001|1:0:moved" "" "$RWBS" "$AU" "$RWPRE $RR" "ROLLBACK;" "${RWROW//KEY/1}"
+
+# a run of the map that starts mid-group: rows 901 and 950 are the first and the 50th
+# of the run after the deleted rows 2..900
+RUNROW="SELECT count(*) || ':' || coalesce(sum(v), -1) || ':' || CASE WHEN (SELECT count(DISTINCT c) FROM %s_ct) = 2 THEN 'moved' ELSE 'stayed' END FROM %s WHERE id IN (901, 950)"
+both "READ COMMITTED UPDATE waiting for a compact_rewrite that moved rows after a run of deleted rows updates both moved rows once it commits" \
+	"waits|ok:UPDATE 2|2:20:moved" "" "SELECT rf_rewrite('%s') >= 0; INSERT INTO %s_ct SELECT ctid FROM %s WHERE id = 901;" \
+	"UPDATE %s SET v = v + 10 WHERE id IN (901, 950);" \
+	"DELETE FROM %s WHERE id BETWEEN 2 AND 900; CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 901;" "" "$RUNROW"
+
+# G2, seen through the locks: a's FOR UPDATE of a row deleted and then compacted finds it
+# gone and locks no other row, so another session's FOR UPDATE NOWAIT of row 901, whose
+# copy follows row 1's place in the map, is free while a is still open. EvalPlanQual would
+# hide a follow to the wrong row from a's own result. -> "<a's wait>|<a's outcome>|<c's try>"
+g2lock() {
+	local am="$1" t w out try
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	send a "${MPRE//%s/$t}"
+	sess_sync a "p$N" >/dev/null
+	send b "BEGIN; DELETE FROM $t WHERE id = 1; INSERT INTO ${t}_ct SELECT rf_rewrite('$t');"
+	sess_sync b "bd$N" >/dev/null
+	send a "BEGIN;"
+	send a "\\echo <<a$N>>"
+	send a "SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
+	send b "COMMIT;"
+	sess_sync b "be$N" >/dev/null
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	try="$(q "SELECT rf_try('SELECT 1 FROM $t WHERE id = 901 FOR UPDATE NOWAIT')")"
+	send a "COMMIT;"
+	sess_sync a "ac$N" >/dev/null
+	echo "$w|$out|$try"
+}
+G2LOCK="READ COMMITTED FOR UPDATE waiting for a transaction that deleted the row and then compacted its group locks no other row"
+N=$((N + 1)); check "heap control: $G2LOCK" "$(g2lock heap)" "waits|ok|free"
+N=$((N + 1)); check "$G2LOCK" "$(g2lock pgcolumnar)" "waits|ok|free"
+
+# M3: lazy VACUUM keeps a map while a snapshot that predates the rewrite is open. a's
+# FOR UPDATE takes its snapshot and stops at the gate (rf_gate); b's rewrite commits and
+# b runs VACUUM; then a goes on, reaches row 1 through its retired group and follows the
+# map. -> "<a's wait>|<a's outcome>|<row>|<map rows after b's VACUUM>,<after a VACUUM
+# once a is done>", the map rows read on pgcolumnar only.
+MAPROWS="SELECT count(*) FROM pgcolumnar.row_forward WHERE map_row_count IS NOT NULL AND storage_id = pgcolumnar.get_storage_id('%s')"
+prunearm() {
+	local am="$1" t w out k1="-" k2="-"
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	send a "${RWPRE//%s/$t}"
+	sess_sync a "p$N" >/dev/null
+	send g "BEGIN; SELECT pg_advisory_xact_lock(4242);"
+	sess_sync g "g$N" >/dev/null
+	send a "\\echo <<a$N>>"
+	send a "SELECT v FROM $t WHERE id = 1 AND rf_gate() FOR UPDATE;"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
+	send b "SELECT rf_rewrite('$t') >= 0; INSERT INTO ${t}_ct SELECT ctid FROM $t WHERE id = 1; VACUUM $t;"
+	sess_sync b "bv$N" >/dev/null
+	[ "$am" = pgcolumnar ] && k1="$(q "${MAPROWS//%s/$t}")"
+	send g "COMMIT;"
+	sess_sync g "ge$N" >/dev/null
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	if [ "$am" = pgcolumnar ]; then
+		psql_run "VACUUM $t;" >/dev/null
+		k2="$(q "${MAPROWS//%s/$t}")"
+	fi
+	echo "$w|$out|$(q "$(sed "s/%s/$t/g" <<<"${RWROW//KEY/1}")")|$k1,$k2"
+}
+PRUNE_NAME="READ COMMITTED FOR UPDATE whose snapshot predates a committed compact_rewrite and a lazy VACUUM returns the moved row"
+N=$((N + 1))
+got="$(prunearm heap)"
+check "heap control: $PRUNE_NAME" "${got%|*}" "waits|ok:0|1:0:moved"
+N=$((N + 1))
+got="$(prunearm pgcolumnar)"
+check "$PRUNE_NAME" "${got%|*}" "waits|ok:0|1:0:moved"
+check "lazy VACUUM keeps a rewrite's map while a snapshot that predates the rewrite is open, and prunes it once none is" \
+	"$(awk -F'|' '{split($NF, k, ","); print (k[1] > 0 ? "kept" : "pruned: " k[1]) "," (k[2] == 0 ? "pruned" : "kept: " k[2])}' <<<"$got")" "kept,pruned"
+
+# A map answers only for its own group's rows (map_row_count). Group 1 (rows 1..1000)
+# loses row 2 and compact_rewrite retires it, which leaves a map for rows 1..1000. Group 2
+# (rows 1001..2000) is ten days old under a one-day retention. a's FOR UPDATE of row 1001
+# takes its snapshot and stops at the gate; expire then retires group 2, and expire
+# writes no map. a reaches row 1001 through its retired group. The map found for it by
+# row number, the last one at or below it, is group 1's, which ends at row 1000, so no
+# fate is known: 40001. Read past its end (MAPRANGE), group 1's last run would carry
+# row 1001 on past the rows it moved: 54000, a chain longer than 100000 versions, or a
+# lock on some other row. Heap has no retention, so there is no control; a premise
+# reads the maps and the groups expire dropped instead.
+# -> "<a's wait>|<a's outcome>|<maps, first_row:map_row_count>|<groups expire dropped>"
+maprange() {
+	local t="rf${N}_p" w out maps x
+	psql_run "DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar;" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000, ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() FROM generate_series(1, 1000) g;" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(1001, 2000) g;" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() FROM generate_series(2001, 3000) g;" >/dev/null
+	psql_run "DELETE FROM $t WHERE id = 2;" >/dev/null
+	psql_run "SELECT pgcolumnar.compact_rewrite('$t', 0.0);" >/dev/null
+	send g "BEGIN; SELECT pg_advisory_xact_lock(4242);"
+	sess_sync g "g$N" >/dev/null
+	send a "\\echo <<a$N>>"
+	send a "SELECT v FROM $t WHERE id = 1001 AND rf_gate() FOR UPDATE;"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
+	x="$(q "SELECT pgcolumnar.expire('$t')")"
+	maps="$(q "SELECT coalesce(string_agg(first_row || ':' || map_row_count, ',' ORDER BY first_row), 'none')
+	             FROM pgcolumnar.row_forward WHERE map_row_count IS NOT NULL AND storage_id = pgcolumnar.get_storage_id('$t')")"
+	send g "COMMIT;"
+	sess_sync g "ge$N" >/dev/null
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: pgcolumnar arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	echo "$w|$out|$maps|$x"
+}
+N=$((N + 1))
+got="$(maprange)"
+check "premise (map range): compact_rewrite left one map, for group 1's 1000 rows, and expire retired group 2 with none" \
+	"${got#*|*|}" "1:1000|1"
+check "READ COMMITTED FOR UPDATE whose snapshot predates an expire that retired the row's group fails with 40001, not reading an earlier group's map past its rows" \
+	"${got%|*|*}" "waits|40001"
+
 # ---- 10. a row this transaction's own later command changed (#2425 G1) --------------
 # One session. A volatile function in a's statement, or a BEFORE ROW trigger, updates
 # row 1 in a later command of a's transaction, and then a's statement writes row 1
@@ -640,6 +862,125 @@ N=$((N + 1))
 fh="$(followheld pgcolumnar)"
 check "$FH_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
 check "$FH_RETIRE" "${fh#*#}" "retired|1:1"
+
+# ---- 13. a lock that followed a key UPDATE holds nothing on the dead versions -----------
+# (#2515, jdatcmd: give the pins back, as B1 asks of phase 1.) The same reads as section
+# 12, behind b's key UPDATE away and back (KU2), so the chain has two dead versions, the
+# old row and the version with id 0, each in its own row group. "dead" now counts a's
+# locks on every version but the live one: on pgcolumnar a's row tags (114) on any row
+# but the new version's and its group pins (116) on any group but the new version's
+# group; on heap a's tuple locks on any ctid but the new one. The rewrite must retire
+# the old row's group, as in section 12. The groups b's UPDATEs wrote hold one row
+# each, so the dead versions there leave a group fully deleted: compact_rewrite leaves
+# such a group to pgcolumnar.compact, which takes no pin, so there only "dead" can see
+# a pin a kept. Two shapes:
+#   FOR UPDATE waits for b's key UPDATE and follows its pointer (PgColumnarTupleLockLive);
+#   FOR KEY SHARE skips b's non-key UPDATE, follows its pointer, waits for b's key UPDATE
+#   of that version, and is handed back to follow on (pgcolumnar_follow_forward, #2425 B):
+#   a hand-back must give back the group pins the follow took, not only the tags.
+# followkey AM BSQL MODE -> "<a's wait>|<a>|dead:<n>|nowait:<c>" and, after "#",
+# "<rewrite>|<ROW>"
+followkey() {
+	local am="$1" bsql="$2" mode="$3" t w out orow ogrp sid nrow npage ntup ngrp dead nw rw ret
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	orow="$(q "SELECT ((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint FROM $t WHERE id = 1")"
+	if [ "$am" = pgcolumnar ]; then
+		sid="$(q "SELECT pgcolumnar.get_storage_id('$t')")"
+		ogrp="$(q "SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = $sid
+		           AND $orow >= first_row_number AND $orow < first_row_number + row_count")"
+	fi
+	send b "BEGIN; ${bsql//%s/$t}"
+	sess_sync b "bd$N" >/dev/null
+	send a "BEGIN;"
+	send a "\\echo <<a$N>>"
+	send a "SELECT v FROM $t WHERE id = 1 FOR $mode;"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
+	send b "COMMIT;"
+	sess_sync b "be$N" >/dev/null
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	read -r nrow npage ntup <<<"$(q "SELECT ((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint || ' ' ||
+	        (ctid::text::point)[0]::bigint || ' ' || (ctid::text::point)[1]::bigint FROM $t WHERE id = 1")"
+	if [ "$am" = pgcolumnar ]; then
+		ngrp="$(q "SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = $sid
+		           AND $nrow >= first_row_number AND $nrow < first_row_number + row_count")"
+		dead="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'advisory'
+		             AND l.classid::bigint = $sid % 4294967296
+		             AND ((l.objsubid = 114 AND l.objid::bigint <> ${nrow:--1})
+		               OR (l.objsubid = 116 AND l.objid::bigint <> ${ngrp:--1}))")"
+	else
+		dead="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'tuple' AND l.relation = '$t'::regclass
+		             AND NOT (l.page = ${npage:--1} AND l.tuple = ${ntup:--1})")"
+	fi
+	send c "\\echo <<c$N>>"
+	send c "SELECT v FROM $t WHERE id = 1 FOR UPDATE NOWAIT;"
+	send c "\\echo <<cd$N>>"
+	sess_sync c "ce$N" >/dev/null
+	nw="$(span c "c$N" "cd$N")"
+	nw="${nw%% *}"
+	send c "\\echo <<r$N>>"
+	if [ "$am" = pgcolumnar ]; then
+		send c "SELECT pgcolumnar.compact_rewrite('$t', 0.0);"
+	else
+		send c "VACUUM (VERBOSE) $t;"
+	fi
+	send c "\\echo <<rd$N>>"
+	[ "$(sess_sync c "re$N")" = yes ] || rw="c never finished"
+	if [ "$am" = pgcolumnar ]; then
+		case "$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = $sid AND group_number = ${ogrp:--1}")" in
+			0) ret=retired ;;
+			*) ret=kept ;;
+		esac
+		[ -n "$ogrp" ] && [ "$ogrp" != "$ngrp" ] || ret="no group"
+	else
+		case "$(sed -n "/^<<r$N>>\$/,/^<<rd$N>>\$/p" "$W/c.out" | grep -oE 'tuples: [1-9][0-9]* removed|have [1-9][0-9]* dead item identifiers|had [1-9][0-9]* dead item identifiers removed' | head -1)" in
+			"") ret=kept ;;
+			*) ret=retired ;;
+		esac
+	fi
+	send a "COMMIT;"
+	sess_sync a "ac$N" >/dev/null
+	echo "$w|$out|dead:$dead|nowait:$nw#${rw:+$rw,}$ret|$(q "${ROW1//%s/$t}")"
+}
+FK_LOCKS="READ COMMITTED FOR UPDATE that followed a key UPDATE to its new version holds no lock on the dead versions, and holds the new one"
+FK_RETIRE="READ COMMITTED FOR UPDATE that followed a key UPDATE to its new version leaves the dead versions for a rewrite to retire while it is still open"
+FKH_LOCKS="READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version holds no lock on the dead versions, and holds the new one"
+FKH_RETIRE="READ COMMITTED FOR KEY SHARE that followed a non-key UPDATE and then a key UPDATE to the new version leaves the dead versions for a rewrite to retire while it is still open"
+FKH2_LOCKS="READ COMMITTED FOR KEY SHARE that followed two non-key UPDATEs and then a key UPDATE to the new version holds no lock on the dead versions, and holds the new one"
+FKH2_RETIRE="READ COMMITTED FOR KEY SHARE that followed two non-key UPDATEs and then a key UPDATE to the new version leaves the dead versions for a rewrite to retire while it is still open"
+KUH="$U1 UPDATE %s SET id = 0 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;"
+# The hand-back passes two versions here, so it holds two pins to give back: a
+# give-back of only the first leaves one (#2515 review, B1, HBPINONE).
+KUH2="$U1 $U1 UPDATE %s SET id = 0 WHERE id = 1; UPDATE %s SET id = 1 WHERE id = 0;"
+N=$((N + 1))
+fh="$(followkey heap "$KU2" "UPDATE")"
+check "heap control: $FK_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "heap control: $FK_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey pgcolumnar "$KU2" "UPDATE")"
+check "$FK_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "$FK_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey heap "$KUH" "KEY SHARE")"
+check "heap control: $FKH_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "heap control: $FKH_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey pgcolumnar "$KUH" "KEY SHARE")"
+check "$FKH_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "$FKH_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey heap "$KUH2" "KEY SHARE")"
+check "heap control: $FKH2_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "heap control: $FKH2_RETIRE" "${fh#*#}" "retired|1:1"
+N=$((N + 1))
+fh="$(followkey pgcolumnar "$KUH2" "KEY SHARE")"
+check "$FKH2_LOCKS" "${fh%%#*}" "waits|ok:1|dead:0|nowait:55P03"
+check "$FKH2_RETIRE" "${fh#*#}" "retired|1:1"
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a

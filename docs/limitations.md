@@ -877,16 +877,17 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   identity. The second writer waits for the first to commit. At `READ COMMITTED`
   it then acts on the row's new version, as on heap (#2425). It rechecks its
   `WHERE` against that version and updates or deletes it. It leaves the row when
-  the first writer deleted it or the new version no longer matches. At
+  the first writer deleted it or the new version no longer matches. This holds
+  whether or not the first writer's `UPDATE` changed a key column (#2425). At
   `REPEATABLE READ` and `SERIALIZABLE` it gets a retryable
   `serialization_failure`, as on heap. So the row is never duplicated and no
   update is lost. A row an `UPDATE` moved to another partition gives
-  `serialization_failure` at every level, as on heap. Two cases still give
-  `serialization_failure` at `READ COMMITTED` where heap follows. In the first,
-  the first writer's `UPDATE` changed a key column: a column of a unique index a
-  foreign key can reference. pgColumnar records no link to that new version yet.
-  In the second, an online rewrite moved the row (below). Retry the transaction
-  on this error, as you retry one at `REPEATABLE READ`. Some tables have a
+  `serialization_failure` at every level, as on heap.
+  An online rewrite (`compact_rewrite`, `recluster` or `merge_small_groups`) that
+  moved the row while the writer waited is a separate case. The rewrite records
+  where each row went, so at `READ COMMITTED` the writer acts on the moved row. At
+  `REPEATABLE READ` and `SERIALIZABLE` it gets `serialization_failure` (#2425).
+  Retry the transaction on this error, as you retry one at `REPEATABLE READ`. Some tables have a
   unique index, immediate or deferrable, or an exclusion constraint. On those,
   an `UPDATE` serializes each row as it reaches it, not at the end of the statement.
   Two multi-row `UPDATE`s that reach shared rows in opposite orders can therefore
@@ -1082,13 +1083,16 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   open when the `UPDATE` reaches the row, the unique check waits for it. Once it
   commits, the `UPDATE` gets the same `40001` (#2446). That holds under a
   deferrable unique constraint, and for a row the `UPDATE` moves to another
-  partition. A deferrable constraint's recheck covers the first 65,536 rows one
+  partition. At READ COMMITTED both cases now update the moved row instead, as
+  on heap. The `UPDATE` follows the rewrite's record of where the row went
+  (#2425). Only REPEATABLE READ and SERIALIZABLE still get the `40001`. A deferrable constraint's recheck covers the first 65,536 rows one
   statement updates. A row past those still gets `23505`.
 - An `UPDATE` that sets a row's key to the key of a committed row can get
   `40001` rather than `23505`. That happens when an open rewrite moved both rows
   (#2446). The unique check waits for the rewrite, and once it commits the
   updated row's group is gone, so the `UPDATE` is told to retry. The retry gets
-  the `23505`.
+  the `23505`. At READ COMMITTED the `UPDATE` follows the row and gets the
+  `23505` at once, as on heap (#2425).
 - Run each of `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` in its own
   transaction. The first verb keeps the storage-row lock until commit. A second
   verb in the same transaction then waits for a busy row group while it holds that
@@ -1148,28 +1152,26 @@ lock fails with `0A000`.
 
 ### Where the results differ from heap
 
-- **A lock that waited for a key-changing `UPDATE` gets `40001` at READ
-  COMMITTED.** Heap re-reads the row's new version and locks that. pgColumnar
-  does the same after an `UPDATE` that changed no key column (#2425). The lock,
-  and an `UPDATE` or `DELETE` that waited, follow the new version and recheck the
-  `WHERE` against it. An `UPDATE` that changed a column of a unique index leaves
-  no link to its new version yet. There the statement fails with
-  `serialization_failure`, and the application retries it (#683). A row that a
-  waited-for `DELETE` removed is skipped, as on heap.
 - **`FOR KEY SHARE SKIP LOCKED` skips an open update-then-delete chain.**
   Another open transaction runs a non-key `UPDATE` on a row and then deletes it.
   `FOR KEY SHARE SKIP LOCKED` follows to the new version and skips the row.
   Heap waits in the update chain instead (#2425).
-- **An online rewrite can move a row a later lock needs.** The rewrites are
-  `compact_rewrite`, `recluster`, `merge_small_groups` and the maintenance
-  daemon. A row lock keeps a rewrite off the row's row group. But a
+- **At REPEATABLE READ, an online rewrite can move a row a later lock needs.**
+  The rewrites are `compact_rewrite`, `recluster`, `merge_small_groups` and the
+  maintenance daemon. A row lock keeps a rewrite off the row's row group. But a
   lock that starts after the rewrite commits finds the row gone from its old
-  place:
-  - At READ COMMITTED this is a short race. A statement whose snapshot predates
-    the rewrite's commit gets `40001`. The next statement sees the moved row.
-  - At REPEATABLE READ it lasts for the rest of the transaction. Each later lock
-    of a moved row gets `40001`. That includes the foreign-key check of a child
-    `INSERT`. Heap's foreign-key checks do not fail here.
+  place. Each later lock of a moved row gets `40001` for the rest of the
+  transaction. That includes the foreign-key check of a child `INSERT`. Heap's
+  foreign-key checks do not fail here. It also includes `FOR KEY SHARE`, which heap
+  grants, because a rewrite does not change the row (#2523). At READ COMMITTED the
+  lock follows the row to its new place, as on heap (#2425).
+- **A `FOR KEY SHARE` follow can get `40001` from a rewrite.** At READ
+  COMMITTED, `FOR KEY SHARE` follows another transaction's non-key `UPDATE` to
+  the row's new version. If an online rewrite moves that version while the lock
+  is part-way along the chain, the lock gets `40001`. It
+  does not follow the rewrite's record of where the row went, as the other READ
+  COMMITTED locks do. Heap has no such case. The window is narrow. Retry the
+  transaction (#2522).
 - **`xmax` of a locked row reads 0.** Heap shows the locking transaction's id.
   An `UPDATE` by the transaction that locked the row gives the new version that
   transaction's id, as on heap. So `RETURNING (xmax = 0)` after `ON CONFLICT DO
@@ -1221,12 +1223,8 @@ committed update at `READ COMMITTED`. `currtid2()` returns the ID of the newest
 version too. At `REPEATABLE READ` both raise `40001` for a row another session
 changed.
 
-Two cases differ from heap, because no forward pointer is recorded:
+One case differs from heap, because no forward pointer is recorded:
 
-- An `UPDATE` that changes a key column records no forward pointer yet (#2425).
-  A key column is one in a unique index or primary key. A second positioned
-  `UPDATE` or `DELETE` after it changes nothing. Heap changes or deletes the new
-  version.
 - Another session, or the maintenance daemon, can rewrite the table while the
   cursor is open. `pgcolumnar.compact_rewrite` and `pgcolumnar.recluster` do not
   wait for an open cursor, and they move every row they rewrite without a
@@ -1235,7 +1233,7 @@ Two cases differ from heap, because no forward pointer is recorded:
   Heap's `VACUUM FULL` waits for the cursor instead. In the cursor's own session
   these verbs are refused while the cursor is open.
 
-At `READ COMMITTED` neither raises an error. Check the command's row count
+At `READ COMMITTED` it raises no error. Check the command's row count
 where it matters, especially for a cursor held open for a long time.
 
 ## System columns
