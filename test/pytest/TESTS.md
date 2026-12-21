@@ -508,6 +508,7 @@ behaviour, the source of that number is named.
 - [460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#460-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
 - [461. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#461-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
 - [462. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage](#462-test_storage_id_cachepy-each-session-caches-a-tables-storage-id-and-the-cache-follows-every-change-of-the-tables-storage)
+- [463. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version](#463-test_ci_pyarrow_pinnedpy-every-pip-install-in-the-workflows-names-a-version)
 
 ## 1. How to read a test in here
 
@@ -20552,3 +20553,24 @@ Mutants of the cache, PG 18, both harnesses with the same names:
 | `test_bulk_delete_deleted` | premise: the 1000-row `DELETE` deleted 1000 rows |
 | `test_bulk_delete_reads_few_buffers` | a 1000-row `DELETE` reads the table's buffers fewer than 200 times |
 | `test_storage_id_cache_no_crash` | no backend was terminated by a signal |
+
+## 463. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version
+
+The suites jobs in `ci.yml` and `nightly.yml` installed pyarrow with no version, so each run took the newest release (#2529). The pytest jobs take the pin in `requirements-test.txt`. On 2026-12-21 pyarrow 27.0.0 came out, and the nightly on main `85ae0145` went red in four Parquet suites on every major (run 50823647954). The same commit was green on 2026-12-19 and 2026-12-20, with pyarrow 26.0.1.
+
+The rule: each package a workflow installs with pip has a version. It is named with `==`, read from a requirements file with `-r`, or held in a shell variable that the same step sets from `requirements-test.txt`. The five system pyarrow installs now read the `pyarrow==` line of `requirements-test.txt`, so the suites jobs use the pytest jobs' pyarrow. A new release reaches CI only through a change to the pin.
+
+Removal proof, each failing a test here:
+
+- main's workflows: ten bare `pyarrow` installs are named, and no suites job reads the pin;
+- the bare `pyarrow` put back in the nightly's sanitizer job alone: `got 'nightly.yml: sudo pip3 install --break-system-packages --quiet pyarrow: pyarrow' want 'none'`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_every_pip_install_in_the_workflows_names_a_version` | every workflow: each package a `pip install` or `pip3 install` names has a version, by `==`, `-r`, or a variable the same step reads from `requirements-test.txt` |
+| `test_the_suites_jobs_install_pyarrow_from_the_requirements_pin` | every step with a `sudo pip3 install` reads the `pyarrow==` line of `requirements-test.txt`; premises: the pin exists, and there are at least five such steps |
+| `test_the_check_names_a_package_with_no_version` | on a fixture: a bare `pyarrow` is named in both installs of an `a \|\| b` line |
+| `test_the_check_accepts_a_variable_set_from_the_pin` | on a fixture: a variable set from the pin, `-r` and `==` are all accepted |
+| `test_the_check_refuses_a_variable_set_some_other_way` | on a fixture: a variable not read from `requirements-test.txt` is named |
