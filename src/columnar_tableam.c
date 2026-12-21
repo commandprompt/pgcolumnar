@@ -5527,8 +5527,13 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 	 * TM_Updated and TM_Deleted (should_refetch_tuple). Until row locks (#2095)
 	 * this refused it (#435).
 	 */
-	return PgColumnarTupleLockLive(rel, tid, snapshot, slot, mode, wait_policy,
-								   flags, tmfd);
+	ItemPointerData own = *tid;
+	TM_Result	result;
+
+	result = PgColumnarTupleLockLive(rel, &own, snapshot, slot, mode,
+									 wait_policy, flags, tmfd);
+	*tid = own;
+	return result;
 }
 
 /*
