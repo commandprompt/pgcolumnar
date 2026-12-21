@@ -1251,6 +1251,16 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- `ALTER TABLE` and `ALTER MATERIALIZED VIEW` with multiple `SET (...)` /
+  `RESET (...)` subcommands on pgColumnar storage options now execute those
+  subcommands in statement order (#2536). Previously, `PgColumnarOptionsBefore`
+  merged all `SET` clauses into one list and `PgColumnarOptionsAfter` always
+  applied `SET`s before `RESET`s, so `ALTER TABLE t RESET (opt), SET (opt = v)`
+  silently cleared the option to `NULL` and sequential `SET (opt = v1), SET
+  (opt = v2)` clauses raised a spurious `22023` duplicate-parameter error,
+  diverging from heap. Duplicate parameters within a single `SET (...)` clause
+  remain refused with `22023`. Added 10 arms to `test/create_with_options.sh`
+  and `test/pytest/test_create_with_options.py`.
 - `pgcolumnar.set_options` (including `CREATE TABLE ... WITH`, `ALTER TABLE ...
   SET`, and partitioned parents) and `pgcolumnar.expire` now refuse PostgreSQL
   18+ `VIRTUAL` generated columns (`attgenerated = 'v'`) as `ttl_column` with
