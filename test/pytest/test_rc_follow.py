@@ -89,6 +89,13 @@ CREATE OR REPLACE FUNCTION rf_pause() RETURNS int LANGUAGE plpgsql VOLATILE AS $
 BEGIN
     PERFORM pg_advisory_xact_lock(4243);
     RETURN 0;
+END $$;
+CREATE OR REPLACE FUNCTION rf_try(sql text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    EXECUTE sql;
+    RETURN 'free';
+EXCEPTION WHEN OTHERS THEN
+    RETURN SQLSTATE;
 END $$;"""
 
 # (name, expected = heap's value, kind, b's SQL, a's SQL, options)
@@ -258,6 +265,79 @@ ARMS += [
     ("REPEATABLE READ FOR KEY SHARE beside an open non-key UPDATE returns the old version",
      "none|ok:0|1:1", "", U1, f"{LK} FOR KEY SHARE", {"pre": RR, "post": "ROLLBACK"}),
 ]
+
+# 14. the rewrite map (#2425 phase M). An online rewrite records where each row of a
+# group it retires went, and the kind of mark of each row it did not move (G2), in
+# row_forward, found by row number; a retirement keeps the group's rows there, and lazy
+# VACUUM prunes them once no snapshot can need them. b writes and rewrites in one
+# transaction and stays open; a waits for b and follows the chain once b commits. {t}_ct
+# holds what each rewrite returned, so "rewrote" says the rewrite retired row 1's group;
+# heap's control has no group and runs a non-key UPDATE of the same rows instead.
+MPRE = ["DELETE FROM {t} WHERE id BETWEEN 2 AND 900", "CREATE TABLE {t}_ct (c bigint)"]
+MROW = ("SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || (SELECT CASE WHEN rf_isheap('RWT') OR bool_and(c > 0) "
+        "THEN 'rewrote' ELSE 'not rewritten' END FROM {t}_ct) FROM {t} WHERE id IN (1, 9001)")
+RW2ROW = ("SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || CASE WHEN (SELECT count(DISTINCT c) FROM {t}_ct) = 3 "
+          "THEN 'moved twice' ELSE (SELECT count(DISTINCT c) FROM {t}_ct) || ' places' END FROM {t} WHERE id = 1")
+RW2 = ["SELECT rf_rewrite('{t}') >= 0", "INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 1",
+       "DELETE FROM {t} WHERE id BETWEEN 901 AND 950", "SELECT rf_rewrite('{t}') >= 0",
+       "INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 1"]
+RWBS = ["SELECT rf_rewrite('{t}') >= 0", "INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 1"]
+ARMS += [
+    # G2: a row deleted and then compacted is gone, as on heap: no row, no error
+    ("READ COMMITTED UPDATE waiting for a transaction that deleted the row and then compacted its group updates nothing",
+     "waits|ok:UPDATE 0|0:-1:rewrote", "", [AD, "INSERT INTO {t}_ct SELECT rf_rewrite('{t}')"], AU,
+     {"pre": MPRE, "row": MROW.replace("RWT", "{t}")}),
+    ("READ COMMITTED FOR UPDATE waiting for a transaction that deleted the row and then compacted its group returns nothing",
+     "waits|ok|0:-1:rewrote", "", [AD, "INSERT INTO {t}_ct SELECT rf_rewrite('{t}')"], f"{LK} FOR UPDATE",
+     {"pre": MPRE, "row": MROW.replace("RWT", "{t}")}),
+    # the map keeps a mark's kind: a row moved to another partition still gets heap's 40001
+    ("READ COMMITTED UPDATE waiting for a transaction that moved the row to another partition and then compacted the old partition fails with 40001",
+     "waits|40001|1:0:rewrote", "part", [MOVE, "INSERT INTO {t}_ct SELECT rf_rewrite('{t}_1')"], AU,
+     {"pre": MPRE, "row": MROW.replace("RWT", "{t}_1")}),
+    # chains through a retired group: a user's pointer out of it (M3), and into a rewrite's map
+    ("READ COMMITTED UPDATE waiting for a transaction that updated the row, ran compact_rewrite and updated it again updates the last version",
+     "waits|ok:UPDATE 1|1:111:rewrote", "",
+     [U1, "INSERT INTO {t}_ct SELECT rf_rewrite('{t}')", "UPDATE {t} SET v = v + 100 WHERE id = 1"], AU,
+     {"pre": MPRE, "row": MROW.replace("RWT", "{t}")}),
+    ("READ COMMITTED UPDATE waiting for a transaction that updated the row, ran recluster and updated it again updates the last version",
+     "waits|ok:UPDATE 1|1:111:rewrote", "",
+     [U1, "INSERT INTO {t}_ct SELECT rf_recluster('{t}')", "UPDATE {t} SET v = v + 100 WHERE id = 1"], AU,
+     {"pre": MPRE, "row": MROW.replace("RWT", "{t}")}),
+    # a rewrite of a rewrite: two maps in a row
+    ("READ COMMITTED FOR UPDATE waiting for a transaction whose two compact_rewrites moved the row twice returns the twice-moved row",
+     "waits|ok:0|1:0:moved twice", "", RW2, f"{LK} FOR UPDATE", {"pre": RWPRE, "row": RW2ROW}),
+    # guards: REPEATABLE READ still fails behind a rewrite, as heap fails behind an UPDATE
+    ("REPEATABLE READ FOR UPDATE waiting for a compact_rewrite that moved the row fails with 40001",
+     "waits|40001|1:0:moved", "", RWBS, f"{LK} FOR UPDATE",
+     {"pre": RWPRE + RR, "post": "ROLLBACK", "row": RWROW.replace("KEY", "1")}),
+    ("REPEATABLE READ UPDATE waiting for a compact_rewrite that moved the row fails with 40001",
+     "waits|40001|1:0:moved", "", RWBS, AU,
+     {"pre": RWPRE + RR, "post": "ROLLBACK", "row": RWROW.replace("KEY", "1")}),
+    # a run of the map that starts mid-group: rows 901 and 950 are the first and the 50th
+    # of the run after the deleted rows 2..900
+    ("READ COMMITTED UPDATE waiting for a compact_rewrite that moved rows after a run of deleted rows updates both moved rows once it commits",
+     "waits|ok:UPDATE 2|2:20:moved", "",
+     ["SELECT rf_rewrite('{t}') >= 0", "INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 901"],
+     "UPDATE {t} SET v = v + 10 WHERE id IN (901, 950)",
+     {"pre": ["DELETE FROM {t} WHERE id BETWEEN 2 AND 900", "CREATE TABLE {t}_ct AS SELECT ctid AS c FROM {t} WHERE id = 901"],
+      "row": ("SELECT count(*) || ':' || coalesce(sum(v), -1) || ':' || CASE WHEN (SELECT count(DISTINCT c) FROM {t}_ct) = 2 "
+              "THEN 'moved' ELSE 'stayed' END FROM {t} WHERE id IN (901, 950)")}),
+]
+
+# G2, seen through the locks: a's FOR UPDATE of a row deleted and then compacted finds it
+# gone and locks no other row, so another session's FOR UPDATE NOWAIT of row 901, whose
+# copy follows row 1's place in the map, is free while a is still open. EvalPlanQual would
+# hide a follow to the wrong row from a's own result.
+G2LOCK = ("READ COMMITTED FOR UPDATE waiting for a transaction that deleted the row and then compacted its group "
+          "locks no other row")
+
+# M3: lazy VACUUM keeps a map while a snapshot that predates the rewrite is open. a's FOR
+# UPDATE takes its snapshot and stops at the gate (rf_gate); b's rewrite commits and b
+# runs VACUUM; then a goes on, reaches row 1 through its retired group and follows the map.
+PRUNE_NAME = ("READ COMMITTED FOR UPDATE whose snapshot predates a committed compact_rewrite and a lazy VACUUM "
+              "returns the moved row")
+MAPROWS = ("SELECT count(*) FROM pgcolumnar.row_forward WHERE map_row_count IS NOT NULL "
+           "AND storage_id = pgcolumnar.get_storage_id('{t}')")
 
 
 # 10. a row this transaction's own later command changed (#2425 G1). One session: a
@@ -568,6 +648,128 @@ def _race(dsn, t, am, publish):
                 conn.close()
 
 
+def _prune(dsn, t, am):
+    """prunearm -> ("<a's wait>|<a's outcome>|<row>", "<map rows after b's VACUUM>,<after a VACUUM once a is done>"),
+    the map rows read on pgcolumnar only ("-" on heap)."""
+    _fresh(dsn, t, am)
+    a, b, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = threading.Thread(target=lambda: None)
+    k1 = k2 = "-"
+    try:
+        for conn in (a, b, g):
+            conn.execute("SET statement_timeout = '30s'")
+        for st in RWPRE:
+            a.execute(st.format(t=t))
+        g.execute("BEGIN")
+        g.execute("SELECT pg_advisory_xact_lock(4242)")
+        got = {}
+        ta = _start(a, [f"SELECT v FROM {t} WHERE id = 1 AND rf_gate() FOR UPDATE"], got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        b.execute(f"SELECT rf_rewrite('{t}') >= 0")
+        b.execute(f"INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 1")
+        b.execute(f"VACUUM {t}")
+        if am == "pgcolumnar":
+            k1 = _read(dsn, MAPROWS.format(t=t))
+        g.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|no outcome|not read", f"{k1},{k2}"
+        if am == "pgcolumnar":
+            b.execute(f"VACUUM {t}")
+            k2 = _read(dsn, MAPROWS.format(t=t))
+        return (f"{wait}|{got.get('a', 'no outcome')}|{_read(dsn, RWROW.replace('KEY', '1').format(t=t))}",
+                f"{k1},{k2}")
+    finally:
+        for conn, th in ((a, ta), (b, None), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+def _g2lock(dsn, t, am):
+    """g2lock -> "<a's wait>|<a's outcome>|<another session's FOR UPDATE NOWAIT of row 901 while a is open>"."""
+    _fresh(dsn, t, am)
+    a, b, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(3))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b):
+            conn.execute("SET statement_timeout = '30s'")
+        for st in MPRE:
+            a.execute(st.format(t=t))
+        b.execute("BEGIN")
+        b.execute(f"DELETE FROM {t} WHERE id = 1")
+        b.execute(f"INSERT INTO {t}_ct SELECT rf_rewrite('{t}')")
+        a.execute("BEGIN")
+        got = {}
+        ta = _start(a, [f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE"], got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        b.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|no outcome|not read"
+        tried = _read(dsn, f"SELECT rf_try('SELECT 1 FROM {t} WHERE id = 901 FOR UPDATE NOWAIT')")
+        a.execute("COMMIT")
+        return f"{wait}|{got.get('a', 'no outcome')}|{tried}"
+    finally:
+        for conn, th in ((a, ta), (b, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+# A map answers only for its own group's rows (map_row_count). Group 1 (rows 1..1000)
+# loses row 2 and compact_rewrite retires it, which leaves a map for rows 1..1000. Group
+# 2 (rows 1001..2000) is ten days old under a one-day retention. a's FOR UPDATE of row
+# 1001 takes its snapshot and stops at the gate; expire then retires group 2 and writes
+# no map. The map found for row 1001 by row number is group 1's, which ends at row 1000,
+# so no fate is known: 40001. Read past its end (MAPRANGE), group 1's last run carries
+# row 1001 on past the rows it moved: 54000, or a lock on some other row. Heap has no
+# retention, so no control; a premise reads the maps and the groups expire dropped.
+def _maprange(dsn, t):
+    """maprange -> ("<a's wait>|<a's outcome>", "<maps, first_row:map_row_count>|<groups expire dropped>")."""
+    _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar")
+        conn.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000, "
+                     "ttl_column => 'ts', ttl_interval => '1 day')")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0, now() FROM generate_series(1, 1000) g")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0, now() - interval '10 days' FROM generate_series(1001, 2000) g")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0, now() FROM generate_series(2001, 3000) g")
+        conn.execute(f"DELETE FROM {t} WHERE id = 2")
+        conn.execute(f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+    a, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(3))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, g):
+            conn.execute("SET statement_timeout = '30s'")
+        g.execute("BEGIN")
+        g.execute("SELECT pg_advisory_xact_lock(4242)")
+        got = {}
+        ta = _start(a, [f"SELECT v FROM {t} WHERE id = 1001 AND rf_gate() FOR UPDATE"], got, "a", "pgcolumnar a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        expired = _read(dsn, f"SELECT pgcolumnar.expire('{t}')")
+        maps = _read(dsn, "SELECT coalesce(string_agg(first_row || ':' || map_row_count, ',' ORDER BY first_row), 'none') "
+                          "FROM pgcolumnar.row_forward WHERE map_row_count IS NOT NULL "
+                          f"AND storage_id = pgcolumnar.get_storage_id('{t}')")
+        g.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|no outcome", f"{maps}|{expired}"
+        return f"{wait}|{got.get('a', 'no outcome')}", f"{maps}|{expired}"
+    finally:
+        for conn, th in ((a, ta), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+def _kept(maps):
+    k1, k2 = maps.split(",")
+    first = "kept" if k1.isdigit() and int(k1) > 0 else f"pruned: {k1}"
+    second = "pruned" if k2 == "0" else f"kept: {k2}"
+    return f"{first},{second}"
+
+
 # 12. a followed lock holds nothing on the dead version (#2471 review, B1). b's non-key
 # UPDATE of row 1 commits while a's READ COMMITTED FOR UPDATE waits for it, so a's lock
 # follows to the new version. Heap holds nothing on the version it passed, and neither may
@@ -796,6 +998,14 @@ def rf(pgc_cluster):
         for i, (locks, retire, bsql, mode) in enumerate(FK_ARMS):
             for am in ("heap", "pgcolumnar"):
                 r[(locks, am)], r[(retire, am)] = _followkey(dsn, f"rf{n + i}_{am[0]}", am, bsql, mode)
+        n += len(FK_ARMS)
+        for am in ("heap", "pgcolumnar"):
+            r[("prune", am)] = _prune(dsn, f"rf{n}_{am[0]}", am)
+        n += 1
+        for am in ("heap", "pgcolumnar"):
+            r[("g2lock", am)] = _g2lock(dsn, f"rf{n}_{am[0]}", am)
+        n += 1
+        r["maprange"] = _maprange(dsn, f"rf{n}_p")
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -853,6 +1063,37 @@ def test_rc_follow_race_publish_heap_control(rf, expect):
 def test_rc_follow_race_publish(rf, expect):
     expect.text(rf[(RACE_PUBLISH, "pgcolumnar")], "a:yes,yes,ok:UPDATE 1|1:11",
                 "READ COMMITTED UPDATE that finds b's open mark in the shared table after its precheck updates b's version once b commits")
+
+
+def test_rc_follow_g2_lock_heap_control(rf, expect):
+    expect.text(rf[("g2lock", "heap")], "waits|ok|free", f"heap control: {G2LOCK}")
+
+
+def test_rc_follow_g2_lock(rf, expect):
+    expect.text(rf[("g2lock", "pgcolumnar")], "waits|ok|free", G2LOCK)
+
+
+def test_rc_follow_prune_heap_control(rf, expect):
+    expect.text(rf[("prune", "heap")][0], "waits|ok:0|1:0:moved", f"heap control: {PRUNE_NAME}")
+
+
+def test_rc_follow_prune(rf, expect):
+    expect.text(rf[("prune", "pgcolumnar")][0], "waits|ok:0|1:0:moved", PRUNE_NAME)
+
+
+def test_rc_follow_prune_keeps_map(rf, expect):
+    expect.text(_kept(rf[("prune", "pgcolumnar")][1]), "kept,pruned",
+                "lazy VACUUM keeps a rewrite's map while a snapshot that predates the rewrite is open, and prunes it once none is")
+
+
+def test_rc_follow_map_range_premise(rf, expect):
+    expect.text(rf["maprange"][1], "1:1000|1",
+                "premise (map range): compact_rewrite left one map, for group 1's 1000 rows, and expire retired group 2 with none")
+
+
+def test_rc_follow_map_range(rf, expect):
+    expect.text(rf["maprange"][0], "waits|40001",
+                "READ COMMITTED FOR UPDATE whose snapshot predates an expire that retired the row's group fails with 40001, not reading an earlier group's map past its rows")
 
 
 def test_rc_follow_followed_lock_heap_control(rf, expect):

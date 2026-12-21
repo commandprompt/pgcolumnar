@@ -477,7 +477,13 @@ def _run_into(conn, sql, got, key):
 
 def _pin_wait(dsn, t, lmode, wsql):
     """R rewrites row 950's group and stays open, L locks row 950 and waits for R's pin,
-    W writes row 950 and waits, R commits (#2461) -> as the shell's pinwait()"""
+    W writes row 950 and waits, R commits (#2461) -> as the shell's pinwait()
+
+    Once R commits, L and W both follow the rewrite's map to the moved row (#2425 M),
+    and nothing orders them: W, autocommit, could write the moved row and commit before
+    L locked it, and then never waited for L (jdatcmd, #2516 review). So W pauses at the
+    'rewritten' hold, after it read that the row moved and before it goes on, and held
+    reads W in that hold with no row tag once L's lock has returned."""
     _fresh(dsn, t)
     rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 100 AND 900")
     r = psycopg.connect(dsn, options="-c statement_timeout=30s")
@@ -489,17 +495,22 @@ def _pin_wait(dsn, t, lmode, wsql):
         names = {r.info.backend_pid: "R", lc.info.backend_pid: "L", wc.info.backend_pid: "W"}
         lt = _run_into(lc, f"SELECT id FROM {t} WHERE id = 950 {lmode}", got, "L")
         lw = _blocked_by(dsn, lc.info.backend_pid, names)
+        wc.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+        wc.execute("SET pgcolumnar.row_lock_count_hold = 'rewritten'")
         wt = _run_into(wc, wsql, got, "W")
         ww = _blocked_by(dsn, wc.info.backend_pid, names)
         r.commit()
         lt.join(60)
-        wt.join(60)
+        held = _in_hold_tags(dsn, wc.info.backend_pid, 0)
+        then = _blocked_by(dsn, wc.info.backend_pid, names)
         lc.rollback()
+        wt.join(60)
     finally:
         r.close()
         lc.close()
         wc.close()
-    return f"rw:{rw} l:{lw} w:{ww} L:{got.get('L', 'no outcome')} W:{got.get('W', 'no outcome')}"
+    return (f"rw:{rw} l:{lw} w:{ww} L:{got.get('L', 'no outcome')} held:{held} then:{then} "
+            f"W:{got.get('W', 'no outcome')}")
 
 
 def _pin_wait_first(dsn):
@@ -1519,27 +1530,27 @@ def test_pin_order(rp, expect):
 
 
 def test_pin_first(rp, expect):
-    expect.text(rp["pinfirst"], "hold:yes rw:1 a:40001",
-                "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row gets 40001 at READ COMMITTED")
+    expect.text(rp["pinfirst"], "hold:yes rw:1 a:ok:0",
+                "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row returns the moved row at READ COMMITTED")
 
 
 def test_pin_wait_for_update_delete(rp, expect):
-    expect.text(rp["pinwaitdel"], "rw:ok:1 l:R w:R L:40001 W:40001",
-                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+    expect.text(rp["pinwaitdel"], "rw:ok:1 l:R w:R L:ok:950 held:yes then:L W:ok",
+                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, and once the rewrite commits it locks the moved row and the writer waits for it")
 
 
 def test_pin_wait_key_share_delete(rp, expect):
-    expect.text(rp["pinwaitks"], "rw:ok:1 l:R w:R L:40001 W:40001",
-                "a FOR KEY SHARE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+    expect.text(rp["pinwaitks"], "rw:ok:1 l:R w:R L:ok:950 held:yes then:L W:ok",
+                "a FOR KEY SHARE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, and once the rewrite commits it locks the moved row and the writer waits for it")
 
 
 def test_pin_wait_for_update_update(rp, expect):
-    expect.text(rp["pinwaitupd"], "rw:ok:1 l:R w:R L:40001 W:40001",
-                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+    expect.text(rp["pinwaitupd"], "rw:ok:1 l:R w:R L:ok:950 held:yes then:L W:ok",
+                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, and once the rewrite commits it locks the moved row and the writer waits for it")
 
 
 def test_pin_wait_writer_first(rp, expect):
-    expect.text(rp["pinwaitfirst"], "hold:yes rw:ok:1 l:R w:R L:40001 W:40001",
+    expect.text(rp["pinwaitfirst"], "hold:yes rw:ok:1 l:R w:R L:ok:950 W:40001",
                 "a writer paused between its publish and its tag test waits for the rewrite, not for a FOR UPDATE that came later and waits for the rewrite's pin")
 
 
@@ -1594,8 +1605,8 @@ def test_follow_held_tag(rp, expect):
 
 
 def test_fk_pin(rp, expect):
-    expect.text(rp["fkpin"], "hold:yes rw:1 a:40001",
-                "documented: a child INSERT whose foreign-key check pauses between its tag and its pin while compact_rewrite moves the parent row gets 40001 at READ COMMITTED")
+    expect.text(rp["fkpin"], "hold:yes rw:1 a:ok",
+                "a child INSERT whose foreign-key check pauses between its tag and its pin while compact_rewrite moves the parent row succeeds at READ COMMITTED, as on heap")
 
 
 def test_rc_vacuum(rp, expect):

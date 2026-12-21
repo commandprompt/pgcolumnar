@@ -366,8 +366,12 @@ for iso in "READ COMMITTED" "REPEATABLE READ" SERIALIZABLE; do
 		check "premise (#2441): compact_rewrite moved row 7 of the unique-indexed table to a new row number" \
 			"$([ -n "$c0" ] && [ "$(q "SELECT ctid FROM $t WHERE id = 7")" != "$c0" ] && echo moved || echo "not moved: $c0")" "moved"
 	fi
-	check "$iso: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001, not 23505, on a table with a unique index" \
-		"$got|$(rowk "$t" 7)" "40001|1:7"
+	if [ "$iso" = "READ COMMITTED" ]; then	# #2425 M: it follows the rewrite's map, as heap follows t_ctid
+		check "READ COMMITTED: an UPDATE of a row a concurrent compact_rewrite moved updates the moved row, as on heap, on a table with a unique index" "$got|$(rowk "$t" 7)" "ok|1:8"
+	else
+		check "$iso: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001, not 23505, on a table with a unique index" \
+			"$got|$(rowk "$t" 7)" "40001|1:7"
+	fi
 done
 fresh uu_rl pgcolumnar
 check "REPEATABLE READ: an UPDATE of a row a concurrent recluster moved fails with 40001, not 23505, on a table with a unique index" \
@@ -483,8 +487,13 @@ for verb in compact recluster; do
 	vn=compact_rewrite; [ "$verb" = recluster ] && vn=recluster
 	for iso in "READ COMMITTED" "REPEATABLE READ"; do
 		t="or${verb:0:1}_${iso%% *}"; t="${t,,}"
-		check "$iso: an UPDATE that reaches a row while a concurrent $vn is still open fails with 40001, not 23505, once the rewrite commits, on a table with a unique index" \
-			"$(oprw "$iso" $verb COMMIT "${t}_c")" "40001|1:7"
+		if [ "$iso" = "READ COMMITTED" ]; then	# #2425 M
+			check "READ COMMITTED: an UPDATE that reaches a row while a concurrent $vn is still open updates the moved row once the rewrite commits, as on heap, on a table with a unique index" \
+				"$(oprw "$iso" $verb COMMIT "${t}_c")" "ok|1:8"
+		else
+			check "$iso: an UPDATE that reaches a row while a concurrent $vn is still open fails with 40001, not 23505, once the rewrite commits, on a table with a unique index" \
+				"$(oprw "$iso" $verb COMMIT "${t}_c")" "40001|1:7"
+		fi
 		check "$iso: an UPDATE that waited on a still-open $vn commits once the rewrite rolls back, on a table with a unique index" \
 			"$(oprw "$iso" $verb ROLLBACK "${t}_r")" "ok|1:8"
 	done
@@ -499,8 +508,13 @@ done
 # gets the genuine 23505, and the arm asserts it. NOFLUSHWAIT restores main's order.
 for iso in "READ COMMITTED" "REPEATABLE READ"; do
 	t="ord_${iso%% *}"; t="${t,,}"
-	check "$iso: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 40001 while a concurrent compact_rewrite is open, and with 23505 on retry once the rewrite commits" \
-		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 200 WHERE id = 7" "INSERT INTO $t VALUES (200, 0)")|$(rowk "$t" 200)|retry:$(sqlstate_of "UPDATE $t SET id = 200 WHERE id = 7")" "40001|1:7|1:0|retry:23505"
+	got="$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 200 WHERE id = 7" "INSERT INTO $t VALUES (200, 0)")|$(rowk "$t" 200)|retry:$(sqlstate_of "UPDATE $t SET id = 200 WHERE id = 7")"
+	if [ "$iso" = "READ COMMITTED" ]; then	# #2425 M: it follows row 7 and meets key 200 at once
+		check "READ COMMITTED: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 once a concurrent compact_rewrite that moved row 7 commits, as on heap" "$got" "23505|1:7|1:0|retry:23505"
+	else
+		check "$iso: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 40001 while a concurrent compact_rewrite is open, and with 23505 on retry once the rewrite commits" \
+			"$got" "40001|1:7|1:0|retry:23505"
+	fi
 done
 
 # Deferrable unique constraints. The index insert only notes a possible conflict
@@ -510,15 +524,20 @@ done
 # update, so the memo of the first row has to survive the second.
 for iso in "READ COMMITTED" "REPEATABLE READ"; do
 	t="ori_${iso%% *}"; t="${t,,}"
-	check "$iso: a two-row UPDATE whose rows a still-open compact_rewrite moved fails with 40001, not 23505, once the rewrite commits, under a DEFERRABLE INITIALLY IMMEDIATE unique constraint" \
-		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET v = v + 1 WHERE id IN (7, 8)" \
+	got="$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET v = v + 1 WHERE id IN (7, 8)" \
 			"DROP TABLE $t; CREATE TABLE $t (id int PRIMARY KEY DEFERRABLE INITIALLY IMMEDIATE, v int) USING pgcolumnar;
-			 INSERT INTO $t SELECT g, g FROM generate_series(1, 100) g; DELETE FROM $t WHERE id > 60;")|$(rowk "$t" 8)" "40001|1:7|1:8"
+			 INSERT INTO $t SELECT g, g FROM generate_series(1, 100) g; DELETE FROM $t WHERE id > 60;")|$(rowk "$t" 8)"
+	if [ "$iso" = "READ COMMITTED" ]; then	# #2425 M
+		check "READ COMMITTED: a two-row UPDATE whose rows a still-open compact_rewrite moved updates the moved rows once the rewrite commits, not 23505, under a DEFERRABLE INITIALLY IMMEDIATE unique constraint" "$got" "ok|1:8|1:9"
+	else
+		check "$iso: a two-row UPDATE whose rows a still-open compact_rewrite moved fails with 40001, not 23505, once the rewrite commits, under a DEFERRABLE INITIALLY IMMEDIATE unique constraint" \
+			"$got" "40001|1:7|1:8"
+	fi
 done
-check "READ COMMITTED: a two-row UPDATE whose rows a still-open compact_rewrite moved fails with 40001, not 23505, once the rewrite commits, under a DEFERRABLE INITIALLY DEFERRED unique constraint" \
+check "READ COMMITTED: a two-row UPDATE whose rows a still-open compact_rewrite moved updates the moved rows once the rewrite commits, not 23505, under a DEFERRABLE INITIALLY DEFERRED unique constraint" \
 	"$(oprw "READ COMMITTED" compact COMMIT ord_def "UPDATE ord_def SET v = v + 1 WHERE id IN (7, 8)" \
 		"DROP TABLE ord_def; CREATE TABLE ord_def (id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, v int) USING pgcolumnar;
-		 INSERT INTO ord_def SELECT g, g FROM generate_series(1, 100) g; DELETE FROM ord_def WHERE id > 60;")|$(rowk ord_def 8)" "40001|1:7|1:8"
+		 INSERT INTO ord_def SELECT g, g FROM generate_series(1, 100) g; DELETE FROM ord_def WHERE id > 60;")|$(rowk ord_def 8)" "ok|1:8|1:9"
 
 # A foreign key on the updated table. Its check (ri_triggers.c) asks whether the new row
 # is live with SnapshotSelf through tuple_satisfies_snapshot, not the index fetch, so it
@@ -529,9 +548,10 @@ check "READ COMMITTED: a two-row UPDATE whose rows a still-open compact_rewrite 
 # pg_try_advisory_xact_lock_shared in plpgsql simple expressions: a PERFORM would run
 # the executor, whose end flushes the delete and raises 40001 before the foreign key
 # check, so a hook in tuple_satisfies_snapshot would go unseen. The foreign key check
-# then runs with row 7's group gone, its liveness test answers yes, and its query's
-# flush fails (#2441's 40001, which carries no DETAIL), as on main.
-check "READ COMMITTED: an UPDATE moving a referencing row whose group a still-open compact_rewrite moved fails with the flush's 40001, not with one from the foreign key check's liveness test" \
+# then runs with row 7's group gone, and its liveness test answers yes. Since #2425
+# phase M the UPDATE follows the rewrite's map to row 7's new place, so the move and
+# the foreign key check both pass, as on heap, with no DETAIL.
+check "READ COMMITTED: an UPDATE moving a referencing row whose group a still-open compact_rewrite moved follows the moved row once the rewrite commits, and the foreign key check passes" \
 	"$(oprw "READ COMMITTED" compact COMMIT orf "UPDATE orf SET id = 1500 WHERE id = 7" \
 		"DROP TABLE orf; CREATE TABLE orf_p (pid int PRIMARY KEY); INSERT INTO orf_p VALUES (1);
 		 CREATE TABLE orf (id int PRIMARY KEY, v int, pid int REFERENCES orf_p) PARTITION BY RANGE (id);
@@ -542,21 +562,23 @@ check "READ COMMITTED: an UPDATE moving a referencing row whose group a still-op
 		 CREATE FUNCTION orf_wait() RETURNS trigger LANGUAGE plpgsql AS \$f\$
 		 BEGIN WHILE NOT pg_try_advisory_xact_lock_shared(2447) LOOP END LOOP; RETURN NULL; END \$f\$;
 		 CREATE TRIGGER \"A_wait\" AFTER INSERT ON orf FOR EACH ROW EXECUTE FUNCTION orf_wait();" \
-		"SELECT pg_advisory_xact_lock(2447); $(rewrite_of pgcolumnar compact orf_a); $(rewrite_of pgcolumnar compact orf_b)")|$(grep -c '^DETAIL:' "$PGC_WORKDIR/oprw_w.out")|$(rowk orf 1500)" "40001|1:7|0|"
+		"SELECT pg_advisory_xact_lock(2447); $(rewrite_of pgcolumnar compact orf_a); $(rewrite_of pgcolumnar compact orf_b)")|$(grep -c '^DETAIL:' "$PGC_WORKDIR/oprw_w.out")|$(rowk orf 1500)" "ok||0|1:7"
 
 # A row moving to another partition: the moving delete knows the old row, the insert
 # into the destination the new one. R rewrites both partitions, and the destination key
 # is a committed row of the other partition that R moved too.
 for iso in "READ COMMITTED" "REPEATABLE READ"; do
 	t="orp_${iso%% *}"; t="${t,,}"
-	check "$iso: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, once the rewrite commits" \
+	want="40001|1:7|1:1007" name="$iso: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, once the rewrite commits"
+	[ "$iso" = "READ COMMITTED" ] && want="23505|1:7|1:1007" name="READ COMMITTED: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 23505 on the moved destination key once the rewrite commits, as on heap"	# #2425 M
+	check "$name" \
 		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 1007 WHERE id = 7" \
 			"DROP TABLE $t; CREATE TABLE $t (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
 			 CREATE TABLE ${t}_a PARTITION OF $t FOR VALUES FROM (1) TO (1000) USING pgcolumnar;
 			 CREATE TABLE ${t}_b PARTITION OF $t FOR VALUES FROM (1000) TO (2000) USING pgcolumnar;
 			 INSERT INTO $t SELECT g, g FROM generate_series(1, 100) g; INSERT INTO $t SELECT g, g FROM generate_series(1001, 1100) g;
 			 DELETE FROM $t WHERE id % 1000 > 60;" \
-			"$(rewrite_of pgcolumnar compact "${t}_a"); $(rewrite_of pgcolumnar compact "${t}_b")")|$(rowk "$t" 1007)" "40001|1:7|1:1007"
+			"$(rewrite_of pgcolumnar compact "${t}_a"); $(rewrite_of pgcolumnar compact "${t}_b")")|$(rowk "$t" 1007)" "$want"
 done
 
 # The same move with a BEFORE INSERT trigger on the destination that catches an error.
@@ -565,7 +587,9 @@ done
 # whose delete it didn't undo, or the insert writes no memo and the check gives 23505.
 for iso in "READ COMMITTED" "REPEATABLE READ"; do
 	t="orx_${iso%% *}"; t="${t,,}"
-	check "$iso: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, when the destination's BEFORE INSERT trigger catches an error" \
+	want="40001|1:7|1:1007" name="$iso: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, when the destination's BEFORE INSERT trigger catches an error"
+	[ "$iso" = "READ COMMITTED" ] && want="23505|1:7|1:1007" name="READ COMMITTED: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 23505 on the moved destination key, as on heap, when the destination's BEFORE INSERT trigger catches an error"	# #2425 M
+	check "$name" \
 		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 1007 WHERE id = 7" \
 			"DROP TABLE $t; CREATE TABLE $t (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
 			 CREATE TABLE ${t}_a PARTITION OF $t FOR VALUES FROM (1) TO (1000) USING pgcolumnar;
@@ -575,16 +599,19 @@ for iso in "READ COMMITTED" "REPEATABLE READ"; do
 			 CREATE FUNCTION ${t}_catch() RETURNS trigger LANGUAGE plpgsql AS \$f\$
 			 BEGIN BEGIN PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; RETURN NEW; END \$f\$;
 			 CREATE TRIGGER catch BEFORE INSERT ON ${t}_b FOR EACH ROW EXECUTE FUNCTION ${t}_catch();" \
-			"$(rewrite_of pgcolumnar compact "${t}_a"); $(rewrite_of pgcolumnar compact "${t}_b")")|$(rowk "$t" 1007)" "40001|1:7|1:1007"
+			"$(rewrite_of pgcolumnar compact "${t}_a"); $(rewrite_of pgcolumnar compact "${t}_b")")|$(rowk "$t" 1007)" "$want"
 done
 
 # The moved second key: W sets row 7's key to key 50, a committed row R also moved.
 # W's check waits for R, and once R commits row 7's group is gone, so W gets 40001
-# where main gave 23505. Accepted: a retry gets the 23505 (docs/limitations.md).
+# where main gave 23505. Accepted: a retry gets the 23505 (docs/limitations.md). At
+# READ COMMITTED W follows row 7 to its new place since #2425 phase M, and gets the
+# 23505 at once, as on heap.
 for iso in "READ COMMITTED" "REPEATABLE READ"; do
 	t="orm_${iso%% *}"; t="${t,,}"
-	check "$iso: an UPDATE that sets row 7's key to a key the still-open compact_rewrite also moved fails with 40001 once the rewrite commits (accepted, a retry gets 23505)" \
-		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 50 WHERE id = 7")|$(rowk "$t" 50)" "40001|1:7|1:50"
+	want="40001|1:7|1:50" name="$iso: an UPDATE that sets row 7's key to a key the still-open compact_rewrite also moved fails with 40001 once the rewrite commits (accepted, a retry gets 23505)"
+	[ "$iso" = "READ COMMITTED" ] && want="23505|1:7|1:50" name="READ COMMITTED: an UPDATE that sets row 7's key to a key the still-open compact_rewrite also moved fails with 23505 once the rewrite commits, as on heap"	# #2425 M
+	check "$name" "$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 50 WHERE id = 7")|$(rowk "$t" 50)" "$want"
 done
 
 # The memos are keyed on the storage, not the relation. TRUNCATE gives the table a new
