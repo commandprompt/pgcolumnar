@@ -4014,6 +4014,23 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	att = TupleDescAttr(tupdesc, attno - 1);
 
 	/*
+	 * A virtual generated column ('v', PG18+) has no stored chunk and no zone
+	 * map, so expire() could never retire a group on it (#2531). Checked before
+	 * the type switch so a non-time virtual column reports 22023 (virtual)
+	 * rather than 42804 (datatype mismatch). The literal is inert on PG < 18,
+	 * where attgenerated is only '\0' or 's'. Stored generated columns are fine.
+	 */
+	if (att->attgenerated == 'v')
+	{
+		table_close(rel, ShareUpdateExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("retention column \"%s\" is a virtual generated column and cannot be used for expiration",
+						ttlColumn),
+				 errhint("Virtual generated columns are not stored and have no zone maps, so pgcolumnar.expire() cannot evaluate retention on them.")));
+	}
+
+	/*
 	 * The cutoff is computed in the column's own type, so the comparison below
 	 * is the type's own ordering rather than a coercion invented here.
 	 */

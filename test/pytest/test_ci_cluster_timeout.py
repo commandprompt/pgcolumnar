@@ -20,6 +20,10 @@ So the rule, on both workflows: the timeout is at least one and a half times the
 slowest measured job (99 minutes), so a slow runner does not cancel a passing run;
 and at most twice it (132 minutes), so a hung run still stops. Change MEASURED_MAX_MINUTES only with new measurements, said where it is
 set. Reads the workflows as text; needs no cluster and no driver.
+
+The nightly's `coverage report (PG 18)` job runs the same corpus once more, serially,
+under --coverage, and keeps the same rule against its own measurement,
+COVERAGE_MEASURED_MAX_MINUTES (#2517). At 90 minutes it was cancelled on 2026-12-18.
 """
 
 import math
@@ -33,6 +37,14 @@ WORKFLOWS = HERE.parent.parent / ".github" / "workflows"
 # 47576556073, cancelled at 65.25 minutes by the 65-minute limit (2026-12-05). The
 # slowest that finished: PG 18, ci.yml run 47562477067, 64.5 minutes.
 MEASURED_MAX_MINUTES = 66
+
+# The slowest `coverage report (PG 18)` job in nightly.yml, as a lower bound. Run
+# 50292755361 on 8d8373b6 was cancelled at 90.27 minutes by the 90-minute limit
+# (2026-12-18, #2517). The slowest that finished: run 50054491556 on 6ff62e54,
+# 84.7 minutes. The job runs the whole cluster corpus once, serially, under
+# --coverage, so it grows with the corpus. The runner varies too: one commit
+# (238eeb69) took 63.9 to 82.6 minutes on four nights.
+COVERAGE_MEASURED_MAX_MINUTES = 91
 
 # The value, then optionally a YAML comment: `timeout-minutes: 65 # why` is 65.
 TIMEOUT = re.compile(r"^    timeout-minutes:\s*(\d+)\s*(#.*)?$")
@@ -105,3 +117,15 @@ def test_each_cluster_job_timeout_has_its_margin(expect):
                     f"{wf}: the cluster job's timeout is at least 1.5 times the slowest measured job")
         expect.text("yes" if t is not None and t <= high else f"{t} > {high}", "yes",
                     f"{wf}: the cluster job's timeout is at most twice the slowest measured job")
+
+
+def test_the_coverage_job_timeout_has_its_margin(expect):
+    low = math.ceil(1.5 * COVERAGE_MEASURED_MAX_MINUTES)
+    high = 2 * COVERAGE_MEASURED_MAX_MINUTES
+    t = job_timeout((WORKFLOWS / "nightly.yml").read_text(), "coverage")
+    expect.text(repr(t is not None), "True",
+                "premise: nightly.yml's coverage job has exactly one timeout of its own")
+    expect.text("yes" if t is not None and t >= low else f"{t} < {low}", "yes",
+                "nightly.yml: the coverage job's timeout is at least 1.5 times the slowest measured job")
+    expect.text("yes" if t is not None and t <= high else f"{t} > {high}", "yes",
+                "nightly.yml: the coverage job's timeout is at most twice the slowest measured job")

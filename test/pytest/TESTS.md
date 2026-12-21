@@ -409,7 +409,7 @@ behaviour, the source of that number is named.
 - [361. test_architecture_map.py: the module map names every source file and every catalog](#361-test_architecture_mappy-the-module-map-names-every-source-file-and-every-catalog)
 - [362. test_objstore_chunked_framing.py: a chunk size that wraps the response bound is refused, and the backend survives](#362-test_objstore_chunked_framingpy-a-chunk-size-that-wraps-the-response-bound-is-refused-and-the-backend-survives)
 - [363. test_arrow_import_encoding.py: import_arrow refuses text that is not valid in the database encoding](#363-test_arrow_import_encodingpy-import_arrow-refuses-text-that-is-not-valid-in-the-database-encoding)
-- [364. test_ci_cluster_timeout.py: the pytest cluster jobs have a timeout with room above their measured time](#364-test_ci_cluster_timeoutpy-the-pytest-cluster-jobs-have-a-timeout-with-room-above-their-measured-time)
+- [364. test_ci_cluster_timeout.py: the pytest cluster jobs and the coverage job have a timeout with room above their measured time](#364-test_ci_cluster_timeoutpy-the-pytest-cluster-jobs-and-the-coverage-job-have-a-timeout-with-room-above-their-measured-time)
 - [365. test_rewrite_snapshot.py: a rewrite inside a REPEATABLE READ transaction does not change what it sees](#365-test_rewrite_snapshotpy-a-rewrite-inside-a-repeatable-read-transaction-does-not-change-what-it-sees)
 - [366. test_vacuum_retire_visibility.py: a reader during lazy VACUUM's retirement does not bring back a deleted row as NULLs](#366-test_vacuum_retire_visibilitypy-a-reader-during-lazy-vacuums-retirement-does-not-bring-back-a-deleted-row-as-nulls)
 - [367. test_vacuum_retire_snapshot.py: a group lazy VACUUM retires stays retired when another session reads it meanwhile](#367-test_vacuum_retire_snapshotpy-a-group-lazy-vacuum-retires-stays-retired-when-another-session-reads-it-meanwhile)
@@ -508,6 +508,9 @@ behaviour, the source of that number is named.
 - [460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#460-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
 - [461. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#461-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
 - [462. test_rc_follow.py: READ COMMITTED follows the update chain, as heap does ](#462-test_rc_followpy-read-committed-follows-the-update-chain-as-heap-does)
+- [463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage](#463-test_storage_id_cachepy-each-session-caches-a-tables-storage-id-and-the-cache-follows-every-change-of-the-tables-storage)
+- [464. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version](#464-test_ci_pyarrow_pinnedpy-every-pip-install-in-the-workflows-names-a-version)
+- [465. test_ttl_virtual_generated.py: set_options and expire refuse PG 18+ VIRTUAL generated ttl_column](#465-test_ttl_virtual_generatedpy-set_options-and-expire-refuse-pg-18-virtual-generated-ttl_column)
 
 ## 1. How to read a test in here
 
@@ -15943,7 +15946,7 @@ Each refusal reads `<what import_arrow returned, or SQLSTATE message>|<rows stor
 | `test_valid_json_still_imports` | control, parametrized by `json` and `jsonb`: valid JSON holding multibyte UTF-8 imports and reads back |
 | `test_a_nul_byte_is_refused_not_cut` | a value holding a NUL byte is refused with 22021 naming `0x00`. On main before the fix both rows imported |
 
-## 364. test_ci_cluster_timeout.py: the pytest cluster jobs have a timeout with room above their measured time
+## 364. test_ci_cluster_timeout.py: the pytest cluster jobs and the coverage job have a timeout with room above their measured time
 
 The `pytest-cluster` job in `ci.yml` and in `nightly.yml` runs the cluster half of the corpus serially under `timeout-minutes` (#2232). At 40 minutes, PG 17 on #2228 (run 46017483389, attempt 1) was cancelled after 40.25 minutes with every test up to 96% passing. On 2026-11-27 the nightly's PG 18 legs took 39.8 minutes (run 46040381293, x86_64) and 38.9 (run 46032807880, aarch64). Counting the cancelled leg as a lower bound, the slowest job is at least 41 minutes.
 
@@ -15958,12 +15961,20 @@ Removal proof, each failing a test here:
 - the reader without the trailing-comment allowance: `got 'None' want '60'`;
 - the reader taking the first of two keys: `got '60' want 'None'`.
 
+The nightly's `coverage report (PG 18)` job runs the cluster corpus once more, serially, under `--coverage`, and keeps the same rule against its own measurement (#2517). At 90 minutes it was cancelled on 2026-12-18 at 90.27 minutes (run 50292755361, `8d8373b6`). The slowest that finished took 84.7 minutes (run 50054491556). One commit, `238eeb69`, took from 63.9 to 82.6 minutes on four nights. So `COVERAGE_MEASURED_MAX_MINUTES` is 91, the bounds are 137 and 182, and the job uses 150.
+
+Removal proof for the coverage job:
+
+- main's 90: `got '90 < 137' want 'yes'`;
+- 136 or 183: `got '136 < 137'`, `got '183 > 182'`; 137 and 182 pass.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_the_reader_takes_only_the_jobs_own_timeout` | on a fixture: the job-level `timeout-minutes` is read, with or without a trailing comment; a comment line, a step's timeout and the next job's are not; a job without one, a missing job, and a job that gives the key twice read as none |
 | `test_each_cluster_job_timeout_has_its_margin` | `ci.yml` and `nightly.yml`: the pytest-cluster job has exactly one timeout of its own, between 1.5 and 2 times `MEASURED_MAX_MINUTES` |
+| `test_the_coverage_job_timeout_has_its_margin` | `nightly.yml`: the coverage job has exactly one timeout of its own, between 1.5 and 2 times `COVERAGE_MEASURED_MAX_MINUTES` |
 
 ## 365. test_rewrite_snapshot.py: a rewrite inside a REPEATABLE READ transaction does not change what it sees
 
@@ -16549,7 +16560,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build: 
 
 ## 379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them
 
-The twin of `test/unlogged.sh`, with the same 37 check names (#2105). `set_new_filelocator` refused `RELPERSISTENCE_UNLOGGED`, so `CREATE UNLOGGED TABLE ... USING pgcolumnar`, `SET UNLOGGED` and `SET ACCESS METHOD pgcolumnar` on an unlogged heap table failed. It now writes an init fork whose metapage names storage id 0 with `unloggedReset` set, WAL-logged. After a crash the main fork is that page, so the table reads empty although its old catalog rows survive in the logged catalogs, and its first write moves it to a fresh storage id (`PgColumnarPrepareUnloggedWrite`): it deletes the old rows and load fingerprints and records the declared projections again. A private primary, because the arms stop it cleanly and immediately. WAL is counted with `pg_waldump --relation --fork` over the table's own file.
+The twin of `test/unlogged.sh`, with the same 39 check names (#2105, and two from #2518). `set_new_filelocator` refused `RELPERSISTENCE_UNLOGGED`, so `CREATE UNLOGGED TABLE ... USING pgcolumnar`, `SET UNLOGGED` and `SET ACCESS METHOD pgcolumnar` on an unlogged heap table failed. It now writes an init fork whose metapage names storage id 0 with `unloggedReset` set, WAL-logged. After a crash the main fork is that page, so the table reads empty although its old catalog rows survive in the logged catalogs, and its first write moves it to a fresh storage id (`PgColumnarPrepareUnloggedWrite`): it deletes the old rows and load fingerprints and records the declared projections again. A private primary, because the arms stop it cleanly and immediately. WAL is counted with `pg_waldump --relation --fork` over the table's own file.
 
 Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 are red; the two premises and the logged-table control stay green. With no init fork, 14 are red; with an init fork that names the main fork's storage id and no reset flag, 12; with the move keeping the old storage and load fingerprints, 3 (the old rows, the dedup reload and the second cycle); with an aborted move taken as finished, 2 (the projection after the rolled-back first write, and the old rows); with page writes that skip WAL for a relation created in the transaction, 1 (the table made `SET LOGGED` loses its rows in the crash).
 
@@ -16590,6 +16601,8 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_partitions_take_rows` | the parent takes rows into the partitions after the crash |
 | `test_second_crash` | a second immediate stop empties the table again |
 | `test_second_crash_takes_rows` | it takes rows again, with its index and projection, and the storage of the first cycle is deleted |
+| `test_heap_first_write_after_crash` | heap control: after the second crash a session's first write to a reset unlogged heap table succeeds |
+| `test_storage_id_then_write_after_crash` | after the second crash, one session asks for the reset table's storage id (0), then writes, which moves the table to a fresh storage in place; the write succeeds, the session's next `get_storage_id` is not 0, and the rows are there. Added with the storage id cache (#2518, section 463): a session that cached the 0 handed it to the catalog writers (`XX000`) |
 | `test_premise_the_crash_emptied_uc` | premise: the second crash emptied `uc` before anything wrote to it |
 | `test_concurrent_first_writers_all_commit` | eight sessions, held behind an advisory lock and released together, write first into the reset table; every one commits and none errors. Without the reset lock (advisory class 111) 7 of 8 failed |
 | `test_concurrent_first_writers_keep_every_row` | all 8000 rows of the eight sessions are there exactly once; without the reset lock none were |
@@ -20576,3 +20589,94 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_key_followed_retire_heap_control` | heap: `VACUUM` removes the dead versions while the lock is open |
 | `test_rc_follow_key_followed_retire` | the same on pgcolumnar: `compact_rewrite` retires the old row's group while the lock is open |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
+
+## 463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage
+
+The twin of `test/storage_id_cache.sh`, with the same 14 check names (#2518, and two from the #2521 review). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
+
+Each arm holds one session open with a warm cache while the table gets a new storage. The three ways: VACUUM FULL in the same session, VACUUM FULL in another session, and a `TRUNCATE` rolled back to a savepoint. Its next `DELETE` must delete the row from the storage the table has now. A fourth arm reads after another session's `TRUNCATE` and `INSERT`. Each arm runs on a heap table as the control. The last arm shows the cache itself: `pg_stat_get_xact_blocks_fetched` counts a 1000-row `DELETE`'s buffer reads of the table. The arm for a reset unlogged table is in `test_unlogged.py` (section 379), which already stops the server.
+
+Removal proof, PG 18, both harnesses with the same names. With these tests on main's code (`f36d4166`), 11 of 12 pass in each harness. The buffer-read arm is red: 2008 reads in the shell suite and 2012 in pytest. With the cache, 3.
+
+Mutants of the cache, PG 18, both harnesses with the same names:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| STATIC | one cache per session, keyed by the relation's OID and never cleared | 4: the two VACUUM FULL arms, the savepoint arm where the session first uses the table inside the savepoint, and the read after `TRUNCATE`; and the unlogged arm in section 379 |
+| UNLOGGED | unlogged tables are cached too | 1: the unlogged arm in section 379 (`XX000`) |
+| NOLOC | the entry is used without comparing the file it was read from | none: it relies on the invalidation alone, which frees the entry on every change of the file. The file comparison is a second guard, and no arm can reach a change of file without an invalidation |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_same_session_heap` | heap control: a `DELETE` after VACUUM FULL in the same session deletes the row |
+| `test_rewrite_gives_new_storage` | premise: VACUUM FULL gives a columnar table a new storage id, each read on a fresh connection |
+| `test_same_session` | a `DELETE` after VACUUM FULL in the same session deletes the row from the new storage |
+| `test_other_session_heap` | heap control: a `DELETE` after another session's VACUUM FULL deletes the row |
+| `test_other_session` | a `DELETE` after another session's VACUUM FULL deletes the row from the new storage |
+| `test_savepoint_heap` | heap control: a `DELETE` after a `TRUNCATE` rolled back to a savepoint deletes the row |
+| `test_savepoint` | a `DELETE` after a `TRUNCATE` rolled back to a savepoint deletes the row from the old storage |
+| `test_savepoint_first_heap` | heap control: a `DELETE` after a savepoint rollback of the session's first `TRUNCATE` and `INSERT` deletes the rows |
+| `test_savepoint_first` | the same on a columnar table. Another session makes the table, so this session's first read of the storage id is the `INSERT` after the `TRUNCATE`. A cache that kept that id past the rollback would send the `DELETE` to the truncated storage (#2521 review) |
+| `test_reread_heap` | heap control: a read after another session's `TRUNCATE` and `INSERT` sees the new rows |
+| `test_reread` | a read after another session's `TRUNCATE` and `INSERT` sees the new storage's rows |
+| `test_bulk_delete_deleted` | premise: the 1000-row `DELETE` deleted 1000 rows |
+| `test_bulk_delete_reads_few_buffers` | a 1000-row `DELETE` reads the table's buffers fewer than 200 times |
+| `test_storage_id_cache_no_crash` | no backend was terminated by a signal |
+
+## 464. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version
+
+The suites jobs in `ci.yml` and `nightly.yml` installed pyarrow with no version, so each run took the newest release (#2529). The pytest jobs take the pin in `requirements-test.txt`. On 2026-12-21 pyarrow 27.0.0 came out, and the nightly on main `85ae0145` went red in four Parquet suites on every major (run 50823647954). The same commit was green on 2026-12-19 and 2026-12-20, with pyarrow 26.0.1.
+
+The rule: each package a workflow installs with pip has a version. It is named with `==`, read from a requirements file with `-r`, or held in a shell variable that the same step sets from `requirements-test.txt`. The five system pyarrow installs now read the `pyarrow==` line of `requirements-test.txt`, so the suites jobs use the pytest jobs' pyarrow. A new release reaches CI only through a change to the pin.
+
+Removal proof, each failing a test here:
+
+- main's workflows: ten bare `pyarrow` installs are named, and no suites job reads the pin;
+- the bare `pyarrow` put back in the nightly's sanitizer job alone: `got 'nightly.yml: sudo pip3 install --break-system-packages --quiet pyarrow: pyarrow' want 'none'`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_every_pip_install_in_the_workflows_names_a_version` | every workflow: each package a `pip install` or `pip3 install` names has a version, by `==`, `-r`, or a variable the same step reads from `requirements-test.txt` |
+| `test_the_suites_jobs_install_pyarrow_from_the_requirements_pin` | every step with a `sudo pip3 install` reads the `pyarrow==` line of `requirements-test.txt`; premises: the pin exists, and there are at least five such steps |
+| `test_the_check_names_a_package_with_no_version` | on a fixture: a bare `pyarrow` is named in both installs of an `a \|\| b` line |
+| `test_the_check_accepts_a_variable_set_from_the_pin` | on a fixture: a variable set from the pin, `-r` and `==` are all accepted |
+| `test_the_check_refuses_a_variable_set_some_other_way` | on a fixture: a variable not read from `requirements-test.txt` is named |
+
+## 465. test_ttl_virtual_generated.py: set_options and expire refuse PG 18+ VIRTUAL generated ttl_column
+
+The twin of `test/ttl_virtual_generated.sh`, with the same 14 check names (#2531). PostgreSQL 18+ `VIRTUAL` generated columns (`attgenerated = 'v'`) store no column chunks and no zone maps in pgColumnar, so accepting one as `ttl_column` caused `pgcolumnar.expire()` to silently retire 0 row groups forever. Both `pgcolumnar.set_options()` (covering direct calls, `CREATE TABLE ... WITH`, `ALTER TABLE ... SET`, and partitioned parents) and `pgcolumnar.expire()` (for any pre-existing `pgcolumnar.options` row) now refuse a virtual generated `ttl_column` with SQLSTATE `22023`, before `expire()`'s `42804` time-type check. `STORED` generated columns (all majors) and non-virtual timestamp columns on the same table continue to expire aged groups normally.
+
+Red-on-main (`85ae0145`, PG 18.7), both harnesses with the same names: 5 of 14 pass (the 3 STORED controls, the no-chunk/no-zone-map premise, and the non-virtual sibling column control) and 9 of 14 fail (all 6 declaration-time arms and all 3 `expire()` arms).
+
+Mutants on PG 18.7 (`test_ttl_virtual_generated.py`):
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| M1 (`NO_SET_OPTIONS_CHECK`) | remove the `attgenerated = 'v'` check in `pgcolumnar.set_options()` | 6: `set_options` (`vts`, `vdt`, `vint`), `CREATE TABLE WITH`, `ALTER TABLE SET`, partitioned parent `WITH` |
+| M2 (`NO_EXPIRE_CHECK`) | remove the `att->attgenerated == 'v'` check in `pgcolumnar_expire()` | 3: `expire` on pre-existing `vts` (`noerror|2000`), `vdt` (`noerror|2000`), and `vint` (`42804` instead of `22023`) |
+| M3 (`EXPIRE_AFTER_TYPE`) | move the `att->attgenerated == 'v'` check after `switch (att->atttypid)` in `pgcolumnar_expire()` | 1: `expire` on pre-existing non-time virtual `vint` (`42804` instead of `22023`) |
+
+Ledger: 14 rows in `test/check_ledger.tsv` (9 dated `2026-12-21`, 5 `never`).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_stored_set_options_and_expire` | control (all majors): `set_options` accepts a `STORED` generated `ttl_column` and `expire` retires aged groups |
+| `test_stored_create_table_with_and_expire` | control (all majors): `CREATE TABLE ... WITH` accepts a `STORED` generated `ttl_column` and `expire` retires aged groups |
+| `test_stored_alter_table_set` | control (all majors): `ALTER TABLE ... SET` accepts a `STORED` generated `ttl_column` |
+| `test_virtual_premise_no_chunk_or_zonemap` | premise (PG 18+): virtual generated columns store 0 column chunks and 0 zone maps |
+| `test_virtual_set_options_refuses_timestamptz` | `set_options` refuses a virtual `timestamptz` `ttl_column` with `22023` and leaves options unchanged |
+| `test_virtual_set_options_refuses_date` | `set_options` refuses a virtual `date` `ttl_column` with `22023` and leaves options unchanged |
+| `test_virtual_set_options_refuses_non_time_virtual` | `set_options` refuses a non-time virtual `ttl_column` with `22023` and leaves options unchanged |
+| `test_virtual_create_table_with_refuses` | `CREATE TABLE ... WITH` refuses a virtual `ttl_column` with `22023` and creates no table |
+| `test_virtual_alter_table_set_refuses` | `ALTER TABLE ... SET` refuses a virtual `ttl_column` with `22023` and leaves options unchanged |
+| `test_virtual_partitioned_parent_with_refuses` | partitioned parent `CREATE TABLE ... WITH` refuses a virtual `ttl_column` with `22023` and creates no table |
+| `test_virtual_expire_refuses_stale_timestamptz` | `expire` refuses a pre-existing virtual `timestamptz` `ttl_column` with `22023` and leaves rows intact |
+| `test_virtual_expire_refuses_stale_date` | `expire` refuses a pre-existing virtual `date` `ttl_column` with `22023` and leaves rows intact |
+| `test_virtual_expire_refuses_non_time_before_42804` | `expire` refuses a pre-existing non-time virtual `ttl_column` with `22023` before the `42804` type check |
+| `test_virtual_non_virtual_column_still_expires` | control (PG 18+): a non-virtual timestamp column on a table that also has virtual columns still expires aged groups |

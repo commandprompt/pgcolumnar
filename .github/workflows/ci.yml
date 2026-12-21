@@ -831,8 +831,12 @@ jobs:
           # as the runner lands in ~/.local and root cannot see it, which is
           # exactly how the Arrow and Parquet suites came to report PASS in CI
           # while skipping themselves.
-          sudo pip3 install --break-system-packages --quiet pyarrow \
-            || sudo pip3 install --quiet pyarrow
+          # The version is the pytest jobs' pin, so a new pyarrow release reaches
+          # CI only through a change to requirements-test.txt (#2529).
+          PYARROW="$(grep -E '^pyarrow==' test/pytest/requirements-test.txt)"
+          test -n "$PYARROW"
+          sudo pip3 install --break-system-packages --quiet "$PYARROW" \
+            || sudo pip3 install --quiet "$PYARROW"
           # apt downloads as _apt, so the debs and partial/ are not owned by the
           # runner user and the post-job save cannot read them. This is not
           # allowed to fail quietly. A failed chown means the save fails, the

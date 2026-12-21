@@ -768,6 +768,15 @@ true until the next version shipped.
   heap's message ("could not serialize access due to concurrent update"). A
   statement whose BEFORE ROW trigger, or a volatile function, changed the row in
   a later command now raises `27000` as on heap, where it raised `40001`.
+- **Each session caches a table's storage id (#2518).** So a bulk `DELETE` is
+  about a fifth faster. Every write looked up the storage id by reading the
+  table's metapage through the buffer manager, several times for each row.
+  The id now stays in the session's relcache entry until the table's file
+  changes. On PG 18, a 500k-row `DELETE` went from 607 ms to 467 ms, and a
+  500k-row `UPDATE` from 2309 ms to 2080 ms. A 1000-row `DELETE` reads the
+  table's buffers 3 times instead of 2008. An unlogged table is never cached,
+  because crash recovery changes its storage id in place. New suite
+  `storage_id_cache`, and two arms in `unlogged`.
 
 - **`read_parquet` and the `pgcolumnar_parquet` foreign table bind declared
   columns to file columns by name, not by position (#2109).** Each column of
@@ -1242,6 +1251,16 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- `pgcolumnar.set_options` (including `CREATE TABLE ... WITH`, `ALTER TABLE ...
+  SET`, and partitioned parents) and `pgcolumnar.expire` now refuse PostgreSQL
+  18+ `VIRTUAL` generated columns (`attgenerated = 'v'`) as `ttl_column` with
+  SQLSTATE 22023 (#2531). Because virtual generated columns store no column
+  chunks and no zone maps, accepting them caused `expire()` to silently retire 0
+  row groups forever. `expire()` checks for virtual generated columns before its
+  time-type check (42804). `STORED` generated columns and non-virtual timestamp
+  columns on the same table continue to expire normally. Updated
+  `docs/sql-reference.md`; added `test/ttl_virtual_generated.sh` and
+  `test/pytest/test_ttl_virtual_generated.py`.
 - A second `UPDATE ... WHERE CURRENT OF` at one cursor position, or a positioned
   `DELETE` after a positioned `UPDATE`, changed nothing on a columnar table and
   reported 0 rows, where heap changes the new version (#2513). The write was

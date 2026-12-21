@@ -304,6 +304,12 @@ def ul(pgc_cluster):
         # a table whose first write after this crash comes from several sessions at once
         _run(pri, "CREATE UNLOGGED TABLE uc (id int, s text) USING pgcolumnar",
              "INSERT INTO uc SELECT g, 'b' || g FROM generate_series(1, 2000) g")
+        # a table whose first write after this crash comes from a session that
+        # asked for its storage id first (#2518), and its heap control
+        _run(pri, "CREATE UNLOGGED TABLE usid (id int) USING pgcolumnar",
+             "INSERT INTO usid SELECT generate_series(1, 40)",
+             "CREATE UNLOGGED TABLE usid_h (id int)",
+             "INSERT INTO usid_h SELECT generate_series(1, 40)")
         _restart(pri, "immediate")
         r["second"] = f"{_state(pri, 'SELECT count(*) FROM ul')}|{cnt('ul')}|{groups(sid('ul'))}"
         _run(pri, "INSERT INTO ul SELECT g, g % 5, 's' || g FROM generate_series(1, 3000) g")
@@ -311,6 +317,14 @@ def ul(pgc_cluster):
                        "FROM (SELECT concat_ws('|', g % 5, g) AS x FROM generate_series(1, 3000) g) s")
         r["second rows"] = (f"{cnt('ul')}|{_by_index(pri, 'SELECT count(*) FROM ul WHERE id BETWEEN 100 AND 199')}|"
                             f"{proj('ul', 'ul_p')}|{groups(sid_mid)}", f"3000|4501500|100|{want}|0")
+        # one session reads the reset table's storage id (0), then writes, which
+        # moves the table to a fresh storage in place; its own later reads of the id
+        # and its write must use the fresh one (#2518)
+        r["usid heap"] = f"{_state(pri, 'INSERT INTO usid_h SELECT generate_series(1, 25)')}|{_q(pri, 'SELECT count(*) FROM usid_h')}"
+        got = _session(pri, "SELECT pgcolumnar.get_storage_id('usid')",
+                       "INSERT INTO usid SELECT generate_series(1, 25)",
+                       "SELECT (pgcolumnar.get_storage_id('usid') <> 0)::int")
+        r["usid"] = f"{got}|{_q(pri, 'SELECT count(*) FROM usid')}"
 
         # 6. concurrent first writers after a crash: eight sessions held behind an
         # advisory lock the test owns, then released together into the reset table
@@ -456,6 +470,16 @@ def test_partitions_empty(ul, expect):
 def test_dedup_after_crash(ul, expect):
     expect.text(ul["dedup again"], "20000|20000|200010000",
                 "a deduplicating parallel_copy after the crash loads the file again")
+
+
+def test_heap_first_write_after_crash(ul, expect):
+    expect.text(ul["usid heap"], "ok|25",
+                "heap control: after the crash a session's first write to the reset table succeeds")
+
+
+def test_storage_id_then_write_after_crash(ul, expect):
+    expect.text(ul["usid"], "0|1|25",
+                "after the crash a session that read the storage id writes to the fresh storage and sees it")
 
 
 def test_rolled_back_first_write(ul, expect):

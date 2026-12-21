@@ -173,8 +173,12 @@ jobs:
             liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip 2>&1 | tee /tmp/apt-install.log
           # pyarrow for root (the suites run under sudo); the silent-skip trap the
           # per-PR workflow documents applies here too.
-          sudo pip3 install --break-system-packages --quiet pyarrow \
-            || sudo pip3 install --quiet pyarrow
+          # The version is the pytest jobs' pin, so a new pyarrow release reaches
+          # CI only through a change to requirements-test.txt (#2529).
+          PYARROW="$(grep -E '^pyarrow==' test/pytest/requirements-test.txt)"
+          test -n "$PYARROW"
+          sudo pip3 install --break-system-packages --quiet "$PYARROW" \
+            || sudo pip3 install --quiet "$PYARROW"
           # Not "|| true": a failed chown means the save fails, the cache is
           # never populated, there is never a hit, and the assertion below never
           # fires because it is gated on a hit. See ci.yml for the long form.
@@ -277,8 +281,12 @@ jobs:
           clang --version | head -1
           # A system pip install (root) lands where every user's interpreter finds
           # it, including the postgres user the suites run as.
-          sudo pip3 install --break-system-packages --quiet pyarrow \
-            || sudo pip3 install --quiet pyarrow
+          # The version is the pytest jobs' pin, so a new pyarrow release reaches
+          # CI only through a change to requirements-test.txt (#2529).
+          PYARROW="$(grep -E '^pyarrow==' test/pytest/requirements-test.txt)"
+          test -n "$PYARROW"
+          sudo pip3 install --break-system-packages --quiet "$PYARROW" \
+            || sudo pip3 install --quiet "$PYARROW"
           # The suites run as a dedicated unprivileged DB user, not root:
           # PostgreSQL refuses to run as root, and this job installs no package
           # that would create a postgres user, so make one.
@@ -406,7 +414,9 @@ jobs:
   coverage:
     name: coverage report (PG 18)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # 1.5 to 2 times the slowest measured job (#2517): see
+    # COVERAGE_MEASURED_MAX_MINUTES in test/pytest/test_ci_cluster_timeout.py.
+    timeout-minutes: 150
     # A FIRE DRILL SKIPS THE HEAVY GATES. The drill exists to prove the reporter
     # fires, and a proof that costs a full deep gate is one nobody re-runs -- which
     # is how a notifier goes back to never having been seen to fire. `skipped` is
@@ -494,8 +504,12 @@ jobs:
           # Installed with sudo because the suites run under sudo; a plain
           # pip3 install lands in ~/.local where root cannot see it, which is how
           # the Arrow and Parquet suites once reported PASS while skipping.
-          sudo pip3 install --break-system-packages --quiet pyarrow \
-            || sudo pip3 install --quiet pyarrow
+          # The version is the pytest jobs' pin, so a new pyarrow release reaches
+          # CI only through a change to requirements-test.txt (#2529).
+          PYARROW="$(grep -E '^pyarrow==' test/pytest/requirements-test.txt)"
+          test -n "$PYARROW"
+          sudo pip3 install --break-system-packages --quiet "$PYARROW" \
+            || sudo pip3 install --quiet "$PYARROW"
           sudo python3 -c 'import pyarrow, pyarrow.parquet; print("pyarrow as root ok")'
           # Not "|| true": a failed chown means the save fails, the cache is
           # never populated, there is never a hit, and the assertion below never
@@ -788,8 +802,12 @@ jobs:
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-18 postgresql-server-dev-18 \
             liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip
-          sudo pip3 install --break-system-packages --quiet pyarrow \
-            || sudo pip3 install --quiet pyarrow
+          # The version is the pytest jobs' pin, so a new pyarrow release reaches
+          # CI only through a change to requirements-test.txt (#2529).
+          PYARROW="$(grep -E '^pyarrow==' test/pytest/requirements-test.txt)"
+          test -n "$PYARROW"
+          sudo pip3 install --break-system-packages --quiet "$PYARROW" \
+            || sudo pip3 install --quiet "$PYARROW"
 
       # THE SWEEP'S SUBJECT IS THE ABSENCE OF pyarrow, so its PRESENCE is this
       # job's precondition. Without it every suite takes the absent path in both
