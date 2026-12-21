@@ -1093,6 +1093,133 @@ pwd_="${pwd_#*#}"
 check "$PW_PREMISE" "${pwu%|*},${pwd_%|*}" "yes,yes"
 check "$PW_CLASS" "${pwu#*|},${pwd_#*|}" "116,116"
 
+# ---- 16. the same pin window behind a warm liveness memo (#2471 review, B2) -----------
+# pgcolumnar_write_live keeps the merged marks of the last group it read (the liveness
+# memo) while the xact completion count stands, and answers from them without the pin
+# pass (E2). An open rewrite's pins do not move that count. So a transaction whose first
+# statement read the group, and whose second reaches a row of it while a rewrite holds
+# the group's pin, must still wait for the pin, as section 15's cold statement does.
+# a's first statement waits for c's DELETE of row 1 and, once c commits, deletes
+# nothing: it read row 1's group at the latest snapshot after c's commit, and holds
+# nothing on it. Then b's rewrite takes the group's pin and stops in its index entry for
+# the first row it moves (section 15's rf_hold), and a's second statement, in the same
+# transaction, writes row 950 of the same group. g lets b go, b commits, and a acts on
+# the moved row. Heap's control runs the same steps, but its b, the non-key UPDATE of the
+# same rows, does not stop, so it holds row 950 when a reaches it.
+#   first:  a's first statement: "<wait>|<outcome>"; the premise wants it to wait for c
+#           and change nothing;
+#   paused: as section 15's, for row 950's group;
+#   same:   a's two statements ran in one transaction (pg_stat_activity.xact_start),
+#           and on pgcolumnar rows 1 and 950 share a group;
+#   class:  on pgcolumnar, the lock a's second statement waits for: 116 is the pin.
+# pinwarm AM ASQL1 ASQL2 -> "<first>#<a's wait>|<a's outcome>|<ROW 950>#<paused>|<class>|<same>"
+PWWPRE="DELETE FROM %s WHERE id BETWEEN 2 AND 900; CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 950; CREATE INDEX %s_h ON %s (rf_hold(v));"
+pinwarm() {
+	local am="$1" s1="$2" s2="$3" t i w1 o1 x1 x2 g1="" w out paused="-" cls="-" same sid="" grp="" got
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	send a "${PWWPRE//%s/$t}"
+	sess_sync a "p$N" >/dev/null
+	if [ "$am" = pgcolumnar ]; then
+		sid="$(q "SELECT pgcolumnar.get_storage_id('$t')")"
+		for i in 950 1; do
+			got="$(q "SELECT group_number FROM pgcolumnar.row_group WHERE storage_id = $sid
+			          AND (SELECT ((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint FROM $t WHERE id = $i)
+			              BETWEEN first_row_number AND first_row_number + row_count - 1")"
+			if [ "$i" = 950 ]; then grp="$got"; else g1="$got"; fi
+		done
+	fi
+	send c "\\echo <<c$N>>"
+	send c "BEGIN; DELETE FROM $t WHERE id = 1;"
+	sess_sync c "cd$N" >/dev/null
+	send a "BEGIN;"
+	send a "\\echo <<a$N>>"
+	send a "${s1//%s/$t}"
+	send a "\\echo <<ad$N>>"
+	w1="$(observe a "ad$N")"
+	x1="$(q "SELECT xact_start FROM pg_stat_activity WHERE application_name = 'rf_a'")"
+	send c "COMMIT;"
+	sess_sync c "ce$N" >/dev/null
+	[ "$(sess_sync a "as$N")" = yes ] || w1="$w1,a never finished"
+	o1="$(span a "a$N" "ad$N")"
+	send g "BEGIN; SELECT pg_advisory_xact_lock(4244);"
+	sess_sync g "g$N" >/dev/null
+	send b "\\echo <<b$N>>"
+	# on heap b does not stop: stopped at the first row it moves, it would not yet hold
+	# row 950, which a would then update first
+	[ "$am" = pgcolumnar ] && send b "SET rf.pause = 'on';"
+	send b "BEGIN; SELECT rf_rewrite('$t') >= 0; INSERT INTO ${t}_ct SELECT ctid FROM $t WHERE id = 950;"
+	send b "\\echo <<bd$N>>"
+	for i in $(seq 1 200); do
+		seen b "bd$N" && break
+		got="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_b' AND l.locktype = 'advisory' AND NOT l.granted
+		             AND l.objid = 4244 AND l.objsubid = 1")"
+		[ "${got:-0}" -gt 0 ] && break
+		sleep 0.05
+	done
+	if [ "$am" = pgcolumnar ]; then
+		paused="$(q "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		               WHERE s.application_name = 'rf_b' AND l.locktype = 'advisory' AND NOT l.granted
+		                 AND l.objid = 4244 AND l.objsubid = 1)
+		             AND EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		               WHERE s.application_name = 'rf_b' AND l.locktype = 'advisory' AND l.granted
+		                 AND l.objsubid = 116 AND l.mode = 'AccessExclusiveLock'
+		                 AND l.classid::bigint = $sid % 4294967296 AND l.objid::bigint = ${grp:--1})
+		             AND EXISTS (SELECT 1 FROM pgcolumnar.row_group r
+		               WHERE r.storage_id = $sid AND r.group_number = ${grp:--1}
+		                 AND r.xmax <> (SELECT backend_xid FROM pg_stat_activity WHERE application_name = 'rf_b'))
+		             THEN 'yes' ELSE 'no' END")"
+	fi
+	send a "\\echo <<a2$N>>"
+	send a "${s2//%s/$t}"
+	send a "\\echo <<a2d$N>>"
+	w="$(observe a "a2d$N")"
+	x2="$(q "SELECT xact_start FROM pg_stat_activity WHERE application_name = 'rf_a'")"
+	if [ "$am" = pgcolumnar ]; then
+		for i in $(seq 1 100); do
+			cls="$(q "SELECT coalesce(string_agg(CASE WHEN l.locktype = 'advisory' THEN l.objsubid::text ELSE l.locktype END, ','), 'none')
+			          FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rf_a' AND NOT l.granted")"
+			[ "$cls" = 116 ] && break
+			sleep 0.05
+		done
+	fi
+	send g "COMMIT;"
+	sess_sync g "ge$N" >/dev/null
+	[ "$(sess_sync b "bs$N")" = yes ] || w="$w,b never finished"
+	send b "COMMIT; RESET rf.pause;"
+	sess_sync b "be$N" >/dev/null
+	case "$(span b "b$N" "bd$N")" in ok*) ;; *) w="$w,b failed: $(span b "b$N" "bd$N")" ;; esac
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a2$N" "a2d$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	send a "COMMIT;"
+	sess_sync a "ac$N" >/dev/null
+	same=no
+	[ -n "$x1" ] && [ "$x1" = "$x2" ] && { [ "$am" = heap ] || { [ -n "$grp" ] && [ "$grp" = "$g1" ]; }; } && same=yes
+	echo "$w1|$o1#$w|$out|$(q "$(sed "s/%s/$t/g" <<<"${RWROW//KEY/950}")")#$paused|$cls|$same"
+}
+PWW_U="READ COMMITTED UPDATE, in a transaction whose earlier statement read the row's group, of a row whose group an open compact_rewrite has pinned but not yet retired updates the moved row once it commits"
+PWW_D="READ COMMITTED DELETE, in a transaction whose earlier statement read the row's group, of a row whose group an open compact_rewrite has pinned but not yet retired deletes the moved row once it commits"
+PWW_PREMISE="premise (warm pin window): the transaction's first statement waited for a committed DELETE of row 1 of the group and changed nothing, both statements ran in one transaction on one group, and compact_rewrite, stopped in its index entry, holds the group's pin"
+PWW_CLASS="a READ COMMITTED UPDATE and a DELETE, in a transaction whose earlier statement read the row's group, of a row whose group an open compact_rewrite has pinned wait for the group's pin"
+N=$((N + 1))
+pw="$(pinwarm heap "UPDATE %s SET v = v + 10 WHERE id = 1;" "UPDATE %s SET v = v + 10 WHERE id = 950;")"
+check "heap control: $PWW_U" "${pw%#*}" "waits|ok:UPDATE 0#waits|ok:UPDATE 1|1:10:moved"
+N=$((N + 1))
+pwwu="$(pinwarm pgcolumnar "UPDATE %s SET v = v + 10 WHERE id = 1;" "UPDATE %s SET v = v + 10 WHERE id = 950;")"
+check "$PWW_U" "$(cut -d'#' -f2 <<<"$pwwu")" "waits|ok:UPDATE 1|1:10:moved"
+N=$((N + 1))
+pw="$(pinwarm heap "DELETE FROM %s WHERE id = 1;" "DELETE FROM %s WHERE id = 950;")"
+check "heap control: $PWW_D" "${pw%#*}" "waits|ok:DELETE 0#waits|ok:DELETE 1|0:-1:moved"
+N=$((N + 1))
+pwwd="$(pinwarm pgcolumnar "DELETE FROM %s WHERE id = 1;" "DELETE FROM %s WHERE id = 950;")"
+check "$PWW_D" "$(cut -d'#' -f2 <<<"$pwwd")" "waits|ok:DELETE 1|0:-1:moved"
+check "$PWW_PREMISE" \
+	"$(cut -d'#' -f1 <<<"$pwwu"),$(cut -d'|' -f1,3 <<<"${pwwu##*#}")/$(cut -d'#' -f1 <<<"$pwwd"),$(cut -d'|' -f1,3 <<<"${pwwd##*#}")" \
+	"waits|ok:UPDATE 0,yes|yes/waits|ok:DELETE 0,yes|yes"
+check "$PWW_CLASS" "$(cut -d'|' -f2 <<<"${pwwu##*#}"),$(cut -d'|' -f2 <<<"${pwwd##*#}")" "116,116"
+
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
 sess_close b
