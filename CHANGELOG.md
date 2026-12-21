@@ -1231,6 +1231,16 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- `pgcolumnar.set_options` (including `CREATE TABLE ... WITH`, `ALTER TABLE ...
+  SET`, and partitioned parents) and `pgcolumnar.expire` now refuse PostgreSQL
+  18+ `VIRTUAL` generated columns (`attgenerated = 'v'`) as `ttl_column` with
+  SQLSTATE 22023 (#2531). Because virtual generated columns store no column
+  chunks and no zone maps, accepting them caused `expire()` to silently retire 0
+  row groups forever. `expire()` checks for virtual generated columns before its
+  time-type check (42804). `STORED` generated columns and non-virtual timestamp
+  columns on the same table continue to expire normally. Updated
+  `docs/sql-reference.md`; added `test/ttl_virtual_generated.sh` and
+  `test/pytest/test_ttl_virtual_generated.py`.
 - A second `UPDATE ... WHERE CURRENT OF` at one cursor position, or a positioned
   `DELETE` after a positioned `UPDATE`, changed nothing on a columnar table and
   reported 0 rows, where heap changes the new version (#2513). The write was

@@ -509,6 +509,7 @@ behaviour, the source of that number is named.
 - [461. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#461-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
 - [462. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage](#462-test_storage_id_cachepy-each-session-caches-a-tables-storage-id-and-the-cache-follows-every-change-of-the-tables-storage)
 - [463. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version](#463-test_ci_pyarrow_pinnedpy-every-pip-install-in-the-workflows-names-a-version)
+- [464. test_ttl_virtual_generated.py: set_options and expire refuse PG 18+ VIRTUAL generated ttl_column](#464-test_ttl_virtual_generatedpy-set_options-and-expire-refuse-pg-18-virtual-generated-ttl_column)
 
 ## 1. How to read a test in here
 
@@ -20574,3 +20575,38 @@ Removal proof, each failing a test here:
 | `test_the_check_names_a_package_with_no_version` | on a fixture: a bare `pyarrow` is named in both installs of an `a \|\| b` line |
 | `test_the_check_accepts_a_variable_set_from_the_pin` | on a fixture: a variable set from the pin, `-r` and `==` are all accepted |
 | `test_the_check_refuses_a_variable_set_some_other_way` | on a fixture: a variable not read from `requirements-test.txt` is named |
+
+## 464. test_ttl_virtual_generated.py: set_options and expire refuse PG 18+ VIRTUAL generated ttl_column
+
+The twin of `test/ttl_virtual_generated.sh`, with the same 14 check names (#2531). PostgreSQL 18+ `VIRTUAL` generated columns (`attgenerated = 'v'`) store no column chunks and no zone maps in pgColumnar, so accepting one as `ttl_column` caused `pgcolumnar.expire()` to silently retire 0 row groups forever. Both `pgcolumnar.set_options()` (covering direct calls, `CREATE TABLE ... WITH`, `ALTER TABLE ... SET`, and partitioned parents) and `pgcolumnar.expire()` (for any pre-existing `pgcolumnar.options` row) now refuse a virtual generated `ttl_column` with SQLSTATE `22023`, before `expire()`'s `42804` time-type check. `STORED` generated columns (all majors) and non-virtual timestamp columns on the same table continue to expire aged groups normally.
+
+Red-on-main (`85ae0145`, PG 18.7), both harnesses with the same names: 5 of 14 pass (the 3 STORED controls, the no-chunk/no-zone-map premise, and the non-virtual sibling column control) and 9 of 14 fail (all 6 declaration-time arms and all 3 `expire()` arms).
+
+Mutants on PG 18.7 (`test_ttl_virtual_generated.py`):
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| M1 (`NO_SET_OPTIONS_CHECK`) | remove the `attgenerated = 'v'` check in `pgcolumnar.set_options()` | 6: `set_options` (`vts`, `vdt`, `vint`), `CREATE TABLE WITH`, `ALTER TABLE SET`, partitioned parent `WITH` |
+| M2 (`NO_EXPIRE_CHECK`) | remove the `att->attgenerated == 'v'` check in `pgcolumnar_expire()` | 3: `expire` on pre-existing `vts` (`noerror|2000`), `vdt` (`noerror|2000`), and `vint` (`42804` instead of `22023`) |
+| M3 (`EXPIRE_AFTER_TYPE`) | move the `att->attgenerated == 'v'` check after `switch (att->atttypid)` in `pgcolumnar_expire()` | 1: `expire` on pre-existing non-time virtual `vint` (`42804` instead of `22023`) |
+
+Ledger: 14 rows in `test/check_ledger.tsv` (9 dated `2026-12-21`, 5 `never`).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_stored_set_options_and_expire` | control (all majors): `set_options` accepts a `STORED` generated `ttl_column` and `expire` retires aged groups |
+| `test_stored_create_table_with_and_expire` | control (all majors): `CREATE TABLE ... WITH` accepts a `STORED` generated `ttl_column` and `expire` retires aged groups |
+| `test_stored_alter_table_set` | control (all majors): `ALTER TABLE ... SET` accepts a `STORED` generated `ttl_column` |
+| `test_virtual_premise_no_chunk_or_zonemap` | premise (PG 18+): virtual generated columns store 0 column chunks and 0 zone maps |
+| `test_virtual_set_options_refuses_timestamptz` | `set_options` refuses a virtual `timestamptz` `ttl_column` with `22023` and leaves options unchanged |
+| `test_virtual_set_options_refuses_date` | `set_options` refuses a virtual `date` `ttl_column` with `22023` and leaves options unchanged |
+| `test_virtual_set_options_refuses_non_time_virtual` | `set_options` refuses a non-time virtual `ttl_column` with `22023` and leaves options unchanged |
+| `test_virtual_create_table_with_refuses` | `CREATE TABLE ... WITH` refuses a virtual `ttl_column` with `22023` and creates no table |
+| `test_virtual_alter_table_set_refuses` | `ALTER TABLE ... SET` refuses a virtual `ttl_column` with `22023` and leaves options unchanged |
+| `test_virtual_partitioned_parent_with_refuses` | partitioned parent `CREATE TABLE ... WITH` refuses a virtual `ttl_column` with `22023` and creates no table |
+| `test_virtual_expire_refuses_stale_timestamptz` | `expire` refuses a pre-existing virtual `timestamptz` `ttl_column` with `22023` and leaves rows intact |
+| `test_virtual_expire_refuses_stale_date` | `expire` refuses a pre-existing virtual `date` `ttl_column` with `22023` and leaves rows intact |
+| `test_virtual_expire_refuses_non_time_before_42804` | `expire` refuses a pre-existing non-time virtual `ttl_column` with `22023` before the `42804` type check |
+| `test_virtual_non_virtual_column_still_expires` | control (PG 18+): a non-virtual timestamp column on a table that also has virtual columns still expires aged groups |
