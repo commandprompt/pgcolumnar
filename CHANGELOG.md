@@ -1251,6 +1251,16 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- At REPEATABLE READ and SERIALIZABLE, `SELECT ... FOR KEY SHARE` of a row an
+  online rewrite (`compact_rewrite`, `recluster`, `merge_small_groups`) moved
+  after the snapshot failed with `40001`, and so did a child `INSERT`, whose
+  foreign-key check takes that lock (#2523). A rewrite is not a change to the
+  row, and heap grants this lock behind a non-key `UPDATE`. Columnar now follows
+  the rewrite's map to the moved row, locks it there, and returns the row the
+  snapshot sees. Another session's `DELETE` or key `UPDATE` of the moved row
+  waits. So does a chain of a non-key `UPDATE` and a rewrite, in either order.
+  A stronger lock mode, or a key `UPDATE` or `DELETE` of the moved row, still
+  gives `40001`, as on heap.
 - At REPEATABLE READ and SERIALIZABLE, `SELECT ... FOR KEY SHARE` of a row
   another session changed after the snapshot with a committed non-key `UPDATE`
   failed with `40001`, and so did a child `INSERT`, whose foreign-key check takes

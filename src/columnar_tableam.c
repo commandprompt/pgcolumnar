@@ -4845,13 +4845,14 @@ pgcolumnar_gone_result(uint64 storageId, uint64 rowNumber, uint8 kind,
 static TM_Result
 pgcolumnar_follow_live(Relation rel, uint64 storageId, uint64 rowNumber,
 					   TransactionId writer, uint8 flags, TM_FailureData *tmfd,
-					   bool *onward, uint64 *restart)
+					   bool *onward, uint64 *onwardNext, uint64 *restart)
 {
 	bool		live;
 	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 	NativeRowGroupMetadata *rg;
 
 	*onward = false;
+	*onwardNext = 0;
 	if (TransactionIdIsValid(writer) && TransactionIdIsInProgress(writer))
 		return TM_Ok;
 	if (TransactionIdIsValid(writer) && !TransactionIdDidCommit(writer))
@@ -4873,6 +4874,29 @@ pgcolumnar_follow_live(Relation rel, uint64 storageId, uint64 rowNumber,
 	{
 		*onward = true;
 		return TM_Ok;
+	}
+
+	/*
+	 * #2523: no mark here, so a committed online rewrite retired this
+	 * version's group. Without FIND_LAST_VERSION, as at REPEATABLE READ, the
+	 * move is not a change to the row, and a non-key UPDATE before it is
+	 * DEF-2's: the follow keeps this version's tag and goes on to *onwardNext,
+	 * where the version's fate points. Under the flag the caller follows it
+	 * from *restart, below.
+	 */
+	if (kind == PGCOLUMNAR_ROW_MARK_UNKNOWN &&
+		(flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) == 0)
+	{
+		uint64		next;
+		uint8		fate = pgcolumnar_row_fate(storageId, rowNumber, kind, &next);
+
+		if ((fate == PGCOLUMNAR_ROW_MARK_REWRITTEN ||
+			 fate == PGCOLUMNAR_ROW_MARK_NOKEY) && next != 0)
+		{
+			*onward = true;
+			*onwardNext = next;
+			return TM_Ok;
+		}
 	}
 	if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0 &&
 		kind != PGCOLUMNAR_ROW_MARK_DELETE && kind != PGCOLUMNAR_ROW_MARK_MOVE)
@@ -4985,9 +5009,10 @@ reread:
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
 			bool		onward;
+			uint64		onwardNext;
 
 			result = pgcolumnar_follow_live(rel, storageId, row, writer, flags,
-											tmfd, &onward, restart);
+											tmfd, &onward, &onwardNext, restart);
 			if (*restart != 0)
 				goto handback;
 			if (!onward)
@@ -4996,10 +5021,12 @@ reread:
 			/*
 			 * DEF-2: the catalog read at the loop's top finds this version's
 			 * forward pointer. Its writer committed, so the next version's
-			 * check reads it at the latest snapshot rather than asking it.
+			 * check reads it at the latest snapshot rather than asking it. A
+			 * version an online rewrite moved goes on to the row it moved to
+			 * (#2523).
 			 */
 			writer = InvalidTransactionId;
-			forward = 0;
+			forward = onwardNext;
 			continue;
 		}
 		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
@@ -5424,13 +5451,19 @@ next_version:
 	 * pin on this version, follow to the new one as for an open non-key UPDATE
 	 * (K2), and fill the slot from the caller's snapshot below. A key UPDATE,
 	 * a DELETE, a move or a stronger mode still fails.
+	 *
+	 * #2523: a row a committed online rewrite (compact_rewrite, recluster,
+	 * merge_small_groups) moved is followed the same way, through the
+	 * rewrite's map to the row it moved to. A move is not a change to the row,
+	 * and heap's control, a non-key UPDATE of it, gives this result.
 	 */
 	if (!live && mode == LockTupleKeyShare)
 	{
 		uint64		next;
+		uint8		fate = pgcolumnar_row_fate(storageId, rowNumber, kind, &next);
 
-		if (pgcolumnar_row_fate(storageId, rowNumber, kind, &next) ==
-			PGCOLUMNAR_ROW_MARK_NOKEY && next != 0)
+		if ((fate == PGCOLUMNAR_ROW_MARK_NOKEY ||
+			 fate == PGCOLUMNAR_ROW_MARK_REWRITTEN) && next != 0)
 		{
 			live = true;
 			follow = true;

@@ -1156,15 +1156,6 @@ lock fails with `0A000`.
   Another open transaction runs a non-key `UPDATE` on a row and then deletes it.
   `FOR KEY SHARE SKIP LOCKED` follows to the new version and skips the row.
   Heap waits in the update chain instead (#2425).
-- **At REPEATABLE READ, an online rewrite can move a row a later lock needs.**
-  The rewrites are `compact_rewrite`, `recluster`, `merge_small_groups` and the
-  maintenance daemon. A row lock keeps a rewrite off the row's row group. But a
-  lock that starts after the rewrite commits finds the row gone from its old
-  place. Each later lock of a moved row gets `40001` for the rest of the
-  transaction. That includes the foreign-key check of a child `INSERT`. Heap's
-  foreign-key checks do not fail here. It also includes `FOR KEY SHARE`, which heap
-  grants, because a rewrite does not change the row (#2523). At READ COMMITTED the
-  lock follows the row to its new place, as on heap (#2425).
 - **A `FOR KEY SHARE` follow can get `40001` from a rewrite.** At READ
   COMMITTED, `FOR KEY SHARE` follows another transaction's non-key `UPDATE` to
   the row's new version. If an online rewrite moves that version while the lock
