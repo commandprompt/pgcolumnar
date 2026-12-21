@@ -3302,4 +3302,6 @@ guard_tests 973
 # #2531 (jdatcmd): 11192 + 14 (test_ttl_virtual_generated.py: three STORED controls, the
 # chunk/zone_map premise, six declaration-time refusal arms, three expire() refusal arms, and
 # the non-virtual sibling column control) = 11206.
-cluster_tests 11206
+# #2536 (jdatcmd): 11206 + 10 (test_create_with_options.py: two heap controls and eight
+# ALTER TABLE / ALTER MATERIALIZED VIEW SET/RESET subcommand ordering and atomicity arms) = 11216.
+cluster_tests 11216

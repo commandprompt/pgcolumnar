@@ -267,6 +267,40 @@ def _measure(cluster, d):
     r["matview"] = "|".join([d.st("ALTER MATERIALIZED VIEW ca_mv SET (stripe_row_limit = 1000)"),
                              d.opt("ca_mv", ["stripe_row_limit"])])
 
+    # ---- subcommand order across multiple SET / RESET clauses (#2536)
+    d.run("CREATE TABLE ca_ord_heap (a int) WITH (fillfactor = 70)")
+    r["ord heap reset set"] = "|".join([
+        d.st("ALTER TABLE ca_ord_heap RESET (fillfactor), SET (fillfactor = 80)"),
+        d.reloptions("ca_ord_heap")])
+    r["ord heap set set"] = "|".join([
+        d.st("ALTER TABLE ca_ord_heap SET (fillfactor = 60), SET (fillfactor = 90)"),
+        d.reloptions("ca_ord_heap")])
+    d.run("CREATE TABLE ca_ord (a int, b text) USING pgcolumnar WITH (stripe_row_limit = 5000)")
+    r["ord reset set"] = "|".join([
+        d.st("ALTER TABLE ca_ord RESET (stripe_row_limit), SET (stripe_row_limit = 1000)"),
+        d.opt("ca_ord", ["stripe_row_limit"])])
+    d.fill("ca_ord")
+    r["ord reset set groups"] = d.groups("ca_ord")
+    r["ord set set"] = "|".join([
+        d.st("ALTER TABLE ca_ord SET (stripe_row_limit = 2000), SET (stripe_row_limit = 3000)"),
+        d.opt("ca_ord", ["stripe_row_limit"])])
+    r["ord set reset set"] = "|".join([
+        d.st("ALTER TABLE ca_ord SET (stripe_row_limit = 2000), RESET (stripe_row_limit), SET (stripe_row_limit = 4000)"),
+        d.opt("ca_ord", ["stripe_row_limit"])])
+    r["ord set reset"] = "|".join([
+        d.st("ALTER TABLE ca_ord SET (stripe_row_limit = 2000), RESET (stripe_row_limit)"),
+        d.opt("ca_ord", ["stripe_row_limit"])])
+    r["ord dup in one set"] = "|".join([
+        d.st("ALTER TABLE ca_ord SET (stripe_row_limit = 2000, stripe_row_limit = 3000)"),
+        d.opt("ca_ord", ["stripe_row_limit"])])
+    d.run("ALTER TABLE ca_ord SET (stripe_row_limit = 2000)")
+    r["ord rollback"] = "|".join([
+        d.st("ALTER TABLE ca_ord RESET (stripe_row_limit), SET (stripe_row_limit = 50)"),
+        d.opt("ca_ord", ["stripe_row_limit"])])
+    r["ord matview"] = "|".join([
+        d.st("ALTER MATERIALIZED VIEW ca_mv RESET (stripe_row_limit), SET (stripe_row_limit = 2000)"),
+        d.opt("ca_mv", ["stripe_row_limit"])])
+
     # ---- partitioned parents
     r["plain parent"] = d.st("CREATE TABLE cp_plain (a int) PARTITION BY RANGE (a); "
                              "SELECT pgcolumnar.set_options('cp_plain', compression => 'none')")
@@ -461,6 +495,27 @@ CHECKS = [
     ("ALTER TABLE IF EXISTS ... SET on a missing table is not an error", "if exists", "ok"),
     ("ALTER TABLE ... SET (compression) on a heap table is still refused with 22023", "alter heap", "22023"),
     ("ALTER MATERIALIZED VIEW ... SET records the option for a columnar matview", "matview", "ok|1000"),
+    # subcommand order across multiple SET / RESET clauses (#2536)
+    ("heap control: ALTER TABLE ... RESET (fillfactor), SET (fillfactor = 80) leaves fillfactor = 80",
+     "ord heap reset set", "ok|fillfactor=80"),
+    ("heap control: sequential ALTER TABLE ... SET (fillfactor) subcommands keep the last value",
+     "ord heap set set", "ok|fillfactor=90"),
+    ("ALTER TABLE ... RESET (stripe_row_limit), SET (stripe_row_limit = 1000) keeps the later SET",
+     "ord reset set", "ok|1000"),
+    ("and that stripe_row_limit = 1000 takes effect: 5000 rows make 5 row groups",
+     "ord reset set groups", "5"),
+    ("sequential ALTER TABLE ... SET (stripe_row_limit) subcommands keep the last value",
+     "ord set set", "ok|3000"),
+    ("ALTER TABLE ... SET, RESET, SET leaves the final SET value",
+     "ord set reset set", "ok|4000"),
+    ("ALTER TABLE ... SET (stripe_row_limit = 2000), RESET (stripe_row_limit) leaves null",
+     "ord set reset", "ok|null"),
+    ("duplicate option inside a single ALTER TABLE ... SET clause is still refused with 22023",
+     "ord dup in one set", "22023|null"),
+    ("error in a later SET subcommand rolls back an earlier RESET in the same ALTER TABLE",
+     "ord rollback", "22023|2000"),
+    ("ALTER MATERIALIZED VIEW ... RESET (stripe_row_limit), SET (stripe_row_limit = 2000) keeps the later SET",
+     "ord matview", "ok|2000"),
     # partitioned parents, every major
     ("a partitioned parent without the pgcolumnar access method is still refused by set_options with 42809",
      "plain parent", "42809"),
