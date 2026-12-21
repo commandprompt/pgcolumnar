@@ -3313,4 +3313,7 @@ guard_tests 968
 # #2526 (OffgridwithJD): 11190 + 49 (test_rr_key_share.py: eleven arms on heap and columnar at REPEATABLE READ and
 # SERIALIZABLE 44, the two READ COMMITTED controls on both 4, the crash check 1) = 11239.
 # Merged #2526's tests onto #2516 855ecc45: 11353 + 14 (#2518: 12 + 2) + 49 (#2526) = 11416.
-cluster_tests 11416
+# #2523 (OffgridwithJD): 11416 + 68 (test_rr_key_share.py: sixteen rewrite arms on heap and columnar at REPEATABLE
+# READ and SERIALIZABLE 64, four premises) + 6 (test_row_locking.py: the REPEATABLE READ rewrite arm becomes four,
+# a child INSERT and FOR KEY SHARE at each level, each with heap's control) = 11490.
+cluster_tests 11490

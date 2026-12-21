@@ -11,8 +11,10 @@ its statements and stays open; c, when a scenario has one, runs and commits afte
 statement then runs on a thread, while the main thread reads whether a has an ungranted
 lock: "waits", or "none" if a finished first. Then b ends, and the check reads a's
 outcome (SQLSTATE, ok, or ok:<a's last row>) and the row a touched. "documented" arms
-expect the agreed design's 40001 where heap reads a row an online rewrite moved; a
-committed user UPDATE is followed to its new version as on heap since #2425. a gives up after 30 s (statement_timeout, 57014). Fixture: 3000 rows in
+expect the agreed design's result where it differs from heap; a committed user UPDATE,
+and a row an online rewrite moved, are followed to the new place as on heap since #2425,
+and a REPEATABLE READ FOR KEY SHARE of a row a committed rewrite moved succeeds since
+#2523. a gives up after 30 s (statement_timeout, 57014). Fixture: 3000 rows in
 row groups of 1000. ON A PRIVATE DATABASE.
 """
 import threading
@@ -49,6 +51,13 @@ BEGIN
         RETURN 0;
     END IF;
     RETURN pgcolumnar.recluster(t, 'id');
+END $$;
+CREATE OR REPLACE FUNCTION rl_moved(t regclass) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text; m text;
+BEGIN
+    EXECUTE format('SELECT count(*) || '':'' || coalesce(min(v), -1) FROM %s WHERE id = 1', t) INTO r;
+    EXECUTE format('SELECT CASE count(DISTINCT c) WHEN 2 THEN ''moved'' ELSE ''not moved'' END FROM %s', t::text || '_ct') INTO m;
+    RETURN r || ':' || m;
 END $$;
 CREATE OR REPLACE FUNCTION rl_keytrig() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -105,6 +114,8 @@ MRG = "MERGE INTO {t} x USING (VALUES (1, 5)) s(id, v) ON x.id = s.id WHEN MATCH
 UPS2 = "WITH r AS (INSERT INTO {t} VALUES (1, 10), (2500, 25) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM r;"
 UPS0 = "WITH r AS (INSERT INTO {t} VALUES (0, 5), (5000, 50) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM r;"
 LT3 = "BEGIN; SET LOCAL lock_timeout = '3s';"
+RWMOVE = ["CREATE TABLE {t}_ct AS SELECT ctid AS c FROM {t} WHERE id = 1", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900",
+          "SELECT rl_rewrite('{t}')", "INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 1"]
 
 MODES = ["KEY_SHARE", "SHARE", "NO_KEY_UPDATE", "UPDATE"]
 MX_HEAP = ("KEY_SHARE/KEY_SHARE:ok,KEY_SHARE/SHARE:ok,KEY_SHARE/NO_KEY_UPDATE:ok,KEY_SHARE/UPDATE:55P03,"
@@ -333,10 +344,22 @@ ARMS = [
     ("G5: DETACH PARTITION of a columnar partition holding a referenced row fails with 23503",
      "none|23503|1", "none|23503|1", "part", "SELECT 1;", "COMMIT",
      "ALTER TABLE {t} DETACH PARTITION {t}_2;", {"pre": "INSERT INTO {t}_c VALUES (2500);", "row": "SELECT count(*)::text FROM {t}_c WHERE pid = 2500"}),
-    # an online rewrite that moved the row (B1's second face)
-    ("documented: at REPEATABLE READ, a child INSERT after a committed rewrite moved its parent row gets 40001, where heap's control, a committed non-key UPDATE, gives ok",
-     "none|ok|1:0", "none|40001|1:0", "fk", "SELECT 1;", "COMMIT", "INSERT INTO {t}_c VALUES (1);",
-     {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK", "c": "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');"}),
+    # an online rewrite that moved the row (B1's second face). A REPEATABLE READ or
+    # SERIALIZABLE FOR KEY SHARE, and so a foreign-key check, follows the rewrite's map
+    # and returns the row a's snapshot sees, as heap's control behind a non-key UPDATE
+    # (#2523). rl_moved's "moved": t_ct holds row 1's ctid before and after the rewrite.
+] + [
+    arm
+    for iso in ("REPEATABLE READ", "SERIALIZABLE")
+    for arm in (
+        (f"at {iso}, a child INSERT after a committed rewrite moved its parent row succeeds, as heap's control, a committed non-key UPDATE, does",
+         "none|ok|1:0:moved", "none|ok|1:0:moved", "fk", "SELECT 1;", "COMMIT", "INSERT INTO {t}_c VALUES (1);",
+         {"pre": f"BEGIN ISOLATION LEVEL {iso}; SELECT count(*) FROM {{t}};", "post": "ROLLBACK", "row": "SELECT rl_moved('{t}')", "c": RWMOVE}),
+        (f"at {iso}, FOR KEY SHARE of a row a committed rewrite moved returns the row, as heap's control, a committed non-key UPDATE, does",
+         "none|ok:0|1:0:moved", "none|ok:0|1:0:moved", "", "SELECT 1;", "COMMIT", f"{LK} FOR KEY SHARE;",
+         {"pre": f"BEGIN ISOLATION LEVEL {iso}; SELECT count(*) FROM {{t}};", "post": "ROLLBACK", "row": "SELECT rl_moved('{t}')", "c": RWMOVE}),
+    )
+] + [
     ("FOR UPDATE waiting for an open rewrite that moved the row gets the moved row once it commits, as on heap",
      "waits|ok:0|1:0", "waits|ok:0|1:0", "", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');",
      "COMMIT", f"{LK} FOR UPDATE;", {}),

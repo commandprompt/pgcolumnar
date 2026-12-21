@@ -22,8 +22,9 @@
 # Where the agreed design differs from heap on purpose, the check is marked
 # "documented" and expects the design's result. Under READ COMMITTED, heap follows a
 # committed UPDATE to the new version (EvalPlanQual), and so does pgcolumnar since
-# #2425 for a user's UPDATE, non-key or key. A row an online rewrite moved still gets 40001,
-# until #2425's rewrite map.
+# #2425 for a user's UPDATE, non-key or key, and a row an online rewrite moved through
+# the rewrite's map. Under REPEATABLE READ a FOR KEY SHARE, as a foreign-key check takes,
+# of a row a committed rewrite moved succeeds, as heap's behind a non-key UPDATE (#2523).
 #
 # Fixture: 3000 rows, id 1..3000, v = 0, in row groups of 1000 (stripe_row_limit) on
 # pgcolumnar. Row 1 is the row the scenarios lock, row 2 its neighbour in the same
@@ -44,6 +45,8 @@ CRASHES_BEFORE="$(crashes)"
 psql_run "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
 # rl_rewrite(t): on pgcolumnar, compact_rewrite of every group with a deleted row;
 # on heap, the control, an UPDATE that moves the same live rows to new versions.
+# rl_moved(t): row 1's count and v, then whether t_ct holds two ctids of it, saved
+# before and after the rewrite: "moved", so no arm passes on a rewrite that left it.
 psql_run "CREATE OR REPLACE FUNCTION rl_rewrite(t regclass) RETURNS bigint LANGUAGE plpgsql AS \$\$
 BEGIN
 	IF (SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = t) = 'heap' THEN
@@ -59,6 +62,13 @@ BEGIN
 		RETURN 0;
 	END IF;
 	RETURN pgcolumnar.recluster(t, 'id');
+END \$\$;
+CREATE OR REPLACE FUNCTION rl_moved(t regclass) RETURNS text LANGUAGE plpgsql AS \$\$
+DECLARE r text; m text;
+BEGIN
+	EXECUTE format('SELECT count(*) || '':'' || coalesce(min(v), -1) FROM %s WHERE id = 1', t) INTO r;
+	EXECUTE format('SELECT CASE count(DISTINCT c) WHEN 2 THEN ''moved'' ELSE ''not moved'' END FROM %s', t::text || '_ct') INTO m;
+	RETURN r || ':' || m;
 END \$\$;
 CREATE OR REPLACE FUNCTION rl_keytrig() RETURNS trigger LANGUAGE plpgsql AS \$\$
 BEGIN
@@ -654,13 +664,20 @@ N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for 
 N=$((N + 1)); check "recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar rl_recluster)" "skipped,2901 moved|waits|ok|1:7"
 both "FOR UPDATE waiting for an open rewrite that moved the row gets the moved row once it commits, as on heap" \
 	"waits|ok:0|1:0" "waits|ok:0|1:0" "" "DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');" COMMIT "$LK FOR UPDATE;"
-# Step 5b (agreed): a's snapshot predates the rewrite, which c runs and commits. On
-# heap rl_rewrite is a non-key UPDATE, which a REPEATABLE READ FK check passes. Here
-# it holds for the rest of a's transaction (docs/limitations.md): #2425's follow is
-# READ COMMITTED's.
-both "documented: at REPEATABLE READ, a child INSERT after a committed rewrite moved its parent row gets 40001, where heap's control, a committed non-key UPDATE, gives ok" \
-	"none|ok|1:0" "none|40001|1:0" fk "SELECT 1;" COMMIT "INSERT INTO %s_c VALUES (1);" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;" "$ROW1" \
-	"DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');"
+# Step 5b: a's snapshot predates the rewrite, which c runs and commits. On heap
+# rl_rewrite is a non-key UPDATE, which a REPEATABLE READ or SERIALIZABLE FOR KEY SHARE,
+# and so a foreign-key check, passes. A rewrite is not a change to the row, so the lock
+# follows the rewrite's map to the moved row and returns the row a's snapshot sees
+# (#2523). Until then it was 40001 (design item D).
+RWMOVE="CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 1; DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s'); INSERT INTO %s_ct SELECT ctid FROM %s WHERE id = 1;"
+for iso in "REPEATABLE READ" SERIALIZABLE; do
+	both "at $iso, a child INSERT after a committed rewrite moved its parent row succeeds, as heap's control, a committed non-key UPDATE, does" \
+		"none|ok|1:0:moved" "none|ok|1:0:moved" fk "SELECT 1;" COMMIT "INSERT INTO %s_c VALUES (1);" "BEGIN ISOLATION LEVEL $iso; SELECT count(*) FROM %s;" "ROLLBACK;" "SELECT rl_moved('%s')" \
+		"$RWMOVE"
+	both "at $iso, FOR KEY SHARE of a row a committed rewrite moved returns the row, as heap's control, a committed non-key UPDATE, does" \
+		"none|ok:0|1:0:moved" "none|ok:0|1:0:moved" "" "SELECT 1;" COMMIT "$LK FOR KEY SHARE;" "BEGIN ISOLATION LEVEL $iso; SELECT count(*) FROM %s;" "ROLLBACK;" "SELECT rl_moved('%s')" \
+		"$RWMOVE"
+done
 
 # ---- #2094: INSERT ... ON CONFLICT DO UPDATE, the acceptance arms -------------------------
 # The upsert arms above cover the plain conflict, the same key twice, the waits, and
