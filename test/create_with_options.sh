@@ -266,6 +266,41 @@ psql_run "CREATE MATERIALIZED VIEW ca_mv USING pgcolumnar AS SELECT g AS a FROM 
 check "ALTER MATERIALIZED VIEW ... SET records the option for a columnar matview" \
 	"$(st "ALTER MATERIALIZED VIEW ca_mv SET (stripe_row_limit = 1000)")|$(opt ca_mv stripe_row_limit)" "ok|1000"
 
+# Subcommand order across multiple SET / RESET clauses in one ALTER (#2536).
+psql_run "CREATE TABLE ca_ord_heap (a int) WITH (fillfactor = 70);" >/dev/null
+check "heap control: ALTER TABLE ... RESET (fillfactor), SET (fillfactor = 80) leaves fillfactor = 80" \
+	"$(st "ALTER TABLE ca_ord_heap RESET (fillfactor), SET (fillfactor = 80)")|$(reloptions ca_ord_heap)" \
+	"ok|fillfactor=80"
+check "heap control: sequential ALTER TABLE ... SET (fillfactor) subcommands keep the last value" \
+	"$(st "ALTER TABLE ca_ord_heap SET (fillfactor = 60), SET (fillfactor = 90)")|$(reloptions ca_ord_heap)" \
+	"ok|fillfactor=90"
+psql_run "CREATE TABLE ca_ord (a int, b text) USING pgcolumnar WITH (stripe_row_limit = 5000);" >/dev/null
+check "ALTER TABLE ... RESET (stripe_row_limit), SET (stripe_row_limit = 1000) keeps the later SET" \
+	"$(st "ALTER TABLE ca_ord RESET (stripe_row_limit), SET (stripe_row_limit = 1000)")|$(opt ca_ord stripe_row_limit)" \
+	"ok|1000"
+fill ca_ord
+check "and that stripe_row_limit = 1000 takes effect: 5000 rows make 5 row groups" \
+	"$(groups ca_ord)" "5"
+check "sequential ALTER TABLE ... SET (stripe_row_limit) subcommands keep the last value" \
+	"$(st "ALTER TABLE ca_ord SET (stripe_row_limit = 2000), SET (stripe_row_limit = 3000)")|$(opt ca_ord stripe_row_limit)" \
+	"ok|3000"
+check "ALTER TABLE ... SET, RESET, SET leaves the final SET value" \
+	"$(st "ALTER TABLE ca_ord SET (stripe_row_limit = 2000), RESET (stripe_row_limit), SET (stripe_row_limit = 4000)")|$(opt ca_ord stripe_row_limit)" \
+	"ok|4000"
+check "ALTER TABLE ... SET (stripe_row_limit = 2000), RESET (stripe_row_limit) leaves null" \
+	"$(st "ALTER TABLE ca_ord SET (stripe_row_limit = 2000), RESET (stripe_row_limit)")|$(opt ca_ord stripe_row_limit)" \
+	"ok|null"
+check "duplicate option inside a single ALTER TABLE ... SET clause is still refused with 22023" \
+	"$(st "ALTER TABLE ca_ord SET (stripe_row_limit = 2000, stripe_row_limit = 3000)")|$(opt ca_ord stripe_row_limit)" \
+	"22023|null"
+psql_run "ALTER TABLE ca_ord SET (stripe_row_limit = 2000);" >/dev/null
+check "error in a later SET subcommand rolls back an earlier RESET in the same ALTER TABLE" \
+	"$(st "ALTER TABLE ca_ord RESET (stripe_row_limit), SET (stripe_row_limit = 50)")|$(opt ca_ord stripe_row_limit)" \
+	"22023|2000"
+check "ALTER MATERIALIZED VIEW ... RESET (stripe_row_limit), SET (stripe_row_limit = 2000) keeps the later SET" \
+	"$(st "ALTER MATERIALIZED VIEW ca_mv RESET (stripe_row_limit), SET (stripe_row_limit = 2000)")|$(opt ca_mv stripe_row_limit)" \
+	"ok|2000"
+
 # ---- a partitioned parent's defaults reach its new partitions (PG17+) ----------
 
 check "a partitioned parent without the pgcolumnar access method is still refused by set_options with 42809" \
