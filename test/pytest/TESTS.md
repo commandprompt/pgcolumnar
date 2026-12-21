@@ -20549,6 +20549,15 @@ Five arms hold that a lock that finds its row deleted holds nothing on it (#2520
 | build | red |
 | --- | --- |
 | `855ecc45` (#2516's head, before #2520) | all five lock checks: `held:2` (the row tag and pin), and `held:4` for `keyshare` (the first row's and the new version's) |
+| KEEPTAG: `pgcolumnar_deleted_give_back` keeps the row tag | all five lock checks (`held:1`) |
+| KEEPPIN: `pgcolumnar_deleted_give_back` keeps the group pin | all five lock checks (`held:1`) |
+| CHAINKEEP: `follow_chain` returns `TM_Deleted` for a deleted fate and gives nothing back | the `delete`, `update` and `rewrite` lock checks |
+| NOFLAGKEEP: a lock without `FIND_LAST_VERSION` returns `pgcolumnar_gone_result`'s `TM_Deleted` holding its tag and pin | the `ON CONFLICT` lock check |
+| FOLLOWKEEP: the caller keeps the first row's tag and pin when `pgcolumnar_follow_forward` gives `TM_Deleted` | the `keyshare` lock check |
+| FWDKEEPTAG: `pgcolumnar_follow_forward` keeps the fresh tags it took when it ends in `TM_Deleted` | the `keyshare` lock check |
+| FWDKEEPPIN: `pgcolumnar_follow_forward` keeps the group pins it took when it ends in `TM_Deleted` | the `keyshare` lock check |
+
+One mutant survives: KEEPHANDPINS, which drops the give-back of a hand-back's pins in `pgcolumnar_deleted_give_back`. A hand-back sets `*restart` only on a key UPDATE, so the fate `follow_chain` reads for that version is an UPDATE, never a DELETE, and no arm reaches the give-back with a hand-back's pins still held. It stays as a guard.
 
 No arm runs on a still-buffered row. A premise shows why: an INSERT writes its row group when its statement ends, even inside an open transaction, so no other session can wait on a buffered row.
 
