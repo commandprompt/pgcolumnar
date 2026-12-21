@@ -16819,6 +16819,8 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 
 Event triggers: an `ALTER TABLE` made only of pgcolumnar options never reaches core, so no event trigger fires for it, as `docs/limitations.md` states. A `ddl_command_end` trigger logs one row each time it fires. A heap `SET (fillfactor)` and a statement that also sets `parallel_workers` each fire it once. An options-only `SET (compression)` fires it zero times. A mutant that sends the options-only statement on to core, NOSKIP, turns that arm red in both harnesses, on PG 18.
 
+Subcommand ordering (#2536): `PgColumnarOptionsBefore` previously concatenated all `AT_SetRelOptions` clauses into one list and ran all `SET`s before all `RESET`s, so `ALTER TABLE ... RESET (opt), SET (opt = val)` silently cleared the option to NULL and sequential `SET (opt = v1), SET (opt = v2)` subcommands raised a spurious `22023`. Keeping each `SET`/`RESET` subcommand as an ordered step in `PgColumnarOptionsWork` fixes both while preserving single-clause duplicate refusal (`22023`) and rollback atomicity. Ten arms (two heap controls plus eight columnar table/matview ordering, effect, duplicate, and rollback arms): on main (`7bdfecf9`, PG 18.7) 5 fail in both harnesses (`ord_reset_set`, `ord_reset_set_groups`, `ord_set_set`, `ord_set_reset_set`, `ord_matview`). Mutants on PG 18.7: `SETS_THEN_RESETS` (all `SET` steps before `RESET` steps), 4 red; `REVERSE_STEPS` (steps run in reverse order), 7 red; `NO_SINGLE_SET_DUP` (drop per-clause `seen[i]` check), 2 red (`twice` and `ord_dup_in_one_set`).
+
 ### Every test
 
 | test | what it holds |
