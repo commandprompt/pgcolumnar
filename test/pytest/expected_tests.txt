@@ -3317,4 +3317,6 @@ guard_tests 973
 # chunk/zone_map premise, six declaration-time refusal arms, three expire() refusal arms, and
 # the non-virtual sibling column control) = 11206.
 # test/2425-rc-follow-arms merged onto main 7bdfecf9: 11353 (this branch, on main's 11176) + 30 (main since: #2518 14, #2521 2, #2531 14) = 11383.
-cluster_tests 11383
+# #2471 review (E2, NOPINPASS): 11353 + 6 (test_rc_follow.py: a writer in a rewrite's pin window, UPDATE and DELETE each with a heap control, the premise and the lock class) = 11359.
+# E2 merged onto 11383: + 6 (test_rc_follow.py's pin window) = 11389.
+cluster_tests 11389

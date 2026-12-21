@@ -96,6 +96,14 @@ BEGIN
     RETURN 'free';
 EXCEPTION WHEN OTHERS THEN
     RETURN SQLSTATE;
+END $$;
+CREATE OR REPLACE FUNCTION rf_hold(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    IF current_setting('rf.pause', true) = 'on' THEN
+        PERFORM pg_advisory_lock_shared(4244);
+        PERFORM pg_advisory_unlock_shared(4244);
+    END IF;
+    RETURN x;
 END $$;"""
 
 # (name, expected = heap's value, kind, b's SQL, a's SQL, options)
@@ -958,6 +966,108 @@ def _followkey(dsn, t, am, bsql, mode):
             if th is None or not th.is_alive():
                 conn.close()
 
+# 15. a writer inside a rewrite's pin window (#2425 E2, #2471 review). compact_rewrite
+# takes its groups' pins (class 116) in pin_rewrite_groups, holding the storage-row lock
+# and every group lock, and keeps all of them to commit. It retires the old group only
+# after it has written the moved rows and their index entries. A writer that reaches row
+# 1 in between meets no mark and no deleted catalog row: its flushed-mark check (E1)
+# reads the row dirty and finds no xmax, so only its pass through the group's pin (E2, in
+# pgcolumnar_write_live) waits for the rewrite. Without the pass it marks the row, then
+# waits for the storage-row or group lock the rewrite holds, and its flush finds the
+# group retired: 40001, where heap follows the moved row. b's rewrite stops in that
+# window: the table has an index on rf_hold(v), which, with rf.pause set in b only, waits
+# for g's advisory lock 4244, so b stops in its index entry for the first row it moves.
+# Heap's control is the non-key UPDATE of the same rows, which may stop in the same index
+# or finish; either way a waits for b. paused: on pgcolumnar, b waits for lock 4244 and
+# holds row 1's group pin in AccessExclusive, and has not yet retired the group: its
+# row_group row has no xmax of b's (a premise). class: on pgcolumnar, the lock
+# a waits for; 116 is the group pin.
+PW_U = ("READ COMMITTED UPDATE of a row whose group an open compact_rewrite has pinned but not yet retired "
+        "updates the moved row once it commits")
+PW_D = ("READ COMMITTED DELETE of a row whose group an open compact_rewrite has pinned but not yet retired "
+        "deletes the moved row once it commits")
+PW_PREMISE = ("premise (pin window): compact_rewrite, stopped in its index entry for the first row it moves, "
+              "holds row 1's group pin, and its row_group row is not yet deleted")
+PW_CLASS = ("a READ COMMITTED UPDATE and a DELETE of a row whose group an open compact_rewrite has pinned but not "
+            "yet retired wait for the group's pin")
+PW_ARMS = [(PW_U, "UPDATE {t} SET v = v + 10 WHERE id = 1", "waits|ok:UPDATE 1|1:10:moved"),
+           (PW_D, "DELETE FROM {t} WHERE id = 1", "waits|ok:DELETE 1|0:-1:moved")]
+PWPRE = RWPRE + ["CREATE INDEX {t}_h ON {t} (rf_hold(v))"]
+B_STOPPED = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' AND NOT granted "
+             "AND objid = 4244 AND objsubid = 1")
+B_PINNED = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' AND granted "
+            "AND objsubid = 116 AND mode = 'AccessExclusiveLock' "
+            "AND classid::bigint = %s %% 4294967296 AND objid::bigint = %s")
+B_UNRETIRED = ("SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = %s AND group_number = %s "
+               "AND xmax <> (SELECT backend_xid FROM pg_stat_activity WHERE pid = %s)")
+A_CLASS = ("SELECT coalesce(string_agg(CASE WHEN locktype = 'advisory' THEN objsubid::text ELSE locktype END, ','), "
+           "'none') FROM pg_locks WHERE pid = %s AND NOT granted")
+
+
+def _pinwin(dsn, t, am, asql):
+    """pinwin -> ("<a's wait>|<a's outcome>|<row 1>", "<paused>", "<class>"), the last two "-" on heap."""
+    _fresh(dsn, t, am)
+    a, b, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = tb = threading.Thread(target=lambda: None)
+    paused = cls = "-"
+    try:
+        for conn in (a, b, g):
+            conn.execute("SET statement_timeout = '30s'")
+        for st in PWPRE:
+            a.execute(st.format(t=t))
+        sid = grp = None
+        if am == "pgcolumnar":
+            sid = watch.execute("SELECT pgcolumnar.get_storage_id(%s)", (t,)).fetchone()[0]
+            orow = watch.execute(OLDPOS.format(t=t)).fetchone()[0]
+            got = watch.execute(GROUP_OF, (sid, orow, orow)).fetchone()
+            grp = got[0] if got else -1
+        g.execute("BEGIN")
+        g.execute("SELECT pg_advisory_xact_lock(4244)")
+        b.execute("SET rf.pause = 'on'")
+        b.execute("BEGIN")
+        got = {}
+        tb = _start(b, [f"SELECT rf_rewrite('{t}') >= 0", f"INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 1"],
+                    got, "b", f"{am} b")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and tb.is_alive():
+            if watch.execute(B_STOPPED, (b.info.backend_pid,)).fetchone()[0] > 0:
+                break
+            time.sleep(0.05)
+        if am == "pgcolumnar":
+            stopped = watch.execute(B_STOPPED, (b.info.backend_pid,)).fetchone()[0] > 0
+            pinned = watch.execute(B_PINNED, (b.info.backend_pid, sid, grp)).fetchone()[0] > 0
+            unretired = watch.execute(B_UNRETIRED, (sid, grp, b.info.backend_pid)).fetchone()[0] > 0
+            paused = "yes" if stopped and pinned and unretired else "no"
+        ta = _start(a, [asql.format(t=t)], got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        if am == "pgcolumnar":
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                cls = watch.execute(A_CLASS, (a.info.backend_pid,)).fetchone()[0]
+                if cls == "116":
+                    break
+                time.sleep(0.05)
+        g.execute("COMMIT")
+        tb.join(60)
+        if tb.is_alive():
+            wait += ",b never finished"
+        else:
+            b.execute("COMMIT")
+            b.execute("RESET rf.pause")
+            if not str(got.get("b", "")).startswith("ok"):
+                wait += f",b failed: {got.get('b', 'no outcome')}"
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|no outcome|not read", paused, cls
+        return (f"{wait}|{got.get('a', 'no outcome')}|{_read(dsn, RWROW.replace('KEY', '1').format(t=t))}",
+                paused, cls)
+    finally:
+        for conn, th in ((a, ta), (b, tb), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
 @pytest.fixture(scope="module")
 def rf(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -1006,6 +1116,10 @@ def rf(pgc_cluster):
             r[("g2lock", am)] = _g2lock(dsn, f"rf{n}_{am[0]}", am)
         n += 1
         r["maprange"] = _maprange(dsn, f"rf{n}_p")
+        n += 1
+        for i, (name, asql, _want) in enumerate(PW_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _pinwin(dsn, f"rf{n + i}_{am[0]}", am, asql)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -1131,6 +1245,24 @@ def test_rc_follow_key_followed_retire_heap_control(rf, expect, arm):
 @pytest.mark.parametrize("arm", FK_ARMS, ids=["key", "handback", "handback2"])
 def test_rc_follow_key_followed_retire(rf, expect, arm):
     expect.text(rf[(arm[1], "pgcolumnar")], "retired|1:1", arm[1])
+
+@pytest.mark.parametrize("arm", PW_ARMS, ids=["update", "delete"])
+def test_rc_follow_pin_window_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")][0], arm[2], f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", PW_ARMS, ids=["update", "delete"])
+def test_rc_follow_pin_window(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")][0], arm[2], arm[0])
+
+
+def test_rc_follow_pin_window_premise(rf, expect):
+    expect.text(",".join(rf[(name, "pgcolumnar")][1] for name, _a, _w in PW_ARMS), "yes,yes", PW_PREMISE)
+
+
+def test_rc_follow_pin_window_class(rf, expect):
+    expect.text(",".join(rf[(name, "pgcolumnar")][2] for name, _a, _w in PW_ARMS), "116,116", PW_CLASS)
+
 
 def test_rc_follow_no_crash(rf, expect):
     expect.text(str(rf["crashes"]), "0", "no backend was terminated by a signal")

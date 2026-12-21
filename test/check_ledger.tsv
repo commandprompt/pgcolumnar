@@ -13117,6 +13117,7 @@ range_pruning	range_pruning	the overlap qual is pushed down, where it used to be
 range_pruning	range_pruning	the same for a containment probe far to its right	15;16;17;18;19	2026-10-17	columnar_write_state.c: the writer ignores an unbounded range, so its unit records only the largest finite upper bound
 rc_follow	rc_follow	READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiting for an UPDATE that commits, deletes the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000	15;16;17;18;19	2026-12-18	-
+rc_follow	rc_follow	READ COMMITTED DELETE of a row whose group an open compact_rewrite has pinned but not yet retired deletes the moved row once it commits	15;16;17;18;19	2026-12-18	NOPINPASS columnar_tableam.c pgcolumnar_write_live no longer calls PgColumnarRowGroupPinPass, so a writer that reaches a row whose group an open rewrite has pinned but not yet retired marks it and then fails with 40001 at its flush
 rc_follow	rc_follow	READ COMMITTED DELETE that reaches its own command's deletion of a row again, after a nested command, skips it	15;16;17;18;19	2026-12-18	columnar_tableam.c: pgcolumnar_write_precheck's own-mark answer G1 gives cmax the current command id, not the marking command (CMAXCUR)
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for a DELETE that commits deletes nothing	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED DELETE waiting for a compact_rewrite that moved the row deletes the moved row once it commits	15;16;17;18;19	2026-12-10	NOMAP columnar_vacuum.c rewrite_map_write returns before it writes the map
@@ -13164,6 +13165,7 @@ rc_follow	rc_follow	READ COMMITTED UPDATE behind an UPDATE and then a DELETE, bo
 rc_follow	rc_follow	READ COMMITTED UPDATE of a row a function in its SET updated in a later command fails with 27000	15;16;17;18;19	2026-12-18	-
 rc_follow	rc_follow	READ COMMITTED UPDATE of a row in a one-row group waiting for an UPDATE that commits updates the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE of a row its BEFORE ROW trigger updated in a later command fails with 27000	15;16;17;18;19	2026-12-18	-
+rc_follow	rc_follow	READ COMMITTED UPDATE of a row whose group an open compact_rewrite has pinned but not yet retired updates the moved row once it commits	15;16;17;18;19	2026-12-18	NOPINPASS columnar_tableam.c pgcolumnar_write_live no longer calls PgColumnarRowGroupPinPass, so a writer that reaches a row whose group an open rewrite has pinned but not yet retired marks it and then fails with 40001 at its flush
 rc_follow	rc_follow	READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for a key UPDATE that commits, updates the new version	15;16;17;18;19	2026-12-18	a3515bb0 (#2425 phase 1): a key UPDATE writes no forward pointer, so a waiter that follows it raises 40001
 rc_follow	rc_follow	READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for an UPDATE that commits, updates the new version	15;16;17;18;19	2026-12-10	-
 rc_follow	rc_follow	READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last	15;16;17;18;19	2026-12-18	-
@@ -13200,8 +13202,10 @@ rc_follow	rc_follow	SERIALIZABLE DELETE waiting for an UPDATE that commits fails
 rc_follow	rc_follow	SERIALIZABLE FOR KEY SHARE waiting for a key UPDATE that commits fails with 40001	15;16;17;18;19	2026-12-18	phase B mutant: PgColumnarTupleLockLive follows a dead version's pointer for FOR KEY SHARE without FIND_LAST_VERSION, so REPEATABLE READ and SERIALIZABLE traverse a key UPDATE
 rc_follow	rc_follow	SERIALIZABLE FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	2026-12-18	columnar_tableam.c: PgColumnarTupleLockLive follows the forward pointer without TUPLE_LOCK_FLAG_FIND_LAST_VERSION, so a REPEATABLE READ lock gets the new version
 rc_follow	rc_follow	SERIALIZABLE UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	a READ COMMITTED UPDATE and a DELETE of a row whose group an open compact_rewrite has pinned but not yet retired wait for the group's pin	15;16;17;18;19	2026-12-18	NOPINPASS columnar_tableam.c pgcolumnar_write_live no longer calls PgColumnarRowGroupPinPass, so a writer that reaches a row whose group an open rewrite has pinned but not yet retired marks it and then fails with 40001 at its flush
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiting for an UPDATE that commits, deletes the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE of a row a function in its WHERE updated in a later command fails with 27000	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE of a row whose group an open compact_rewrite has pinned but not yet retired deletes the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE that reaches its own command's deletion of a row again, after a nested command, skips it	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a DELETE that commits deletes nothing	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a compact_rewrite that moved the row deletes the moved row once it commits	15;16;17;18;19	never	-
@@ -13248,6 +13252,7 @@ rc_follow	rc_follow	heap control: READ COMMITTED UPDATE behind an UPDATE and the
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a row a function in its SET updated in a later command fails with 27000	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a row in a one-row group waiting for an UPDATE that commits updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a row its BEFORE ROW trigger updated in a later command fails with 27000	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a row whose group an open compact_rewrite has pinned but not yet retired updates the moved row once it commits	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for a key UPDATE that commits, updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for an UPDATE that commits, updates the new version	15;16;17;18;19	never	-
 rc_follow	rc_follow	heap control: READ COMMITTED UPDATE that finds b's committed mark after its precheck, with a third writer waiting on it, updates b's version, and the third updates the last	15;16;17;18;19	never	-
@@ -13287,6 +13292,7 @@ rc_follow	rc_follow	heap control: SERIALIZABLE UPDATE waiting for an UPDATE that
 rc_follow	rc_follow	lazy VACUUM keeps a rewrite's map while a snapshot that predates the rewrite is open, and prunes it once none is	15;16;17;18;19	2026-12-18	bd9f8575 (#2425 phase B): an online rewrite records no map, so a waiter on a row it moved raises 40001;NOMAP columnar_vacuum.c rewrite_map_write returns before it writes the map;PRUNEALL columnar_metadata.c PgColumnarPruneRowLockCatalog deletes row_forward rows whatever their xmin
 rc_follow	rc_follow	no backend was terminated by a signal	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise (map range): compact_rewrite left one map, for group 1's 1000 rows, and expire retired group 2 with none	15;16;17;18;19	never	-
+rc_follow	rc_follow	premise (pin window): compact_rewrite, stopped in its index entry for the first row it moves, holds row 1's group pin, and its row_group row is not yet deleted	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise: an INSERT writes its row group when its statement ends, so no other session can wait on a still-buffered row	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise: the fixture holds 3000 rows in three row groups of 1000	15;16;17;18;19	never	-
 read_stream	read_stream	[off] a fresh session reads enable_read_stream as off	15;16;17;18;19	2026-10-21	columnar_tableam.c: pgcolumnar.enable_read_stream registered as pgcolumnar.enable_read_streamz, so the product's setting is gone
