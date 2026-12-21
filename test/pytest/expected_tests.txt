@@ -3319,4 +3319,5 @@ guard_tests 973
 # test/2425-rc-follow-arms merged onto main 7bdfecf9: 11353 (this branch, on main's 11176) + 30 (main since: #2518 14, #2521 2, #2531 14) = 11383.
 # #2471 review (E2, NOPINPASS): 11353 + 6 (test_rc_follow.py: a writer in a rewrite's pin window, UPDATE and DELETE each with a heap control, the premise and the lock class) = 11359.
 # E2 merged onto 11383: + 6 (test_rc_follow.py's pin window) = 11389.
-cluster_tests 11389
+# #2471 review B1 and B3: 11389 + 20 (test_rc_follow.py: a writer in its unique serialization, UPDATE and partition move each with a heap control, the premise and the held bucket, the rewrite arm with its heap control; a row lock's holder that writes the row, three shapes on tables with and without a primary key, each with a heap control) = 11409.
+cluster_tests 11409

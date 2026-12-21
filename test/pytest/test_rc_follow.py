@@ -104,6 +104,12 @@ BEGIN
         PERFORM pg_advisory_unlock_shared(4244);
     END IF;
     RETURN x;
+END $$;
+CREATE OR REPLACE FUNCTION rf_peek() RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    PERFORM pg_advisory_lock_shared(4245);
+    PERFORM pg_advisory_unlock_shared(4245);
+    RETURN 0;
 END $$;"""
 
 # (name, expected = heap's value, kind, b's SQL, a's SQL, options)
@@ -1068,6 +1074,201 @@ def _pinwin(dsn, t, am, asql):
                 conn.close()
 
 
+# 16. a writer inside its unique serialization (#2471 review B1), as the shell's serwin
+# and serrw. With a unique index an UPDATE, and a DELETE that moves a row to another
+# partition, take the old row's identity bucket (class 104, PgColumnarSerializeRowNow)
+# after the precheck and before the publish; pgcolumnar.row_lock_hold_ms pauses the
+# writer there. serwin: b pauses there, a passes its precheck and waits on b's bucket,
+# b commits, and a must follow to b's version. serrw: a pauses there while b's
+# compact_rewrite moves the row and commits, and a must follow the map. held: a's
+# identity buckets once its statement ends, its transaction open.
+SW_U = "READ COMMITTED UPDATE waiting in its unique serialization for an UPDATE that commits updates the new version"
+SW_M = ("READ COMMITTED UPDATE that moves the row to another partition, waiting in its unique serialization for an "
+        "UPDATE that commits, moves the new version")
+SW_PREMISE = ("premise (unique window): a waits for b's identity bucket (class 104) while b pauses in its unique "
+              "serialization, before its publish")
+SW_HELD = ("a READ COMMITTED UPDATE and a partition move that followed out of their unique serialization hold one "
+           "identity bucket, not the dead version's too")
+SWROW = "SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || coalesce(min(id), -1) FROM {t} WHERE id IN (1, 4001)"
+SW_ARMS = [(SW_U, "", AU, ROW1, "waits|ok:UPDATE 1|1:11"),
+           (SW_M, "part", "UPDATE {t} SET id = id + 4000 WHERE id = 1", SWROW, "waits|ok:UPDATE 1|1:1:4001")]
+HELD = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' AND objsubid = 104 AND granted")
+SR_U = ("READ COMMITTED UPDATE paused in its unique serialization while a compact_rewrite moves the row and commits "
+        "updates the moved row")
+
+
+def _serwin(dsn, t, am, kind, asql, row):
+    """serwin -> ("<a's wait>|<a's outcome>|<row>", "<class>", "<held>"), the last two "-" on heap."""
+    _fresh(dsn, t, am, kind)
+    a, b, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(3))
+    ta = tb = threading.Thread(target=lambda: None)
+    cls = held = "-"
+    try:
+        for conn in (a, b):
+            conn.execute("SET statement_timeout = '30s'")
+        extra = ""
+        got = {}
+        if am == "pgcolumnar":
+            b.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+        b.execute("BEGIN")
+        tb = _start(b, [U1.format(t=t)], got, "b", f"{am} b")
+        if am == "pgcolumnar":
+            if _poll(watch, PAUSED, b.info.backend_pid, 10) != "yes":
+                extra = ",b never paused"
+        else:
+            tb.join(30)
+        a.execute("BEGIN")
+        ta = _start(a, [asql.format(t=t)], got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta) + extra
+        if am == "pgcolumnar":
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                cls = watch.execute(A_CLASS, (a.info.backend_pid,)).fetchone()[0]
+                if cls == "104":
+                    break
+                time.sleep(0.05)
+        tb.join(30)
+        if tb.is_alive():
+            wait += ",b never finished"
+        else:
+            b.execute("COMMIT")
+            b.execute("RESET pgcolumnar.row_lock_hold_ms")
+            if not str(got.get("b", "")).startswith("ok"):
+                wait += f",b failed: {got.get('b', 'no outcome')}"
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|no outcome|not read", cls, held
+        if am == "pgcolumnar":
+            held = str(watch.execute(HELD, (a.info.backend_pid,)).fetchone()[0])
+        try:
+            a.execute("COMMIT")
+        except psycopg.Error:
+            pass
+        return f"{wait}|{got.get('a', 'no outcome')}|{_read(dsn, row.format(t=t))}", cls, held
+    finally:
+        for conn, th in ((a, ta), (b, tb), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+def _serrw(dsn, t, am):
+    """serrw -> "a:<paused>,<b finished inside a's pause>|<a's outcome>|<RWROW>"."""
+    _fresh(dsn, t, am)
+    a, b, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b, g):
+            conn.execute("SET statement_timeout = '30s'")
+        for st in RWPRE:
+            a.execute(st.format(t=t))
+        got = {}
+        if am == "heap":
+            g.execute("BEGIN")
+            g.execute("SELECT pg_advisory_xact_lock(4243)")
+            ta = _start(a, [AUP.format(t=t)], got, "a", f"{am} a")
+        else:
+            a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+            ta = _start(a, [AU.format(t=t)], got, "a", f"{am} a")
+        pa = _poll(watch, PAUSED, a.info.backend_pid, 10)
+        b.execute(f"SELECT rf_rewrite('{t}') >= 0")
+        b.execute(f"INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 1")
+        inside = "yes" if ta.is_alive() else "no"
+        if am == "heap":
+            g.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"a:{pa},{inside},a never finished|no outcome|not read"
+        a.execute("RESET pgcolumnar.row_lock_hold_ms")
+        return (f"a:{pa},{inside}|{got.get('a', 'no outcome')}|"
+                f"{_read(dsn, RWROW.replace('KEY', '1').format(t=t))}")
+    finally:
+        for conn, th in ((a, ta), (b, None), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+# 17. a row lock's holder writes the row another writer waits on (#2471, B3), as the
+# shell's lockwrite. A writer publishes its mark and then tests the row's tag; when the
+# holder of that tag then writes the row it met the mark and waited for the writer (and,
+# with a unique index, for the writer's identity bucket) while the writer waited for its
+# lock: 40P01. Heap's locker updates the row and the writer then follows. lock: a locks
+# row 1 FOR UPDATE, c's UPDATE waits on it, a updates row 1. follow: a's UPDATE follows
+# b's to the new version and locks it, then stops in its recheck (rf_peek() waits for
+# g); c's UPDATE of b's version waits on a's lock; g lets a go. test: as lock, but on
+# pgcolumnar c pauses at the 'test' hold, after its publish and before its tag test.
+LW_LOCK = ("READ COMMITTED UPDATE of a row this transaction locked FOR UPDATE, while another UPDATE waits on that "
+           "lock, updates it, and the other then updates the new version")
+LW_FOLLOW = ("READ COMMITTED UPDATE that followed an UPDATE to its new version and locked it, while a third UPDATE "
+             "waits on that lock, updates it, and the third then updates the last version")
+LW_TEST = ("READ COMMITTED UPDATE of a row this transaction locked FOR UPDATE, while another UPDATE has published "
+           "its mark and not yet tested the lock, updates it, and the other then updates the new version")
+LW_ARMS = [(name + sfx, shape, kind, f"{cw}|a:ok:UPDATE 1|c:ok:UPDATE 1|{row}")
+           for shape, name, cw, row in (("lock", LW_LOCK, "yes", "1:20"), ("follow", LW_FOLLOW, "yes,yes", "1:21"),
+                                        ("test", LW_TEST, "yes", "1:20"))
+           for kind, sfx in (("", ""), ("nopk", " (no primary key)"))]
+
+
+def _lockwrite(dsn, t, am, kind, shape):
+    """lockwrite -> "<c waits or paused>|a:<a's outcome>|c:<c's outcome>|<row 1>"."""
+    _fresh(dsn, t, am, kind)
+    a, b, c, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(5))
+    ta = tc = threading.Thread(target=lambda: None)
+    tc.start()
+    try:
+        for conn in (a, b, c, g):
+            conn.execute("SET statement_timeout = '30s'")
+        got = {}
+        cw = []
+        if shape == "follow":
+            b.execute("BEGIN")
+            b.execute(U1.format(t=t))
+            ta = _start(a, [f"UPDATE {t} SET v = v + 10 + rf_peek() WHERE id = 1"], got, "a", f"{am} a")
+            cw.append("yes" if _watch(watch, a.info.backend_pid, ta) == "waits" else "no")
+            g.execute("BEGIN")
+            g.execute("SELECT pg_advisory_xact_lock(4245)")
+            b.execute("COMMIT")
+            if _poll(watch, PAUSED, a.info.backend_pid, 10) != "yes":
+                cw[-1] += ",a never stopped in its recheck"
+        else:
+            a.execute("BEGIN")
+            a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
+        hold = shape == "test" and am == "pgcolumnar"
+        if hold:
+            c.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+            c.execute("SET pgcolumnar.row_lock_count_hold = 'test'")
+        tc = _start(c, [AU.format(t=t)], got, "c", f"{am} c")
+        if hold:
+            cw.append("yes" if _poll(watch, PAUSED, c.info.backend_pid, 10) == "yes" else "no")
+        else:
+            cw.append("yes" if _watch(watch, c.info.backend_pid, tc) == "waits" else "no")
+        if shape == "follow":
+            g.execute("COMMIT")
+        else:
+            ta = _start(a, [AU.format(t=t)], got, "a", f"{am} a")
+        ta.join(60)
+        if ta.is_alive():
+            cw.append("a never finished")
+        elif shape != "follow":
+            try:
+                a.execute("COMMIT")
+            except psycopg.Error:
+                pass
+        tc.join(60)
+        if tc.is_alive():
+            cw.append("c never finished")
+            return f"{','.join(cw)}|a:{got.get('a', 'no outcome')}|c:no outcome|not read"
+        for st in UNHOLD:
+            c.execute(st)
+        return f"{','.join(cw)}|a:{got.get('a', 'no outcome')}|c:{got.get('c', 'no outcome')}|{_read(dsn, ROW1.format(t=t))}"
+    finally:
+        for conn, th in ((a, ta), (c, tc), (b, None), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+
 @pytest.fixture(scope="module")
 def rf(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -1120,6 +1321,17 @@ def rf(pgc_cluster):
         for i, (name, asql, _want) in enumerate(PW_ARMS):
             for am in ("heap", "pgcolumnar"):
                 r[(name, am)] = _pinwin(dsn, f"rf{n + i}_{am[0]}", am, asql)
+        n += len(PW_ARMS)
+        for i, (name, kind, asql, row, _want) in enumerate(SW_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _serwin(dsn, f"rf{n + i}_{am[0]}", am, kind, asql, row)
+        n += len(SW_ARMS)
+        for am in ("heap", "pgcolumnar"):
+            r[(SR_U, am)] = _serrw(dsn, f"rf{n}_{am[0]}", am)
+        n += 1
+        for i, (name, shape, kind, _want) in enumerate(LW_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _lockwrite(dsn, f"rf{n + i}_{am[0]}", am, kind, shape)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -1262,6 +1474,42 @@ def test_rc_follow_pin_window_premise(rf, expect):
 
 def test_rc_follow_pin_window_class(rf, expect):
     expect.text(",".join(rf[(name, "pgcolumnar")][2] for name, _a, _w in PW_ARMS), "116,116", PW_CLASS)
+
+
+@pytest.mark.parametrize("arm", SW_ARMS, ids=["update", "move"])
+def test_rc_follow_unique_window_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")][0], arm[4], f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", SW_ARMS, ids=["update", "move"])
+def test_rc_follow_unique_window(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")][0], arm[4], arm[0])
+
+
+def test_rc_follow_unique_window_premise(rf, expect):
+    expect.text(",".join(rf[(a[0], "pgcolumnar")][1] for a in SW_ARMS), "104,104", SW_PREMISE)
+
+
+def test_rc_follow_unique_window_held(rf, expect):
+    expect.text(",".join(rf[(a[0], "pgcolumnar")][2] for a in SW_ARMS), "1,1", SW_HELD)
+
+
+def test_rc_follow_unique_window_rewrite_heap_control(rf, expect):
+    expect.text(rf[(SR_U, "heap")], "a:yes,yes|ok:UPDATE 1|1:10:moved", f"heap control: {SR_U}")
+
+
+def test_rc_follow_unique_window_rewrite(rf, expect):
+    expect.text(rf[(SR_U, "pgcolumnar")], "a:yes,yes|ok:UPDATE 1|1:10:moved", SR_U)
+
+
+@pytest.mark.parametrize("arm", LW_ARMS, ids=[f"{a[1]}{'_nopk' if a[2] else ''}" for a in LW_ARMS])
+def test_rc_follow_holder_writes_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")], arm[3], f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", LW_ARMS, ids=[f"{a[1]}{'_nopk' if a[2] else ''}" for a in LW_ARMS])
+def test_rc_follow_holder_writes(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")], arm[3], arm[0])
 
 
 def test_rc_follow_no_crash(rf, expect):
