@@ -413,7 +413,9 @@
 # which the per-suite guards parametrise over) = 967. Its pytest twin adds none: the guard
 # files parametrise over the SHELL corpus, so collection is 967 either side of the twin,
 # measured both ways.
-guard_tests 968
+# #2529 (jdatcmd): 968 + 5 (test_ci_pyarrow_pinned.py: the two workflow arms and the three
+# reader arms on fixtures) = 973.
+guard_tests 973
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
