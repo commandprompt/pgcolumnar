@@ -2811,8 +2811,9 @@ PgColumnarDeleteVectorKinds(uint64 storageId, uint64 groupNumber, uint64 rowCoun
  *		#2425 M1: an online rewrite's map of one group it is about to retire,
  *		while the group's delete_vector row is still there. pairs holds n pairs
  *		(old row number, new row number) of the rows it moved out of the group,
- *		the group's first row number firstRow and its row count rowCount; it is
- *		sorted here.
+ *		the group's first row number firstRow and its row count rowCount,
+ *		sorted by old row number (rewrite_map_write sorts them once for every
+ *		group, so sorting each group's slice again here was waste, #2524).
  *
  *		The map covers every offset of the group, in runs. A run of rows that
  *		moved to consecutive new row numbers is one entry, its first offset and
@@ -2837,8 +2838,11 @@ PgColumnarRowForwardWriteMap(uint64 storageId, uint64 groupNumber, uint64 firstR
 
 	if (rowCount == 0 || !PgColumnarRowForwardPresent())
 		return;
-	if (n > 0)
-		qsort(pairs, n, sizeof(int64) * 2, row_forward_cmp);
+#ifdef USE_ASSERT_CHECKING
+	for (p = 1; p < n; p++)
+		Assert(pairs[2 * p] > pairs[2 * (p - 1)]);
+	p = 0;
+#endif
 	kinds = PgColumnarDeleteVectorKinds(storageId, groupNumber, rowCount, snapshot);
 	maxruns = 2 * n + 16;
 	runs = palloc(sizeof(int64) * 2 * maxruns);

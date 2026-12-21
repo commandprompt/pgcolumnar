@@ -768,6 +768,11 @@ true until the next version shipped.
   heap's message ("could not serialize access due to concurrent update"). A
   statement whose BEFORE ROW trigger, or a volatile function, changed the row in
   a later command now raises `27000` as on heap, where it raised `40001`.
+  Writing the map costs `recluster` about 3% and `compact_rewrite` about 3%
+  on a 1M-row table in 7 groups, down from 20% and 9% (#2524). The rewrite now
+  sorts the map by placing each row at its old row number, not with `qsort`. It
+  finds each group's part by binary search. It stores the map's arrays out of
+  line uncompressed, where pglz took most of the time.
 
 - **`read_parquet` and the `pgcolumnar_parquet` foreign table bind declared
   columns to file columns by name, not by position (#2109).** Each column of
