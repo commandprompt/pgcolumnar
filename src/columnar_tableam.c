@@ -3926,6 +3926,18 @@ static bool pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber
  * the abort of a subtransaction with an xid raises the completion count too
  * (XidCacheRemoveRunningXids, procarray.c, PG 15 to 19), so the count alone
  * already invalidates the memo (#2471 review).
+ *
+ * AN OPEN REWRITE'S PIN (#2471 review, B2). An online rewrite takes a group's
+ * pin before it commits, which moves no completion count, and a writer must
+ * wait for that pin (E2) however it knows the group. So the memo keeps the
+ * count of group pins rewrites have tried (PgColumnarRowMarkRewritePinCount),
+ * read before the pin pass that precedes its read, and is used only while
+ * that count stands. A rewrite counts before it tries, so a pin taken before
+ * the count was read is one the pass waited for, and one taken after it moves
+ * the count and sends the next row to the pass. The count is shared by every
+ * table: a rewrite elsewhere costs one read of the group per pin it tries.
+ * Uncontended, the check is one atomic load. 64 bits do not wrap. Without the
+ * shared table (no shared_preload_libraries) there is no count, and no memo.
  */
 static struct
 {
@@ -3933,6 +3945,7 @@ static struct
 	LocalTransactionId lxid;
 	SubTransactionId subid;
 	uint64		completions;
+	uint64		rewritePins;
 	uint64		storageId;
 	uint64		firstRow;
 	uint64		rowCount;
@@ -3951,6 +3964,7 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 {
 	Snapshot	latest = GetLatestSnapshot();
 	uint64		completions = latest->snapXactCompletionCount;
+	uint64		rewritePins = PgColumnarRowMarkRewritePinCount();
 	NativeRowGroupMetadata *rg;
 	Snapshot	catalog;
 	List	   *marks;
@@ -3962,6 +3976,7 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 		write_live_memo.lxid == PGC_TAM_MY_LXID &&
 		write_live_memo.subid == GetCurrentSubTransactionId() &&
 		write_live_memo.completions == completions &&
+		write_live_memo.rewritePins == rewritePins &&
 		write_live_memo.storageId == storageId &&
 		row >= write_live_memo.firstRow &&
 		row - write_live_memo.firstRow < write_live_memo.rowCount)
@@ -4013,10 +4028,11 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 	write_live_memo.lxid = PGC_TAM_MY_LXID;
 	write_live_memo.subid = GetCurrentSubTransactionId();
 	write_live_memo.completions = completions;
+	write_live_memo.rewritePins = rewritePins;
 	write_live_memo.storageId = storageId;
 	write_live_memo.firstRow = rg->firstRowNumber;
 	write_live_memo.rowCount = rg->rowCount;
-	write_live_memo.valid = completions != 0;
+	write_live_memo.valid = completions != 0 && PgColumnarRowMarkAvailable();
 	return !dv_row_deleted(write_live_memo.mask, len, row - rg->firstRowNumber);
 }
 

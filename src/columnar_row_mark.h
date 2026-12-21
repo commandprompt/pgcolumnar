@@ -31,6 +31,8 @@ extern void PgColumnarRowMarkCountOverflow(void);
 extern void PgColumnarRowMarkNoteFlush(void);
 extern void PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid);
 extern uint64 PgColumnarRowMarkFlushCount(void);
+extern void PgColumnarRowMarkNoteRewritePin(void);
+extern uint64 PgColumnarRowMarkRewritePinCount(void);
 extern void PgColumnarRowMarkWithdraw(uint64 storageId, uint64 rowNumber);
 extern bool PgColumnarRowCountRaisedByMe(Oid relid);
 extern bool PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,

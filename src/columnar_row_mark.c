@@ -121,6 +121,7 @@ typedef struct RowMarkShared
 	int			maxPrepared;
 	pg_atomic_uint64 fastWrites;	/* rows written without the tag test */
 	pg_atomic_uint64 flushes;	/* flushes that removed entries: see PgColumnarRowMarkFlushed */
+	pg_atomic_uint64 rewritePins;	/* group pins a rewrite tried: see PgColumnarRowMarkNoteRewritePin */
 	RowCountPrepared prepared[FLEXIBLE_ARRAY_MEMBER];
 } RowMarkShared;
 
@@ -222,6 +223,7 @@ row_mark_shmem_startup(void)
 		RowMarks->maxPrepared = row_count_max_prepared();
 		pg_atomic_init_u64(&RowMarks->fastWrites, 0);
 		pg_atomic_init_u64(&RowMarks->flushes, 0);
+		pg_atomic_init_u64(&RowMarks->rewritePins, 0);
 		memset(RowMarks->prepared, 0,
 			   sizeof(RowCountPrepared) * RowMarks->maxPrepared);
 	}
@@ -947,6 +949,40 @@ uint64
 PgColumnarRowMarkFlushCount(void)
 {
 	return RowMarks != NULL ? pg_atomic_read_u64(&RowMarks->flushes) : 0;
+}
+
+/*
+ * PgColumnarRowMarkNoteRewritePin
+ *		An online rewrite is about to try a group's pin (#2471 review, B2).
+ *		Counted before the try, with a full barrier (the atomic add), so a writer
+ *		that could see the pin held reads the new count. pgcolumnar_write_live's
+ *		liveness memo keeps the count it read before its pin pass, and answers
+ *		from the memo only while the count stands: a rewrite holds its pins to
+ *		commit without moving the xact completion count the memo also keys on.
+ *		A try that fails counts too, which costs a writer one memo miss.
+ */
+void
+PgColumnarRowMarkNoteRewritePin(void)
+{
+	if (RowMarks != NULL)
+		pg_atomic_fetch_add_u64(&RowMarks->rewritePins, 1);
+}
+
+/*
+ * PgColumnarRowMarkRewritePinCount
+ *		How many group pins online rewrites have tried since the server started.
+ *		The read barrier keeps the load after the caller's earlier reads (the
+ *		latest snapshot, whose ProcArrayLock is a full barrier already); it is a
+ *		compiler barrier only on x86. 0 without the shared table: the memo is
+ *		then never kept (pgcolumnar_write_live).
+ */
+uint64
+PgColumnarRowMarkRewritePinCount(void)
+{
+	if (RowMarks == NULL)
+		return 0;
+	pg_read_barrier();
+	return pg_atomic_read_u64(&RowMarks->rewritePins);
 }
 
 /*

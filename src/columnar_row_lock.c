@@ -1328,6 +1328,8 @@ PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber)
 
 	SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
 						 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
+	/* before the try: a writer's liveness memo must not outlive the pin (B2) */
+	PgColumnarRowMarkNoteRewritePin();
 	return LockAcquire(&pin, AccessExclusiveLock, false, true) != LOCKACQUIRE_NOT_AVAIL;
 }
 
