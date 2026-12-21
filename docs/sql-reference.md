@@ -69,6 +69,7 @@ the declared key in `pgcolumnar.options`.
 
 `ttl_column name` and `ttl_interval interval` declare a retention. They are read
 only by [`pgcolumnar.expire`](#pgcolumnarexpiretablename-regclass-returns-bigint).
+`ttl_column` cannot be a virtual generated column (`22023`, #2531).
 Declaring a retention does not delete anything on its own. `expire` runs when
 you call it, or when the maintenance daemon calls it with
 `pgcolumnar.autovacuum_expire` on. Both are needed: either one alone means no
@@ -349,7 +350,8 @@ cutoff is kept, and its expired rows stay until every row in that group has
 expired. Retention is therefore approximate at the group boundary, and it errs
 toward keeping data. A smaller `stripe_row_limit` narrows the boundary.
 
-The retention column must be `date`, `timestamp` or `timestamptz`. The table
+The retention column must be `date`, `timestamp` or `timestamptz`, and cannot
+be a virtual generated column (`22023`, #2531). The table
 must have both `ttl_column` and `ttl_interval` declared, or the function raises
 an error rather than reporting that it did nothing.
 
