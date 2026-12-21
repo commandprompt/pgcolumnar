@@ -71,6 +71,7 @@
  *-------------------------------------------------------------------------
  */
 #include "columnar.h"
+#include "columnar_row_mark.h"
 
 #include "access/tableam.h"
 #include "access/twophase.h"
@@ -510,8 +511,8 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
  * PgColumnarSerializeRowNow
  *		Serialize one row on its identity NOW, during the UPDATE, rather than at
  *		the flush (#1421). Take the row's bucket lock, waiting for a concurrent
- *		writer of the row to finish, then raise the same retryable
- *		serialization_failure if that writer committed the row as deleted.
+ *		writer of the row to finish, then return false if that writer committed
+ *		the row as deleted, for the caller to report the row's fate.
  *
  *		WHY NOT WAIT FOR THE FLUSH. An UPDATE of a table with a unique index takes
  *		the new version's unique-key lock before the flush. When a concurrent
@@ -554,14 +555,28 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
  *		state, a concurrent rewrite retired its group and committed: the row lives
  *		on at a new number, and that copy holds the old version's unique key. Left
  *		to the flush's Phase F3b check, the unique check of the new version met
- *		that copy first and raised 23505. So raise F3b's 40001 here, as F3b would
- *		at the flush: the two read the same latest snapshot with curcid advanced.
+ *		that copy first and raised 23505. So it is decided here, before the new
+ *		version exists: false, and the caller's pgcolumnar_gone_write finds the
+ *		moved row in row_forward (#2425 M), where F3b raised 40001.
  *		It is not a row this transaction wrote: both callers flush a buffered row
  *		first (pgcolumnar_flush_if_buffered), and the advanced curcid shows a
  *		group this transaction flushed, in this command or an earlier one.
+ *
+ *		NOT AN ERROR, A FATE (#2471 review, B1). Two READ COMMITTED writers of
+ *		the row can both pass the precheck (#2425 E) before either publishes:
+ *		the second then waits here, on the first's bucket. When the first
+ *		commits, the row is deleted, or its group retired by a rewrite that ran
+ *		while this writer waited. Heap's writer returns TM_Updated or TM_Deleted
+ *		there and the executor follows the chain. So this returns false, and the
+ *		caller reports the row's fate (pgcolumnar_gone_write), which is also
+ *		40001 at REPEATABLE READ and above, from the executor. Before returning
+ *		false it gives back a bucket this call took: it writes nothing that the
+ *		bucket would have to cover. True: write the row; *taken says whether
+ *		this call took the bucket and still holds it, for a caller that gives
+ *		the write up later (PgColumnarSerializeRowGiveBack).
  */
-void
-PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
+bool
+PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber, bool *taken)
 {
 	uint64		storageId;
 	uint32		numBuckets;
@@ -574,9 +589,11 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	bool		retired;
 	MemoryContext tmp;
 	MemoryContext old;
+	bool		fresh = false;
 
+	*taken = false;
 	if (!pgcolumnar_enable_row_update_lock)
-		return;
+		return true;
 
 	storageId = PgColumnarStorageId(rel);
 	numBuckets = (uint32) Max(1, pgcolumnar_row_lock_buckets);
@@ -592,7 +609,10 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	pastBound = row_lock_past_bound(storageId, numBuckets, &tag);
 	if (LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
 					false /* wait */ ) == LOCKACQUIRE_OK)
+	{
 		(*row_lock_granted())++;
+		fresh = true;
+	}
 
 	PgColumnarRowLockHold();
 
@@ -603,7 +623,10 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	LockRelease(&storageTag, RowExclusiveLock, false);
 
 	if (pastBound)
+	{
 		LockRelease(&tag, ExclusiveLock, false);
+		fresh = false;
+	}
 
 	/*
 	 * With the lock held, the latest committed state: a delete committed after
@@ -646,17 +669,35 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(tmp);
 
-	/* the same error the flush's Phase F3b check raises (#2441) */
-	if (retired)
-		ereport(ERROR,
-				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-				 errmsg("row group was compacted concurrently"),
-				 errhint("Retry the transaction.")));
-	if (deleted)
-		ereport(ERROR,
-				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-				 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row"),
-				 errhint("Retry the transaction.")));
+	/* a committed change of the row, or a rewrite that moved it: its fate (B1) */
+	if (retired || deleted)
+	{
+		if (fresh)
+			PgColumnarSerializeRowGiveBack(rel, rowNumber);
+		return false;
+	}
+	*taken = fresh;
+	return true;
+}
+
+/*
+ * PgColumnarSerializeRowGiveBack
+ *		Give back the row's bucket that PgColumnarSerializeRowNow took, for a
+ *		writer that then did not write the row (#2471 review, B1 and B3). It
+ *		counted against the bound when it was granted, so it is uncounted too.
+ */
+void
+PgColumnarSerializeRowGiveBack(Relation rel, uint64 rowNumber)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	uint32		numBuckets = (uint32) Max(1, pgcolumnar_row_lock_buckets);
+	LOCKTAG		tag;
+
+	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, (uint32) storageId,
+						 (uint32) (row_identity_lock_key(storageId, rowNumber) % numBuckets),
+						 PGCOLUMNAR_LOCKCLASS_ROW_IDENTITY);
+	if (LockRelease(&tag, ExclusiveLock, false))
+		(*row_lock_granted())--;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1414,6 +1455,96 @@ PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber, LockTupleMode mode)
 	}
 	if (LockAcquire(&rowTag, lockmode, false, false) == LOCKACQUIRE_OK)
 		LockRelease(&rowTag, lockmode, false);
+}
+
+/*
+ * PgColumnarRowTagTestWriteTry
+ *		PgColumnarRowTagTestWrite without waiting: false when a gate or the tag
+ *		is busy. A writer whose mark is published must not wait for a row lock
+ *		with that mark up (#2471 review, B3). The lock's holder may write the
+ *		row next: it would meet the mark and wait for this writer, and, on a
+ *		table with a unique index, for the bucket this writer took in
+ *		PgColumnarSerializeRowNow, while this writer waits for its lock. So a
+ *		writer refused here takes its mark and its bucket back, waits with
+ *		PgColumnarRowTagTestWrite holding neither, and starts its write again,
+ *		as heap's writer waits for a locker before it sets xmax.
+ */
+bool
+PgColumnarRowTagTestWriteTry(Relation rel, uint64 rowNumber, LockTupleMode mode)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	LOCKMODE	lockmode = row_tag_mode(mode);
+	LOCKTAG		rowTag;
+	LOCKTAG		gate;
+	int			m;
+
+	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
+						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
+	for (m = LockTupleKeyShare; m <= LockTupleExclusive; m++)
+	{
+		if (!row_modes_conflict(mode, (LockTupleMode) m))
+			continue;
+		row_mode_gate_tag(&gate, storageId, (LockTupleMode) m);
+		switch (LockAcquire(&gate, RowExclusiveLock, false, true))
+		{
+			case LOCKACQUIRE_NOT_AVAIL:
+				return false;
+			case LOCKACQUIRE_OK:
+				if (m == (int) mode)
+					PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_GATE);
+				LockRelease(&gate, RowExclusiveLock, false);
+				break;
+			default:
+				break;
+		}
+	}
+	switch (LockAcquire(&rowTag, lockmode, false, true))
+	{
+		case LOCKACQUIRE_NOT_AVAIL:
+			return false;
+		case LOCKACQUIRE_OK:
+			LockRelease(&rowTag, lockmode, false);
+			break;
+		default:
+			break;
+	}
+	return true;
+}
+
+/*
+ * PgColumnarRowTagHeldAgainst
+ *		Does this transaction hold the row's tag in a mode that conflicts with
+ *		the write a published mark of kind tests in (#2471 review, B3)? Then the
+ *		mark's writer has not passed its test and cannot: a locker reads the
+ *		marks after it takes the tag (PgColumnarRowTagLock), so a mark it did
+ *		not see came after its tag, and that writer's test meets the tag. The
+ *		writer is about to take its mark back (PgColumnarRowTagTestWriteTry),
+ *		and a write by the holder must not wait for it. The escalators' gate is
+ *		not asked: past the budget a transaction holds it for rows it never
+ *		read the marks of.
+ */
+bool
+PgColumnarRowTagHeldAgainst(Relation rel, uint64 rowNumber, uint8 kind)
+{
+	LockTupleMode wmode = kind == PGCOLUMNAR_ROW_MARK_NOKEY
+		? LockTupleNoKeyExclusive : LockTupleExclusive;
+	LOCKTAG		rowTag;
+	int			m;
+
+	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) PgColumnarStorageId(rel),
+						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
+	for (m = LockTupleKeyShare; m <= LockTupleExclusive; m++)
+	{
+		if (!row_modes_conflict(wmode, (LockTupleMode) m))
+			continue;
+#if PG_VERSION_NUM >= 170000
+		if (LockHeldByMe(&rowTag, row_tag_mode((LockTupleMode) m), false))
+#else
+		if (LockHeldByMe(&rowTag, row_tag_mode((LockTupleMode) m)))
+#endif
+			return true;
+	}
+	return false;
 }
 
 /*

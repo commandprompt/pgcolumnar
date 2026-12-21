@@ -1423,7 +1423,8 @@ extern bool PgColumnarRowWriteConflict(Relation rel, ItemPointer otid,
 									   TM_FailureData *tmfd, TM_Result *result);
 extern void PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows,
 										 int nrows);
-extern void PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber);
+extern bool PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber, bool *taken);
+extern void PgColumnarSerializeRowGiveBack(Relation rel, uint64 rowNumber);
 extern void PgColumnarRowLockHold(void);
 
 /* dev/test: where step 4d pauses for pgcolumnar.row_lock_hold_ms (#2095) */
@@ -1441,6 +1442,9 @@ extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,
 									TransactionId **xids);
 extern void PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber,
 									  LockTupleMode mode);
+extern bool PgColumnarRowTagTestWriteTry(Relation rel, uint64 rowNumber,
+										 LockTupleMode mode);
+extern bool PgColumnarRowTagHeldAgainst(Relation rel, uint64 rowNumber, uint8 kind);
 /*
  * flags for *fresh returned by PgColumnarRowTagLock (#2095, #2474 review).
  * The gate bits record every acquisition taken by this call (LOCKACQUIRE_OK or
