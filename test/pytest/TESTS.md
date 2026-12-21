@@ -20544,6 +20544,12 @@ One arm holds a map's range (#2516 review, B2). A map is found by row number, as
 
 One mutant survives (#2516 review, N2). NOFOLLOWRET drops `pgcolumnar_gone_result`'s read of a retired group's row in `row_forward`. Measured on PG 18 debug, both harnesses: `rc_follow`, `moved_row_conflict` and `row_locking` all stay green under it. `pgcolumnar_gone_result` meets a row with no mark kind only without `FIND_LAST_VERSION`, because a READ COMMITTED lock goes to `follow_chain` instead. So its callers are a lock at REPEATABLE READ or SERIALIZABLE and the lock of ON CONFLICT DO UPDATE. In PostgreSQL 18 those raise 40001, or retry the insert, for `TM_Updated` and `TM_Deleted` alike. Without the read, the result is `TM_Updated` with the row's own `ctid`. At most the 40001's message changes (`concurrent update` for `concurrent delete`), and every arm here compares the SQLSTATE only.
 
+Five arms hold that a lock that finds its row deleted holds nothing on it (#2520). A READ COMMITTED `FOR UPDATE` that finds its row deleted returns no row, as heap does, and heap holds no tuple lock on the row afterwards. With a still open, `pg_locks` must show a holding no row tag (advisory class 114), group pin (class 116) or storage pin (class 117) of the table, classid the storage id's low 32 bits; heap's control counts a's tuple locks on the table. The table loses ids 2..900 first, so a `compact_rewrite` moves row 1's group, which then holds 101 live rows, to a new group. In `delete`, `update` and `rewrite`, a's `FOR UPDATE` takes its snapshot and stops at the gate (`rf_gate`), and b's committed DELETE of row 1 comes alone, after a committed non-key UPDATE, or after a committed `compact_rewrite(t, 0.0)` (on heap the control's UPDATE of rows 1..1000). So a finds the row deleted at once, or follows the UPDATE (#2425 phase 1) or the rewrite's map (#2425 phase M) to a version it finds deleted. In `keyshare`, b opens, updates row 1's v and deletes the new version; a's `FOR KEY SHARE` skips the non-key UPDATE, follows it to the new version, and waits for b's DELETE there (`pgcolumnar_follow_forward`). A premise per shape checks that b's steps moved row 1 (or left it in place, for `delete`) and deleted it. The fifth arm is a lock without `FIND_LAST_VERSION`: `INSERT ... ON CONFLICT DO UPDATE` locks the conflicting row with flags 0 and, on `TM_Deleted`, starts again and inserts. `pgcolumnar.row_lock_count_hold = 'pin'` pauses a's lock after it took row 1's tag; b's DELETE then commits (it waits on a's tag until a, seeing b's mark, gives the tag back to wait for b), and a finds the row deleted. Heap has no pause there, so its control is the same conflict met earlier: b's DELETE is open when a's INSERT comes, and a waits for it; a premise checks that wait. PG 18 debug, both harnesses, the same names red in each:
+
+| build | red |
+| --- | --- |
+| `855ecc45` (#2516's head, before #2520) | all five lock checks: `held:2` (the row tag and pin), and `held:4` for `keyshare` (the first row's and the new version's) |
+
 No arm runs on a still-buffered row. A premise shows why: an INSERT writes its row group when its statement ends, even inside an open transaction, so no other session can wait on a buffered row.
 
 ### Every test
@@ -20575,4 +20581,11 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_key_followed_lock` | the same on pgcolumnar: no row tag or group pin on any dead version, read from `pg_locks` by lock class |
 | `test_rc_follow_key_followed_retire_heap_control` | heap: `VACUUM` removes the dead versions while the lock is open |
 | `test_rc_follow_key_followed_retire` | the same on pgcolumnar: `compact_rewrite` retires the old row's group while the lock is open |
+| `test_rc_follow_deleted_lock_heap_control` | heap, per shape (`delete`, `update`, `rewrite`, `keyshare`): a lock that finds its row deleted returns no row and holds no tuple lock |
+| `test_rc_follow_deleted_lock_premise` | premise, per shape: b's steps moved row 1 (or left it, for `delete`) and deleted it |
+| `test_rc_follow_deleted_lock` | the same on pgcolumnar: no row tag, group pin or storage pin of the table, read from `pg_locks` by lock class |
+| `test_rc_follow_deleted_lock_on_conflict_heap_control` | heap: `ON CONFLICT DO UPDATE` whose conflicting row is deleted inserts and holds no tuple lock |
+| `test_rc_follow_deleted_lock_on_conflict_heap_premise` | premise: heap's INSERT waits for b's open DELETE |
+| `test_rc_follow_deleted_lock_on_conflict_premise` | premise: a's lock pauses at the `pin` hold, after its tag, before b's DELETE |
+| `test_rc_follow_deleted_lock_on_conflict` | pgcolumnar: the lock finds the row deleted, the INSERT goes ahead, and a holds no tag or pin |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
