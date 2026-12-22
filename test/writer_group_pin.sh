@@ -27,7 +27,8 @@
 # reads the group again once it holds the pin, and follows the moved row.
 #
 # Fixture: 3000 rows, id 1..3000, v = 0, a primary key on id (unless "nopk"), in row
-# groups of 1000 (stripe_row_limit). Row 7 is the row the writers touch.
+# groups of 1000 (stripe_row_limit). Row 7 is the row the writers touch, and row 8,
+# in the same group, the second row of the arms that write twice.
 #
 # Usage:  test/writer_group_pin.sh [PG_CONFIG]
 # Written fresh for pgColumnar. The pytest twin is test/pytest/test_writer_group_pin.py,
@@ -71,7 +72,7 @@ sqlstate_or() {	# sqlstate_or FILE RC -> the first error's SQLSTATE, "psql rc=N"
 	local got
 	got="$(sed -n 's/^.*ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' "$1" | head -1)"
 	[ -z "$got" ] && [ "$2" -ne 0 ] && got="psql rc=$2"	# a crash prints no SQLSTATE
-	[ -z "$got" ] && got="$(grep -v '^\(BEGIN\|COMMIT\|SET\|VACUUM\|UPDATE [0-9]*\|DELETE [0-9]*\|t\)$' "$1" | tail -1)"
+	[ -z "$got" ] && got="$(grep -v '^\(BEGIN\|COMMIT\|SET\|VACUUM\|SAVEPOINT\|ROLLBACK\|RELEASE\|UPDATE [0-9]*\|DELETE [0-9]*\|t\)$' "$1" | tail -1)"
 	echo "${got:-ok}"
 }
 
@@ -185,10 +186,61 @@ check "an UPDATE over more row groups than row_lock_buckets, paused after its ma
 check "past row_lock_buckets the writer holds the storage pin: the recluster beside it rewrites no row group" \
 	"${got#*|}" "0"
 
+# ---- a pin a ROLLBACK TO SAVEPOINT released, a pin a new transaction never took ------
+# The writer remembers the last row group it pinned, so a statement over many rows of
+# one group asks for its pin once. The memory names the transaction and the
+# subtransaction: ROLLBACK TO SAVEPOINT releases every lock taken since the savepoint,
+# the group's pin with them, and a transaction's pins end at its commit. Each arm
+# below pins group 1 (row 7), loses or keeps that pin, then updates row 8 in the
+# same group and stops after its mark; the recluster beside it must still skip the
+# group. Remembered by the transaction alone, the pin the rollback released is taken
+# for held, the recluster retires the group and the writer's flush raises 40001.
+# Each recluster's count is of the groups it rewrote; the first transaction of the
+# last arm left row 7's new version in a fourth group, so that recluster rewrites
+# three. A released savepoint keeps the delete lock its UPDATE's flush took, so the
+# recluster beside that arm waits for it until pgcolumnar.rewrite_lock_timeout.
+for am in heap pgcolumnar; do
+	fresh "ws_$am" "$am"
+	got="$(paused "READ COMMITTED" "SAVEPOINT s; UPDATE ws_$am SET v = v + 1 WHERE id = 7; ROLLBACK TO s;
+		UPDATE ws_$am SET v = v + 1 WHERE id = 8" "$(rewrite_of "$am" "ws_$am")")"
+	if [ "$am" = heap ]; then
+		check "heap control: an UPDATE after a ROLLBACK TO SAVEPOINT undid one in the same table, paused after it changed its row, VACUUM beside it: it commits" \
+			"${got%%|*}|$(rowk ws_heap 7)|$(rowk ws_heap 8)" "ok|1:0|1:1"
+	else
+		check "an UPDATE in the row group whose pin a ROLLBACK TO SAVEPOINT released, paused after its mark, a recluster beside it: the UPDATE commits" \
+			"${got%%|*}|$(rowk ws_pgcolumnar 7)|$(rowk ws_pgcolumnar 8)" "ok|1:0|1:1"
+		check "the recluster beside the UPDATE after the ROLLBACK TO SAVEPOINT skips its row group" \
+			"${got#*|}|$(g1 ws_pgcolumnar)" "2|1"
+	fi
+done
+
+fresh wl pgcolumnar
+got="$(paused "READ COMMITTED" "SAVEPOINT s; UPDATE wl SET v = v + 1 WHERE id = 7; RELEASE s;
+	UPDATE wl SET v = v + 1 WHERE id = 8" "$(rewrite_of pgcolumnar wl)")"
+check "an UPDATE in the row group whose pin a released savepoint took, paused after its mark, a recluster beside it: the UPDATE commits" \
+	"${got%%|*}|$(rowk wl 7)|$(rowk wl 8)" "ok|1:1|1:1"
+check "the recluster beside the UPDATE after the released savepoint waits for the delete lock the savepoint's UPDATE took, and gives up" \
+	"${got#*|}|$(g1 wl)" "55P03|1"
+
+for am in heap pgcolumnar; do
+	fresh "wt_$am" "$am"
+	got="$(paused "READ COMMITTED" "UPDATE wt_$am SET v = v + 1 WHERE id = 7; COMMIT; BEGIN ISOLATION LEVEL READ COMMITTED;
+		UPDATE wt_$am SET v = v + 1 WHERE id = 8" "$(rewrite_of "$am" "wt_$am")")"
+	if [ "$am" = heap ]; then
+		check "heap control: a second transaction in one session updates the table the first one updated, paused after it changed its row, VACUUM beside it: it commits" \
+			"${got%%|*}|$(rowk wt_heap 7)|$(rowk wt_heap 8)" "ok|1:1|1:1"
+	else
+		check "a second transaction in one session updates the row group the first one updated, paused after its mark, a recluster beside it: it commits" \
+			"${got%%|*}|$(rowk wt_pgcolumnar 7)|$(rowk wt_pgcolumnar 8)" "ok|1:1|1:1"
+		check "the recluster beside the second transaction's UPDATE skips its row group" \
+			"${got#*|}|$(g1 wt_pgcolumnar)" "3|1"
+	fi
+done
+
 check "premise: each writer above waited at its gate, after its mark, while the other session ran" \
-	"$(grep -c '^1$' "$WAITS")/$(grep -c . "$WAITS")" "8/8"
+	"$(grep -c '^1$' "$WAITS")/$(grep -c . "$WAITS")" "13/13"
 check "each rewrite beside a paused writer returned while the writer was still at its gate" \
-	"$(grep -c '^1$' "$PAUSED")/$(grep -c . "$PAUSED")" "8/8"
+	"$(grep -c '^1$' "$PAUSED")/$(grep -c . "$PAUSED")" "13/13"
 
 # ---- a writer holding a pin and a delete lock, a rewrite that waits for it ------------
 # The writer updates row 7 and flushes, so it holds group 1's pin and delete lock to

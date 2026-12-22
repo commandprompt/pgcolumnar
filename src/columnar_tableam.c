@@ -4358,16 +4358,46 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
  *
  *		Only the writer that marks keeps a pin: a statement that waited for
  *		another writer and then changed nothing holds none, as on heap.
+ *
+ *		THE LAST PIN, REMEMBERED. A bulk DELETE marks every row of a group in
+ *		turn, and each asked the lock manager again for a pin this transaction
+ *		held already: +4.7% on a 500k-row DELETE. pin_mark_last names the last
+ *		group pinned here, and a mark in it again skips the call. It names the
+ *		transaction (its local xid), since a transaction's pins end at its
+ *		commit, and the subtransaction: ROLLBACK TO SAVEPOINT releases every
+ *		lock taken since the savepoint, this pin among them, and the savepoint
+ *		then runs as a new subtransaction. A pin taken in a subtransaction that
+ *		commits passes to its parent, which a mark there asks for again once:
+ *		the lock manager answers it is held. Set only once the pin is held, so
+ *		an error in the wait leaves nothing remembered.
  */
+static struct
+{
+	LocalTransactionId lxid;
+	SubTransactionId subid;
+	uint64		storageId;
+	uint64		group;
+}			pin_mark_last = {InvalidLocalTransactionId, InvalidSubTransactionId, 0, 0};
+
 static bool
 pgcolumnar_pin_mark_group(Relation rel, uint64 storageId, uint64 row)
 {
 	uint64		group;
 	NativeRowGroupMetadata *rg;
+	bool		isNew;
 
 	if (!PgColumnarDeleteVectorGroupOf(rel, storageId, row, &group))
 		return true;
-	if (!PgColumnarRowGroupPinHold(storageId, group))
+	if (pin_mark_last.lxid == PGC_TAM_MY_LXID &&
+		pin_mark_last.subid == GetCurrentSubTransactionId() &&
+		pin_mark_last.storageId == storageId && pin_mark_last.group == group)
+		return true;
+	isNew = PgColumnarRowGroupPinHold(storageId, group);
+	pin_mark_last.lxid = PGC_TAM_MY_LXID;
+	pin_mark_last.subid = GetCurrentSubTransactionId();
+	pin_mark_last.storageId = storageId;
+	pin_mark_last.group = group;
+	if (!isNew)
 		return true;
 	PushActiveSnapshot(GetLatestSnapshot());
 	rg = PgColumnarLookupRowGroup(storageId,

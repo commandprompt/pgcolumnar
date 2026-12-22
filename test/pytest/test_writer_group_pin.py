@@ -17,7 +17,10 @@ rewrite returns while its writer is still at its gate, and a writer that holds a
 lock across statements, beside a rewrite that waits for that lock, commits, and the rewrite then
 rewrites every group. Past row_lock_buckets groups a writer holds the storage pin instead. The
 last arm runs a rewrite between the writer's check and its pin (the 'premark' hold point): the
-writer reads the group again once it holds the pin, and follows the moved row.
+writer reads the group again once it holds the pin, and follows the moved row. The writer
+remembers the last group it pinned, by transaction and subtransaction: three arms pin group 1,
+lose the pin to a ROLLBACK TO SAVEPOINT, keep it through a RELEASE, or lose it to a commit with a
+second transaction on the same connection, then mark row 8 of the same group beside a recluster.
 
 Independent of the shell suite: its own database, tables, gate keys and threads.
 """
@@ -87,10 +90,11 @@ def _between(dsn, sql):
         return _err(exc)
 
 
-def _paused(dsn, st, iso, sql, between, ret=GATE):
-    """The writer runs `sql` RETURNING the gate, so it stops after its mark; `between` runs on
-    its own connection; then the gate opens. -> (writer, between). Records in st whether the
-    writer waited at its gate and whether it was still there when `between` returned."""
+def _paused(dsn, st, iso, sql, between, ret=GATE, pre=()):
+    """The writer runs the statements of `pre`, then `sql` RETURNING the gate, so it stops after
+    its mark; `between` runs on its own connection; then the gate opens. -> (writer, between).
+    Records in st whether the writer waited at its gate and whether it was still there when
+    `between` returned."""
     gate = psycopg.connect(dsn, autocommit=True)
     writer = psycopg.connect(dsn, autocommit=True)
     out = {}
@@ -99,6 +103,8 @@ def _paused(dsn, st, iso, sql, between, ret=GATE):
         try:
             writer.execute("SET statement_timeout = '60s'")
             writer.execute(f"BEGIN ISOLATION LEVEL {iso}")
+            for p in pre:
+                writer.execute(p)
             writer.execute(f"{sql} RETURNING {ret}")
             writer.execute("COMMIT")
             out["got"] = "ok"
@@ -278,6 +284,30 @@ def wgp(pgc_cluster):
         r["bound"] = f"{got}|{_one(dsn, 'SELECT count(*) || chr(58) || sum(v) FROM pb')}"
         r["bound rewrite"] = b
 
+        # group 1's pin (row 7) lost or kept, then row 8 of the same group, paused after its mark
+        for am in ("heap", "pgcolumnar"):
+            t = f"ps_{am}"
+            _fresh(dsn, t, am)
+            got, b = _paused(dsn, st, "READ COMMITTED", f"UPDATE {t} SET v = v + 1 WHERE id = 8",
+                             _rewrite(am, t),
+                             pre=("SAVEPOINT s", f"UPDATE {t} SET v = v + 1 WHERE id = 7", "ROLLBACK TO s"))
+            r[("rollback to", am)] = (f"{got}|{_rowk(dsn, t, 7)}|{_rowk(dsn, t, 8)}",
+                                      f"{b}|{_g1(dsn, t) if am == 'pgcolumnar' else '-'}")
+        _fresh(dsn, "pl", "pgcolumnar")
+        got, b = _paused(dsn, st, "READ COMMITTED", "UPDATE pl SET v = v + 1 WHERE id = 8",
+                         _rewrite("pgcolumnar", "pl"),
+                         pre=("SAVEPOINT s", "UPDATE pl SET v = v + 1 WHERE id = 7", "RELEASE s"))
+        r["release"] = (f"{got}|{_rowk(dsn, 'pl', 7)}|{_rowk(dsn, 'pl', 8)}", f"{b}|{_g1(dsn, 'pl')}")
+        for am in ("heap", "pgcolumnar"):
+            t = f"pt_{am}"
+            _fresh(dsn, t, am)
+            got, b = _paused(dsn, st, "READ COMMITTED", f"UPDATE {t} SET v = v + 1 WHERE id = 8",
+                             _rewrite(am, t),
+                             pre=(f"UPDATE {t} SET v = v + 1 WHERE id = 7", "COMMIT",
+                                  "BEGIN ISOLATION LEVEL READ COMMITTED"))
+            r[("second xact", am)] = (f"{got}|{_rowk(dsn, t, 7)}|{_rowk(dsn, t, 8)}",
+                                      f"{b}|{_g1(dsn, t) if am == 'pgcolumnar' else '-'}")
+
         r["waits"] = f"{sum(st['waits'])}/{len(st['waits'])}"
         r["paused"] = f"{sum(st['paused'])}/{len(st['paused'])}"
 
@@ -358,13 +388,53 @@ def test_storage_pin_past_the_bound(wgp, expect):
                 "past row_lock_buckets the writer holds the storage pin: the recluster beside it rewrites no row group")
 
 
+def test_heap_control_update_after_rollback_to_savepoint(wgp, expect):
+    expect.text(wgp[("rollback to", "heap")][0], "ok|1:0|1:1",
+                "heap control: an UPDATE after a ROLLBACK TO SAVEPOINT undid one in the same table, paused after it changed its row, VACUUM beside it: it commits")
+
+
+def test_update_after_rollback_to_savepoint_commits(wgp, expect):
+    expect.text(wgp[("rollback to", "pgcolumnar")][0], "ok|1:0|1:1",
+                "an UPDATE in the row group whose pin a ROLLBACK TO SAVEPOINT released, paused after its mark, a recluster beside it: the UPDATE commits")
+
+
+def test_recluster_skips_the_group_after_rollback_to_savepoint(wgp, expect):
+    expect.text(wgp[("rollback to", "pgcolumnar")][1], "2|1",
+                "the recluster beside the UPDATE after the ROLLBACK TO SAVEPOINT skips its row group")
+
+
+def test_update_after_released_savepoint_commits(wgp, expect):
+    expect.text(wgp["release"][0], "ok|1:1|1:1",
+                "an UPDATE in the row group whose pin a released savepoint took, paused after its mark, a recluster beside it: the UPDATE commits")
+
+
+def test_recluster_waits_for_the_released_savepoints_delete_lock(wgp, expect):
+    expect.text(wgp["release"][1], "55P03|1",
+                "the recluster beside the UPDATE after the released savepoint waits for the delete lock the savepoint's UPDATE took, and gives up")
+
+
+def test_heap_control_second_transaction_in_one_session(wgp, expect):
+    expect.text(wgp[("second xact", "heap")][0], "ok|1:1|1:1",
+                "heap control: a second transaction in one session updates the table the first one updated, paused after it changed its row, VACUUM beside it: it commits")
+
+
+def test_second_transaction_in_one_session_commits(wgp, expect):
+    expect.text(wgp[("second xact", "pgcolumnar")][0], "ok|1:1|1:1",
+                "a second transaction in one session updates the row group the first one updated, paused after its mark, a recluster beside it: it commits")
+
+
+def test_recluster_skips_the_group_of_the_second_transaction(wgp, expect):
+    expect.text(wgp[("second xact", "pgcolumnar")][1], "3|1",
+                "the recluster beside the second transaction's UPDATE skips its row group")
+
+
 def test_every_writer_waited_at_its_gate(wgp, expect):
-    expect.text(wgp["waits"], "8/8",
+    expect.text(wgp["waits"], "13/13",
                 "premise: each writer above waited at its gate, after its mark, while the other session ran")
 
 
 def test_every_rewrite_returned_while_its_writer_was_paused(wgp, expect):
-    expect.text(wgp["paused"], "8/8",
+    expect.text(wgp["paused"], "13/13",
                 "each rewrite beside a paused writer returned while the writer was still at its gate")
 
 

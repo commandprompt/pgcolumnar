@@ -3327,4 +3327,5 @@ guard_tests 973
 # #2471 merged onto main c3ee39eb: 11427 + 12 (test_ttl_fast_default.py) = 11439.
 # #2471 testdel arms: 11439 + 4 (test_rc_follow.py: the DELETE takeover arm, with and without a primary key, and their heap controls) = 11443.
 # #2543 (OffgridwithJD): 11443 + 24 (test_writer_group_pin.py) = 11467.
-cluster_tests 11467
+# #2543 pin memory: 11467 + 8 (test_writer_group_pin.py: the ROLLBACK TO SAVEPOINT, released savepoint and second-transaction arms, with heap controls) = 11475.
+cluster_tests 11475
