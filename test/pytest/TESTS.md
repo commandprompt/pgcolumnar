@@ -20426,6 +20426,7 @@ Mutants, on the heads named, the PG 18 build, both harnesses with the same names
 | `test_xid_wait` | a FOR UPDATE waiting on a DELETE's xid holds no tag the DELETE waits on: the DELETE commits, the lock finds no row |
 | `test_follow_xid_wait` | the same in the follow, on the new version |
 | `test_follow_rereads_after_abort` | after the follow's writer aborts, the locker takes the tag again ahead of the next writer, which takes its mark back and waits for it |
+| `test_follow_rereads_for_a_writer_that_passed` | the locker pauses before its retake (the `retake` hold) while the next writer passes its tag test, so its re-read finds that writer and waits for it (NOREREAD) |
 | `test_probe_pin_heap` | heap control: a FOR UPDATE granted after a table-lock wait that rolled back makes a non-key UPDATE wait |
 | `test_probe_pin` | a FOR UPDATE granted after a pin wait whose rewrite rolled back makes a non-key UPDATE wait |
 | `test_probe_xid_heap` | heap control: a FOR UPDATE granted after an aborted DELETE makes a non-key UPDATE wait |

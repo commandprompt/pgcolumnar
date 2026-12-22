@@ -3321,4 +3321,5 @@ guard_tests 973
 # E2 merged onto 11383: + 6 (test_rc_follow.py's pin window) = 11389.
 # #2471 review B1 and B3: 11389 + 20 (test_rc_follow.py: a writer in its unique serialization, UPDATE and partition move each with a heap control, the premise and the held bucket, the rewrite arm with its heap control; a row lock's holder that writes the row, three shapes on tables with and without a primary key, each with a heap control) = 11409.
 # #2471 review B3, the writer that takes its mark back: 11409 + 1 (test_row_locking_conc.py: test_pubwait, a writer waiting for a FOR SHARE holder has no entry in use), by collection: 12383 collected - 973 guard_tests = 11410.
-cluster_tests 11410
+# #2471 review B3, the follow's re-read: 11410 + 1 (test_row_lock_pin.py: test_follow_rereads_for_a_writer_that_passed), by collection: 12384 collected - 973 guard_tests = 11411.
+cluster_tests 11411
