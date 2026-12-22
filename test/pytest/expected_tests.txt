@@ -3308,4 +3308,5 @@ guard_tests 967
 # #2515 review B1 (handback2): rc_follow's section 13 gains a hand-back past two versions, 4 tests (lock and retire, each with a heap control): 11321 + 4 = 11325.
 # Merged phase B 326404c0 into phase M: 11347 + 4 (phase B's handback2) = 11351.
 # #2516 review B2 (MAPRANGE): 11351 + 2 (test_rc_follow.py: a map's range, its premise and the check) = 11353.
-cluster_tests 11353
+# #2524 (MBOUND): 11353 + 1 (test_rc_follow.py: the map's arrays as SQL builds them) = 11354.
+cluster_tests 11354

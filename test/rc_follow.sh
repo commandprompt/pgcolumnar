@@ -604,6 +604,14 @@ check "premise (map range): compact_rewrite left one map, for group 1's 1000 row
 	"${got#*|*|}" "1:1000|1"
 check "READ COMMITTED FOR UPDATE whose snapshot predates an expire that retired the row's group fails with 40001, not reading an earlier group's map past its rows" \
 	"${got%|*|*}" "waits|40001"
+# The map's arrays are written in place (#2524), not by construct_array: they must be
+# what SQL builds, one dimension from 1. Group 1's map is three runs: row 1 moved, row 2
+# deleted, rows 3..1000 moved on from row 1's new number. -> "<offsets>|<rows' lower
+# bound>:<rows' length>"
+check "compact_rewrite's map of a group that lost one row is three runs, its offsets and rows arrays from 1 as SQL builds them" \
+	"$(q "SELECT string_agg(offsets::text || '|' || array_lower(rows, 1) || ':' || cardinality(rows), ',')
+	        FROM pgcolumnar.row_forward WHERE map_row_count IS NOT NULL AND storage_id = pgcolumnar.get_storage_id('rf${N}_p')")" \
+	"{0,1,2}|1:3"
 
 # ---- 10. a row this transaction's own later command changed (#2425 G1) --------------
 # One session. A volatile function in a's statement, or a BEFORE ROW trigger, updates

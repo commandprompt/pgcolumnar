@@ -872,11 +872,22 @@ typedef struct RewriteMap
 	uint64		maxOld;
 } RewriteMap;
 
+/*
+ * expected: how many pairs the rewrite will add at most, as far as the caller
+ * knows (0: unknown). Allocating them once spares the doublings' copies of a
+ * million-row map (#2524); rewrite_map_add still grows past it.
+ */
 static void
-rewrite_map_begin(RewriteMap *m)
+rewrite_map_begin(RewriteMap *m, Size expected)
 {
 	memset(m, 0, sizeof(*m));
 	m->on = PgColumnarRowForwardPresent();
+	if (m->on && expected > 0)
+	{
+		m->max = expected;
+		m->pairs = MemoryContextAllocHuge(CurrentMemoryContext,
+										  sizeof(int64) * 2 * m->max);
+	}
 }
 
 static void
@@ -1061,7 +1072,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, &groupNumber, 1));
 	ws = PgColumnarGetWriteState(rel);
-	rewrite_map_begin(&map);
+	rewrite_map_begin(&map, (Size) rowCount);
 
 	/*
 	 * Stream the group rather than fetching its rows one at a time.
@@ -1412,6 +1423,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	int			stripeMark;
 	AttrNumber	oldAtt = (AttrNumber) (natts + 2);	/* #2425 M1: the old row number */
 	RewriteMap	map;
+	uint64		nSorted = 0;	/* rows put into tsort, the map's pairs */
 
 	refuse_rewrite_with_pending_triggers(rel);
 
@@ -1585,6 +1597,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 		ExecStoreVirtualTuple(putSlot);
 		tuplesort_puttupleslot(tsort, putSlot);
 		ExecClearTuple(putSlot);
+		nSorted++;
 	}
 	PgColumnarEndRead(readState);
 	pfree(byRow);
@@ -1615,7 +1628,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	 * only the tail from here on belongs to us.
 	 */
 	stripeMark = PgColumnarWriteStateStripeCount(writeState);
-	rewrite_map_begin(&map);
+	rewrite_map_begin(&map, (Size) nSorted);
 	PG_TRY();
 	{
 		while (tuplesort_gettupleslot(tsort, true, false, augSlot, NULL))
@@ -2028,7 +2041,13 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 	snap = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snap);
 	refuse_rewrite_past_snapshot(rel, storageId, snap, groups, k);
-	rewrite_map_begin(&map);
+	{
+		Size		expected = 0;
+
+		for (i = 0; i < k; i++)
+			expected += (Size) rowCounts[i];
+		rewrite_map_begin(&map, expected);
+	}
 
 	/*
 	 * The groups written below record the newest source among the run's groups
