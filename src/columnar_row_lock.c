@@ -1622,6 +1622,8 @@ PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
 	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
 						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
 
+	/* a test pauses here, so a locker can take the tag first (#2545) */
+	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_CAPTURE);
 	r = LockAcquire(&rowTag, AccessExclusiveLock, false, true /* dontWait */ );
 	if (r != LOCKACQUIRE_NOT_AVAIL)
 	{

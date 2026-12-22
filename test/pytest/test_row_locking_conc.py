@@ -6,6 +6,7 @@ agreed design adds for many sessions and many rows: a mark not yet flushed still
 locker wait (P), the per-transaction budget and its gate (R1, R2, R3), a waiting locker
 that stalls no other row (G1, G2), fairness on one hot row (F), the cycles the design
 documents, a prepared transaction across a restart, and no row lock without preload.
+It also pins which holders a non-key UPDATE carries to the new version (#2545).
 
 It needs settings the shared cluster does not have, an unflushed-marks table of 16
 entries and a short deadlock_timeout, and it restarts the server twice. So it runs on a
@@ -601,6 +602,158 @@ def _ptrcap(dsn, t, am):
         a.close()
 
 
+def _held(dsn, pid, seconds=15):
+    """True once backend pid pauses at a pgcolumnar hold point, as the shell's held()."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if rl1._read(dsn, f"SELECT count(*) FROM pg_stat_activity WHERE pid = {pid} "
+                          "AND wait_event_type = 'Extension'") == "1":
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _waits(dsn, pid, seconds=20):
+    """True once backend pid has an ungranted lock, as the shell's observe()."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if rl1._read(dsn, f"SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT granted") not in ("", "0"):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _run(conn, sql, out, key):
+    """sql on conn in a thread -> the thread; out[key] is its outcome, as the shell's since()."""
+    def go():
+        try:
+            out[key] = rl1._outcome(conn.execute(sql))
+        except psycopg.Error as exc:
+            out[key] = rl1._err(exc)
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    return th
+
+
+PAUSE = ("CREATE OR REPLACE FUNCTION rl_pause() RETURNS int LANGUAGE plpgsql VOLATILE AS "
+         "$$ BEGIN PERFORM pg_advisory_lock(4545); PERFORM pg_advisory_unlock(4545); RETURN 0; END $$")
+
+
+def _transient(dsn, t, am, whold, wms, lms):
+    """#2545, as the shell's transient: L's FOR UPDATE holds row 1's tag while W's non-key
+    UPDATE reads its holders; W commits, D locks and deletes the new version, L follows.
+    c's FOR KEY SHARE on row 500 keeps a row lock of the table held, so W reads the holders.
+    -> "D:<D's DELETE>|L:<L's FOR UPDATE>|<row 1's count>" """
+    rl1._fresh(dsn, t, am, "nokey")
+    rl1._one(dsn, PAUSE)
+    lsql = f"SELECT count(*) FROM (SELECT v FROM {t} WHERE id = 1 AND rl_pause() = 0 FOR UPDATE) s"
+    errs, got, r = {}, {}, ""
+    a, b, c = (psycopg.connect(dsn, autocommit=True) for _ in range(3))
+    try:
+        for s in (a, b, c):
+            s.execute("SET statement_timeout = '30s'")
+        c.execute("BEGIN")
+        c.execute(f"SELECT v FROM {t} WHERE id = 500 FOR KEY SHARE")
+        if am == "heap":
+            c.execute("SELECT pg_advisory_xact_lock(4545)")
+            a.execute("BEGIN")
+            la = _run(a, lsql, got, "L")
+            if not _waits(dsn, a.info.backend_pid):
+                r += ",L did not wait"
+            w = _bg(dsn, f"tr_{t}", [f"UPDATE {t} SET v = 7 WHERE id = 1", "COMMIT"], errs)
+        else:
+            w = _bg(dsn, f"tr_{t}", [f"SET pgcolumnar.row_lock_hold_ms = {wms}",
+                                     f"SET pgcolumnar.row_lock_count_hold = '{whold}'",
+                                     f"UPDATE {t} SET v = 7 WHERE id = 1", "COMMIT"], errs)
+            deadline = time.monotonic() + 15
+            pid = rl1._read(dsn, f"SELECT pid FROM pg_stat_activity WHERE application_name = 'rl_tr_{t}'")
+            while not pid and time.monotonic() < deadline:
+                time.sleep(0.05)
+                pid = rl1._read(dsn, f"SELECT pid FROM pg_stat_activity WHERE application_name = 'rl_tr_{t}'")
+            if not pid or not _held(dsn, pid):
+                r += ",W never paused"
+            a.execute(f"SET pgcolumnar.row_lock_hold_ms = {lms}")
+            a.execute("SET pgcolumnar.row_lock_count_hold = 'locker'")
+            a.execute("BEGIN")
+            la = _run(a, lsql, got, "L")
+            if not _held(dsn, a.info.backend_pid):
+                r += ",L never paused"
+        w.join(60)
+        if f"tr_{t}" in errs:
+            r += f",W failed: {errs[f'tr_{t}']}"
+        b.execute("BEGIN")
+        b.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
+        if am == "heap":
+            c.execute("COMMIT")
+        try:
+            d = rl1._outcome(b.execute(f"WITH d AS (DELETE FROM {t} WHERE id = 1 RETURNING 1) SELECT count(*) FROM d"))
+        except psycopg.Error as exc:
+            d = rl1._err(exc)
+        try:
+            b.execute("COMMIT")
+        except psycopg.Error:
+            pass
+        la.join(60)
+        if la.is_alive():
+            r += ",L never finished"
+        try:
+            a.execute("ROLLBACK")
+        except psycopg.Error:
+            pass
+        if am != "heap":
+            c.execute("COMMIT")
+        return f"D:{d}|L:{got.get('L', '')}|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id = 1')}{r}"
+    finally:
+        for s in (a, b, c):
+            s.close()
+
+
+def _mixedcap(dsn, t, am):
+    """#2545, as the shell's mixedcap: X holds FOR KEY SHARE on row 1 and asks for FOR
+    UPDATE while W's non-key UPDATE is paused before its capture. The capture must still
+    carry X. -> "D:<D's DELETE>|X:<X's FOR UPDATE>|<row 1's count>" """
+    rl1._fresh(dsn, t, am, "nokey")
+    xsql = f"SELECT count(*) FROM (SELECT v FROM {t} WHERE id = 1 FOR UPDATE) s"
+    errs, got, r = {}, {}, ""
+    a = psycopg.connect(dsn, autocommit=True)
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        a.execute("BEGIN")
+        a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE")
+        if am == "heap":
+            w = _bg(dsn, f"mc_{t}", [f"UPDATE {t} SET v = 7 WHERE id = 1", "COMMIT"], errs)
+            w.join(60)
+            d = _txn_state(dsn, f"DELETE FROM {t} WHERE id = 1")
+            xa = _run(a, xsql, got, "X")
+        else:
+            w = _bg(dsn, f"mc_{t}", ["SET pgcolumnar.row_lock_hold_ms = 1000",
+                                     "SET pgcolumnar.row_lock_count_hold = 'pointer'",
+                                     f"UPDATE {t} SET v = 7 WHERE id = 1", "COMMIT"], errs)
+            deadline = time.monotonic() + 15
+            pid = rl1._read(dsn, f"SELECT pid FROM pg_stat_activity WHERE application_name = 'rl_mc_{t}'")
+            while not pid and time.monotonic() < deadline:
+                time.sleep(0.05)
+                pid = rl1._read(dsn, f"SELECT pid FROM pg_stat_activity WHERE application_name = 'rl_mc_{t}'")
+            if not pid or not _held(dsn, pid):
+                r += ",W never paused"
+            a.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+            a.execute("SET pgcolumnar.row_lock_count_hold = 'locker'")
+            xa = _run(a, xsql, got, "X")
+            if not _held(dsn, a.info.backend_pid):
+                r += ",X never paused"
+            w.join(60)
+            d = _txn_state(dsn, f"DELETE FROM {t} WHERE id = 1")
+        if f"mc_{t}" in errs:
+            r += f",W failed: {errs[f'mc_{t}']}"
+        xa.join(60)
+        if xa.is_alive():
+            r += ",X never finished"
+        a.execute("ROLLBACK")
+        return f"D:{d}|X:{got.get('X', '')}|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id = 1')}{r}"
+    finally:
+        a.close()
+
+
 def _skiprel(dsn, t, am):
     """A writer holds row 1; b's SKIP LOCKED over rows 1..3 passes it and stays open; the
     writer rolls back; NOWAIT on row 1 -> "skipped=<b's count> after=<the NOWAIT's outcome>" """
@@ -836,6 +989,9 @@ def rlc(pgc_cluster):
         for am in ("heap", "pgcolumnar"):
             r[("k1prep", am)] = _k1prep(dsn, f"kp_{am[0]}", am)
             r[("ptrcap", am)] = _ptrcap(dsn, f"pc_{am[0]}", am)
+            r[("transient", am)] = _transient(dsn, f"tr_{am[0]}", am, "pointer", 1000, 4000)
+            r[("transient2", am)] = _transient(dsn, f"tr2_{am[0]}", am, "capture", 2000, 3000)
+            r[("mixedcap", am)] = _mixedcap(dsn, f"mc_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
             r[("escks", am)] = _escks(dsn, f"ek_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
@@ -915,6 +1071,14 @@ MORE = [
      "D:55P03", "D:55P03"),
     ("k1prep", "a DELETE waits for a prepared FOR KEY SHARE that a committed non-key UPDATE carried to the row, and gets 55P03 at its lock timeout",
      "D:55P03|1", "D:55P03|1"),
+    # #2545: a FOR UPDATE that holds the tag only between its grant and its read of the
+    # mark is not carried; a FOR KEY SHARE holder that also took FOR UPDATE still is
+    ("transient", "a FOR UPDATE that holds the row's tag when a non-key UPDATE captures its holders is not carried to the new version: a DELETE of that version does not wait for it, and neither gets 40P01",
+     "D:ok:1|L:ok:0|0", "D:ok:1|L:ok:0|0"),
+    ("transient2", "a FOR UPDATE that held the row's tag at a non-key UPDATE's first read of its holders and gave it back before the second is not carried: a DELETE of the new version does not wait for it, and neither gets 40P01",
+     "D:ok:1|L:ok:0|0", "D:ok:1|L:ok:0|0"),
+    ("mixedcap", "a FOR KEY SHARE holder that also holds the row's tag for FOR UPDATE when a non-key UPDATE captures its holders is still carried: a DELETE of the new version waits for it and gets 55P03 at its lock timeout",
+     "D:55P03|X:ok:1|1", "D:55P03|X:ok:1|1"),
 ]
 ALL = ([(k, n, eh, ec) for k, n, eh, ec in NAP] + [(a[0], a[1], a[2], a[3]) for a in SCEN] + MORE)
 
