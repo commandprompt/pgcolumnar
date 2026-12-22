@@ -3329,4 +3329,5 @@ guard_tests 973
 # #2471 review B5, B6, E4NOBUCKET: 11443 + 18 (test_rc_follow.py: three refused-publish holder arms, four commit-window
 # arms and two bucket give-back arms, each with heap's control) = 11461. Collected: 12434 - 973 guard tests.
 # #2524 (MBOUND): 11461 + 1 (test_rc_follow.py: the map's arrays as SQL builds them) = 11462.
-cluster_tests 11462
+# restated by jdatcmd onto 19e80c7f: 11462 + 5 (this branch's tests) = 11467.
+cluster_tests 11467
