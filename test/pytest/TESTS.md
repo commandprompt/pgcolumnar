@@ -20112,6 +20112,8 @@ One mutant survives by design. Without the sweep of entries whose transaction ha
 
 Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The two flushed-mark arms: a writer whose row an open DELETE marked and flushed waits for that DELETE's xid, then gets 40001 when it commits. Without the wait (NOFLUSHWAIT) a writer waits on the delete-vector lock, and `index_only` deadlocks. NOFLUSHWAIT and NOBUSY redden both arms, and NOCOUNT reddens the second, whose flush happens while the writer pauses. Two ordering mutants survive, because no hold point reaches their windows. COUNTAFTER reads the flush count after the lock test. COUNTEARLY raises it before the flush takes its group locks. Comments at both call sites name the order.
 
+#2545, PG 18 with assertions, both harnesses with the same names. Three arms, each with heap's control, pin which holders a non-key UPDATE carries to the new version. In two, a FOR UPDATE holds the row's tag while the UPDATE reads the tag's holders. The `pointer` or `capture` value of `pgcolumnar.row_lock_count_hold` pauses the UPDATE, and `locker` pauses the FOR UPDATE. Then another transaction locks and deletes the new version. On `ccf69255`, before the fix, the FOR UPDATE gets 40P01 in both. Carrying every holder from one read (REVERT) reddens both arms. Not waiting for a holder in a stronger mode to go (NOSPIN) reddens the first, and dropping the second read (NOAFTER) the second. In the third arm, a FOR KEY SHARE holder asks for FOR UPDATE in the same window. It must still be carried. Carrying no holder instead of waiting (GIVEUP) reddens it.
+
 ### Every test
 
 | test | what it holds |
