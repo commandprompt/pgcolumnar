@@ -6,7 +6,8 @@ agreed design adds for many sessions and many rows: a mark not yet flushed still
 locker wait (P), the per-transaction budget and its gate (R1, R2, R3), a waiting locker
 that stalls no other row (G1, G2), fairness on one hot row (F), the cycles the design
 documents, a prepared transaction across a restart, and no row lock without preload.
-It also pins which holders a non-key UPDATE carries to the new version (#2545).
+It also pins which holders a non-key UPDATE carries to the new version (#2545), and that
+its wait for a locker on its way is one the deadlock detector sees.
 
 It needs settings the shared cluster does not have, an unflushed-marks table of 16
 entries and a short deadlock_timeout, and it restarts the server twice. So it runs on a
@@ -754,6 +755,68 @@ def _mixedcap(dsn, t, am):
         a.close()
 
 
+def _vfull(dsn, t, am):
+    """#2552 review, as the shell's vfull: W's non-key UPDATE waits for L to give row 1's
+    tag back while its statement holds AccessShareLock on pgcolumnar.row_group. L, after its
+    tag, opens that catalog, and V's VACUUM FULL of it queues behind W, then L behind V. A
+    wait the lock manager cannot see leaves the cycle to W's statement_timeout. On heap, L
+    locks row 1 first and W's UPDATE, which reads row_group, waits for it in the lock
+    manager; the detector puts L ahead of V. W is bounded at 15 s, L and V at 25 s.
+    -> "W:<W> L:<L> V:<V>", each ok or its SQLSTATE"""
+    rl1._fresh(dsn, t, am, "nokey")
+    got, r = {}, ""
+    a, c = (psycopg.connect(dsn, autocommit=True) for _ in range(2))
+    w = psycopg.connect(dsn, autocommit=True, application_name=f"rl_vw_{t}")
+    v = psycopg.connect(dsn, autocommit=True, application_name=f"rl_vv_{t}")
+    try:
+        w.execute("SET statement_timeout = '15s'")
+        for s in (a, v):
+            s.execute("SET statement_timeout = '25s'")
+        c.execute("BEGIN")
+        c.execute(f"SELECT v FROM {t} WHERE id = 500 FOR KEY SHARE")
+        if am == "heap":
+            a.execute("BEGIN")
+            a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
+            wt = _run(w, f"UPDATE {t} SET v = 7 WHERE id = 1 AND (SELECT count(*) FROM pgcolumnar.row_group) >= 0", got, "W")
+            if not _waits(dsn, w.info.backend_pid):
+                r += ",W did not wait"
+            vt = _run(v, "VACUUM FULL pgcolumnar.row_group", got, "V")
+            if not _waits(dsn, v.info.backend_pid):
+                r += ",V did not wait"
+            la = _run(a, "SELECT count(*) >= 0 FROM pgcolumnar.row_group", got, "L")
+        else:
+            w.execute("SET pgcolumnar.row_lock_hold_ms = 1000")
+            w.execute("SET pgcolumnar.row_lock_count_hold = 'pointer'")
+            wt = _run(w, f"UPDATE {t} SET v = 7 WHERE id = 1", got, "W")
+            if not _held(dsn, w.info.backend_pid):
+                r += ",W never paused"
+            a.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+            a.execute("SET pgcolumnar.row_lock_count_hold = 'locker'")
+            a.execute("BEGIN")
+            la = _run(a, f"SELECT count(*) FROM (SELECT v FROM {t} WHERE id = 1 FOR UPDATE) s", got, "L")
+            if not _held(dsn, a.info.backend_pid):
+                r += ",L never paused"
+            vt = _run(v, "VACUUM FULL pgcolumnar.row_group", got, "V")
+            if not _waits(dsn, v.info.backend_pid):
+                r += ",V did not wait"
+        la.join(60)
+        if la.is_alive():
+            r += ",L never finished"
+        try:
+            a.execute("ROLLBACK")
+        except psycopg.Error:
+            pass
+        wt.join(60)
+        c.execute("COMMIT")
+        vt.join(60)
+        if wt.is_alive() or vt.is_alive():
+            r += ",W or V never finished"
+        return " ".join(f"{k}:{got.get(k, '').split(':')[0]}" for k in "WLV") + r
+    finally:
+        for s in (a, c, w, v):
+            s.close()
+
+
 def _skiprel(dsn, t, am):
     """A writer holds row 1; b's SKIP LOCKED over rows 1..3 passes it and stays open; the
     writer rolls back; NOWAIT on row 1 -> "skipped=<b's count> after=<the NOWAIT's outcome>" """
@@ -992,6 +1055,7 @@ def rlc(pgc_cluster):
             r[("transient", am)] = _transient(dsn, f"tr_{am[0]}", am, "pointer", 1000, 4000)
             r[("transient2", am)] = _transient(dsn, f"tr2_{am[0]}", am, "capture", 2000, 3000)
             r[("mixedcap", am)] = _mixedcap(dsn, f"mc_{am[0]}", am)
+            r[("vfull", am)] = _vfull(dsn, f"vf_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
             r[("escks", am)] = _escks(dsn, f"ek_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
@@ -1079,6 +1143,9 @@ MORE = [
      "D:ok:1|L:ok:0|0", "D:ok:1|L:ok:0|0"),
     ("mixedcap", "a FOR KEY SHARE holder that also holds the row's tag for FOR UPDATE when a non-key UPDATE captures its holders is still carried: a DELETE of the new version waits for it and gets 55P03 at its lock timeout",
      "D:55P03|X:ok:1|1", "D:55P03|X:ok:1|1"),
+    # #2552 review: the UPDATE's wait for the locker must be one the deadlock detector sees
+    ("vfull", "a non-key UPDATE that waits for a FOR UPDATE to give the row's tag back does not hang when the locker then queues for a catalog lock behind a VACUUM FULL that waits for the UPDATE: W, L and V all finish",
+     "W:ok L:ok V:ok", "W:ok L:ok V:ok"),
 ]
 ALL = ([(k, n, eh, ec) for k, n, eh, ec in NAP] + [(a[0], a[1], a[2], a[3]) for a in SCEN] + MORE)
 
