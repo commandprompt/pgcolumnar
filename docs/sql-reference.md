@@ -348,8 +348,10 @@ retention. Its metadata is dropped without decoding anything.
 A row group written before `ALTER TABLE ... ADD COLUMN` added the retention
 column records no maximum for it. Every row in that group has the default given
 in the `ADD COLUMN`, so `expire` compares that value to the cutoff (#2538). A
-later `SET DEFAULT` or `DROP DEFAULT` does not change it. If the column was added
-with no default, those rows are NULL in it, and `expire` keeps the group.
+later `SET DEFAULT` or `DROP DEFAULT` does not change it. With `DEFAULT now()`
+that value is the time of the `ALTER TABLE`, so those groups expire once the
+retention has passed since then. If the column was added with no default, those
+rows are NULL in it, and `expire` keeps the group.
 
 A group is kept whole or dropped whole. A group holding rows on both sides of the
 cutoff is kept, and its expired rows stay until every row in that group has

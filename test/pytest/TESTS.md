@@ -15951,7 +15951,7 @@ Each refusal reads `<what import_arrow returned, or SQLSTATE message>|<rows stor
 
 The `pytest-cluster` job in `ci.yml` and in `nightly.yml` runs the cluster half of the corpus serially under `timeout-minutes` (#2232). At 40 minutes, PG 17 on #2228 (run 46017483389, attempt 1) was cancelled after 40.25 minutes with every test up to 96% passing. On 2026-11-27 the nightly's PG 18 legs took 39.8 minutes (run 46040381293, x86_64) and 38.9 (run 46032807880, aarch64). Counting the cancelled leg as a lower bound, the slowest job is at least 41 minutes.
 
-The rule, on both workflows: the job's own timeout is at least 1.5 times the slowest measured job (99 minutes) and at most twice it (132 minutes). Both workflows use 100, from the 2026-12-05 measurement: three PG 18 jobs cancelled at the old 65-minute limit, the slowest success 64.5 minutes. The measurement is `MEASURED_MAX_MINUTES` in the file, with its source beside it. Only the job-level key counts: not a comment, not a step's timeout, not the next job's. A trailing YAML comment after the value is allowed. A job-level key given twice is refused, because this reader would take the first and PyYAML takes the last.
+The rule, on both workflows: the job's own timeout is at least 1.5 times the slowest measured job (144 minutes) and at most twice it (192 minutes). Both workflows use 150, from the 2026-12-22 measurement (#2540): over 60 `ci.yml` runs, the slowest job that passed took 95.7 minutes (run 50417738638, PG 18). They used 100 from 2026-12-05, when three PG 18 jobs were cancelled at the old 65-minute limit. The measurement is `MEASURED_MAX_MINUTES` in the file, with its source beside it. Only the job-level key counts: not a comment, not a step's timeout, not the next job's. A trailing YAML comment after the value is allowed. A job-level key given twice is refused, because this reader would take the first and PyYAML takes the last.
 
 Removal proof, each failing a test here:
 
@@ -15963,6 +15963,11 @@ Removal proof, each failing a test here:
 - the reader taking the first of two keys: `got '60' want 'None'`.
 
 The nightly's `coverage report (PG 18)` job runs the cluster corpus once more, serially, under `--coverage`, and keeps the same rule against its own measurement (#2517). At 90 minutes it was cancelled on 2026-12-18 at 90.27 minutes (run 50292755361, `8d8373b6`). The slowest that finished took 84.7 minutes (run 50054491556). One commit, `238eeb69`, took from 63.9 to 82.6 minutes on four nights. So `COVERAGE_MEASURED_MAX_MINUTES` is 91, the bounds are 137 and 182, and the job uses 150.
+
+Removal proof for the 2026-12-22 measurement, in either workflow:
+
+- main's 100: `got '100 < 144' want 'yes'`;
+- 143 or 193: `got '143 < 144'`, `got '193 > 192'`; 144 and 192 pass.
 
 Removal proof for the coverage job:
 
