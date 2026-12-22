@@ -5,7 +5,13 @@ the corpus, serially, under `timeout-minutes`. At 40 minutes it was cancelled on
 healthy run: run 46017483389, PG 17, attempt 1, with every test up to 96% passing.
 The same code passed on attempt 2 in 35.8 minutes.
 
-Measured again on 2026-12-05 over the last 60 ci.yml runs (71 finished cluster jobs
+Measured a third time on 2026-12-22 over the last 60 ci.yml runs (83 cluster jobs
+that succeeded, 2026-12-16 to 2026-12-22, #2540), at about 11,200 cluster tests:
+median 79.3 minutes on PG 17 and 76.3 on PG 18, slowest 91.6 (run 50879614293) and
+95.7 (run 50417738638), against a limit of 100. The slowest of 40 nightly legs over
+its last 8 runs took 90.5 (run 50869150727, PG 16).
+
+The second measurement was on 2026-12-05, over the last 60 ci.yml runs (71 finished cluster jobs
 that succeeded, 2026-12-05 08:50 to 22:33 UTC), after the corpus grew to about 9,700
 cluster tests: median 54.7 minutes on PG 17 and 53.4 on PG 18, slowest 62.9 and 64.5
 (run 47562477067, PG 18). Three PG 18 jobs were cancelled at the 65-minute limit
@@ -17,8 +23,8 @@ The first measurement (2026-11-27, 114 jobs): median 31.2 and 31.9, slowest 41 a
 lower bound from a leg cancelled at 40.25 minutes (run 46017483389).
 
 So the rule, on both workflows: the timeout is at least one and a half times the
-slowest measured job (99 minutes), so a slow runner does not cancel a passing run;
-and at most twice it (132 minutes), so a hung run still stops. Change MEASURED_MAX_MINUTES only with new measurements, said where it is
+slowest measured job (144 minutes), so a slow runner does not cancel a passing run;
+and at most twice it (192 minutes), so a hung run still stops. Change MEASURED_MAX_MINUTES only with new measurements, said where it is
 set. Reads the workflows as text; needs no cluster and no driver.
 
 The nightly's `coverage report (PG 18)` job runs the same corpus once more, serially,
@@ -33,10 +39,9 @@ import re
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOWS = HERE.parent.parent / ".github" / "workflows"
 
-# The slowest pytest-cluster job measured, as a lower bound: PG 18, ci.yml run
-# 47576556073, cancelled at 65.25 minutes by the 65-minute limit (2026-12-05). The
-# slowest that finished: PG 18, ci.yml run 47562477067, 64.5 minutes.
-MEASURED_MAX_MINUTES = 66
+# The slowest pytest-cluster job measured: PG 18, ci.yml run 50417738638, which
+# passed in 95.7 minutes (2026-12-19), rounded up.
+MEASURED_MAX_MINUTES = 96
 
 # The slowest `coverage report (PG 18)` job in nightly.yml, as a lower bound. Run
 # 50292755361 on 8d8373b6 was cancelled at 90.27 minutes by the 90-minute limit

@@ -1258,6 +1258,35 @@ true until the next version shipped.
   Columnar now does the same, and carries the lock to the new version, so
   another session's `DELETE` or key `UPDATE` of it waits. A key `UPDATE`, a
   `DELETE` or a stronger lock mode still gives `40001`, as on heap.
+- `pgcolumnar.expire` now retires a row group written before `ALTER TABLE ...
+  ADD COLUMN` added the retention column, when the default given there is past the
+  retention (#2538). Such a group stores no value for the column, and `expire`
+  kept it forever. On a table where that applies, the next `expire` can drop
+  groups it kept before. The maintenance daemon's `expire` does the same. A
+  column added with `DEFAULT now()` is such a case: every older row holds the
+  time of the `ALTER TABLE`, and expires once the retention has passed since
+  then. `expire` still keeps a group whose value is inside the retention, or is
+  NULL because the column was added with no default.
+- `ALTER TABLE` and `ALTER MATERIALIZED VIEW` with multiple `SET (...)` /
+  `RESET (...)` subcommands on pgColumnar storage options now execute those
+  subcommands in statement order (#2536). Previously, `PgColumnarOptionsBefore`
+  merged all `SET` clauses into one list and `PgColumnarOptionsAfter` always
+  applied `SET`s before `RESET`s, so `ALTER TABLE t RESET (opt), SET (opt = v)`
+  silently cleared the option to `NULL` and sequential `SET (opt = v1), SET
+  (opt = v2)` clauses raised a spurious `22023` duplicate-parameter error,
+  diverging from heap. Duplicate parameters within a single `SET (...)` clause
+  remain refused with `22023`. Added 10 arms to `test/create_with_options.sh`
+  and `test/pytest/test_create_with_options.py`.
+- `pgcolumnar.set_options` (including `CREATE TABLE ... WITH`, `ALTER TABLE ...
+  SET`, and partitioned parents) and `pgcolumnar.expire` now refuse PostgreSQL
+  18+ `VIRTUAL` generated columns (`attgenerated = 'v'`) as `ttl_column` with
+  SQLSTATE 22023 (#2531). Because virtual generated columns store no column
+  chunks and no zone maps, accepting them caused `expire()` to silently retire 0
+  row groups forever. `expire()` checks for virtual generated columns before its
+  time-type check (42804). `STORED` generated columns and non-virtual timestamp
+  columns on the same table continue to expire normally. Updated
+  `docs/sql-reference.md`; added `test/ttl_virtual_generated.sh` and
+  `test/pytest/test_ttl_virtual_generated.py`.
 - A second `UPDATE ... WHERE CURRENT OF` at one cursor position, or a positioned
   `DELETE` after a positioned `UPDATE`, changed nothing on a columnar table and
   reported 0 rows, where heap changes the new version (#2513). The write was

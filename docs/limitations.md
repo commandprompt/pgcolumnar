@@ -1176,6 +1176,15 @@ lock fails with `0A000`.
   An `UPDATE` by the transaction that locked the row gives the new version that
   transaction's id, as on heap. So `RETURNING (xmax = 0)` after `ON CONFLICT DO
   UPDATE` tells an updated row from an inserted one, as on heap.
+- **A full table of row marks can deadlock.** A writer that meets a row lock
+  takes its mark back. It waits holding nothing on the row, as heap's writer
+  does (#2471). Then the holder can write
+  or lock the row without a deadlock. When the shared table of row marks
+  (`pgcolumnar.row_lock_marks`) is full, the writer writes its mark to the
+  catalog instead. A mark there cannot be taken back, so the writer waits with
+  it. A holder that then locks or writes the same row waits for that writer,
+  and one of them gets `deadlock_detected` (40P01). Retry on 40P01, or raise
+  `pgcolumnar.row_lock_marks`.
 - **Lock waits show as advisory locks.** A wait for a row lock shows as an
   `advisory` lock wait in `pg_locks` and `pg_stat_activity`. On heap it shows as
   a `tuple` or `transactionid` wait.

@@ -23,7 +23,9 @@ extern void PgColumnarRowMarkInit(void);
 extern bool PgColumnarRowMarkAvailable(void);
 extern int	pgcolumnar_row_lock_count_entries;
 extern bool PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
-									 TransactionId *owner, Oid relid, bool *holders);
+									 TransactionId *owner, Oid relid, bool *holders,
+									 TransactionId takeover);
+extern bool PgColumnarRowMarkStillMine(uint64 storageId, uint64 rowNumber);
 extern void PgColumnarRowCountRaise(Oid relid);
 extern void PgColumnarRowCountBeforeWrite(void);
 extern void PgColumnarRowCountFastWrite(void);
@@ -31,6 +33,8 @@ extern void PgColumnarRowMarkCountOverflow(void);
 extern void PgColumnarRowMarkNoteFlush(void);
 extern void PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid);
 extern uint64 PgColumnarRowMarkFlushCount(void);
+extern void PgColumnarRowMarkNoteRewritePin(void);
+extern uint64 PgColumnarRowMarkRewritePinCount(void);
 extern void PgColumnarRowMarkWithdraw(uint64 storageId, uint64 rowNumber);
 extern bool PgColumnarRowCountRaisedByMe(Oid relid);
 extern bool PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,

@@ -616,8 +616,9 @@ def _follow_xid(dsn):
 
 
 def _follow_reread(dsn):
-    """a's follow waited on savepoint s, which aborts; a takes the new version's tag again
-    and must read its marks again (NOREREAD) -> as the shell's followreread()"""
+    """a's follow waited on savepoint s, which aborts; a takes the new version's tag again.
+    b's second delete is then refused by a's tag, takes its mark back and waits for a (#2471
+    review, B3), so a is granted ahead of it -> as the shell's followreread()"""
     t = "fr"
     _fresh(dsn, t)
     a = psycopg.connect(dsn, options="-c statement_timeout=30s")
@@ -659,6 +660,44 @@ def _follow_reread(dsn):
         b.close()
     return (f"l:{lw} hold:{h} w:{ww} L:{got.get('L', 'no outcome')} bwait:{bw} "
             f"W:{got.get('W', 'no outcome')}")
+
+
+def _follow_passed(dsn):
+    """a's follow waited on savepoint s, which aborts; a pauses at the 'retake' hold holding
+    no tag of the new version, and b deletes it again, passing its tag test. a then takes
+    the tag again, reads the marks again and waits for b (NOREREAD) -> as the shell's
+    followpassed()"""
+    t = "fq"
+    _fresh(dsn, t)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    got = {}
+    try:
+        names = {a.info.backend_pid: "L", b.info.backend_pid: "W"}
+        b.execute(f"UPDATE {t} SET v = 5 WHERE id = 1")
+        b.execute("SAVEPOINT s")
+        b.execute(f"DELETE FROM {t} WHERE id = 1")
+        a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+        a.execute("SET pgcolumnar.row_lock_count_hold = 'retake'")
+        at = _run_into(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got, "L")
+        lw = _blocked_by(dsn, a.info.backend_pid, names)
+        b.execute("ROLLBACK TO s")
+        h = _in_hold(dsn, a.info.backend_pid)
+        try:
+            wo = rl1._outcome(b.execute(f"DELETE FROM {t} WHERE id = 1"))
+        except psycopg.Error as exc:
+            wo = rl1._err(exc)
+        then = _blocked_by(dsn, a.info.backend_pid, names)
+        b.commit()
+        at.join(60)
+        a.rollback()
+        a.execute("RESET pgcolumnar.row_lock_hold_ms")
+        a.execute("RESET pgcolumnar.row_lock_count_hold")
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+    return f"l:{lw} hold:{h} W:{wo} then:{then} L:{got.get('L', 'no outcome')}"
 
 
 def _probe_pin(dsn, t, am, csql):
@@ -1389,6 +1428,7 @@ def rp(pgc_cluster):
         r["xidwait"] = _xid_wait(dsn)
         r["followxid"] = _follow_xid(dsn)
         r["followreread"] = _follow_reread(dsn)
+        r["followpassed"] = _follow_passed(dsn)
         r["probepinheap"] = _probe_pin(dsn, "pph", "heap", "LOCK TABLE {t} IN EXCLUSIVE MODE")
         r["probepin"] = _probe_pin(dsn, "ppr", "pgcolumnar", "SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
         r["probexidheap"] = _probe_xid(dsn, "pxh", "heap")
@@ -1565,8 +1605,13 @@ def test_follow_xid_wait(rp, expect):
 
 
 def test_follow_rereads_after_abort(rp, expect):
-    expect.text(rp["followreread"], "l:W hold:yes w:L L:ok bwait:0 W:ok",
-                "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again: it then waits for the next writer instead of being granted ahead of it")
+    expect.text(rp["followreread"], "l:W hold:yes w:L L:ok:0 bwait:1 W:ok",
+                "a FOR KEY SHARE whose follow waited on a writer that aborted takes the new version's tag again ahead of the next writer, which takes its mark back and waits for it")
+
+
+def test_follow_rereads_for_a_writer_that_passed(rp, expect):
+    expect.text(rp["followpassed"], "l:W hold:yes W:ok then:W L:ok",
+                "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again, so it waits for a DELETE that passed its tag test before the retake")
 
 
 def test_probe_pin_heap(rp, expect):

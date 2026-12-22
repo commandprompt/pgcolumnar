@@ -165,15 +165,13 @@ jobs:
   pytest-cluster:
     name: pytest (cluster tests, PG ${{ matrix.pg }})
     runs-on: ubuntu-latest
-    # 100, not 65. The run is serial and grows with every ported twin. On 2026-12-05
-    # three PG 18 jobs were cancelled at 65 minutes (65.23 to 65.25; the last, run
-    # 47576556073, after its cluster tests had passed), and the slowest that
-    # finished took 64.5 (run 47562477067). Counting a cancelled leg as at least 66
-    # minutes, 100 is at least 1.5 times the slowest job and at most twice it, which
-    # a guard test in test/pytest holds. It was 65 from #2232 (40 minutes measured on
-    # 2026-11-27) and 20 before that. More workers (-n) would be faster, but a port
-    # race under -n 2 is known (#1635).
-    timeout-minutes: 100
+    # 150, not 100. The run is serial and grows with every ported twin. From
+    # 2026-12-16 to 2026-12-22 the slowest job that passed took 95.7 minutes (PG 18,
+    # run 50417738638, #2540). 150 is at least 1.5 times the slowest job and at most
+    # twice it, which a guard test in test/pytest holds. It was 100 from 2026-12-05,
+    # after three PG 18 jobs were cancelled at 65. More workers (-n) would be faster,
+    # but a port race under -n 2 is known (#1635).
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -831,8 +829,12 @@ jobs:
           # as the runner lands in ~/.local and root cannot see it, which is
           # exactly how the Arrow and Parquet suites came to report PASS in CI
           # while skipping themselves.
-          sudo pip3 install --break-system-packages --quiet pyarrow \
-            || sudo pip3 install --quiet pyarrow
+          # The version is the pytest jobs' pin, so a new pyarrow release reaches
+          # CI only through a change to requirements-test.txt (#2529).
+          PYARROW="$(grep -E '^pyarrow==' test/pytest/requirements-test.txt)"
+          test -n "$PYARROW"
+          sudo pip3 install --break-system-packages --quiet "$PYARROW" \
+            || sudo pip3 install --quiet "$PYARROW"
           # apt downloads as _apt, so the debs and partial/ are not owned by the
           # runner user and the post-job save cannot read them. This is not
           # allowed to fail quietly. A failed chown means the save fails, the

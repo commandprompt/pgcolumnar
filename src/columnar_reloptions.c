@@ -607,6 +607,13 @@ pgcolumnar_create_am(CreateStmt *stmt)
 
 /* ---- the statement in flight ------------------------------------------- */
 
+/* one SET (...) or RESET (...) subcommand of an ALTER TABLE, kept in order (#2536) */
+typedef struct PgColumnarOptionsStep
+{
+	bool		is_reset;
+	List	   *defs;
+} PgColumnarOptionsStep;
+
 struct PgColumnarOptionsWork
 {
 	NodeTag		tag;			/* T_CreateStmt or T_AlterTableStmt */
@@ -616,8 +623,7 @@ struct PgColumnarOptionsWork
 	Oid			created;
 	/* ALTER TABLE */
 	Oid			relid;
-	List	   *sets;
-	List	   *resets;
+	List	   *steps;			/* PgColumnarOptionsStep *, in statement order */
 	Oid			attachParent;	/* ATTACH PARTITION: resolved once, before core runs */
 	List	   *attached;		/* their children's OIDs, resolved with it */
 	struct PgColumnarOptionsWork *outer;
@@ -739,10 +745,14 @@ PgColumnarOptionsBefore(Node **parsetree, bool *skip)
 						List	   *mine = NIL;
 
 						cmd->def = (Node *) pgcolumnar_split_reloptions((List *) cmd->def, &mine);
-						if (cmd->subtype == AT_SetRelOptions)
-							work->sets = list_concat(work->sets, mine);
-						else
-							work->resets = list_concat(work->resets, mine);
+						if (mine != NIL)
+						{
+							PgColumnarOptionsStep *step = palloc(sizeof(PgColumnarOptionsStep));
+
+							step->is_reset = (cmd->subtype == AT_ResetRelOptions);
+							step->defs = mine;
+							work->steps = lappend(work->steps, step);
+						}
 						if (cmd->def == NULL)
 							continue;	/* nothing left of it for core */
 					}
@@ -837,8 +847,15 @@ PgColumnarOptionsAfter(PgColumnarOptionsWork *work)
 
 	if (OidIsValid(work->relid))
 	{
-		pgcolumnar_apply_reloptions(work->relid, work->sets);
-		pgcolumnar_reset_reloptions(work->relid, work->resets);
+		foreach(lc, work->steps)
+		{
+			PgColumnarOptionsStep *step = (PgColumnarOptionsStep *) lfirst(lc);
+
+			if (step->is_reset)
+				pgcolumnar_reset_reloptions(work->relid, step->defs);
+			else
+				pgcolumnar_apply_reloptions(work->relid, step->defs);
+		}
 	}
 	/*
 	 * Copy only into a child that this statement made a partition of the parent

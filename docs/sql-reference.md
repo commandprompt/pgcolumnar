@@ -69,6 +69,7 @@ the declared key in `pgcolumnar.options`.
 
 `ttl_column name` and `ttl_interval interval` declare a retention. They are read
 only by [`pgcolumnar.expire`](#pgcolumnarexpiretablename-regclass-returns-bigint).
+`ttl_column` cannot be a virtual generated column (`22023`, #2531).
 Declaring a retention does not delete anything on its own. `expire` runs when
 you call it, or when the maintenance daemon calls it with
 `pgcolumnar.autovacuum_expire` on. Both are needed: either one alone means no
@@ -344,12 +345,21 @@ It reads no data. A row group records the maximum value of each of its columns.
 A group whose maximum is older than the cutoff holds no row still inside the
 retention. Its metadata is dropped without decoding anything.
 
+A row group written before `ALTER TABLE ... ADD COLUMN` added the retention
+column records no maximum for it. Every row in that group has the default given
+in the `ADD COLUMN`, so `expire` compares that value to the cutoff (#2538). A
+later `SET DEFAULT` or `DROP DEFAULT` does not change it. With `DEFAULT now()`
+that value is the time of the `ALTER TABLE`, so those groups expire once the
+retention has passed since then. If the column was added with no default, those
+rows are NULL in it, and `expire` keeps the group.
+
 A group is kept whole or dropped whole. A group holding rows on both sides of the
 cutoff is kept, and its expired rows stay until every row in that group has
 expired. Retention is therefore approximate at the group boundary, and it errs
 toward keeping data. A smaller `stripe_row_limit` narrows the boundary.
 
-The retention column must be `date`, `timestamp` or `timestamptz`. The table
+The retention column must be `date`, `timestamp` or `timestamptz`, and cannot
+be a virtual generated column (`22023`, #2531). The table
 must have both `ttl_column` and `ttl_interval` declared, or the function raises
 an error rather than reporting that it did nothing.
 

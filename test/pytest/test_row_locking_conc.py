@@ -107,9 +107,10 @@ STEPS = [
      "a=ok b=ok c=ok", "a=ok b=ok c=ok", True,
      {"heap": [("a", R2A1), ("b", R2B), ("a", R2A2)],
       "pgcolumnar": [("a", R2A1), ("b", R2B), ("a&", R2A2)]}),
-    # #2095 review, finding 7: heap's writer never waits, so its control lets E wait instead
-    ("escw", "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here",
-     "a=ok b=ok c=ok", "deadlock: one session", True,
+    # #2095 review, finding 7: heap's writer never waits, so its control lets E wait instead.
+    # Refused at E's gate, W takes its mark back and waits holding none (#2471 review, B3).
+    ("escw", "a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock",
+     "a=ok b=ok c=ok", "a=ok b=ok c=ok", True,
      {"heap": [("b", ESCK), ("c", "DELETE FROM {t} WHERE id = 1;"), ("b&", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")],
       "pgcolumnar": [("b", ESCK), ("c&", "DELETE FROM {t} WHERE id = 1;"), ("b", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")]}),
     # #2095 review, finding 5: the carried-record cache must follow the snapshot
@@ -418,17 +419,26 @@ def _flushwait2(dsn, t, am):
         gate.close()
 
 
-def _pubfirst(dsn, t):
-    """#2095 review, finding 3, as the shell's pubfirst -> entries in use while W waits"""
+def _pubfirst(dsn, t, hold):
+    """#2095 review, finding 3, as the shell's pubfirst -> entries in use once W, paused at the
+    'test' hold after its publish and before its test, has one in use (hold), or once W waits
+    for b's FOR SHARE on a lock: refused by b's lock, W takes its mark back and waits holding
+    none (#2471 review, B3). The hold also pauses W in its unique serialization, before the
+    publish, so the read waits for the entry rather than for the pause."""
     rl1._fresh(dsn, t, "pgcolumnar")
     b = psycopg.connect(dsn)
     try:
         b.execute(f"SELECT v FROM {t} WHERE id = 1 FOR SHARE")
         errs = {}
-        w = _bg(dsn, f"pw_{t}", [f"UPDATE {t} SET v = 5 WHERE id = 1", "COMMIT"], errs)
+        pre = (["SET pgcolumnar.row_lock_hold_ms = 3000", "SET pgcolumnar.row_lock_count_hold = 'test'"]
+               if hold else [])
+        w = _bg(dsn, f"pw_{t}", pre + [f"UPDATE {t} SET v = 5 WHERE id = 1", "COMMIT"], errs)
+        mark = "on" if hold else "off"
         for _ in range(200):
-            if rl1._read(dsn, "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) "
-                              f"WHERE s.application_name = 'rl_pw_{t}' AND NOT l.granted") not in ("", "0"):
+            if rl1._read(dsn, "SELECT count(*) FROM pg_stat_activity s "
+                              f"WHERE s.application_name = 'rl_pw_{t}' "
+                              f"AND (('{mark}' = 'on' AND (SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()) > 0) "
+                              "OR EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = s.pid AND NOT l.granted))") not in ("", "0"):
                 break
             time.sleep(0.05)
         used = rl1._read(dsn, "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")
@@ -816,7 +826,8 @@ def rlc(pgc_cluster):
         for am in ("heap", "pgcolumnar"):
             r[("flushwait", am)] = _flushwait(dsn, f"fw_{am[0]}", am)
             r[("flushwait2", am)] = _flushwait2(dsn, f"fx_{am[0]}", am)
-        r["pubfirst"] = _pubfirst(dsn, "pf")
+        r["pubfirst"] = _pubfirst(dsn, "pf", True)
+        r["pubwait"] = _pubfirst(dsn, "pfw", False)
         r["prune"] = _prune(dsn, "prn")
         r["vcoal"] = _vcoal(dsn, "vco")
         r["skipfol"] = _skipfol(dsn, "skf")
@@ -922,7 +933,12 @@ def test_pgcolumnar(rlc, expect, arm):
 
 def test_pubfirst(rlc, expect):
     expect.text(rlc["pubfirst"], "1",
-                "a writer waiting for a FOR SHARE holder has published its mark first: one entry is in use while it waits")
+                "a writer about to test a FOR SHARE holder's lock has published its mark first: one entry is in use at its test")
+
+
+def test_pubwait(rlc, expect):
+    expect.text(rlc["pubwait"], "0",
+                "a writer waiting for a FOR SHARE holder has taken its mark back: no entry is in use while it waits")
 
 
 def test_flushwait_heap_control(rlc, expect):
@@ -1193,7 +1209,7 @@ def test_ptrprune(rlc, expect):
 
 def test_escw_heap_control(rlc, expect):
     expect.text(rlc[("escw", "heap")], _want("escw", "heap"),
-                "heap control: documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here")
+                "heap control: a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock")
 
 
 def test_kc_heap_control(rlc, expect):
@@ -1208,7 +1224,7 @@ def test_kc(rlc, expect):
 
 def test_escw(rlc, expect):
     expect.text(rlc[("escw", "pgcolumnar")], _want("escw", "pgcolumnar"),
-                "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here")
+                "a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock")
 
 
 def test_dirty_heap_control(rlc, expect):

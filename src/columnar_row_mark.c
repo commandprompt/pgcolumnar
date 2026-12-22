@@ -121,6 +121,7 @@ typedef struct RowMarkShared
 	int			maxPrepared;
 	pg_atomic_uint64 fastWrites;	/* rows written without the tag test */
 	pg_atomic_uint64 flushes;	/* flushes that removed entries: see PgColumnarRowMarkFlushed */
+	pg_atomic_uint64 rewritePins;	/* group pins rewrites took: see PgColumnarRowMarkNoteRewritePin */
 	RowCountPrepared prepared[FLEXIBLE_ARRAY_MEMBER];
 } RowMarkShared;
 
@@ -222,6 +223,7 @@ row_mark_shmem_startup(void)
 		RowMarks->maxPrepared = row_count_max_prepared();
 		pg_atomic_init_u64(&RowMarks->fastWrites, 0);
 		pg_atomic_init_u64(&RowMarks->flushes, 0);
+		pg_atomic_init_u64(&RowMarks->rewritePins, 0);
 		memset(RowMarks->prepared, 0,
 			   sizeof(RowCountPrepared) * RowMarks->maxPrepared);
 	}
@@ -822,10 +824,17 @@ PgColumnarRowMarkAvailable(void)
  *		Publish the current subtransaction's mark of a row. False when the table
  *		is full even after a sweep: the caller then flushes its marks of the
  *		storage and calls PgColumnarRowMarkCountOverflow.
+ *
+ *		takeover: a writer the caller knows waits behind the caller's own row
+ *		lock, still before its tag test (PgColumnarRowTagHeldAgainst). Its entry
+ *		becomes the caller's. That writer gives its mark back when its test
+ *		fails, and its withdrawal removes only an entry that is still its own
+ *		(#2471 review, B3). InvalidTransactionId takes over nothing.
  */
 bool
 PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
-						 TransactionId *owner, Oid relid, bool *holders)
+						 TransactionId *owner, Oid relid, bool *holders,
+						 TransactionId takeover)
 {
 	TransactionId xid;
 	RowMarkKey	key;
@@ -874,6 +883,7 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
 		RowMarks->inUse++;
 	}
 	else if (!TransactionIdIsCurrentTransactionId(e->xid) &&
+			 !(TransactionIdIsValid(takeover) && TransactionIdEquals(e->xid, takeover)) &&
 			 TransactionIdIsInProgress(e->xid))
 	{
 		/*
@@ -950,6 +960,39 @@ PgColumnarRowMarkFlushCount(void)
 }
 
 /*
+ * PgColumnarRowMarkNoteRewritePin
+ *		An online rewrite has just taken a group's pin (#2471 review, B2).
+ *		Counted with a full barrier (the atomic add) once the pin is held, so a
+ *		writer that read the count before it is granted has an older count. pgcolumnar_write_live's
+ *		liveness memo keeps the count it read before its pin pass, and answers
+ *		from the memo only while the count stands: a rewrite holds its pins to
+ *		commit without moving the xact completion count the memo also keys on.
+ */
+void
+PgColumnarRowMarkNoteRewritePin(void)
+{
+	if (RowMarks != NULL)
+		pg_atomic_fetch_add_u64(&RowMarks->rewritePins, 1);
+}
+
+/*
+ * PgColumnarRowMarkRewritePinCount
+ *		How many group pins online rewrites have taken since the server started.
+ *		The read barrier keeps the load after the caller's earlier reads (the
+ *		latest snapshot, whose ProcArrayLock is a full barrier already); it is a
+ *		compiler barrier only on x86. 0 without the shared table: the memo is
+ *		then never kept (pgcolumnar_write_live).
+ */
+uint64
+PgColumnarRowMarkRewritePinCount(void)
+{
+	if (RowMarks == NULL)
+		return 0;
+	pg_read_barrier();
+	return pg_atomic_read_u64(&RowMarks->rewritePins);
+}
+
+/*
  * PgColumnarRowMarkLookup
  *		The published mark of a row, if any: its xid, its kind and, for an
  *		UPDATE, the new version's row number once set (0 before). The xid may
@@ -1008,6 +1051,25 @@ PgColumnarRowMarkWithdraw(uint64 storageId, uint64 rowNumber)
 		nLocals--;
 		return;
 	}
+}
+
+/*
+ * PgColumnarRowMarkStillMine
+ *		Is this transaction's published mark of a row still its own entry? A
+ *		row lock's holder that wrote the row took it over while this writer
+ *		waited to test the holder's lock (#2471 review, B3). True when there is
+ *		no shared table.
+ */
+bool
+PgColumnarRowMarkStillMine(uint64 storageId, uint64 rowNumber)
+{
+	TransactionId xid;
+	uint8		kind;
+
+	if (RowMarks == NULL)
+		return true;
+	return PgColumnarRowMarkLookup(storageId, rowNumber, &xid, &kind, NULL) &&
+		TransactionIdEquals(xid, GetCurrentTransactionIdIfAny());
 }
 
 /*
