@@ -307,6 +307,14 @@ def wgp(pgc_cluster):
                                   "BEGIN ISOLATION LEVEL READ COMMITTED"))
             r[("second xact", am)] = (f"{got}|{_rowk(dsn, t, 7)}|{_rowk(dsn, t, 8)}",
                                       f"{b}|{_g1(dsn, t) if am == 'pgcolumnar' else '-'}")
+        for am in ("heap", "pgcolumnar"):
+            t1, t2 = f"px1_{am}", f"px2_{am}"
+            _fresh(dsn, t1, am)
+            _fresh(dsn, t2, am)
+            got, b = _paused(dsn, st, "READ COMMITTED", f"UPDATE {t2} SET v = v + 1 WHERE id = 7",
+                             _rewrite(am, t2), pre=(f"UPDATE {t1} SET v = v + 1 WHERE id = 7",))
+            r[("two tables", am)] = (f"{got}|{_rowk(dsn, t1, 7)}|{_rowk(dsn, t2, 7)}",
+                                     f"{b}|{_g1(dsn, t2) if am == 'pgcolumnar' else '-'}")
 
         r["waits"] = f"{sum(st['waits'])}/{len(st['waits'])}"
         r["paused"] = f"{sum(st['paused'])}/{len(st['paused'])}"
@@ -428,13 +436,28 @@ def test_recluster_skips_the_group_of_the_second_transaction(wgp, expect):
                 "the recluster beside the second transaction's UPDATE skips its row group")
 
 
+def test_heap_control_second_table(wgp, expect):
+    expect.text(wgp[("two tables", "heap")][0], "ok|1:1|1:1",
+                "heap control: an UPDATE of a second table after one of the first, paused after it changed its row, VACUUM of the second beside it: it commits")
+
+
+def test_second_table_in_the_same_group_number_commits(wgp, expect):
+    expect.text(wgp[("two tables", "pgcolumnar")][0], "ok|1:1|1:1",
+                "an UPDATE of a second table, in the row group whose number the first table's UPDATE pinned, paused after its mark, a recluster of the second beside it: it commits")
+
+
+def test_recluster_skips_the_group_of_the_second_table(wgp, expect):
+    expect.text(wgp[("two tables", "pgcolumnar")][1], "2|1",
+                "the recluster of the second table beside the UPDATE skips its row group")
+
+
 def test_every_writer_waited_at_its_gate(wgp, expect):
-    expect.text(wgp["waits"], "13/13",
+    expect.text(wgp["waits"], "15/15",
                 "premise: each writer above waited at its gate, after its mark, while the other session ran")
 
 
 def test_every_rewrite_returned_while_its_writer_was_paused(wgp, expect):
-    expect.text(wgp["paused"], "13/13",
+    expect.text(wgp["paused"], "15/15",
                 "each rewrite beside a paused writer returned while the writer was still at its gate")
 
 

@@ -1480,7 +1480,7 @@ extern TM_Result PgColumnarRowGroupPinTaken(Relation rel, uint64 rowNumber,
 											PgColumnarPinTaken *taken);
 extern void PgColumnarRowGroupPinGiveBack(PgColumnarPinTaken *taken);
 extern void PgColumnarRowGroupPinPass(uint64 storageId, uint64 groupNumber);
-extern bool PgColumnarRowGroupPinHold(uint64 storageId, uint64 groupNumber);
+extern void PgColumnarRowGroupPinHold(uint64 storageId, uint64 groupNumber);
 extern bool PgColumnarRewriteTryStoragePin(uint64 storageId);
 extern bool PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber);

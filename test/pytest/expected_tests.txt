@@ -3330,4 +3330,5 @@ guard_tests 973
 # arms and two bucket give-back arms, each with heap's control) = 11461. Collected: 12434 - 973 guard tests.
 # #2543 (OffgridwithJD): 11461 + 24 (test_writer_group_pin.py) = 11485.
 # #2543 pin memory: 11485 + 8 (test_writer_group_pin.py: the ROLLBACK TO SAVEPOINT, released savepoint and second-transaction arms, with heap controls) = 11493.
-cluster_tests 11493
+# #2546 review: 11493 + 3 (test_writer_group_pin.py: the second table in the same group number, its skip, and heap's control) = 11496.
+cluster_tests 11496

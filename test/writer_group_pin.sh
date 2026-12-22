@@ -237,10 +237,30 @@ for am in heap pgcolumnar; do
 	fi
 done
 
+# The remembered pin names the table (#2546 review). Row group numbers repeat between
+# tables: the writer's first UPDATE pins group 1 of wx1_, and its second marks row 7 in
+# group 1 of wx2_. Remembered by group alone, the second mark takes wx1_'s pin for wx2_'s,
+# the recluster of wx2_ retires the group, and the writer's flush raises 40001.
+for am in heap pgcolumnar; do
+	fresh "wx1_$am" "$am"
+	fresh "wx2_$am" "$am"
+	got="$(paused "READ COMMITTED" "UPDATE wx1_$am SET v = v + 1 WHERE id = 7; UPDATE wx2_$am SET v = v + 1 WHERE id = 7" \
+		"$(rewrite_of "$am" "wx2_$am")")"
+	if [ "$am" = heap ]; then
+		check "heap control: an UPDATE of a second table after one of the first, paused after it changed its row, VACUUM of the second beside it: it commits" \
+			"${got%%|*}|$(rowk wx1_heap 7)|$(rowk wx2_heap 7)" "ok|1:1|1:1"
+	else
+		check "an UPDATE of a second table, in the row group whose number the first table's UPDATE pinned, paused after its mark, a recluster of the second beside it: it commits" \
+			"${got%%|*}|$(rowk wx1_pgcolumnar 7)|$(rowk wx2_pgcolumnar 7)" "ok|1:1|1:1"
+		check "the recluster of the second table beside the UPDATE skips its row group" \
+			"${got#*|}|$(g1 wx2_pgcolumnar)" "2|1"
+	fi
+done
+
 check "premise: each writer above waited at its gate, after its mark, while the other session ran" \
-	"$(grep -c '^1$' "$WAITS")/$(grep -c . "$WAITS")" "13/13"
+	"$(grep -c '^1$' "$WAITS")/$(grep -c . "$WAITS")" "15/15"
 check "each rewrite beside a paused writer returned while the writer was still at its gate" \
-	"$(grep -c '^1$' "$PAUSED")/$(grep -c . "$PAUSED")" "13/13"
+	"$(grep -c '^1$' "$PAUSED")/$(grep -c . "$PAUSED")" "15/15"
 
 # ---- a writer holding a pin and a delete lock, a rewrite that waits for it ------------
 # The writer updates row 7 and flushes, so it holds group 1's pin and delete lock to

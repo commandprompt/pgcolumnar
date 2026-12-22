@@ -4374,17 +4374,18 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
  *		concurrently", for one writer alone at READ COMMITTED. With it, the
  *		rewrite skips the group, as it skips a group a row lock pins.
  *
- *		Pin first, then check (D2). A pin this transaction did not hold yet may
- *		have waited for a rewrite, or come after one committed: the group is
- *		read again at the latest snapshot, and false means a rewrite retired
- *		it since the precheck, so the caller reports the row's fate as the
- *		precheck would have (E3). A pin held already was held across the
- *		precheck's read, so that read still stands and costs nothing here.
- *		A row with no committed group is this transaction's own, still
- *		buffered: nothing to pin.
+ *		No read of the group follows the pin (#2546 review). A pin new to the
+ *		transaction may have waited for a rewrite, or come after one
+ *		committed, and the group may be retired since the precheck. The
+ *		liveness read after the mark's publish (#2471, B6) meets that as it
+ *		meets a writer that committed after the precheck: the row is not
+ *		live, so the caller takes its mark back and reports the row's fate.
+ *		One rule, in one place. A row with no committed group is this
+ *		transaction's own, still buffered: nothing to pin.
  *
- *		Only the writer that marks keeps a pin: a statement that waited for
- *		another writer and then changed nothing holds none, as on heap.
+ *		A pin stays once taken. A statement that waited for another writer
+ *		and changed nothing before it marked holds none; a writer that finds
+ *		its row dead after the publish keeps the pin it took, to commit.
  *
  *		THE LAST PIN, REMEMBERED. A bulk DELETE marks every row of a group in
  *		turn, and each asked the lock manager again for a pin this transaction
@@ -4406,31 +4407,22 @@ static struct
 	uint64		group;
 }			pin_mark_last = {InvalidLocalTransactionId, InvalidSubTransactionId, 0, 0};
 
-static bool
+static void
 pgcolumnar_pin_mark_group(Relation rel, uint64 storageId, uint64 row)
 {
 	uint64		group;
-	NativeRowGroupMetadata *rg;
-	bool		isNew;
 
 	if (!PgColumnarDeleteVectorGroupOf(rel, storageId, row, &group))
-		return true;
+		return;
 	if (pin_mark_last.lxid == PGC_TAM_MY_LXID &&
 		pin_mark_last.subid == GetCurrentSubTransactionId() &&
 		pin_mark_last.storageId == storageId && pin_mark_last.group == group)
-		return true;
-	isNew = PgColumnarRowGroupPinHold(storageId, group);
+		return;
+	PgColumnarRowGroupPinHold(storageId, group);
 	pin_mark_last.lxid = PGC_TAM_MY_LXID;
 	pin_mark_last.subid = GetCurrentSubTransactionId();
 	pin_mark_last.storageId = storageId;
 	pin_mark_last.group = group;
-	if (!isNew)
-		return true;
-	PushActiveSnapshot(GetLatestSnapshot());
-	rg = PgColumnarLookupRowGroup(storageId,
-								  PgColumnarCatalogSnapshot(GetActiveSnapshot()), row);
-	PopActiveSnapshot();
-	return rg != NULL && rg->groupNumber == group;
 }
 
 /*
@@ -4496,13 +4488,7 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 
 		/* #2543: the group's pin, held to commit, before the mark */
 		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
-		if (!pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), rowNumber))
-		{
-			if (bucket)
-				PgColumnarSerializeRowGiveBack(rel, rowNumber);
-			return pgcolumnar_gone_write(PgColumnarStorageId(rel), rowNumber,
-										 tid, InvalidTransactionId, tmfd);
-		}
+		pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), rowNumber);
 
 		PgColumnarMarkRowDeleted(rel, rowNumber, cid, kind);
 
@@ -4658,14 +4644,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 
 		/* #2543: the group's pin, held to commit, before the mark */
 		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
-		if (!pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), oldRowNumber))
-		{
-			if (bucket)
-				PgColumnarSerializeRowGiveBack(rel, oldRowNumber);
-			*lockmode = LockTupleExclusive;
-			return pgcolumnar_gone_write(PgColumnarStorageId(rel), oldRowNumber, otid,
-										 InvalidTransactionId, tmfd);
-		}
+		pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), oldRowNumber);
 
 		PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, markKind);
 
