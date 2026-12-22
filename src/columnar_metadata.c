@@ -2675,6 +2675,49 @@ row_forward_cmp(const void *a, const void *b)
 }
 
 /*
+ * row_forward_array
+ *		The one-dimensional array, without nulls, of the first (offsets, int4)
+ *		or second (rows, int8) member of each of n pairs, written in place: the
+ *		bytes construct_array_builtin gives, without its Datum array and its
+ *		per-element copy, which cost a rewrite's map of a million runs about
+ *		12 ms (#2524). n == 0 gives construct_array_builtin's empty array.
+ */
+static ArrayType *
+row_forward_array(const int64 *pairs, int n, bool rows)
+{
+	Size		elen = rows ? sizeof(int64) : sizeof(int32);
+	Size		nbytes;
+	ArrayType  *a;
+	int			i;
+
+	if (n == 0)
+		return construct_empty_array(rows ? INT8OID : INT4OID);
+	nbytes = ARR_OVERHEAD_NONULLS(1) + elen * (Size) n;
+	a = (ArrayType *) palloc0(nbytes);
+	SET_VARSIZE(a, nbytes);
+	a->ndim = 1;
+	a->dataoffset = 0;
+	a->elemtype = rows ? INT8OID : INT4OID;
+	ARR_DIMS(a)[0] = n;
+	ARR_LBOUND(a)[0] = 1;
+	if (rows)
+	{
+		int64	   *d = (int64 *) ARR_DATA_PTR(a);
+
+		for (i = 0; i < n; i++)
+			d[i] = pairs[2 * i + 1];
+	}
+	else
+	{
+		int32	   *d = (int32 *) ARR_DATA_PTR(a);
+
+		for (i = 0; i < n; i++)
+			d[i] = (int32) pairs[2 * i];
+	}
+	return a;
+}
+
+/*
  * row_forward_store
  *		Append one row_forward row. mapRowCount < 0: a user's pointers.
  */
@@ -2685,27 +2728,19 @@ row_forward_store(uint64 storageId, uint64 groupNumber, uint64 firstRow,
 	Relation	rel;
 	Datum		values[Natts_row_forward];
 	bool		nulls[Natts_row_forward];
-	Datum	   *offs;
-	Datum	   *rows;
+	ArrayType  *offs;
+	ArrayType  *rows;
 	HeapTuple	tuple;
-	int			i;
 
-	offs = palloc(sizeof(Datum) * Max(n, 1));
-	rows = palloc(sizeof(Datum) * Max(n, 1));
-	for (i = 0; i < n; i++)
-	{
-		offs[i] = Int32GetDatum((int32) pairs[2 * i]);
-		rows[i] = Int64GetDatum(pairs[2 * i + 1]);
-	}
+	offs = row_forward_array(pairs, n, false);
+	rows = row_forward_array(pairs, n, true);
 	rel = open_columnar_table("row_forward", RowExclusiveLock);
 	memset(nulls, false, sizeof(nulls));
 	values[Anum_row_forward_storage_id - 1] = Int64GetDatum((int64) storageId);
 	values[Anum_row_forward_group_number - 1] = Int64GetDatum((int64) groupNumber);
 	values[Anum_row_forward_first_row - 1] = Int64GetDatum((int64) firstRow);
-	values[Anum_row_forward_offsets - 1] =
-		PointerGetDatum(construct_array_builtin(offs, n, INT4OID));
-	values[Anum_row_forward_rows - 1] =
-		PointerGetDatum(construct_array_builtin(rows, n, INT8OID));
+	values[Anum_row_forward_offsets - 1] = PointerGetDatum(offs);
+	values[Anum_row_forward_rows - 1] = PointerGetDatum(rows);
 	if (mapRowCount < 0)
 	{
 		values[Anum_row_forward_map_row_count - 1] = (Datum) 0;
@@ -2811,8 +2846,9 @@ PgColumnarDeleteVectorKinds(uint64 storageId, uint64 groupNumber, uint64 rowCoun
  *		#2425 M1: an online rewrite's map of one group it is about to retire,
  *		while the group's delete_vector row is still there. pairs holds n pairs
  *		(old row number, new row number) of the rows it moved out of the group,
- *		the group's first row number firstRow and its row count rowCount; it is
- *		sorted here.
+ *		the group's first row number firstRow and its row count rowCount,
+ *		sorted by old row number (rewrite_map_write sorts them once for every
+ *		group, so sorting each group's slice again here was waste, #2524).
  *
  *		The map covers every offset of the group, in runs. A run of rows that
  *		moved to consecutive new row numbers is one entry, its first offset and
@@ -2837,8 +2873,11 @@ PgColumnarRowForwardWriteMap(uint64 storageId, uint64 groupNumber, uint64 firstR
 
 	if (rowCount == 0 || !PgColumnarRowForwardPresent())
 		return;
-	if (n > 0)
-		qsort(pairs, n, sizeof(int64) * 2, row_forward_cmp);
+#ifdef USE_ASSERT_CHECKING
+	for (p = 1; p < n; p++)
+		Assert(pairs[2 * p] > pairs[2 * (p - 1)]);
+	p = 0;
+#endif
 	kinds = PgColumnarDeleteVectorKinds(storageId, groupNumber, rowCount, snapshot);
 	maxruns = 2 * n + 16;
 	runs = palloc(sizeof(int64) * 2 * maxruns);
