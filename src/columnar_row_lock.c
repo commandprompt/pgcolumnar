@@ -1328,9 +1328,18 @@ PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber)
 
 	SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
 						 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
-	/* before the try: a writer's liveness memo must not outlive the pin (B2) */
+	if (LockAcquire(&pin, AccessExclusiveLock, false, true) == LOCKACQUIRE_NOT_AVAIL)
+		return false;
+
+	/*
+	 * Counted once the pin is held, not before the try (#2471 review, B2): a
+	 * writer that read the count before this point and found no pin has an
+	 * older count in its liveness memo, so its next row misses and waits. A
+	 * count taken before the try could be read by a writer whose pin pass then
+	 * ran before the pin was granted, and that writer's memo would outlive it.
+	 */
 	PgColumnarRowMarkNoteRewritePin();
-	return LockAcquire(&pin, AccessExclusiveLock, false, true) != LOCKACQUIRE_NOT_AVAIL;
+	return true;
 }
 
 void

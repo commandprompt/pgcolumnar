@@ -3930,12 +3930,12 @@ static bool pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber
  * AN OPEN REWRITE'S PIN (#2471 review, B2). An online rewrite takes a group's
  * pin before it commits, which moves no completion count, and a writer must
  * wait for that pin (E2) however it knows the group. So the memo keeps the
- * count of group pins rewrites have tried (PgColumnarRowMarkRewritePinCount),
+ * count of group pins rewrites have taken (PgColumnarRowMarkRewritePinCount),
  * read before the pin pass that precedes its read, and is used only while
- * that count stands. A rewrite counts before it tries, so a pin taken before
- * the count was read is one the pass waited for, and one taken after it moves
- * the count and sends the next row to the pass. The count is shared by every
- * table: a rewrite elsewhere costs one read of the group per pin it tries.
+ * that count stands. A rewrite counts once it holds the pin, so a pin held
+ * before the count was read is one the pass waited for, and one granted after
+ * it moves the count and sends the next row to the pass. The count is shared
+ * by every table: a rewrite elsewhere costs one read of the group per pin.
  * Uncontended, the check is one atomic load. 64 bits do not wrap. Without the
  * shared table (no shared_preload_libraries) there is no count, and no memo.
  */
