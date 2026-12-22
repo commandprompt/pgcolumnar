@@ -1575,6 +1575,43 @@ for bb in "upd|$BB_UPD" "move|$BB_MOVE"; do
 	check "$name" "$(bucketback pgcolumnar "$shape")" "a:yes,yes|ok:UPDATE 0|locks:0|0:-1"
 done
 
+# ---- 15. the map of a recluster whose rows are sparse (#2547 review) -----------------
+# rewrite_map_sort places each pair at its old row's slot when the old rows fill at
+# least a quarter of their range, and sorts them with qsort otherwise. Here every group
+# of 1000 keeps one row in eight, so recluster's 1250 pairs span about 10000 old rows
+# and take the qsort branch; k, a permutation of id, makes recluster add them
+# shuffled. Each group's map must still cover the group in runs whose offsets ascend
+# from 0, and send each kept row's old row number to the row that now holds its id.
+# %s_old holds each id's row number before the recluster (a ctid's block x 291 +
+# offset - 1). -> "<recluster>|<maps>|<offsets>|<moved rows>" and "<rows mapped
+# right>/<rows kept>"
+RNUM="((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint"
+SPRUNS="WITH r AS (SELECT f.first_row, u.o, u.r, u.i, lead(u.o, 1, f.map_row_count::int) OVER (PARTITION BY f.first_row ORDER BY u.i) AS e
+        FROM pgcolumnar.row_forward f, unnest(f.offsets, f.rows) WITH ORDINALITY u(o, r, i)
+        WHERE f.map_row_count IS NOT NULL AND f.storage_id = pgcolumnar.get_storage_id('%s'))"
+SPSHAPE="$SPRUNS SELECT count(DISTINCT first_row) || '|' || CASE WHEN bool_and(e > o AND (i > 1 OR o = 0)) THEN 'ascend from 0' ELSE 'out of order' END
+        || '|' || coalesce(sum(e - o) FILTER (WHERE r >= 0), 0) FROM r"
+SPRIGHT="$SPRUNS, n AS (SELECT id, $RNUM AS rn FROM %s)
+        SELECT count(*) FILTER (WHERE r.r >= 0 AND r.r + (o.rn - r.first_row - r.o) = n.rn) || '/' || count(*)
+        FROM %s_old o JOIN n USING (id) LEFT JOIN r ON o.rn >= r.first_row + r.o AND o.rn < r.first_row + r.e"
+sparsemap() {
+	local t="rf${N}_p" x
+	psql_run "DROP TABLE IF EXISTS $t, ${t}_old CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $t (id int, k int, v int) USING pgcolumnar;" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, (g * 7919) % 10007, 0 FROM generate_series(1, 10000) g;" >/dev/null
+	psql_run "DELETE FROM $t WHERE id % 8 <> 0;" >/dev/null
+	psql_run "CREATE TABLE ${t}_old AS SELECT id, $RNUM AS rn FROM $t;" >/dev/null
+	x="$(q "SELECT pgcolumnar.recluster('$t', 'k')")"
+	echo "$x|$(q "${SPSHAPE//%s/$t}")|$(q "${SPRIGHT//%s/$t}")"
+}
+N=$((N + 1))
+got="$(sparsemap)"
+check "recluster of a table that keeps one row in eight writes a map for each of its 10 groups, offsets ascending from 0, holding the 1250 rows it moved" \
+	"${got%|*}" "10|10|ascend from 0|1250"
+check "recluster's map of a table that keeps one row in eight sends each kept row's old row number to the row that now holds its id" \
+	"${got##*|}" "1250/1250"
+
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
 sess_close b
