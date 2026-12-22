@@ -20595,6 +20595,21 @@ Two arms hold the bucket a writer gives back when it meets a committed writer af
 | E4NOBUCKET (update): `tuple_update`'s give-back after a committed writer is dropped | the `upd` bucket arm (one bucket held) |
 | E4NOBUCKET (delete): `tuple_delete`'s give-back after a committed writer is dropped | the `move` bucket arm (one bucket held) |
 
+Five arms hold that a lock that finds its row deleted holds nothing on it (#2520). A READ COMMITTED `FOR UPDATE` that finds its row deleted returns no row, as heap does, and heap holds no tuple lock on the row afterwards. With a still open, `pg_locks` must show a holding no row tag (advisory class 114), group pin (class 116) or storage pin (class 117) of the table, classid the storage id's low 32 bits; heap's control counts a's tuple locks on the table. The table loses ids 2..900 first, so a `compact_rewrite` moves row 1's group, which then holds 101 live rows, to a new group. In `delete`, `update` and `rewrite`, a's `FOR UPDATE` takes its snapshot and stops at the gate (`rf_gate`), and b's committed DELETE of row 1 comes alone, after a committed non-key UPDATE, or after a committed `compact_rewrite(t, 0.0)` (on heap the control's UPDATE of rows 1..1000). So a finds the row deleted at once, or follows the UPDATE (#2425 phase 1) or the rewrite's map (#2425 phase M) to a version it finds deleted. In `keyshare`, b opens, updates row 1's v and deletes the new version; a's `FOR KEY SHARE` skips the non-key UPDATE, follows it to the new version, and waits for b's DELETE there (`pgcolumnar_follow_forward`). A premise per shape checks that b's steps moved row 1 (or left it in place, for `delete`) and deleted it. The fifth arm is a lock without `FIND_LAST_VERSION`: `INSERT ... ON CONFLICT DO UPDATE` locks the conflicting row with flags 0 and, on `TM_Deleted`, starts again and inserts. `pgcolumnar.row_lock_count_hold = 'pretag'` pauses a's lock before it takes row 1's tag; b's DELETE then commits, and a finds the row deleted. The `pin` hold, after the tag, no longer opens this window: since #2471 a writer that meets a locker's tag takes its mark back and waits, so a sees no mark and updates the row. Heap has no pause there, so its control is the same conflict met earlier: b's DELETE is open when a's INSERT comes, and a waits for it; a premise checks that wait. PG 18 debug, both harnesses, the same names red in each:
+
+| build | red |
+| --- | --- |
+| `855ecc45` (#2516's head, before #2520) | all five lock checks: `held:2` (the row tag and pin), and `held:4` for `keyshare` (the first row's and the new version's) |
+| KEEPTAG: `pgcolumnar_deleted_give_back` keeps the row tag | all five lock checks (`held:1`) |
+| KEEPPIN: `pgcolumnar_deleted_give_back` keeps the group pin | all five lock checks (`held:1`) |
+| CHAINKEEP: `follow_chain` returns `TM_Deleted` for a deleted fate and gives nothing back | the `delete`, `update` and `rewrite` lock checks |
+| NOFLAGKEEP: a lock without `FIND_LAST_VERSION` returns `pgcolumnar_gone_result`'s `TM_Deleted` holding its tag and pin | the `ON CONFLICT` lock check |
+| FOLLOWKEEP: the caller keeps the first row's tag and pin when `pgcolumnar_follow_forward` gives `TM_Deleted` | the `keyshare` lock check |
+| FWDKEEPTAG: `pgcolumnar_follow_forward` keeps the fresh tags it took when it ends in `TM_Deleted` | the `keyshare` lock check |
+| FWDKEEPPIN: `pgcolumnar_follow_forward` keeps the group pins it took when it ends in `TM_Deleted` | the `keyshare` lock check |
+
+One mutant survives: KEEPHANDPINS, which drops the give-back of a hand-back's pins in `pgcolumnar_deleted_give_back`. A hand-back sets `*restart` only on a key UPDATE, so the fate `follow_chain` reads for that version is an UPDATE, never a DELETE, and no arm reaches the give-back with a hand-back's pins still held. It stays as a guard.
+
 No arm runs on a still-buffered row. A premise shows why: an INSERT writes its row group when its statement ends, even inside an open transaction, so no other session can wait on a buffered row.
 
 ### Every test
@@ -20649,6 +20664,14 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_commit_window` | the same on pgcolumnar, where a pauses before its publish: its publish finds no open writer, and it reads the row again and follows, not 40001 (#2471 review, B6) |
 | `test_rc_follow_bucket_back_heap_control` | heap: a's UPDATE (`upd`) or partition move (`move`) waits for b's DELETE, which commits: `UPDATE 0`, and a holds no tuple lock |
 | `test_rc_follow_bucket_back` | the same on pgcolumnar, where a's publish waits for b's mark: a holds no identity bucket (class 104) afterwards (#2471 review, E4NOBUCKET) |
+
+| `test_rc_follow_deleted_lock_heap_control` | heap, per shape (`delete`, `update`, `rewrite`, `keyshare`): a lock that finds its row deleted returns no row and holds no tuple lock |
+| `test_rc_follow_deleted_lock_premise` | premise, per shape: b's steps moved row 1 (or left it, for `delete`) and deleted it |
+| `test_rc_follow_deleted_lock` | the same on pgcolumnar: no row tag, group pin or storage pin of the table, read from `pg_locks` by lock class |
+| `test_rc_follow_deleted_lock_on_conflict_heap_control` | heap: `ON CONFLICT DO UPDATE` whose conflicting row is deleted inserts and holds no tuple lock |
+| `test_rc_follow_deleted_lock_on_conflict_heap_premise` | premise: heap's INSERT waits for b's open DELETE |
+| `test_rc_follow_deleted_lock_on_conflict_premise` | premise: a's lock pauses at the `pin` hold, after its tag, before b's DELETE |
+| `test_rc_follow_deleted_lock_on_conflict` | pgcolumnar: the lock finds the row deleted, the INSERT goes ahead, and a holds no tag or pin |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
 
 ## 463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage

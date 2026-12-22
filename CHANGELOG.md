@@ -1258,6 +1258,16 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- A READ COMMITTED `SELECT ... FOR UPDATE` (or another lock mode) that found its
+  row deleted returned no row, as heap does, but kept its row tag and its row
+  group's pin on the deleted version until it committed (#2520). Heap holds no
+  tuple lock there. The kept pin counted against the row-lock budget and kept
+  an online rewrite off that row group. This happened after a plain DELETE,
+  after an UPDATE or a `compact_rewrite` that the lock followed to a version
+  then deleted (#2425), after `FOR KEY SHARE` followed an open non-key UPDATE to
+  a version its writer deleted, and in `INSERT ... ON CONFLICT DO UPDATE`. Every
+  lock that finds its version deleted now gives back the tag and the pin it took
+  on it, as the follow already does for a dead version it passes.
 - At REPEATABLE READ and SERIALIZABLE, `SELECT ... FOR KEY SHARE` of a row
   another session changed after the snapshot with a committed non-key `UPDATE`
   failed with `40001`, and so did a child `INSERT`, whose foreign-key check takes

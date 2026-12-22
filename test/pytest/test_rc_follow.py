@@ -1532,6 +1532,156 @@ def _bucketback(dsn, t, am, shape):
 
 
 
+
+# 22. a lock that finds its row deleted holds nothing on it (#2520). A READ COMMITTED FOR
+# UPDATE that finds its row deleted returns no row, as heap does, and heap holds no tuple
+# lock on it afterwards. Nor may columnar: a gives back the row tag (class 114, objid the
+# row number) and the group pin (class 116, objid the group number; class 117, the
+# storage's pin, when the row has no group) it took on the deleted version. The table
+# loses ids 2..900 first, so a compact_rewrite moves row 1's group (101 live rows) to a
+# new group. Four shapes: delete, a's FOR UPDATE takes its snapshot and stops at the gate
+# (rf_gate), b's DELETE of row 1 commits, g lets a go, and a finds the row deleted;
+# update, the same behind b's committed non-key UPDATE and then its DELETE, so a follows
+# the UPDATE to the new version and finds that deleted (#2425 phase 1); rewrite, the same
+# behind b's rf_rewrite (compact_rewrite(t, 0.0); on heap the control's UPDATE of rows
+# 1..1000) and then its DELETE, so a follows the move (#2425 M); keyshare, no gate: b
+# opens, updates row 1's v and deletes the new version, a's FOR KEY SHARE skips the
+# non-key UPDATE, follows it to the new version, waits for b's DELETE of it, and b
+# commits (pgcolumnar_follow_forward). With a still open, "held" counts a's locks on the
+# table, read from pg_locks: on heap its tuple locks; on pgcolumnar its row tags and pins
+# (classes 114, 116, 117, classid the storage id's low 32 bits). The premise reads b's
+# moves and the row: "moved" when row 1 had another item pointer before its DELETE, and
+# the count of row 1 after.
+DH_DELETE = ("READ COMMITTED FOR UPDATE that finds its row deleted by a committed DELETE returns no row and holds "
+             "no lock on it")
+DH_UPDATE = ("READ COMMITTED FOR UPDATE that follows a committed UPDATE to a version a committed DELETE removed "
+             "returns no row and holds no lock on it")
+DH_REWRITE = ("READ COMMITTED FOR UPDATE that follows a committed compact_rewrite's move to a version a committed "
+              "DELETE removed returns no row and holds no lock on it")
+DH_KEYSHARE = ("READ COMMITTED FOR KEY SHARE that follows an open non-key UPDATE to a version the same transaction "
+               "deletes returns no row and holds no lock on it once that commits")
+DH_ARMS = [("delete", "stayed", DH_DELETE), ("update", "moved", DH_UPDATE),
+           ("rewrite", "moved", DH_REWRITE), ("keyshare", "moved", DH_KEYSHARE)]
+HELD_COLUMNAR = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' "
+                 "AND classid::bigint = %s %% 4294967296 AND objsubid IN (114, 116, 117)")
+HELD_HEAP = "SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'tuple' AND relation = %s::regclass"
+
+
+def _delheld(dsn, t, am, shape):
+    """delheld -> ("<a's wait>|<a>|held:<n>", "<moved>|gone:<n>")"""
+    _fresh(dsn, t, am)
+    _one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 900")
+    a, b, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b, g):
+            conn.execute("SET statement_timeout = '30s'")
+        sid = None
+        if am == "pgcolumnar":
+            sid = watch.execute("SELECT pgcolumnar.get_storage_id(%s)", (t,)).fetchone()[0]
+        orow = _read(dsn, f"SELECT ctid FROM {t} WHERE id = 1")
+        nrow = orow
+        got = {}
+        if shape == "keyshare":
+            b.execute("BEGIN")
+            b.execute(U1.format(t=t))
+            nrow = str(b.execute(f"SELECT ctid FROM {t} WHERE id = 1").fetchone()[0])
+            b.execute(AD.format(t=t))
+            a.execute("BEGIN")
+            ta = _start(a, [f"{LK.format(t=t)} FOR KEY SHARE"], got, "a", f"{am} a")
+            wait = _watch(watch, a.info.backend_pid, ta)
+            b.execute("COMMIT")
+        else:
+            g.execute("BEGIN")
+            g.execute("SELECT pg_advisory_xact_lock(4242)")
+            a.execute("BEGIN")
+            ta = _start(a, [f"{LK.format(t=t)} AND rf_gate() FOR UPDATE"], got, "a", f"{am} a")
+            wait = _watch(watch, a.info.backend_pid, ta)
+            if shape == "update":
+                b.execute(U1.format(t=t))
+            elif shape == "rewrite":
+                b.execute(f"SELECT rf_rewrite('{t}')")
+            nrow = _read(dsn, f"SELECT ctid FROM {t} WHERE id = 1")
+            b.execute(AD.format(t=t))
+            g.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|not read", "not read"
+        if am == "pgcolumnar":
+            held = watch.execute(HELD_COLUMNAR, (a.info.backend_pid, sid)).fetchone()[0]
+        else:
+            held = watch.execute(HELD_HEAP, (a.info.backend_pid, t)).fetchone()[0]
+        a.execute("COMMIT")
+        moved = "not read" if nrow == "" else ("stayed" if nrow == orow else "moved")
+        return (f"{wait}|{got.get('a', 'no outcome')}|held:{held}",
+                f"{moved}|gone:{_read(dsn, f'SELECT count(*) FROM {t} WHERE id = 1')}")
+    finally:
+        for conn, th in ((a, ta), (b, None), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+
+# The lock without FIND_LAST_VERSION: ON CONFLICT DO UPDATE locks the conflicting row with
+# flags 0 and, on TM_Deleted, starts again and inserts. On pgcolumnar
+# pgcolumnar.row_lock_count_hold = 'pretag' pauses a's lock before it takes row 1's tag;
+# b's DELETE of row 1 then commits, and a finds the row deleted. ('pin', after the tag,
+# no longer opens this window: since #2471 a writer that meets a locker's tag takes its
+# mark back and waits, so a sees no mark and updates the row.) Heap has no
+# pause there, so its control is the same conflict met earlier: b's DELETE is open when
+# a's INSERT comes, a waits for it, and b commits. Either way a inserts, and with a still
+# open "held" counts its locks on the table, as above.
+DH_ONCONF = ("READ COMMITTED INSERT ... ON CONFLICT DO UPDATE whose lock finds the conflicting row deleted inserts "
+             "the row and holds no lock on the deleted one")
+ONCONF = "INSERT INTO {t} VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = 5"
+
+
+def _onconf(dsn, t, am):
+    """onconf -> ("<a>|held:<n>|<row 1>", "<a paused or waited>")"""
+    _fresh(dsn, t, am)
+    a, b, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(3))
+    ta = tb = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b):
+            conn.execute("SET statement_timeout = '30s'")
+        sid = None
+        got = {}
+        if am == "pgcolumnar":
+            sid = watch.execute("SELECT pgcolumnar.get_storage_id(%s)", (t,)).fetchone()[0]
+            a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+            a.execute("SET pgcolumnar.row_lock_count_hold = 'pretag'")
+        else:
+            b.execute("BEGIN")
+            b.execute(AD.format(t=t))
+        a.execute("BEGIN")
+        ta = _start(a, [ONCONF.format(t=t)], got, "a", f"{am} a")
+        if am == "pgcolumnar":
+            pa = _poll(watch, PAUSED, a.info.backend_pid, 10)
+            tb = _start(b, [AD.format(t=t)], got, "b", f"{am} b")
+            tb.join(60)
+        else:
+            pa = _watch(watch, a.info.backend_pid, ta)
+            b.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive() or tb.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            watch.execute("SELECT pg_cancel_backend(%s)", (b.info.backend_pid,))
+            return "a or b never finished|not read", pa
+        if am == "pgcolumnar":
+            held = watch.execute(HELD_COLUMNAR, (a.info.backend_pid, sid)).fetchone()[0]
+        else:
+            held = watch.execute(HELD_HEAP, (a.info.backend_pid, t)).fetchone()[0]
+        a.execute("COMMIT")
+        for st in UNHOLD:
+            a.execute(st)
+        return f"{got.get('a', 'no outcome')}|held:{held}|{_read(dsn, ROW1.format(t=t))}", pa
+    finally:
+        for conn, th in ((a, ta), (b, tb), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
 @pytest.fixture(scope="module")
 def rf(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -1573,6 +1723,13 @@ def rf(pgc_cluster):
             for am in ("heap", "pgcolumnar"):
                 r[(locks, am)], r[(retire, am)] = _followkey(dsn, f"rf{n + i}_{am[0]}", am, bsql, mode)
         n += len(FK_ARMS)
+        for i, (shape, _moved, name) in enumerate(DH_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)], r[(name, am, "premise")] = _delheld(dsn, f"rf{n + i}_{am[0]}", am, shape)
+        n += len(DH_ARMS)
+        for am in ("heap", "pgcolumnar"):
+            r[("onconf", am)] = _onconf(dsn, f"rf{n}_{am[0]}", am)
+        n += 1
         for am in ("heap", "pgcolumnar"):
             r[("prune", am)] = _prune(dsn, f"rf{n}_{am[0]}", am)
         n += 1
@@ -1854,3 +2011,37 @@ def test_rc_follow_bucket_back(rf, expect, arm):
 
 def test_rc_follow_no_crash(rf, expect):
     expect.text(str(rf["crashes"]), "0", "no backend was terminated by a signal")
+
+
+@pytest.mark.parametrize("arm", DH_ARMS, ids=[a[0] for a in DH_ARMS])
+def test_rc_follow_deleted_lock_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[2], "heap")], "waits|ok|held:0", f"heap control: {arm[2]}")
+
+
+@pytest.mark.parametrize("arm", DH_ARMS, ids=[a[0] for a in DH_ARMS])
+def test_rc_follow_deleted_lock_premise(rf, expect, arm):
+    expect.text(rf[(arm[2], "pgcolumnar", "premise")], f"{arm[1]}|gone:0",
+                f"premise: b's steps left row 1 {arm[1]} and deleted it ({arm[0]})")
+
+
+@pytest.mark.parametrize("arm", DH_ARMS, ids=[a[0] for a in DH_ARMS])
+def test_rc_follow_deleted_lock(rf, expect, arm):
+    expect.text(rf[(arm[2], "pgcolumnar")], "waits|ok|held:0", arm[2])
+
+
+def test_rc_follow_deleted_lock_on_conflict_heap_control(rf, expect):
+    expect.text(rf[("onconf", "heap")][0], "ok:INSERT 0 1|held:0|1:5", f"heap control: {DH_ONCONF}")
+
+
+def test_rc_follow_deleted_lock_on_conflict_heap_premise(rf, expect):
+    expect.text(rf[("onconf", "heap")][1], "waits",
+                "premise: heap control: a's INSERT waits for b's open DELETE of the conflicting row")
+
+
+def test_rc_follow_deleted_lock_on_conflict_premise(rf, expect):
+    expect.text(rf[("onconf", "pgcolumnar")][1], "yes",
+                "premise: a's ON CONFLICT lock pauses before it takes the conflicting row's tag, and b's DELETE commits inside the pause")
+
+
+def test_rc_follow_deleted_lock_on_conflict(rf, expect):
+    expect.text(rf[("onconf", "pgcolumnar")][0], "ok:INSERT 0 1|held:0|1:5", DH_ONCONF)
