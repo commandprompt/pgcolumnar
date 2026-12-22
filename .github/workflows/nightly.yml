@@ -851,12 +851,12 @@ jobs:
   pytest-cluster:
     name: pytest (cluster tests, PG ${{ matrix.pg }}, ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }})
     runs-on: ${{ matrix.runner }}
-    # 100, as in ci.yml's job of the same name: on 2026-12-05 that job's legs took up
-    # to 64.5 minutes and three were cancelled at 65, and a guard test in test/pytest
-    # holds both jobs to the same margin. It was 65 from #2232, and 20 until PG 15, 17
+    # 150, as in ci.yml's job of the same name, whose slowest passing leg took 95.7
+    # minutes (#2540). A guard test in test/pytest holds both jobs to the same margin.
+    # It was 100 from 2026-12-05, 65 from #2232, and 20 until PG 15, 17
     # and 18 were cancelled at that limit on 2026-10-26, PG 15 after its accounting
     # line had printed 7305 pass + 0 fail (#1757).
-    timeout-minutes: 100
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       # THE SAME LEGS AS THE SUITES JOB, aarch64 included (#2038). The suites job runs
