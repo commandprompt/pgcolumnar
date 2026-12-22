@@ -511,6 +511,7 @@ behaviour, the source of that number is named.
 - [463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage](#463-test_storage_id_cachepy-each-session-caches-a-tables-storage-id-and-the-cache-follows-every-change-of-the-tables-storage)
 - [464. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version](#464-test_ci_pyarrow_pinnedpy-every-pip-install-in-the-workflows-names-a-version)
 - [465. test_ttl_virtual_generated.py: set_options and expire refuse PG 18+ VIRTUAL generated ttl_column](#465-test_ttl_virtual_generatedpy-set_options-and-expire-refuse-pg-18-virtual-generated-ttl_column)
+- [466. test_ttl_fast_default.py: expire judges a row group older than the retention column by the column's missing value](#466-test_ttl_fast_defaultpy-expire-judges-a-row-group-older-than-the-retention-column-by-the-columns-missing-value)
 
 ## 1. How to read a test in here
 
@@ -20704,3 +20705,35 @@ Ledger: 14 rows in `test/check_ledger.tsv` (9 dated `2026-12-21`, 5 `never`).
 | `test_virtual_expire_refuses_stale_date` | `expire` refuses a pre-existing virtual `date` `ttl_column` with `22023` and leaves rows intact |
 | `test_virtual_expire_refuses_non_time_before_42804` | `expire` refuses a pre-existing non-time virtual `ttl_column` with `22023` before the `42804` type check |
 | `test_virtual_non_virtual_column_still_expires` | control (PG 18+): a non-virtual timestamp column on a table that also has virtual columns still expires aged groups |
+
+## 466. test_ttl_fast_default.py: expire judges a row group older than the retention column by the column's missing value
+
+The twin of `test/ttl_fast_default.sh`, with the same 15 check names (#2538). `ALTER TABLE ... ADD COLUMN ts ... DEFAULT <const>` changes only the catalog, so a row group written before it has no column chunk and no zone map for `ts`. Every row of such a group reads as the attribute's missing value. `pgcolumnar.expire()` took the absent zone map for "nothing is known" and kept the group forever. It now compares the missing value to the cutoff.
+
+Red on main (`8d9f799e`, PG 18), the same in both harnesses: 7 of 15 checks pass (the 3 premises and 4 arms that keep a group) and 8 fail.
+
+Mutants of the fix on PG 18, the same checks red in both harnesses:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| `NOCMP` | the missing value is not compared to the cutoff | 3: default inside the retention, aged newer group beside a fresh old one, later `SET DEFAULT` to an expired value |
+| `NULLOK` | a NULL missing value is treated as a value | 1: missing value is NULL |
+| `NOCHUNK` | the group is not asked whether it stores the column | 1: chunk without a zone map |
+| `EXTENTANY` | an incomplete column extent counts as complete | 3: chunk without a zone map, expired old group beside a fresh one, updated row |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_timestamptz_expired` | a group older than a `timestamptz` column is retired when the default has expired; premises: the group stores no chunk and no zone map for the column, and every row reads as expired |
+| `test_timestamp_expired` | the same for a `timestamp` column |
+| `test_date_expired` | the same for a `date` column |
+| `test_inside_retention_kept` | a group whose default is inside the retention stays |
+| `test_null_missing_value_kept` | a group stays when the column was added with no default |
+| `test_stored_column_without_zone_map_kept` | a group that has a chunk for the column but no zone map stays, and the older group beside it is retired |
+| `test_mixed_old_group_expired` | the old group is retired when a newer group holds only fresh values, so the column extent's early exit does not end the pass |
+| `test_mixed_new_group_expired` | an aged newer group is retired and an old group inside the retention stays |
+| `test_updated_row_survives` | a row of the old group updated to a fresh value survives when that group is retired |
+| `test_set_default_later_to_now` | a later `SET DEFAULT now()` does not keep the expired old group |
+| `test_set_default_later_to_old` | a later `SET DEFAULT` to an expired value does not retire the old group |
+| `test_drop_default_later` | a later `DROP DEFAULT` does not keep the expired old group |

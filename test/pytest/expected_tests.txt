@@ -3322,5 +3322,7 @@ guard_tests 973
 # #2536 (jdatcmd): 11206 + 10 (test_create_with_options.py: two heap controls and eight
 # ALTER TABLE / ALTER MATERIALIZED VIEW SET/RESET subcommand ordering and atomicity arms) = 11216.
 # restated by jdatcmd onto 8d9f799e: 11216 + 0 (this branch's tests) = 11216.
+# #2538 (jdatcmd): 11216 + 12 (test_ttl_fast_default.py) = 11228.
 # #2471 merged onto main 5d6c3e2e: 11427 + 0 (#2533 adds no pytest test) = 11427.
-cluster_tests 11427
+# #2471 merged onto main c3ee39eb: 11427 + 12 (test_ttl_fast_default.py) = 11439.
+cluster_tests 11439

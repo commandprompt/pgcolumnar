@@ -15741,6 +15741,21 @@ ttl_expire	ttl_expire	the retention is recorded where the other options live	15;
 ttl_expire	ttl_expire	with the extent, expire retires the same groups	15;16;17;18;19	2026-10-13	the early exit compares the extent's maximum to the cutoff instead of its minimum
 ttl_expire	ttl_expire	without the extent the same expire probes every group's zone map	15;16;17;18;19	never	-
 ttl_expire	ttl_expire	without the extent, expire retires the aged groups	15;16;17;18;19	2026-10-14	expire returning 0 whatever it retired
+ttl_fast_default	ttl_fast_default	a later DROP DEFAULT does not keep the expired old group	15;16;17;18;19	2026-12-22	main before #2538 (8d9f799e): expire kept every group older than the retention column
+ttl_fast_default	ttl_fast_default	a later SET DEFAULT inside the retention does not keep the expired old group	15;16;17;18;19	2026-12-22	main before #2538 (8d9f799e): expire kept every group older than the retention column
+ttl_fast_default	ttl_fast_default	a later SET DEFAULT past the retention does not retire the old group	15;16;17;18;19	2026-12-22	mutant NOCMP: expire retires a group older than the column without comparing its missing value
+ttl_fast_default	ttl_fast_default	a row updated to a value inside the retention survives its old group	15;16;17;18;19	2026-12-22	main before #2538 (8d9f799e): expire kept every group older than the retention column, and mutant EXTENTANY: an incomplete column extent ends the pass early
+ttl_fast_default	ttl_fast_default	expire keeps a group that stores the column but has no zone map for it	15;16;17;18;19	2026-12-22	main before #2538 (8d9f799e): expire kept every group older than the retention column, and mutant NOCHUNK: expire uses the missing value though the group has a chunk
+ttl_fast_default	ttl_fast_default	expire keeps a group whose missing value is NULL	15;16;17;18;19	2026-12-22	mutant NULLOK: expire ignores that the missing value is NULL
+ttl_fast_default	ttl_fast_default	expire keeps a group whose missing value is inside the retention	15;16;17;18;19	2026-12-22	mutant NOCMP: expire retires a group older than the column without comparing its missing value
+ttl_fast_default	ttl_fast_default	expire retires a group whose date missing value has expired	15;16;17;18;19	2026-12-22	main before #2538 (8d9f799e): expire kept every group older than the retention column
+ttl_fast_default	ttl_fast_default	expire retires a group whose timestamp missing value has expired	15;16;17;18;19	2026-12-22	main before #2538 (8d9f799e): expire kept every group older than the retention column
+ttl_fast_default	ttl_fast_default	expire retires a group whose timestamptz missing value has expired	15;16;17;18;19	2026-12-22	main before #2538 (8d9f799e): expire kept every group older than the retention column
+ttl_fast_default	ttl_fast_default	expire retires an aged newer group and keeps an old group inside the retention	15;16;17;18;19	2026-12-22	mutant NOCMP: expire retires a group older than the column without comparing its missing value
+ttl_fast_default	ttl_fast_default	expire retires the old group when every stored value is inside the retention	15;16;17;18;19	2026-12-22	main before #2538 (8d9f799e): expire kept every group older than the retention column, and mutant EXTENTANY: an incomplete column extent ends the pass early
+ttl_fast_default	ttl_fast_default	premise: every row of the old group reads as past the retention	15;16;17;18;19	never	-
+ttl_fast_default	ttl_fast_default	premise: the newer group has a chunk and no zone map	15;16;17;18;19	never	-
+ttl_fast_default	ttl_fast_default	premise: the old group stores no chunk and no zone map for the added column	15;16;17;18;19	never	-
 ttl_virtual_generated	ttl_virtual_generated	stored generated: ALTER TABLE SET accepts stored ttl_column	15;16;17;18;19	never	-
 ttl_virtual_generated	ttl_virtual_generated	stored generated: CREATE TABLE WITH accepts stored ttl_column and expire retires expired groups	15;16;17;18;19	never	-
 ttl_virtual_generated	ttl_virtual_generated	stored generated: set_options accepts stored ttl_column and expire retires expired groups	15;16;17;18;19	never	-
