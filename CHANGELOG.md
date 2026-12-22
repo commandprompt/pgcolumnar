@@ -774,7 +774,12 @@ true until the next version shipped.
   rewrite now sorts the map by placing each row at its old row
   number, not with `qsort`. It finds each group's part by binary search. It
   stores the map's arrays out of line uncompressed, where pglz took most of the
-  time, and builds them in place.
+  time, and builds them in place. `row_forward` also holds the pointers a
+  user's `UPDATE` writes, so they are no longer compressed either: a
+  whole-table `UPDATE` of 1M rows is about 26% faster (median 4407 ms down to
+  3245 ms, 9 runs each, PG 18). The cost is disk space until lazy VACUUM
+  prunes the rows: the map of 1M reclustered rows takes 12.0 MB, up from
+  8.4 MB, and the pointers of a 1M-row `UPDATE` 12.0 MB, up from 7.3 MB.
 - **Each session caches a table's storage id (#2518).** So a bulk `DELETE` is
   about a fifth faster. Every write looked up the storage id by reading the
   table's metapage through the buffer manager, several times for each row.
