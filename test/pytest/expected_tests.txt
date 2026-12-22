@@ -3324,4 +3324,8 @@ guard_tests 973
 # test/2425-rc-follow-arms merged onto main 8d9f799e: 11389 + 10 (#2536 since 7bdfecf9) = 11399.
 # #2471 review B2 (warm memo): 11389 + 6 (test_rc_follow.py: a writer in a rewrite's pin window behind a warm liveness memo, UPDATE and DELETE each with a heap control, the premise and the lock class) = 11395.
 # #2471 with B2 merged: 11399 + 6 = 11405.
-cluster_tests 11405
+# #2471 review B1 and B3: 11389 + 20 (test_rc_follow.py: a writer in its unique serialization, UPDATE and partition move each with a heap control, the premise and the held bucket, the rewrite arm with its heap control; a row lock's holder that writes the row, three shapes on tables with and without a primary key, each with a heap control) = 11409.
+# #2471 review B3, the writer that takes its mark back: 11409 + 1 (test_row_locking_conc.py: test_pubwait, a writer waiting for a FOR SHARE holder has no entry in use), by collection: 12383 collected - 973 guard_tests = 11410.
+# #2471 review B3, the follow's re-read: 11410 + 1 (test_row_lock_pin.py: test_follow_rereads_for_a_writer_that_passed), by collection: 12384 collected - 973 guard_tests = 11411.
+# #2471 with B2 and B1/B3 merged: 11405 + 22 (B1/B3's 20, the reworked conc/pin +1, followpassed +1) = 11427.
+cluster_tests 11427

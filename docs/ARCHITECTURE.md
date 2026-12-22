@@ -258,7 +258,8 @@ The shared table of unflushed row marks (#2095). A writer's delete mark stays in
 its own memory until its statement ends, so another backend can't see it. A
 locker must see it, or it would lock a row that an open UPDATE or DELETE has
 already changed. So a writer publishes each mark here before it tests the row's
-lock tag. The key is the database, storage id and row number, and the entry
+lock tag. When the tag is busy, the writer takes its mark back before it waits,
+and publishes it again after (#2471). The key is the database, storage id and row number, and the entry
 holds the writing subtransaction's xid and the kind of deletion. A locker takes
 the tag, then reads this table, then the delete-vector catalog under a dirty
 snapshot. The flush writes the catalog row first and removes the entries after.

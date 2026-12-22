@@ -824,10 +824,17 @@ PgColumnarRowMarkAvailable(void)
  *		Publish the current subtransaction's mark of a row. False when the table
  *		is full even after a sweep: the caller then flushes its marks of the
  *		storage and calls PgColumnarRowMarkCountOverflow.
+ *
+ *		takeover: a writer the caller knows waits behind the caller's own row
+ *		lock, still before its tag test (PgColumnarRowTagHeldAgainst). Its entry
+ *		becomes the caller's. That writer gives its mark back when its test
+ *		fails, and its withdrawal removes only an entry that is still its own
+ *		(#2471 review, B3). InvalidTransactionId takes over nothing.
  */
 bool
 PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
-						 TransactionId *owner, Oid relid, bool *holders)
+						 TransactionId *owner, Oid relid, bool *holders,
+						 TransactionId takeover)
 {
 	TransactionId xid;
 	RowMarkKey	key;
@@ -876,6 +883,7 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
 		RowMarks->inUse++;
 	}
 	else if (!TransactionIdIsCurrentTransactionId(e->xid) &&
+			 !(TransactionIdIsValid(takeover) && TransactionIdEquals(e->xid, takeover)) &&
 			 TransactionIdIsInProgress(e->xid))
 	{
 		/*
@@ -1043,6 +1051,25 @@ PgColumnarRowMarkWithdraw(uint64 storageId, uint64 rowNumber)
 		nLocals--;
 		return;
 	}
+}
+
+/*
+ * PgColumnarRowMarkStillMine
+ *		Is this transaction's published mark of a row still its own entry? A
+ *		row lock's holder that wrote the row took it over while this writer
+ *		waited to test the holder's lock (#2471 review, B3). True when there is
+ *		no shared table.
+ */
+bool
+PgColumnarRowMarkStillMine(uint64 storageId, uint64 rowNumber)
+{
+	TransactionId xid;
+	uint8		kind;
+
+	if (RowMarks == NULL)
+		return true;
+	return PgColumnarRowMarkLookup(storageId, rowNumber, &xid, &kind, NULL) &&
+		TransactionIdEquals(xid, GetCurrentTransactionIdIfAny());
 }
 
 /*

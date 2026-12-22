@@ -20151,9 +20151,10 @@ Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The t
 | `test_stmtflush` | a finished statement's marks leave the table in its open transaction, and NOWAIT still gets 55P03 |
 | `test_subrb_used` | a rolled-back block's mark leaves the table: no entry is in use while the statement sleeps |
 | `test_takeover_mark_stays` | on a table with no unique index, a running writer's mark stays after a second writer of its row rolls back |
-| `test_pubfirst` | a writer waiting for a FOR SHARE holder has already published its mark |
+| `test_pubfirst` | a writer about to test a FOR SHARE holder's lock, paused at the `test` hold, has already published its mark |
+| `test_pubwait` | refused by that lock, the writer has taken its mark back while it waits (#2471 review, B3) |
 | `test_escw_heap_control` | a writer behind an escalated FOR KEY SHARE's gate, then the escalator locks its row, on heap: no deadlock |
-| `test_escw` | the same on pgcolumnar: 40P01, documented |
+| `test_escw` | the same on pgcolumnar: the writer, refused at the gate, takes its mark back, so no deadlock (40P01 before #2471 review, B3) |
 | `test_kc_heap_control` | a DELETE in a transaction that already wrote the table waits for a FOR KEY SHARE carried to the row in between, on heap |
 | `test_kc` | the same on pgcolumnar |
 | `test_dfol_heap_control` | FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, on heap |
@@ -20338,7 +20339,7 @@ DEF-2 (the same review): a committed non-key UPDATE replaces the followed versio
 - One writer-first pin-wait arm, added after the merge with `15fe279d`. The writer pauses at the `test` hold (after its publish, before its tag test). Then a `compact_rewrite` rewrites the row's group and stays open, and a FOR UPDATE waits for its pin. The writer must wait for the rewrite, not for the locker (`w:R`). With the tag kept (KEEPTAGPIN) it waits for the locker (`w:L`). Since `15fe279d`, the three arms above no longer reach the tag: their writer waits on the rewrite's xid at its publish (jdatcmd's flushed-mark wait; measured: `transactionid`, both on the fix and under KEEPTAGPIN). So KEEPTAGPIN no longer reddens them. They still guard STALEKIND.
 - One xid-wait arm. The writer pauses at the `test` value of `pgcolumnar.row_lock_count_hold`, after its publish and before its tag test. The locker waits on its xid. The DELETE then commits, and the FOR UPDATE finds no row, as on heap.
 - One follow arm. The same, with a FOR KEY SHARE that follows an open non-key UPDATE to its new version, which the same writer then deletes. The follow finds the version deleted, so no row.
-- One re-read arm. The follow waits on a savepoint's delete of the new version. The savepoint rolls back and the writer deletes the version again. The locker pauses at the `locker` hold after it takes the tag again, so the second delete is published first. The locker must read the marks again and wait for that writer. Before the second delete, the arm reads the locker paused at its retake holding three tags (`hold:yes`). That way the delete can't slip in between the locker's wake-up and its retake: CI hit that race once on `6829625d` (`w:timeout L:57014`).
+- One re-read arm. The follow waits on a savepoint's delete of the new version. The savepoint rolls back and the writer deletes the version again. The locker pauses at the `locker` hold after it takes the tag again, so the second delete tests after it. Since #2471 review B3 that writer takes its mark back when the locker's tag refuses it, so the locker is granted and the writer waits for it. Before the second delete, the arm reads the locker paused at its retake holding three tags (`hold:yes`). That way the delete can't slip in between the locker's wake-up and its retake: CI hit that race once on `6829625d` (`w:timeout L:57014`).
 - Three granted-after-wait pairs (review B1), each with a heap control. In each, the wait ends because the thing waited for rolls back, so the lock is granted. The tag taken again is then what makes a writer wait. A FOR UPDATE waits for an open `compact_rewrite`'s pin, which rolls back. On heap the same lock waits for an EXCLUSIVE table lock instead, since heap has no group pin. A non-key UPDATE then gets 55P03 under `lock_timeout`. A FOR UPDATE waits on an open DELETE, which rolls back, with the same check. A FOR KEY SHARE follows to a new version whose savepoint DELETE rolls back, and the writer commits. A key UPDATE and a DELETE of the new version then get 55P03, and a non-key UPDATE goes through: the lock is held in KEY SHARE, as heap's chain walk holds it.
 - One arm from review N2. After DEF-2 the follow can move on past a version that carries a committed non-key mark, and it keeps that version's tag across its next wait. A REPEATABLE READ writer whose snapshot still sees that version used to pass its publish and wait on the kept tag (class 114) until the follow's wait ended, and only then fail with 40001. Since #2425 the writer's check before it writes finds the row not live and fails it at once with 40001, as heap does.
 
@@ -20426,7 +20427,8 @@ Mutants, on the heads named, the PG 18 build, both harnesses with the same names
 | `test_pin_wait_writer_first` | a writer paused between publish and tag test waits for the rewrite, not for a later FOR UPDATE waiting for the rewrite's pin |
 | `test_xid_wait` | a FOR UPDATE waiting on a DELETE's xid holds no tag the DELETE waits on: the DELETE commits, the lock finds no row |
 | `test_follow_xid_wait` | the same in the follow, on the new version |
-| `test_follow_rereads_after_abort` | after the follow's writer aborts, the locker reads the marks again and waits for the next writer |
+| `test_follow_rereads_after_abort` | after the follow's writer aborts, the locker takes the tag again ahead of the next writer, which takes its mark back and waits for it |
+| `test_follow_rereads_for_a_writer_that_passed` | the locker pauses before its retake (the `retake` hold) while the next writer passes its tag test, so its re-read finds that writer and waits for it (NOREREAD) |
 | `test_probe_pin_heap` | heap control: a FOR UPDATE granted after a table-lock wait that rolled back makes a non-key UPDATE wait |
 | `test_probe_pin` | a FOR UPDATE granted after a pin wait whose rewrite rolled back makes a non-key UPDATE wait |
 | `test_probe_xid_heap` | heap control: a FOR UPDATE granted after an aborted DELETE makes a non-key UPDATE wait |
@@ -20602,6 +20604,14 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_pin_window_warm` | the same on pgcolumnar, while b's `compact_rewrite` holds the group's pin: a's second statement, whose liveness memo the first filled, acts on the moved row |
 | `test_rc_follow_pin_window_warm_premise` | premise: a's first statement waited for c and changed nothing. Both ran in one transaction on one group, and b's `compact_rewrite` is stopped holding the group's pin |
 | `test_rc_follow_pin_window_warm_class` | in both arms a's second statement waits for the group pin (class 116), not for a lock of the rewrite's writes |
+| `test_rc_follow_unique_window_heap_control` | heap: an UPDATE (`update`) or a partition-moving UPDATE (`move`) of row 1 waits for b's open UPDATE and acts on b's version once b commits |
+| `test_rc_follow_unique_window` | the same on pgcolumnar, where b pauses in its unique serialization (`pgcolumnar.row_lock_hold_ms`) holding row 1's identity bucket, before its publish: a passes its precheck, waits on the bucket and follows to b's version, not 40001 (#2471 review, B1) |
+| `test_rc_follow_unique_window_premise` | premise: in both arms a waits on b's identity bucket (class 104) while b pauses |
+| `test_rc_follow_unique_window_held` | once a's statement ends, its transaction open, a holds one identity bucket, the new version's: the dead version's went back when a followed |
+| `test_rc_follow_unique_window_rewrite_heap_control` | heap: a's UPDATE, stopped by `rf_pause()` after it read row 1, acts on the version b's non-key UPDATE of the same rows committed |
+| `test_rc_follow_unique_window_rewrite` | the same on pgcolumnar: a pauses in its unique serialization while b's `compact_rewrite` moves row 1 and commits, and a updates the moved row, not 40001 |
+| `test_rc_follow_holder_writes_heap_control` | heap: a holds a lock on row 1, by `FOR UPDATE` (`lock`, `test`) or by following b's UPDATE (`follow`), while c's UPDATE waits on it; a updates the row and c then updates a's version; each with a primary key and without (`_nopk`) |
+| `test_rc_follow_holder_writes` | the same on pgcolumnar, where c has published its mark and waits on a's row tag, or (`test`) pauses after its publish, before its tag test: no 40P01 between a's write and c's mark or identity bucket (#2471, B3) |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
 
 ## 463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage
