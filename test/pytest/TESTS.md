@@ -512,6 +512,7 @@ behaviour, the source of that number is named.
 - [464. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version](#464-test_ci_pyarrow_pinnedpy-every-pip-install-in-the-workflows-names-a-version)
 - [465. test_ttl_virtual_generated.py: set_options and expire refuse PG 18+ VIRTUAL generated ttl_column](#465-test_ttl_virtual_generatedpy-set_options-and-expire-refuse-pg-18-virtual-generated-ttl_column)
 - [466. test_ttl_fast_default.py: expire judges a row group older than the retention column by the column's missing value](#466-test_ttl_fast_defaultpy-expire-judges-a-row-group-older-than-the-retention-column-by-the-columns-missing-value)
+- [467. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results](#467-test_rr_key_sharepy-for-key-share-and-a-foreign-key-check-at-repeatable-read-after-a-concurrent-non-key-update-give-heaps-results)
 
 ## 1. How to read a test in here
 
@@ -20772,3 +20773,43 @@ Mutants of the fix on PG 18, the same checks red in both harnesses:
 | `test_set_default_later_to_now` | a later `SET DEFAULT now()` does not keep the expired old group |
 | `test_set_default_later_to_old` | a later `SET DEFAULT` to an expired value does not retire the old group |
 | `test_drop_default_later` | a later `DROP DEFAULT` does not keep the expired old group |
+## 467. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results
+
+The twin of `test/rr_key_share.sh`, with the same 49 check names (#2526). Connection a takes its snapshot. Another connection then commits a non-key `UPDATE` of a row, and a runs `SELECT ... FOR KEY SHARE` on it, or a child `INSERT` whose foreign-key check locks it the same way. A key share lock does not conflict with a non-key `UPDATE`. So heap locks the version a's snapshot sees, returns it, and carries the lock to the row's new version (`heap_lock_updated_tuple`). Columnar raised `40001` at `REPEATABLE READ` and `SERIALIZABLE`. Since the fix, `tuple_lock` reads the row's fate when a `FOR KEY SHARE` finds it gone at the latest snapshot. When a committed non-key `UPDATE` replaced it, the lock keeps its tag and pin on the version a sees, follows the forward pointer to the new version as for an open non-key `UPDATE`, and returns `TM_Ok` with a's row.
+
+While a is still open, connection b runs a statement on a thread against the row's new version. A wait is a `Lock` wait event on b's backend in `pg_stat_activity`, polled at most 100 times. Heap makes b's `DELETE` and key `UPDATE` wait for a, and lets b's non-key `UPDATE` through. After a's child `INSERT`, b's `DELETE` of the parent fails `23503`, both when b starts after a commits and when b starts before and waits. When a's own statement fails, the arm does not run b and reports `-` for b's part, so it is red and not skipped.
+
+The controls raise `40001` on both tables: the concurrent change was a key `UPDATE` or a `DELETE`, or the lock is `FOR SHARE`. At `READ COMMITTED` both tables lock the new version and return it. Every expected value was measured on heap first, on PG 18.
+
+On main's code (`fa08d1ec`), PG 18 and PG 15, both harnesses: the seven columnar arms at each of `REPEATABLE READ` and `SERIALIZABLE` are red, 14 in all. Every heap control, every columnar control and the crash check pass, 35 in all.
+
+The fix sits on #2516 (`855ecc45`). On that code with these tests, PG 18 debug and PG 15, both harnesses: the same 14 are red and 35 pass. With the fix all 49 pass. Mutants of the fix, PG 18 debug, both harnesses with the same names red:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| NEWROW | the lock follows to the new version and returns it, as at `READ COMMITTED` | 2: the old-row arm at each level |
+| NOCARRY | the lock is not carried to the new version | 6: b's `DELETE` and key `UPDATE` wait, and the parent `DELETE` during the child `INSERT` waits, at each level. Under it that `DELETE` removes the parent the child refers to |
+| STRONGCARRY | `FOR SHARE` takes the same path | 2: the `FOR SHARE` control at each level |
+
+One mutant survives. NEWROWSLOT fills the lock's slot with the new version but keeps the old version's lock. No arm sees it. `LockRows` reads the lock's slot only for EvalPlanQual, which runs only after a lock sets `traversed`, and that never happens at `REPEATABLE READ`. It returns the row the scan read. The foreign-key check reads no column of the row.
+
+### Every test
+
+Each test runs on heap and on columnar at `REPEATABLE READ` and at `SERIALIZABLE`, except the `READ COMMITTED` pair and the crash check. A heap run's name starts `heap control: `, and a columnar control's starts `control: `.
+
+| test | what it holds |
+| --- | --- |
+| `test_key_share_returns_old_row` | `FOR KEY SHARE` after another session's committed non-key `UPDATE` returns the old row |
+| `test_child_insert_commits` | a child `INSERT` after another session's committed non-key `UPDATE` of the parent commits |
+| `test_delete_waits_for_locker` | after that `FOR KEY SHARE`, another session's `DELETE` of the row waits for the locker and then deletes it |
+| `test_key_update_waits_for_locker` | after that `FOR KEY SHARE`, another session's key `UPDATE` of the row waits for the locker and then updates it |
+| `test_non_key_update_does_not_wait` | after that `FOR KEY SHARE`, another session's non-key `UPDATE` of the row does not wait |
+| `test_parent_delete_after_child_commit_fails` | after that child `INSERT` commits, another session's `DELETE` of the parent fails `23503` |
+| `test_parent_delete_during_child_insert_waits_then_fails` | a `DELETE` of the parent started before that child `INSERT` commits waits, then fails `23503` |
+| `test_control_key_update_raises` | control: `FOR KEY SHARE` after another session's committed key `UPDATE` raises `40001` |
+| `test_control_delete_raises` | control: `FOR KEY SHARE` after another session's committed `DELETE` raises `40001` |
+| `test_control_for_share_raises` | control: `FOR SHARE` after another session's committed non-key `UPDATE` raises `40001` |
+| `test_control_child_after_key_update_raises` | control: a child `INSERT` after another session's committed key `UPDATE` of the parent raises `40001` |
+| `test_read_committed_key_share_new_row` | control: at `READ COMMITTED`, `FOR KEY SHARE` after another session's committed non-key `UPDATE` returns the new row |
+| `test_read_committed_child_insert_commits` | control: at `READ COMMITTED`, a child `INSERT` after another session's committed non-key `UPDATE` of the parent commits |
+| `test_rr_key_share_no_crash` | no backend was terminated by a signal |
