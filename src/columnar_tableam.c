@@ -142,6 +142,7 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"gate", PGCOLUMNAR_COUNT_HOLD_GATE, false},
 	{"rewritten", PGCOLUMNAR_COUNT_HOLD_REWRITTEN, false},
 	{"retake", PGCOLUMNAR_COUNT_HOLD_RETAKE, false},
+	{"refused", PGCOLUMNAR_COUNT_HOLD_REFUSED, false},
 	{"premark", PGCOLUMNAR_COUNT_HOLD_PREMARK, false},
 	{NULL, 0, false}
 };
@@ -4246,23 +4247,31 @@ pgcolumnar_flushed_mark_writer(Relation rel, uint64 storageId, uint64 rowNumber)
 }
 
 /*
- * The wait itself. It returns the writer when it committed and the row is no
+ * The wait itself, and the row's liveness after it. True when the row is no
  * longer live (E4: the caller takes its mark back and reports the row's fate),
- * InvalidTransactionId otherwise.
+ * with *gone the writer waited for, if one committed.
+ *
+ * THE COMMITTED WRITER (#2471 review, B6). A writer that changed the row and
+ * committed after this one's precheck and before its publish leaves no entry
+ * and no open flushed mark: nothing here waits, and the publish alone cannot
+ * see it. So the row's liveness is read again whether or not there was a
+ * writer to wait for. Its memo answers from the precheck's read unless a
+ * transaction ended since, which is the case it is there for.
  */
-static TransactionId
+static bool
 pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
-							 ItemPointer tid, XLTW_Oper oper)
+							 ItemPointer tid, XLTW_Oper oper, TransactionId *gone)
 {
 	TransactionId xwait = pgcolumnar_flushed_mark_writer(rel, storageId, rowNumber);
 
-	if (!TransactionIdIsValid(xwait))
-		return InvalidTransactionId;
-	XactLockTableWait(xwait, rel, tid, oper);
-	if (TransactionIdDidCommit(xwait) &&
-		!pgcolumnar_write_live(rel, storageId, rowNumber))
-		return xwait;
-	return InvalidTransactionId;
+	*gone = InvalidTransactionId;
+	if (TransactionIdIsValid(xwait))
+	{
+		XactLockTableWait(xwait, rel, tid, oper);
+		if (TransactionIdDidCommit(xwait))
+			*gone = xwait;
+	}
+	return !pgcolumnar_write_live(rel, storageId, rowNumber);
 }
 
 /*
@@ -4270,16 +4279,20 @@ pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
  *		Publish a writer's mark of a row in the shared table (#2095, section 5).
  *		A full table makes the writer flush its marks of this relation instead,
  *		which writes the row's mark to the catalog, where a dirty read finds it.
+ *		*dead: the row is no longer live, and the caller takes its mark back and
+ *		reports the row's fate (#2425, E4), with *gone the writer that committed
+ *		it, when this one waited for it.
  */
 static bool
 pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 						ItemPointer tid, XLTW_Oper oper, bool *holders,
-						TransactionId *gone)
+						bool *dead, TransactionId *gone)
 {
 	TransactionId owner;
 	TransactionId takeover = InvalidTransactionId;
 	uint64		storageId = PgColumnarStorageId(rel);
 
+	*dead = false;
 	*gone = InvalidTransactionId;
 	PgColumnarRowCountBeforeWrite();
 	for (;;)
@@ -4291,11 +4304,26 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 									 &owner, RelationGetRelid(rel), holders,
 									 takeover))
 		{
-			*gone = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
+			*dead = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid,
+												 oper, gone);
 			return true;
 		}
 		if (!TransactionIdIsValid(owner))
 			break;				/* the table is full */
+		/* a test pauses here, refused and not yet looking the owner up */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_REFUSED);
+
+		/*
+		 * #2471 review, B5: the owner's entry is gone, or another's. The owner
+		 * took its mark back (it may wait for this transaction's lock of the
+		 * row, and waiting for it would close a cycle), flushed it to the
+		 * catalog, or ended. Publish again: a flushed mark is waited for
+		 * after the publish, and a writer that committed is met by the
+		 * liveness read there (B6).
+		 */
+		if (!PgColumnarRowMarkLookup(storageId, rowNumber, &oxid, &okind, NULL) ||
+			!TransactionIdEquals(oxid, owner))
+			continue;
 
 		/*
 		 * #2471 review, B3: an owner that waits for this transaction's lock of
@@ -4303,8 +4331,6 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 		 * would close a cycle: take its entry over instead.
 		 */
 		if (!TransactionIdEquals(owner, takeover) &&
-			PgColumnarRowMarkLookup(storageId, rowNumber, &oxid, &okind, NULL) &&
-			TransactionIdEquals(oxid, owner) &&
 			PgColumnarRowTagHeldAgainst(rel, rowNumber, okind))
 		{
 			takeover = owner;
@@ -4322,12 +4348,13 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 		if (TransactionIdDidCommit(owner) &&
 			!pgcolumnar_write_live(rel, storageId, rowNumber))
 		{
+			*dead = true;
 			*gone = owner;
 			return false;
 		}
 	}
-	*gone = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
-	if (TransactionIdIsValid(*gone))
+	*dead = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper, gone);
+	if (*dead)
 		return false;			/* not flushed: the caller takes it back */
 	/* a mark in the catalog: the holders are not known, so test as before */
 	*holders = true;
@@ -4434,6 +4461,7 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		bool		bucket = false;
 		bool		passed;
 		TransactionId gone;
+		bool		dead;
 		bool		published;
 #if PG_VERSION_NUM >= 190000
 		bool		moving = (options & TABLE_DELETE_CHANGING_PARTITION) != 0;
@@ -4480,8 +4508,8 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 
 		/* #2095: mark and publish first, then wait for the row's lockers (section 4) */
 		published = pgcolumnar_publish_mark(rel, rowNumber, kind, tid, XLTW_Delete,
-											&holders, &gone);
-		if (TransactionIdIsValid(gone))
+											&holders, &dead, &gone);
+		if (dead)
 		{
 			/* #2425 E4: a writer that committed after the precheck */
 			PgColumnarUnmarkRowDeleted(rel, rowNumber);
@@ -4556,6 +4584,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	bool		published;
 	bool		holders4d = true;
 	bool		hasUnique;
+	bool		dead;
 	TransactionId gone;
 
 	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
@@ -4642,8 +4671,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 
 		/* mark and publish first, then wait for the row's lockers (section 4) */
 		published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind, otid,
-											XLTW_Update, &holders4d, &gone);
-		if (TransactionIdIsValid(gone))
+											XLTW_Update, &holders4d, &dead, &gone);
+		if (dead)
 		{
 			/* #2425 E4: a writer that committed after the precheck */
 			PgColumnarUnmarkRowDeleted(rel, oldRowNumber);
@@ -9847,7 +9876,7 @@ _PG_init(void)
 
 	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
 							 "Dev/test: the step 4d, step 5, #2461 or gate point that pauses for row_lock_hold_ms.",
-							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again. premark: a DELETE or UPDATE after its check found the row live, before it pins the row's group to mark it.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again. refused: a DELETE or UPDATE whose publish another writer's mark refused, before it looks that mark up. premark: a DELETE or UPDATE after its check found the row live, before it pins the row's group to mark it.",
 							 &pgcolumnar_row_lock_count_hold,
 							 PGCOLUMNAR_COUNT_HOLD_NONE,
 							 pgcolumnar_count_hold_options,

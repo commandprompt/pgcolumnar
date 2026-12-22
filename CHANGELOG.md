@@ -1263,9 +1263,11 @@ true until the next version shipped.
   ADD COLUMN` added the retention column, when the default given there is past the
   retention (#2538). Such a group stores no value for the column, and `expire`
   kept it forever. On a table where that applies, the next `expire` can drop
-  groups it kept before. The maintenance daemon's `expire` does the same. It
-  still keeps a group whose value is inside the retention, or is NULL because the
-  column was added with no default.
+  groups it kept before. The maintenance daemon's `expire` does the same. A
+  column added with `DEFAULT now()` is such a case: every older row holds the
+  time of the `ALTER TABLE`, and expires once the retention has passed since
+  then. `expire` still keeps a group whose value is inside the retention, or is
+  NULL because the column was added with no default.
 - `ALTER TABLE` and `ALTER MATERIALIZED VIEW` with multiple `SET (...)` /
   `RESET (...)` subcommands on pgColumnar storage options now execute those
   subcommands in statement order (#2536). Previously, `PgColumnarOptionsBefore`

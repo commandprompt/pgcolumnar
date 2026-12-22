@@ -146,6 +146,10 @@ takes the storage pin instead of more group pins.
   Since #2471 (review, B3) W tests the gate without waiting first. Refused, it
   takes its mark back and only then waits (section 5). So E locks row 1, and
   both commit, as on heap. On heap W does not wait, and E waits for W.
+  The cycle is gone while the shared table of marks has room. When it is
+  full, W writes its mark to the catalog, and a mark there cannot be taken
+  back. So W waits at the gate with its mark, E waits on that mark, and the
+  40P01 remains (#2471 review).
 - Below the budget, the same cycle could form on a row's tag (#2461). A
   locker that held its fresh tag across a wait (the group pin, or
   `XactLockTableWait` on a writer, in the first row or in the follow) made a
@@ -261,7 +265,22 @@ A delete-vector mark is buffered in the writer's memory until statement end
   the gates and the tag does not wait. When that test passes and its entry is
   still its own, it writes. Otherwise it takes its mark back, gives back an
   identity bucket it took fresh, and waits for the tag. Then it starts the
-  row again: it reads the row, marks, publishes and tests once more.
+  row again: it reads the row, marks, publishes and tests once more. Heap's
+  updater holds nothing on the row while it waits for a row lock either.
+- **A writer whose mark is taken back meets no wait (#2471 review, B5).**
+  A holder's publish can be refused by a writer's entry that is gone by the
+  time the holder looks it up. That writer took its mark back and may wait
+  for the holder's tag, so waiting for its transaction would close a cycle
+  (40P01). The holder publishes again instead. If the writer had flushed
+  its mark, the publish succeeds and the holder waits for it after the
+  publish. If the writer committed, the liveness read below meets it.
+- **A writer that committed before the publish (#2471 review, B6).** At READ
+  COMMITTED a writer passes its precheck, and another writer then changes the
+  row and commits. The publish then finds no entry and no open flushed mark,
+  so nothing waits. Before, the first writer went on and its flush raised
+  40001, where heap follows the row. Now every publish reads the row's
+  liveness once more. A row that is gone is taken back and reported, as at
+  the precheck.
 - Before, a writer kept its mark and its bucket while it waited. A holder of
   the tag that then wrote the row waited on that writer. The writer waited
   on the holder's tag, so the two deadlocked. Measured with 4 sessions that
