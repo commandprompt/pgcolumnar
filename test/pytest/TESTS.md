@@ -20098,7 +20098,7 @@ Removal proof, PG 18, both harnesses with the same names and the same values. On
 
 ## 456. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
-The twin of `test/row_locking_conc.sh`, with the same 93 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
+The twin of `test/row_locking_conc.sh`, with the same 99 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
 The arms cover P: a locker waits for a running statement's marks, and with the table full, where the overflow count must rise. Another writer's 16 marks fill the table while a second writer, on another table, updates one row. The table must read 16 entries in use, and the second writer's mark must overflow it once. A FOR KEY SHARE inside a running statement leaves no orphan. A READ COMMITTED locker whose snapshot predates the writer's commit gets 40001, not the old row. A row updated in a rolled-back block of a running statement is not locked. The nested UPDATE fails itself, so its mark is never flushed to the catalog and stays in the table. A terminated writer's entries are gone. The terminated backend runs its abort, so this pins the abort's cleanup, not a sweep.
 
@@ -20111,6 +20111,8 @@ Batch 4, steps 2 and 3, on `df8dea45`, PG 18, both harnesses with the same names
 One mutant survives by design. Without the sweep of entries whose transaction has ended (NOSWEEP), every check still passes. The sweep is a backup: each way a transaction ends already forgets its own marks, and the three mutants above prove each of those paths. It is there for a backend that dies without running its abort.
 
 Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The two flushed-mark arms: a writer whose row an open DELETE marked and flushed waits for that DELETE's xid, then gets 40001 when it commits. Without the wait (NOFLUSHWAIT) a writer waits on the delete-vector lock, and `index_only` deadlocks. NOFLUSHWAIT and NOBUSY redden both arms, and NOCOUNT reddens the second, whose flush happens while the writer pauses. Two ordering mutants survive, because no hold point reaches their windows. COUNTAFTER reads the flush count after the lock test. COUNTEARLY raises it before the flush takes its group locks. Comments at both call sites name the order.
+
+The #2471 review, FULLDEADNORET, PG 18 with assertions, both harnesses with the same names. Another writer's 16 marks fill the table. B's UPDATE or DELETE of row 1, on a table with no unique index, passes its precheck and pauses at the `publish` hold. A's UPDATE of the row commits meanwhile. B's publish is refused, and the liveness read after it finds the row gone. B must take its mark back unflushed and follow A's version, as heap does. With the take-back's return removed, B flushes its mark, the flush meets A's committed mark, and B gets 40001. That mutant reddens the two pgcolumnar arms and the usage arm, which then counts 1 overflow flush, not 2.
 
 ### Every test
 
@@ -20125,6 +20127,11 @@ Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The t
 | `test_two_writers_heap_control` | another writer's 16 marks fill the table; NOWAIT on a second writer's row of another table gives 55P03, on heap |
 | `test_two_writers` | the same on pgcolumnar |
 | `test_two_writers_usage` | Y's 16 marks fill the table, and X's mark overflows it once |
+| `test_full_dead_update_heap_control` | an UPDATE that passed its precheck while another UPDATE of the row committed follows the new version, on heap |
+| `test_full_dead_update` | the same on pgcolumnar, with the table full |
+| `test_full_dead_delete_heap_control` | a DELETE that passed its precheck while an UPDATE of the row committed deletes the new version, on heap |
+| `test_full_dead_delete` | the same on pgcolumnar, with the table full |
+| `test_full_dead_usage` | both writers paused at the publish, and each arm overflowed the table twice: A's flush and B's write of the new version |
 | `test_esc_rewrite_heap_control` | a rewrite waits for an escalated locker of 1490 rows, on heap |
 | `test_esc_rewrite` | compact_rewrite skips the escalated locker's storage |
 | `test_reclaim` | a terminated writer's entries are reclaimed: no overflow flush for the next writer |

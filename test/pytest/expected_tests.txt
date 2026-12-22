@@ -3328,4 +3328,4 @@ guard_tests 973
 # #2471 testdel arms: 11439 + 4 (test_rc_follow.py: the DELETE takeover arm, with and without a primary key, and their heap controls) = 11443.
 # #2471 review B5, B6, E4NOBUCKET: 11443 + 18 (test_rc_follow.py: three refused-publish holder arms, four commit-window
 # arms and two bucket give-back arms, each with heap's control) = 11461. Collected: 12434 - 973 guard tests.
-cluster_tests 11461
+cluster_tests 11466
