@@ -1469,6 +1469,43 @@ PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber, LockTupleMode mode)
  *		PgColumnarRowTagTestWrite holding neither, and starts its write again,
  *		as heap's writer waits for a locker before it sets xmax.
  */
+static bool
+held_any_mode(const LOCKTAG *tag)
+{
+	LOCKMODE	lm;
+
+	for (lm = 1; lm <= MaxLockMode; lm++)
+	{
+#if PG_VERSION_NUM >= 170000
+		if (LockHeldByMe(tag, lm, false))
+#else
+		if (LockHeldByMe(tag, lm))
+#endif
+			return true;
+	}
+	return false;
+}
+
+/*
+ * try_test
+ *		Take and release tag in lockmode without waiting. Refused, but holding
+ *		a lock on tag already, wait instead: through PG 16 the lock manager
+ *		refuses a no-wait request that conflicts only with the queue, which a
+ *		waiting request would jump (ProcSleep), and the writer would take its
+ *		mark back and try again forever. The holder is this transaction, so
+ *		that wait is at most a wait behind its own lock's queue, which the
+ *		deadlock detector sees.
+ */
+static LockAcquireResult
+try_test(const LOCKTAG *tag, LOCKMODE lockmode)
+{
+	LockAcquireResult r = LockAcquire(tag, lockmode, false, true);
+
+	if (r == LOCKACQUIRE_NOT_AVAIL && held_any_mode(tag))
+		r = LockAcquire(tag, lockmode, false, false);
+	return r;
+}
+
 bool
 PgColumnarRowTagTestWriteTry(Relation rel, uint64 rowNumber, LockTupleMode mode)
 {
@@ -1485,7 +1522,7 @@ PgColumnarRowTagTestWriteTry(Relation rel, uint64 rowNumber, LockTupleMode mode)
 		if (!row_modes_conflict(mode, (LockTupleMode) m))
 			continue;
 		row_mode_gate_tag(&gate, storageId, (LockTupleMode) m);
-		switch (LockAcquire(&gate, RowExclusiveLock, false, true))
+		switch (try_test(&gate, RowExclusiveLock))
 		{
 			case LOCKACQUIRE_NOT_AVAIL:
 				return false;
@@ -1498,7 +1535,7 @@ PgColumnarRowTagTestWriteTry(Relation rel, uint64 rowNumber, LockTupleMode mode)
 				break;
 		}
 	}
-	switch (LockAcquire(&rowTag, lockmode, false, true))
+	switch (try_test(&rowTag, lockmode))
 	{
 		case LOCKACQUIRE_NOT_AVAIL:
 			return false;
