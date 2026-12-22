@@ -868,14 +868,27 @@ typedef struct RewriteMap
 	int64	   *pairs;
 	Size		n;
 	Size		max;
-	bool		sorted;
+	bool		sorted;			/* pairs ascend by old row */
+	uint64		minOld;			/* the least and greatest old row added */
+	uint64		maxOld;
 } RewriteMap;
 
+/*
+ * expected: how many pairs the rewrite will add at most, as far as the caller
+ * knows (0: unknown). Allocating them once spares the doublings' copies of a
+ * million-row map (#2524); rewrite_map_add still grows past it.
+ */
 static void
-rewrite_map_begin(RewriteMap *m)
+rewrite_map_begin(RewriteMap *m, Size expected)
 {
 	memset(m, 0, sizeof(*m));
 	m->on = PgColumnarRowForwardPresent();
+	if (m->on && expected > 0)
+	{
+		m->max = expected;
+		m->pairs = MemoryContextAllocHuge(CurrentMemoryContext,
+										  sizeof(int64) * 2 * m->max);
+	}
 }
 
 static void
@@ -890,10 +903,22 @@ rewrite_map_add(RewriteMap *m, uint64 oldRow, uint64 newRow)
 			? MemoryContextAllocHuge(CurrentMemoryContext, sizeof(int64) * 2 * m->max)
 			: repalloc_huge(m->pairs, sizeof(int64) * 2 * m->max);
 	}
+	/* a rewrite that reads one group in order adds its pairs sorted (#2524) */
+	if (m->n == 0)
+	{
+		m->sorted = true;
+		m->minOld = m->maxOld = oldRow;
+	}
+	else
+	{
+		if (oldRow <= (uint64) m->pairs[2 * (m->n - 1)])
+			m->sorted = false;
+		m->minOld = Min(m->minOld, oldRow);
+		m->maxOld = Max(m->maxOld, oldRow);
+	}
 	m->pairs[2 * m->n] = (int64) oldRow;
 	m->pairs[2 * m->n + 1] = (int64) newRow;
 	m->n++;
-	m->sorted = false;
 }
 
 static int
@@ -905,26 +930,91 @@ rewrite_pair_cmp(const void *a, const void *b)
 	return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0;
 }
 
+/*
+ * Sort the pairs by old row, once. recluster adds them in its sort's order, so
+ * they arrive shuffled, but their old rows are distinct and fill most of
+ * [minOld, maxOld] (the live rows of the groups it read). Placing each pair at
+ * its old row's slot sorts them in one pass, where qsort cost recluster about
+ * 170 ms per million rows (#2524). A sparse map falls back to qsort.
+ */
+static void
+rewrite_map_sort(RewriteMap *m)
+{
+	uint64		span;
+
+	if (m->sorted || m->n < 2)
+	{
+		m->sorted = true;
+		return;
+	}
+	span = m->maxOld - m->minOld + 1;
+	if (span <= (uint64) m->n * 4)
+	{
+		int64	   *slot = MemoryContextAllocHuge(CurrentMemoryContext,
+												  sizeof(int64) * span);
+		Size		i;
+		Size		k = 0;
+
+		/* row numbers are below 2^63, so -1 marks an empty slot */
+		memset(slot, 0xff, sizeof(int64) * span);
+		for (i = 0; i < m->n; i++)
+		{
+			uint64		o = (uint64) m->pairs[2 * i] - m->minOld;
+
+			Assert(slot[o] == -1);	/* each old row is added once */
+			slot[o] = m->pairs[2 * i + 1];
+		}
+		for (i = 0; i < span; i++)
+		{
+			if (slot[i] == -1)
+				continue;
+			m->pairs[2 * k] = (int64) (m->minOld + i);
+			m->pairs[2 * k + 1] = slot[i];
+			k++;
+		}
+		Assert(k == m->n);
+		pfree(slot);
+	}
+	else
+		qsort(m->pairs, m->n, sizeof(int64) * 2, rewrite_pair_cmp);
+	m->sorted = true;
+}
+
+/* the first pair whose old row is at least row (the pairs are sorted) */
+static Size
+rewrite_map_lower_bound(const RewriteMap *m, uint64 row)
+{
+	Size		lo = 0;
+	Size		hi = m->n;
+
+	while (lo < hi)
+	{
+		Size		mid = lo + (hi - lo) / 2;
+
+		if ((uint64) m->pairs[2 * mid] < row)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
 /* store the map of one group, before it is retired; snap is the rewrite's */
 static void
 rewrite_map_write(RewriteMap *m, uint64 storageId, uint64 groupNumber,
 				  uint64 firstRow, uint64 rowCount, Snapshot snap)
 {
-	Size		lo = 0;
+	Size		lo;
 	Size		hi;
 
 	if (!m->on)
 		return;
-	if (!m->sorted && m->n > 1)
-		qsort(m->pairs, m->n, sizeof(int64) * 2, rewrite_pair_cmp);
-	m->sorted = true;
+	rewrite_map_sort(m);
 
-	/* the group's pairs: old rows in [firstRow, firstRow + rowCount) */
-	while (lo < m->n && (uint64) m->pairs[2 * lo] < firstRow)
-		lo++;
-	hi = lo;
-	while (hi < m->n && (uint64) m->pairs[2 * hi] < firstRow + rowCount)
-		hi++;
+	/* the group's pairs: old rows in [firstRow, firstRow + rowCount), found by
+	 * binary search, as a scan from 0 per group costs groups x rows (#2524) */
+	lo = rewrite_map_lower_bound(m, firstRow);
+	hi = rewrite_map_lower_bound(m, firstRow + rowCount);
 	PgColumnarRowForwardWriteMap(storageId, groupNumber, firstRow, rowCount,
 								 m->pairs + 2 * lo, (int) (hi - lo),
 								 PgColumnarCatalogSnapshot(snap));
@@ -983,7 +1073,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, &groupNumber, 1));
 	ws = PgColumnarGetWriteState(rel);
-	rewrite_map_begin(&map);
+	rewrite_map_begin(&map, (Size) rowCount);
 
 	/*
 	 * Stream the group rather than fetching its rows one at a time.
@@ -1334,6 +1424,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	int			stripeMark;
 	AttrNumber	oldAtt = (AttrNumber) (natts + 2);	/* #2425 M1: the old row number */
 	RewriteMap	map;
+	uint64		nSorted = 0;	/* rows put into tsort, the map's pairs */
 
 	refuse_rewrite_with_pending_triggers(rel);
 
@@ -1507,6 +1598,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 		ExecStoreVirtualTuple(putSlot);
 		tuplesort_puttupleslot(tsort, putSlot);
 		ExecClearTuple(putSlot);
+		nSorted++;
 	}
 	PgColumnarEndRead(readState);
 	pfree(byRow);
@@ -1537,7 +1629,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	 * only the tail from here on belongs to us.
 	 */
 	stripeMark = PgColumnarWriteStateStripeCount(writeState);
-	rewrite_map_begin(&map);
+	rewrite_map_begin(&map, (Size) nSorted);
 	PG_TRY();
 	{
 		while (tuplesort_gettupleslot(tsort, true, false, augSlot, NULL))
@@ -1950,7 +2042,13 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 	snap = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snap);
 	refuse_rewrite_past_snapshot(rel, storageId, snap, groups, k);
-	rewrite_map_begin(&map);
+	{
+		Size		expected = 0;
+
+		for (i = 0; i < k; i++)
+			expected += (Size) rowCounts[i];
+		rewrite_map_begin(&map, expected);
+	}
 
 	/*
 	 * The groups written below record the newest source among the run's groups

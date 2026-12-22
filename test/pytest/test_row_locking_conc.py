@@ -242,6 +242,49 @@ def _twowriters(dsn, t, am):
     return r
 
 
+def _fulldead(dsn, t, am, op):
+    """#2471 review, FULLDEADNORET, as the shell's fulldead. Y's 16 marks fill the table.
+    B's UPDATE (op update) or DELETE (op delete) of row 1 of another table, with no unique
+    index, passes its precheck and pauses at the 'publish' hold, while A's UPDATE of row 1
+    commits. B's publish is refused, the table being full, and the liveness read after it
+    finds row 1 gone: B takes its mark back unflushed and follows A's version, as heap's
+    writer does. A B that flushed its mark anyway met A's committed one and raised 40001.
+    On heap B runs at once and A follows it: both add 1, so the row is the same either way.
+    -> "a:<A's outcome> b:<B's outcome>|<row 1>" """
+    rl1._fresh(dsn, f"{t}x", am, "nokey")
+    rl1._fresh(dsn, f"{t}y", am)
+    errs = {}
+    y = _bg(dsn, f"{t}y", [SLEEPUP.format(t=f"{t}y", lo=1, hi=16, s=30), "ROLLBACK"], errs)
+    if not _asleep(dsn, f"{t}y"):
+        y.join(60)
+        return f"writer Y never slept: {errs.get(f'{t}y', '')}"
+    ov0 = rl1._read(dsn, OVQ)
+    bsql = (f"DELETE FROM {t}x WHERE id = 1" if op == "delete"
+            else f"UPDATE {t}x SET v = v + 1 WHERE id = 1")
+    b = _bg(dsn, f"{t}b", ["SET pgcolumnar.row_lock_hold_ms = 2000",
+                           "SET pgcolumnar.row_lock_count_hold = 'publish'", bsql, "COMMIT"], errs)
+    held = "no"
+    for _ in range(200):
+        if rl1._read(dsn, f"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rl_{t}b' "
+                          "AND wait_event_type = 'Extension'") == "1":
+            held = "yes"
+            break
+        if not b.is_alive():
+            break
+        time.sleep(0.05)
+    ao = _state(dsn, f"UPDATE {t}x SET v = v + 1 WHERE id = 1")
+    b.join(60)
+    bo = errs.get(f"{t}b", "ok")
+    ov1 = rl1._read(dsn, OVQ)
+    rl1._read(dsn, f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_{t}y'")
+    y.join(60)
+    if am == "pgcolumnar":
+        tail = "" if ov1 else " (no usage function)"
+        USAGE[f"fd_{op}"] = f"held={held} overflows={int(ov1 or 0) - int(ov0 or 0)}{tail}"
+    row = rl1._read(dsn, f"SELECT count(*) || chr(58) || coalesce(min(v), -1) FROM {t}x WHERE id = 1")
+    return f"a:{ao} b:{bo}|{row}"
+
+
 def _keyshare(dsn, t, am):
     """W updates rows 1..100, not the key, in a sleeping statement; a inserts a child of
     row 1 meanwhile -> "<a's wait>|<a's outcome>|<orphans> orphans" """
@@ -812,6 +855,10 @@ def rlc(pgc_cluster):
         for am in ("heap", "pgcolumnar"):
             r[("two", am)] = _twowriters(dsn, f"tw_{am[0]}", am)
         r["tw_usage"] = USAGE.get("tw", "not measured")
+        for op in ("update", "delete"):
+            for am in ("heap", "pgcolumnar"):
+                r[("fulldead_" + op, am)] = _fulldead(dsn, f"fd{op[0]}_{am[0]}", am, op)
+        r["fd_usage"] = " ".join(f"{op}:{USAGE.get('fd_' + op, 'not measured')}" for op in ("update", "delete"))
         r["reclaim"] = _reclaim(dsn)
         r["reclaim_gone"] = USAGE.get("r1", "") or "none"
         r["stmtflush"] = _stmtflush(dsn)
@@ -979,6 +1026,31 @@ def test_two_writers(rlc, expect):
 def test_two_writers_usage(rlc, expect):
     expect.text(rlc["tw_usage"], "in use=16 overflows=1",
                 "writer Y's 16 marks fill the 16-entry table, and writer X's mark overflows it once")
+
+
+def test_full_dead_update_heap_control(rlc, expect):
+    expect.text(rlc[("fulldead_update", "heap")], "a:ok b:ok|1:2",
+                "heap control: with the table full, an UPDATE that passed its precheck while another UPDATE of the row committed follows the new version")
+
+
+def test_full_dead_update(rlc, expect):
+    expect.text(rlc[("fulldead_update", "pgcolumnar")], "a:ok b:ok|1:2",
+                "with the table full, an UPDATE that passed its precheck while another UPDATE of the row committed follows the new version")
+
+
+def test_full_dead_delete_heap_control(rlc, expect):
+    expect.text(rlc[("fulldead_delete", "heap")], "a:ok b:ok|0:-1",
+                "heap control: with the table full, a DELETE that passed its precheck while an UPDATE of the row committed deletes the new version")
+
+
+def test_full_dead_delete(rlc, expect):
+    expect.text(rlc[("fulldead_delete", "pgcolumnar")], "a:ok b:ok|0:-1",
+                "with the table full, a DELETE that passed its precheck while an UPDATE of the row committed deletes the new version")
+
+
+def test_full_dead_usage(rlc, expect):
+    expect.text(rlc["fd_usage"], "update:held=yes overflows=2 delete:held=yes overflows=2",
+                "the full table's UPDATE and DELETE each paused at the publish, and only A's flush and B's write of the new version overflowed it")
 
 
 def test_esc_rewrite_heap_control(rlc, expect):
