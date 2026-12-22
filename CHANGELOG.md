@@ -1231,6 +1231,13 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- `pgcolumnar.expire` now retires a row group written before `ALTER TABLE ...
+  ADD COLUMN` added the retention column, when the default given there is past the
+  retention (#2538). Such a group stores no value for the column, and `expire`
+  kept it forever. On a table where that applies, the next `expire` can drop
+  groups it kept before. The maintenance daemon's `expire` does the same. It
+  still keeps a group whose value is inside the retention, or is NULL because the
+  column was added with no default.
 - `ALTER TABLE` and `ALTER MATERIALIZED VIEW` with multiple `SET (...)` /
   `RESET (...)` subcommands on pgColumnar storage options now execute those
   subcommands in statement order (#2536). Previously, `PgColumnarOptionsBefore`
