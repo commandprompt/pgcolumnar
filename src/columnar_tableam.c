@@ -141,6 +141,8 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"test", PGCOLUMNAR_COUNT_HOLD_TEST, false},
 	{"gate", PGCOLUMNAR_COUNT_HOLD_GATE, false},
 	{"rewritten", PGCOLUMNAR_COUNT_HOLD_REWRITTEN, false},
+	{"retake", PGCOLUMNAR_COUNT_HOLD_RETAKE, false},
+	{"refused", PGCOLUMNAR_COUNT_HOLD_REFUSED, false},
 	{NULL, 0, false}
 };
 
@@ -3926,6 +3928,18 @@ static bool pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber
  * the abort of a subtransaction with an xid raises the completion count too
  * (XidCacheRemoveRunningXids, procarray.c, PG 15 to 19), so the count alone
  * already invalidates the memo (#2471 review).
+ *
+ * AN OPEN REWRITE'S PIN (#2471 review, B2). An online rewrite takes a group's
+ * pin before it commits, which moves no completion count, and a writer must
+ * wait for that pin (E2) however it knows the group. So the memo keeps the
+ * count of group pins rewrites have taken (PgColumnarRowMarkRewritePinCount),
+ * read before the pin pass that precedes its read, and is used only while
+ * that count stands. A rewrite counts once it holds the pin, so a pin held
+ * before the count was read is one the pass waited for, and one granted after
+ * it moves the count and sends the next row to the pass. The count is shared
+ * by every table: a rewrite elsewhere costs one read of the group per pin.
+ * Uncontended, the check is one atomic load. 64 bits do not wrap. Without the
+ * shared table (no shared_preload_libraries) there is no count, and no memo.
  */
 static struct
 {
@@ -3933,6 +3947,7 @@ static struct
 	LocalTransactionId lxid;
 	SubTransactionId subid;
 	uint64		completions;
+	uint64		rewritePins;
 	uint64		storageId;
 	uint64		firstRow;
 	uint64		rowCount;
@@ -3951,6 +3966,7 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 {
 	Snapshot	latest = GetLatestSnapshot();
 	uint64		completions = latest->snapXactCompletionCount;
+	uint64		rewritePins = PgColumnarRowMarkRewritePinCount();
 	NativeRowGroupMetadata *rg;
 	Snapshot	catalog;
 	List	   *marks;
@@ -3962,6 +3978,7 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 		write_live_memo.lxid == PGC_TAM_MY_LXID &&
 		write_live_memo.subid == GetCurrentSubTransactionId() &&
 		write_live_memo.completions == completions &&
+		write_live_memo.rewritePins == rewritePins &&
 		write_live_memo.storageId == storageId &&
 		row >= write_live_memo.firstRow &&
 		row - write_live_memo.firstRow < write_live_memo.rowCount)
@@ -4013,10 +4030,11 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 	write_live_memo.lxid = PGC_TAM_MY_LXID;
 	write_live_memo.subid = GetCurrentSubTransactionId();
 	write_live_memo.completions = completions;
+	write_live_memo.rewritePins = rewritePins;
 	write_live_memo.storageId = storageId;
 	write_live_memo.firstRow = rg->firstRowNumber;
 	write_live_memo.rowCount = rg->rowCount;
-	write_live_memo.valid = completions != 0;
+	write_live_memo.valid = completions != 0 && PgColumnarRowMarkAvailable();
 	return !dv_row_deleted(write_live_memo.mask, len, row - rg->firstRowNumber);
 }
 
@@ -4141,6 +4159,8 @@ pgcolumnar_write_precheck(Relation rel, ItemPointer tid, XLTW_Oper oper,
 			  !TransactionIdIsCurrentTransactionId(xwait) &&
 			  TransactionIdIsInProgress(xwait)))
 			xwait = pgcolumnar_flushed_mark_writer(rel, storageId, row);
+		else if (PgColumnarRowTagHeldAgainst(rel, row, kind))
+			break;				/* B3: that writer waits for this one's lock */
 		if (!TransactionIdIsValid(xwait))
 			break;
 		/* the kind it published is not read: it may take its mark back (E4) */
@@ -4224,23 +4244,31 @@ pgcolumnar_flushed_mark_writer(Relation rel, uint64 storageId, uint64 rowNumber)
 }
 
 /*
- * The wait itself. It returns the writer when it committed and the row is no
+ * The wait itself, and the row's liveness after it. True when the row is no
  * longer live (E4: the caller takes its mark back and reports the row's fate),
- * InvalidTransactionId otherwise.
+ * with *gone the writer waited for, if one committed.
+ *
+ * THE COMMITTED WRITER (#2471 review, B6). A writer that changed the row and
+ * committed after this one's precheck and before its publish leaves no entry
+ * and no open flushed mark: nothing here waits, and the publish alone cannot
+ * see it. So the row's liveness is read again whether or not there was a
+ * writer to wait for. Its memo answers from the precheck's read unless a
+ * transaction ended since, which is the case it is there for.
  */
-static TransactionId
+static bool
 pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
-							 ItemPointer tid, XLTW_Oper oper)
+							 ItemPointer tid, XLTW_Oper oper, TransactionId *gone)
 {
 	TransactionId xwait = pgcolumnar_flushed_mark_writer(rel, storageId, rowNumber);
 
-	if (!TransactionIdIsValid(xwait))
-		return InvalidTransactionId;
-	XactLockTableWait(xwait, rel, tid, oper);
-	if (TransactionIdDidCommit(xwait) &&
-		!pgcolumnar_write_live(rel, storageId, rowNumber))
-		return xwait;
-	return InvalidTransactionId;
+	*gone = InvalidTransactionId;
+	if (TransactionIdIsValid(xwait))
+	{
+		XactLockTableWait(xwait, rel, tid, oper);
+		if (TransactionIdDidCommit(xwait))
+			*gone = xwait;
+	}
+	return !pgcolumnar_write_live(rel, storageId, rowNumber);
 }
 
 /*
@@ -4248,27 +4276,63 @@ pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
  *		Publish a writer's mark of a row in the shared table (#2095, section 5).
  *		A full table makes the writer flush its marks of this relation instead,
  *		which writes the row's mark to the catalog, where a dirty read finds it.
+ *		*dead: the row is no longer live, and the caller takes its mark back and
+ *		reports the row's fate (#2425, E4), with *gone the writer that committed
+ *		it, when this one waited for it.
  */
 static bool
 pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 						ItemPointer tid, XLTW_Oper oper, bool *holders,
-						TransactionId *gone)
+						bool *dead, TransactionId *gone)
 {
 	TransactionId owner;
+	TransactionId takeover = InvalidTransactionId;
 	uint64		storageId = PgColumnarStorageId(rel);
 
+	*dead = false;
 	*gone = InvalidTransactionId;
 	PgColumnarRowCountBeforeWrite();
 	for (;;)
 	{
+		uint8		okind;
+		TransactionId oxid;
+
 		if (PgColumnarRowMarkPublish(storageId, rowNumber, kind,
-									 &owner, RelationGetRelid(rel), holders))
+									 &owner, RelationGetRelid(rel), holders,
+									 takeover))
 		{
-			*gone = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
+			*dead = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid,
+												 oper, gone);
 			return true;
 		}
 		if (!TransactionIdIsValid(owner))
 			break;				/* the table is full */
+		/* a test pauses here, refused and not yet looking the owner up */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_REFUSED);
+
+		/*
+		 * #2471 review, B5: the owner's entry is gone, or another's. The owner
+		 * took its mark back (it may wait for this transaction's lock of the
+		 * row, and waiting for it would close a cycle), flushed it to the
+		 * catalog, or ended. Publish again: a flushed mark is waited for
+		 * after the publish, and a writer that committed is met by the
+		 * liveness read there (B6).
+		 */
+		if (!PgColumnarRowMarkLookup(storageId, rowNumber, &oxid, &okind, NULL) ||
+			!TransactionIdEquals(oxid, owner))
+			continue;
+
+		/*
+		 * #2471 review, B3: an owner that waits for this transaction's lock of
+		 * the row, before its tag test, gives its mark back. Waiting for it
+		 * would close a cycle: take its entry over instead.
+		 */
+		if (!TransactionIdEquals(owner, takeover) &&
+			PgColumnarRowTagHeldAgainst(rel, rowNumber, okind))
+		{
+			takeover = owner;
+			continue;
+		}
 
 		/*
 		 * Another writer of this row is still running (#2095 review, finding
@@ -4281,12 +4345,13 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 		if (TransactionIdDidCommit(owner) &&
 			!pgcolumnar_write_live(rel, storageId, rowNumber))
 		{
+			*dead = true;
 			*gone = owner;
 			return false;
 		}
 	}
-	*gone = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
-	if (TransactionIdIsValid(*gone))
+	*dead = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper, gone);
+	if (*dead)
 		return false;			/* not flushed: the caller takes it back */
 	/* a mark in the catalog: the holders are not known, so test as before */
 	*holders = true;
@@ -4318,70 +4383,96 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 	if (pgcolumnar_crosscheck_refuses(rel, tid, crosscheck, tmfd))
 		return TM_Updated;
 
-	/* #2425 E: a row another transaction changed is reported, not marked */
-	if (pgcolumnar_write_precheck(rel, tid, XLTW_Delete, tmfd, &conflict))
-		return conflict;
-
-	/*
-	 * A row moving to another partition is deleted here and inserted there, and
-	 * the insert reaches the destination's unique check before this delete is
-	 * flushed. Serialize it now, as the update path does, so a concurrent mover
-	 * of the same row loses with 40001 rather than 23505 (#1421).
-	 */
-#if PG_VERSION_NUM >= 190000
-	if ((options & TABLE_DELETE_CHANGING_PARTITION) != 0)
-#else
-	if (changingPart)
-#endif
+	for (;;)
 	{
-		PgColumnarSerializeRowNow(rel, rowNumber);
-		/* the insert into the destination completes the memo (#2446) */
-		PgColumnarUpdateMemoMoveDelete(PgColumnarStorageId(rel), rowNumber, cid);
-	}
-
-	/* after the waits, before the write, as heap_delete does (#2498) */
-	pgcolumnar_serializable_conflict_in(rel, tid);
-	{
-#if PG_VERSION_NUM >= 190000
-		uint8		kind = (options & TABLE_DELETE_CHANGING_PARTITION) != 0
-			? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE;
-#else
-		uint8		kind = changingPart
-			? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE;
-#endif
-
+		bool		bucket = false;
+		bool		passed;
 		TransactionId gone;
+		bool		dead;
 		bool		published;
+#if PG_VERSION_NUM >= 190000
+		bool		moving = (options & TABLE_DELETE_CHANGING_PARTITION) != 0;
+#else
+		bool		moving = changingPart;
+#endif
+		uint8		kind = moving ? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE;
+
+		/* #2425 E: a row another transaction changed is reported, not marked */
+		if (pgcolumnar_write_precheck(rel, tid, XLTW_Delete, tmfd, &conflict))
+			return conflict;
+
+		/*
+		 * A row moving to another partition is deleted here and inserted
+		 * there, and the insert reaches the destination's unique check before
+		 * this delete is flushed. Serialize it now, as the update path does,
+		 * so a concurrent mover of the same row waits for this one rather than
+		 * failing with 23505 (#1421). A writer that committed meanwhile is
+		 * the row's fate, as at the precheck (#2471 review, B1).
+		 */
+		if (moving)
+		{
+			if (!PgColumnarSerializeRowNow(rel, rowNumber, &bucket))
+				return pgcolumnar_gone_write(PgColumnarStorageId(rel), rowNumber,
+											 tid, InvalidTransactionId, tmfd);
+			/* the insert into the destination completes the memo (#2446) */
+			PgColumnarUpdateMemoMoveDelete(PgColumnarStorageId(rel), rowNumber, cid);
+		}
+
+		/* after the waits, before the write, as heap_delete does (#2498) */
+		pgcolumnar_serializable_conflict_in(rel, tid);
 
 		PgColumnarMarkRowDeleted(rel, rowNumber, cid, kind);
 
 		/* #2095: mark and publish first, then wait for the row's lockers (section 4) */
 		published = pgcolumnar_publish_mark(rel, rowNumber, kind, tid, XLTW_Delete,
-											&holders, &gone);
-		if (TransactionIdIsValid(gone))
+											&holders, &dead, &gone);
+		if (dead)
 		{
 			/* #2425 E4: a writer that committed after the precheck */
 			PgColumnarUnmarkRowDeleted(rel, rowNumber);
 			if (published)
 				PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), rowNumber);
+			if (bucket)
+				PgColumnarSerializeRowGiveBack(rel, rowNumber);
 			return pgcolumnar_gone_write(PgColumnarStorageId(rel), rowNumber, tid,
 										 gone, tmfd);
 		}
-	}
 
-	/*
-	 * Step 4d: no transaction held a row lock on this relation when the mark
-	 * was published, so there is no tag to test and no carried holder to wait
-	 * for. Every later locker reads the mark.
-	 */
-	if (!holders)
-	{
-		PgColumnarRowCountFastWrite();
-		return TM_Ok;
+		/*
+		 * Step 4d: no transaction held a row lock on this relation when the
+		 * mark was published, so there is no tag to test and no carried holder
+		 * to wait for. Every later locker reads the mark.
+		 */
+		if (!holders)
+		{
+			PgColumnarRowCountFastWrite();
+			return TM_Ok;
+		}
+		/* a test pauses here, published but not yet tested (#2461) */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_TEST);
+		if (!published)
+		{
+			/* the mark is in the catalog and cannot be taken back: wait with it */
+			PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
+			break;
+		}
+		passed = PgColumnarRowTagTestWriteTry(rel, rowNumber, LockTupleExclusive);
+		if (passed && PgColumnarRowMarkStillMine(PgColumnarStorageId(rel), rowNumber))
+			break;
+
+		/*
+		 * #2471 review, B3: a row lock is held, or its holder wrote the row
+		 * and took this mark's entry over while this writer waited to test.
+		 * Take the mark and the bucket back, wait for the lock holding
+		 * neither, and decide again: the holder may have written the row.
+		 */
+		PgColumnarUnmarkRowDeleted(rel, rowNumber);
+		PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), rowNumber);
+		if (bucket)
+			PgColumnarSerializeRowGiveBack(rel, rowNumber);
+		if (!passed)
+			PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 	}
-	/* a test pauses here, published but not yet tested (#2461) */
-	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_TEST);
-	PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 	pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), rowNumber, snapshot,
 							tid, XLTW_Delete);
 	return TM_Ok;
@@ -4410,6 +4501,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	bool		published;
 	bool		holders4d = true;
 	bool		hasUnique;
+	bool		dead;
 	TransactionId gone;
 
 	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
@@ -4434,64 +4526,100 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 		return TM_Updated;
 	}
 
-	/* #2425 E: a row another transaction changed is reported, not marked */
-	if (pgcolumnar_write_precheck(rel, otid, XLTW_Update, tmfd, &conflict))
-	{
-		*lockmode = LockTupleExclusive;
-		return conflict;
-	}
-
-	/*
-	 * #1421: with a unique index, the new version's unique-key lock and check
-	 * come before the flush that serializes the old row, so a loser waited on
-	 * the winner's key and failed with 23505. Serialize the old row first.
-	 */
-	/* after the waits, before the write, as heap_update does (#2498) */
-	pgcolumnar_serializable_conflict_in(rel, otid);
-
 	hasUnique = PgColumnarHasUniqueIndex(rel);
-	if (hasUnique)
-		PgColumnarSerializeRowNow(rel, oldRowNumber);
-
-	/*
-	 * #2095, section 4: an UPDATE that changes a key column is a key UPDATE and
-	 * tests in AccessExclusive; any other tests in Exclusive, which a KeyShare
-	 * holder does not block. The mark records which, so a KeyShare locker that
-	 * comes later does not wait for a non-key UPDATE either (K2).
-	 *
-	 * A non-key UPDATE carries KeyShare holders to the new version through
-	 * row_lock_record and row_forward. In the upgrade window the previous
-	 * release's catalog has neither, so every UPDATE is a key UPDATE there and
-	 * waits for them (#2095 step 4 review, finding 3).
-	 */
-	keyUpdate = !(PgColumnarRowLockRecordPresent() && PgColumnarRowForwardPresent()) ||
-		pgcolumnar_update_changes_key(rel, oldRowNumber, slot);
-	*lockmode = keyUpdate ? LockTupleExclusive : LockTupleNoKeyExclusive;
-	markKind = keyUpdate ? PGCOLUMNAR_ROW_MARK_UPDATE : PGCOLUMNAR_ROW_MARK_NOKEY;
-
-	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, markKind);
-
-	/* mark and publish first, then wait for the row's lockers (section 4) */
-	published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind, otid,
-											XLTW_Update, &holders4d, &gone);
-	if (TransactionIdIsValid(gone))
+	for (;;)
 	{
-		/* #2425 E4: a writer that committed after the precheck */
-		PgColumnarUnmarkRowDeleted(rel, oldRowNumber);
-		if (published)
-			PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), oldRowNumber);
-		*lockmode = LockTupleExclusive;
-		return pgcolumnar_gone_write(PgColumnarStorageId(rel), oldRowNumber, otid,
-									 gone, tmfd);
-	}
-	if (holders4d)
-	{
+		bool		bucket = false;
+		bool		passed;
+
+		/* #2425 E: a row another transaction changed is reported, not marked */
+		if (pgcolumnar_write_precheck(rel, otid, XLTW_Update, tmfd, &conflict))
+		{
+			*lockmode = LockTupleExclusive;
+			return conflict;
+		}
+
+		/* after the waits, before the write, as heap_update does (#2498) */
+		pgcolumnar_serializable_conflict_in(rel, otid);
+
+		/*
+		 * #1421: with a unique index, the new version's unique-key lock and
+		 * check come before the flush that serializes the old row, so a loser
+		 * waited on the winner's key and failed with 23505. Serialize the old
+		 * row first. A writer that committed meanwhile is the row's fate, as
+		 * at the precheck (#2471 review, B1).
+		 */
+		if (hasUnique && !PgColumnarSerializeRowNow(rel, oldRowNumber, &bucket))
+		{
+			*lockmode = LockTupleExclusive;
+			return pgcolumnar_gone_write(PgColumnarStorageId(rel), oldRowNumber, otid,
+										 InvalidTransactionId, tmfd);
+		}
+
+		/*
+		 * #2095, section 4: an UPDATE that changes a key column is a key UPDATE
+		 * and tests in AccessExclusive; any other tests in Exclusive, which a
+		 * KeyShare holder does not block. The mark records which, so a
+		 * KeyShare locker that comes later does not wait for a non-key UPDATE
+		 * either (K2).
+		 *
+		 * A non-key UPDATE carries KeyShare holders to the new version through
+		 * row_lock_record and row_forward. In the upgrade window the previous
+		 * release's catalog has neither, so every UPDATE is a key UPDATE there
+		 * and waits for them (#2095 step 4 review, finding 3).
+		 */
+		keyUpdate = !(PgColumnarRowLockRecordPresent() && PgColumnarRowForwardPresent()) ||
+			pgcolumnar_update_changes_key(rel, oldRowNumber, slot);
+		*lockmode = keyUpdate ? LockTupleExclusive : LockTupleNoKeyExclusive;
+		markKind = keyUpdate ? PGCOLUMNAR_ROW_MARK_UPDATE : PGCOLUMNAR_ROW_MARK_NOKEY;
+
+		PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, markKind);
+
+		/* mark and publish first, then wait for the row's lockers (section 4) */
+		published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind, otid,
+											XLTW_Update, &holders4d, &dead, &gone);
+		if (dead)
+		{
+			/* #2425 E4: a writer that committed after the precheck */
+			PgColumnarUnmarkRowDeleted(rel, oldRowNumber);
+			if (published)
+				PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), oldRowNumber);
+			if (bucket)
+				PgColumnarSerializeRowGiveBack(rel, oldRowNumber);
+			*lockmode = LockTupleExclusive;
+			return pgcolumnar_gone_write(PgColumnarStorageId(rel), oldRowNumber, otid,
+										 gone, tmfd);
+		}
+		if (!holders4d)
+		{
+			PgColumnarRowCountFastWrite();	/* step 4d: no tag to test */
+			break;
+		}
 		/* a test pauses here, published but not yet tested (#2461) */
 		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_TEST);
-		PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
+		if (!published)
+		{
+			/* the mark is in the catalog and cannot be taken back: wait with it */
+			PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
+			break;
+		}
+		passed = PgColumnarRowTagTestWriteTry(rel, oldRowNumber, *lockmode);
+		if (passed && PgColumnarRowMarkStillMine(PgColumnarStorageId(rel), oldRowNumber))
+			break;
+
+		/*
+		 * #2471 review, B3: a row lock is held, or its holder wrote the row
+		 * and took this mark's entry over while this writer waited to test.
+		 * Take the mark and the bucket back, wait for the lock holding
+		 * neither, and decide again: the holder may have written the row.
+		 */
+		PgColumnarUnmarkRowDeleted(rel, oldRowNumber);
+		PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), oldRowNumber);
+		if (bucket)
+			PgColumnarSerializeRowGiveBack(rel, oldRowNumber);
+		if (!passed)
+			PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
 	}
-	else
-		PgColumnarRowCountFastWrite();	/* step 4d: no tag to test */
 
 	/*
 	 * Section 6: a key UPDATE also waits for the KeyShare holders carried to
@@ -5034,6 +5162,8 @@ reread:
 			XactLockTableWait(xwait, rel, NULL, XLTW_None);
 			if (releaseTag)
 			{
+				/* a test lets a writer mark and pass its test here (#2471) */
+				PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_RETAKE);
 				(void) PgColumnarRowTagLock(rel, row, mode, LockWaitBlock, &fresh);
 				if (fresh != 0)
 				{
@@ -5527,8 +5657,13 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 	 * TM_Updated and TM_Deleted (should_refetch_tuple). Until row locks (#2095)
 	 * this refused it (#435).
 	 */
-	return PgColumnarTupleLockLive(rel, tid, snapshot, slot, mode, wait_policy,
-								   flags, tmfd);
+	ItemPointerData own = *tid;
+	TM_Result	result;
+
+	result = PgColumnarTupleLockLive(rel, &own, snapshot, slot, mode,
+									 wait_policy, flags, tmfd);
+	*tid = own;
+	return result;
 }
 
 /*
@@ -9647,7 +9782,7 @@ _PG_init(void)
 
 	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
 							 "Dev/test: the step 4d, step 5, #2461 or gate point that pauses for row_lock_hold_ms.",
-							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again. refused: a DELETE or UPDATE whose publish another writer's mark refused, before it looks that mark up.",
 							 &pgcolumnar_row_lock_count_hold,
 							 PGCOLUMNAR_COUNT_HOLD_NONE,
 							 pgcolumnar_count_hold_options,

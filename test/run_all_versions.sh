@@ -402,6 +402,7 @@ SUITES=(
 	sorted_projection
 	statement_self_visibility
 	stats_privilege
+	storage_id_cache
 	storage_row_repair
 	system_columns
 	tablesample
@@ -413,6 +414,8 @@ SUITES=(
 	trigger_buffered_rows
 	truncate_cleanup
 	ttl_expire
+	ttl_fast_default
+	ttl_virtual_generated
 	type_matrix
 	ungrouped_vector_agg
 	unique_check_catalog_lock
