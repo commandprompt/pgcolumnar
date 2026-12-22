@@ -385,6 +385,7 @@ SUITES=(
 	row_locking_conc
 	row_number_giveback
 	row_triggers
+	rr_key_share
 	savepoint_flush
 	scan_decode_cost
 	scan_direction
