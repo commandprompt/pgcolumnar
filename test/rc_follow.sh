@@ -1409,10 +1409,11 @@ for lw in "lock|$LW_LOCK|yes|1:20" "follow|$LW_FOLLOW|yes,yes|1:21" "test|$LW_TE
 	for kind in "" nopk; do
 		sfx=""
 		[ "$kind" = nopk ] && sfx=" (no primary key)"
+		arm="$name$sfx"
 		N=$((N + 1))
-		check "heap control: $name$sfx" "$(lockwrite heap "$kind" "$shape")" "$cwant|a:ok:UPDATE 1|c:ok:UPDATE 1|$rwant"
+		check "heap control: $arm" "$(lockwrite heap "$kind" "$shape")" "$cwant|a:ok:UPDATE 1|c:ok:UPDATE 1|$rwant"
 		N=$((N + 1))
-		check "$name$sfx" "$(lockwrite pgcolumnar "$kind" "$shape")" "$cwant|a:ok:UPDATE 1|c:ok:UPDATE 1|$rwant"
+		check "$arm" "$(lockwrite pgcolumnar "$kind" "$shape")" "$cwant|a:ok:UPDATE 1|c:ok:UPDATE 1|$rwant"
 	done
 done
 
