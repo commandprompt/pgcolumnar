@@ -142,6 +142,7 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"gate", PGCOLUMNAR_COUNT_HOLD_GATE, false},
 	{"rewritten", PGCOLUMNAR_COUNT_HOLD_REWRITTEN, false},
 	{"retake", PGCOLUMNAR_COUNT_HOLD_RETAKE, false},
+	{"premark", PGCOLUMNAR_COUNT_HOLD_PREMARK, false},
 	{NULL, 0, false}
 };
 
@@ -3897,7 +3898,9 @@ static bool pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber
  *		command is a later one (a BEFORE trigger, a volatile function).
  *	E1. Another transaction still writing the row: wait for it.
  *	E2. The row's group pin, taken and given back: it waits out an online
- *		rewrite still open, which holds the pin to its commit.
+ *		rewrite still open, which holds the pin to its commit. The writer
+ *		takes it again to keep, just before its mark (#2543,
+ *		pgcolumnar_pin_mark_group).
  *	E3. A row the latest snapshot no longer shows live: its fate
  *		(pgcolumnar_row_fate) gives TM_Deleted, or TM_Updated with the next
  *		version, the moved-partitions marker, or the row's own tid when no next
@@ -4334,6 +4337,46 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 }
 
 /*
+ * pgcolumnar_pin_mark_group
+ *		#2543: just before a writer marks row in its buffer, pin the group the
+ *		mark goes to, held to commit (PgColumnarRowGroupPinHold). The mark
+ *		takes no lock on the group: the delete lock (class 101) comes only
+ *		with the flush. Without the pin, an online rewrite that started after
+ *		the precheck took the group's delete lock and pin, retired the group
+ *		and committed, and the flush raised 40001 "row group was compacted
+ *		concurrently", for one writer alone at READ COMMITTED. With it, the
+ *		rewrite skips the group, as it skips a group a row lock pins.
+ *
+ *		Pin first, then check (D2). A pin this transaction did not hold yet may
+ *		have waited for a rewrite, or come after one committed: the group is
+ *		read again at the latest snapshot, and false means a rewrite retired
+ *		it since the precheck, so the caller reports the row's fate as the
+ *		precheck would have (E3). A pin held already was held across the
+ *		precheck's read, so that read still stands and costs nothing here.
+ *		A row with no committed group is this transaction's own, still
+ *		buffered: nothing to pin.
+ *
+ *		Only the writer that marks keeps a pin: a statement that waited for
+ *		another writer and then changed nothing holds none, as on heap.
+ */
+static bool
+pgcolumnar_pin_mark_group(Relation rel, uint64 storageId, uint64 row)
+{
+	uint64		group;
+	NativeRowGroupMetadata *rg;
+
+	if (!PgColumnarDeleteVectorGroupOf(rel, storageId, row, &group))
+		return true;
+	if (!PgColumnarRowGroupPinHold(storageId, group))
+		return true;
+	PushActiveSnapshot(GetLatestSnapshot());
+	rg = PgColumnarLookupRowGroup(storageId,
+								  PgColumnarCatalogSnapshot(GetActiveSnapshot()), row);
+	PopActiveSnapshot();
+	return rg != NULL && rg->groupNumber == group;
+}
+
+/*
  * pgcolumnar_tuple_delete
  *		Mark the row addressed by tid as deleted in the delete vector (spec 9). The
  *		stripe is not rewritten. The tid is the synthetic item pointer the scan
@@ -4392,6 +4435,16 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 
 		/* after the waits, before the write, as heap_delete does (#2498) */
 		pgcolumnar_serializable_conflict_in(rel, tid);
+
+		/* #2543: the group's pin, held to commit, before the mark */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
+		if (!pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), rowNumber))
+		{
+			if (bucket)
+				PgColumnarSerializeRowGiveBack(rel, rowNumber);
+			return pgcolumnar_gone_write(PgColumnarStorageId(rel), rowNumber,
+										 tid, InvalidTransactionId, tmfd);
+		}
 
 		PgColumnarMarkRowDeleted(rel, rowNumber, cid, kind);
 
@@ -4543,6 +4596,17 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 			pgcolumnar_update_changes_key(rel, oldRowNumber, slot);
 		*lockmode = keyUpdate ? LockTupleExclusive : LockTupleNoKeyExclusive;
 		markKind = keyUpdate ? PGCOLUMNAR_ROW_MARK_UPDATE : PGCOLUMNAR_ROW_MARK_NOKEY;
+
+		/* #2543: the group's pin, held to commit, before the mark */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
+		if (!pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), oldRowNumber))
+		{
+			if (bucket)
+				PgColumnarSerializeRowGiveBack(rel, oldRowNumber);
+			*lockmode = LockTupleExclusive;
+			return pgcolumnar_gone_write(PgColumnarStorageId(rel), oldRowNumber, otid,
+										 InvalidTransactionId, tmfd);
+		}
 
 		PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, markKind);
 
@@ -9753,7 +9817,7 @@ _PG_init(void)
 
 	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
 							 "Dev/test: the step 4d, step 5, #2461 or gate point that pauses for row_lock_hold_ms.",
-							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again. premark: a DELETE or UPDATE after its check found the row live, before it pins the row's group to mark it.",
 							 &pgcolumnar_row_lock_count_hold,
 							 PGCOLUMNAR_COUNT_HOLD_NONE,
 							 pgcolumnar_count_hold_options,

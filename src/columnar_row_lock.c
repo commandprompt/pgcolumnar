@@ -1334,6 +1334,8 @@ PgColumnarRowGroupPinGiveBack(PgColumnarPinTaken *taken)
  *		AccessShare and give it back at once. It waits out an online rewrite
  *		that holds the pin to its commit, and holds nothing afterwards, so it
  *		never counts against the row-lock budget and never starves a rewrite.
+ *		The writer takes the pin to keep only when it marks the row
+ *		(PgColumnarRowGroupPinHold, #2543).
  */
 void
 PgColumnarRowGroupPinPass(uint64 storageId, uint64 groupNumber)
@@ -1344,6 +1346,69 @@ PgColumnarRowGroupPinPass(uint64 storageId, uint64 groupNumber)
 						 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
 	(void) LockAcquire(&pin, AccessShareLock, false, false);
 	LockRelease(&pin, AccessShareLock, false);
+}
+
+/*
+ * The group pins this backend's current top transaction took as a writer
+ * (PgColumnarRowGroupPinHold), and the transaction they belong to. Counted
+ * apart from the row-lock budget, which they leave alone.
+ */
+static uint64 writerPinsGranted = 0;
+static LocalTransactionId writerPinsLxid = InvalidLocalTransactionId;
+
+/*
+ * PgColumnarRowGroupPinHold
+ *		A writer's pin of the group it is about to mark a row in (#2543):
+ *		taken in AccessShare just before the mark, and held to transaction end.
+ *		It waits out an online rewrite that holds the pin to its commit.
+ *		Returns true when this transaction did not hold the pin before: the
+ *		caller then reads again whether the group is still there, since a
+ *		rewrite may have retired it after the caller's last read (pin first,
+ *		then check, as D2). A pin held already was held across that read.
+ *
+ *		HELD, NOT ONLY PASSED (#2543). The writer passed the pin (E2) and
+ *		marked the row in its buffer holding no lock on the group:
+ *		the delete lock (class 101) comes only with the flush, at the end of
+ *		the statement or later. A rewrite that started in between took the
+ *		group's delete lock and its pin, retired the group and committed, and
+ *		the flush's Phase F3b check (PgColumnarUpsertDeleteVector) raised 40001
+ *		"row group was compacted concurrently", for a lone single-row UPDATE at
+ *		READ COMMITTED. Held, the pin makes the rewrite skip the group, as it
+ *		skips a group a row lock pins (pin_rewrite_groups).
+ *
+ *		NO DEADLOCK. Nothing waits for a pin in AccessExclusive: a rewrite and
+ *		expire only try theirs (PgColumnarRewriteTryGroupPin), and AccessShare
+ *		holders do not conflict with each other. So a held pin adds no edge to
+ *		the lock manager's wait-for graph. The one wait here is the one the
+ *		pass made already, for a rewrite that holds the pin.
+ *
+ *		THE BOUND. One pin per group a transaction writes, as the delete locks
+ *		it takes at flush. Past row_lock_buckets of them, the storage pin
+ *		stands for every further group, as a row lock's does past its budget,
+ *		so one statement over many groups does not fill the lock table.
+ */
+bool
+PgColumnarRowGroupPinHold(uint64 storageId, uint64 groupNumber)
+{
+	LOCKTAG		pin;
+
+	if (writerPinsLxid != PGC_MY_LXID)
+	{
+		writerPinsLxid = PGC_MY_LXID;
+		writerPinsGranted = 0;
+	}
+	if (writerPinsGranted >= (uint64) pgcolumnar_row_lock_buckets)
+	{
+		SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId, 0,
+							 PGCOLUMNAR_LOCKCLASS_STORAGE_PIN);
+		return LockAcquire(&pin, AccessShareLock, false, false) == LOCKACQUIRE_OK;
+	}
+	SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
+						 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
+	if (LockAcquire(&pin, AccessShareLock, false, false) != LOCKACQUIRE_OK)
+		return false;
+	writerPinsGranted++;
+	return true;
 }
 
 /*

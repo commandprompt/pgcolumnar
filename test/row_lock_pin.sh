@@ -612,14 +612,15 @@ check "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UP
 
 # The same with the writer first. a holds FOR KEY SHARE on row 2000, so a writer tests
 # the row's tag (step 4d). b deletes row 950 and pauses at the test hold, its mark
-# published and its tag test still to come. c's compact_rewrite then rewrites row 950's
-# group and stays open, and a locks row 950 FOR UPDATE and waits for c's pin. When b's
-# pause ends it must not wait for a, which came after it and holds nothing it has a
-# right to: if a kept the tag across its pin wait, b waits on a (KEEPTAGPIN). Given
-# back, b waits for c only.
-# -> "hold:<b paused> rw:<c's rewrite> l:<whom a waits for> w:<whom b waits for> L:<a> W:<b>"
+# published and its tag test still to come. Until #2543 c's compact_rewrite then
+# rewrote row 950's group and stayed open, a locked row 950 FOR UPDATE and waited for
+# c's pin, and b's pause ended waiting for c, not for a (KEEPTAGPIN), then failed with
+# 40001 once c committed. Since #2543 b pins the group before its mark and holds the
+# pin to commit, so c skips the group and holds no pin there, and that state cannot
+# arise. a waits for b, as on heap, and finds the row deleted; b commits.
+# -> "hold:<b paused> rw:<c's rewrite> l:<whom a waits for> L:<a> W:<b>"
 pinwaitfirst() {
-	local t="pwf" h r l w lo wo
+	local t="pwf" h r l lo wo
 	fresh "$t"
 	q "DELETE FROM $t WHERE id BETWEEN 100 AND 900" >/dev/null
 	send a "BEGIN; SELECT v FROM $t WHERE id = 2000 FOR KEY SHARE;"
@@ -634,7 +635,6 @@ pinwaitfirst() {
 	send a "\\echo <<pwfa>>"
 	send a "SELECT id FROM $t WHERE id = 950 FOR UPDATE;"
 	l="$(blocked_by a)"
-	w="$(blocked_by b)"
 	send c "COMMIT;"
 	sess_sync c "pwfc3" >/dev/null
 	sess_sync b "pwfb2" >/dev/null
@@ -645,10 +645,10 @@ pinwaitfirst() {
 	sess_sync a "pwfa3" >/dev/null
 	send b "RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
 	sess_sync b "pwfb3" >/dev/null
-	echo "hold:$h rw:$r l:$l w:$w L:$lo W:$wo"
+	echo "hold:$h rw:$r l:$l L:$lo W:$wo"
 }
-check "a writer paused between its publish and its tag test waits for the rewrite, not for a FOR UPDATE that came later and waits for the rewrite's pin" \
-	"$(pinwaitfirst)" "hold:yes rw:ok:1 l:R w:R L:ok:950 W:40001"
+check "a writer paused between its publish and its tag test keeps its row group's pin: the rewrite beside it skips the group, and a FOR UPDATE that came later waits for the writer and finds the row deleted, with no 40P01" \
+	"$(pinwaitfirst)" "hold:yes rw:ok:0 l:W L:ok W:ok"
 
 # ---- a locker that waits on a writer's xid holds no tag the writer waits on (#2461) ----
 # a holds FOR KEY SHARE on row 2, so a writer of the table tests the row's tag (step 4d).
