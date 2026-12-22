@@ -616,8 +616,9 @@ def _follow_xid(dsn):
 
 
 def _follow_reread(dsn):
-    """a's follow waited on savepoint s, which aborts; a takes the new version's tag again
-    and must read its marks again (NOREREAD) -> as the shell's followreread()"""
+    """a's follow waited on savepoint s, which aborts; a takes the new version's tag again.
+    b's second delete is then refused by a's tag, takes its mark back and waits for a (#2471
+    review, B3), so a is granted ahead of it -> as the shell's followreread()"""
     t = "fr"
     _fresh(dsn, t)
     a = psycopg.connect(dsn, options="-c statement_timeout=30s")
@@ -1565,8 +1566,8 @@ def test_follow_xid_wait(rp, expect):
 
 
 def test_follow_rereads_after_abort(rp, expect):
-    expect.text(rp["followreread"], "l:W hold:yes w:L L:ok bwait:0 W:ok",
-                "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again: it then waits for the next writer instead of being granted ahead of it")
+    expect.text(rp["followreread"], "l:W hold:yes w:L L:ok:0 bwait:1 W:ok",
+                "a FOR KEY SHARE whose follow waited on a writer that aborted takes the new version's tag again ahead of the next writer, which takes its mark back and waits for it")
 
 
 def test_probe_pin_heap(rp, expect):

@@ -724,10 +724,13 @@ check "a FOR KEY SHARE whose follow waits on an open DELETE of the new version h
 # back to s, so a takes the new version's tag again and pauses holding it (row 3000's,
 # row 1's and the new version's: three tags, read before b goes on, so b cannot slip in
 # between a's wake-up and its retake), and b deletes the new version again: b's tag test
-# waits on a. When a's pause ends it must read the
-# marks again: it finds b's open delete, gives the tag back and waits on b, so b's DELETE
-# goes through, and once b commits a finds the version deleted: no row. Without the
-# re-read a is granted with no look at b's mark, and b stays behind it (NOREREAD).
+# waits on a. b's test is refused by a's tag, so b takes its mark back and waits holding
+# none (#2471 review, B3), as heap's writer waits for a locker before it sets xmax: a's
+# re-read finds no mark, a is granted and returns the row, and b waits for a until a
+# ends. Before that b kept its mark up while it waited, a's re-read found it, a gave
+# the tag back and waited on b. The re-read is still needed for a writer whose test
+# passed before a took the tag again, but this arm no longer reaches that order, so
+# NOREREAD has no arm here.
 # -> "l:<whom a waits for> hold:<a paused after its retake> w:<whom b waits for> L:<a>
 #     bwait:<b still waits for a when a returns> W:<b>"
 followreread() {
@@ -758,8 +761,8 @@ followreread() {
 	wo="$(since b "frb")"
 	echo "l:$l hold:$h w:$w L:$lo bwait:$bw W:$wo"
 }
-check "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again: it then waits for the next writer instead of being granted ahead of it" \
-	"$(followreread)" "l:W hold:yes w:L L:ok bwait:0 W:ok"
+check "a FOR KEY SHARE whose follow waited on a writer that aborted takes the new version's tag again ahead of the next writer, which takes its mark back and waits for it" \
+	"$(followreread)" "l:W hold:yes w:L L:ok:0 bwait:1 W:ok"
 
 # ---- a lock granted after its wait holds the caller's mode (#2461 review B1) -------------
 # Each wait above gives the fresh tag back and takes it again. These arms end with the
