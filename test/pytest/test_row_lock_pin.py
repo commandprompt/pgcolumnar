@@ -310,6 +310,8 @@ def _follow_check(dsn, t, am, verb, fk=False):
         th.join(60)
         sp = rl1._read(dsn, "SELECT count(*) FROM pg_locks WHERE pid = %d AND locktype = 'advisory' "
                             "AND objsubid = 117" % a.info.backend_pid)
+        tg = rl1._read(dsn, "SELECT count(*) FROM pg_locks WHERE pid = %d AND locktype = 'advisory' "
+                            "AND objsubid = 114" % a.info.backend_pid)
         d = _state(dsn, f"DELETE FROM {t} WHERE id = 1")
         a.execute("ROLLBACK")
     finally:
@@ -319,7 +321,7 @@ def _follow_check(dsn, t, am, verb, fk=False):
     if fk:
         o = " orphans:" + rl1._read(dsn, f"SELECT count(*) FROM {t}_c c WHERE NOT EXISTS "
                                          f"(SELECT 1 FROM {t} p WHERE p.id = c.pid)")
-    return f"hold:{h} rw:{rw} a:{got.get('a', 'no outcome')} spin:{sp} del:{d}{o}"
+    return f"hold:{h} rw:{rw} a:{got.get('a', 'no outcome')} spin:{sp} tags:{tg} del:{d}{o}"
 
 
 def _follow_two(dsn):
@@ -1543,27 +1545,27 @@ def test_follow_pins_a_buffered_version(rp, expect):
 
 
 def test_follow_check_heap_control(rp, expect):
-    expect.text(rp["followcheckheap"], "hold:- rw:moved a:ok:0 spin:0 del:55P03",
+    expect.text(rp["followcheckheap"], "hold:- rw:moved a:ok:0 spin:0 tags:0 del:55P03",
                 "heap control: a FOR KEY SHARE that followed an open non-key UPDATE is granted, and a DELETE waits after the UPDATE commits and another non-key UPDATE moves the new version")
 
 
 def test_follow_checks_after_its_pin(rp, expect):
-    expect.text(rp["followcheck"], "hold:yes rw:moved a:ok:0 spin:0 del:55P03",
+    expect.text(rp["followcheck"], "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03",
                 "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version follows the rewrite's map and is granted at READ COMMITTED, and a DELETE waits")
 
 
 def test_follow_check_recluster(rp, expect):
-    expect.text(rp["followcheckrc"], "hold:yes rw:moved a:ok:0 spin:0 del:55P03",
+    expect.text(rp["followcheckrc"], "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03",
                 "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and recluster moves the new version follows the rewrite's map and is granted at READ COMMITTED, and a DELETE waits")
 
 
 def test_follow_check_fk_heap_control(rp, expect):
-    expect.text(rp["followcheckfkheap"], "hold:- rw:moved a:ok spin:0 del:55P03 orphans:0",
+    expect.text(rp["followcheckfkheap"], "hold:- rw:moved a:ok spin:0 tags:0 del:55P03 orphans:0",
                 "heap control: a child INSERT whose foreign-key check followed an open non-key UPDATE succeeds, and a DELETE of the parent waits after the UPDATE commits and another non-key UPDATE moves the new version")
 
 
 def test_follow_check_fk(rp, expect):
-    expect.text(rp["followcheckfk"], "hold:yes rw:moved a:ok spin:0 del:55P03 orphans:0",
+    expect.text(rp["followcheckfk"], "hold:yes rw:moved a:ok spin:0 tags:2 del:55P03 orphans:0",
                 "a child INSERT whose foreign-key check paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version succeeds at READ COMMITTED, and a DELETE of the parent waits")
 
 

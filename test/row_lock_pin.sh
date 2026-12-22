@@ -306,11 +306,14 @@ check "a FOR KEY SHARE that followed a non-key UPDATE's new version while it was
 # the rewrite's place, which moves the row to a new version too. Heap has no hold point,
 # so its "hold" is "-", and b commits once a's statement has returned.
 # a gives back what it took on the retired row number, a storage pin (class 117) since no
-# group holds that number, so a holds none once granted (FOLLOWMAPKEEPSPIN).
+# group holds that number, so a holds none once granted (FOLLOWMAPKEEPSPIN), and the
+# fresh row tag it took on that number (FOLLOWMAPKEEPTAG): a holds two row tags (class
+# 114), row 1's and the moved row's, where keeping the retired one makes three. Heap
+# takes no advisory locks, so its counts are 0.
 # -> "hold:<a in the follow's hold, or - on heap> rw:<row 1 moved|stayed> a:<a's outcome>
-#     spin:<a's storage pins> del:<DELETE> [orphans:<child rows without a parent>]"
+#     spin:<a's storage pins> tags:<a's row tags> del:<DELETE> [orphans:<child rows without a parent>]"
 followcheck() {
-	local t="$1" am="$2" verb="$3" fk="${4:-}" h="-" rw ao sp d c0 o=""
+	local t="$1" am="$2" verb="$3" fk="${4:-}" h="-" rw ao sp tg d c0 o=""
 	fresh "$t" "$am"
 	[ "$fk" = fk ] && psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null
 	send b "BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 10;"
@@ -335,22 +338,23 @@ followcheck() {
 	sess_sync a "${t}a2" >/dev/null
 	ao="$(since a "${t}a")"
 	sp="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_a' AND l.locktype = 'advisory' AND l.objsubid = 117")"
+	tg="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_a' AND l.locktype = 'advisory' AND l.objsubid = 114")"
 	d="$(q_state "DELETE FROM $t WHERE id = 1")"
 	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
 	sess_sync a "${t}a3" >/dev/null
 	[ "$fk" = fk ] && o=" orphans:$(q "SELECT count(*) FROM ${t}_c c WHERE NOT EXISTS (SELECT 1 FROM $t p WHERE p.id = c.pid)")"
-	echo "hold:$h rw:$rw a:$ao spin:$sp del:$d$o"
+	echo "hold:$h rw:$rw a:$ao spin:$sp tags:$tg del:$d$o"
 }
 check "heap control: a FOR KEY SHARE that followed an open non-key UPDATE is granted, and a DELETE waits after the UPDATE commits and another non-key UPDATE moves the new version" \
-	"$(followcheck fch heap -)" "hold:- rw:moved a:ok:0 spin:0 del:55P03"
+	"$(followcheck fch heap -)" "hold:- rw:moved a:ok:0 spin:0 tags:0 del:55P03"
 check "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version follows the rewrite's map and is granted at READ COMMITTED, and a DELETE waits" \
-	"$(followcheck fc pgcolumnar compact_rewrite)" "hold:yes rw:moved a:ok:0 spin:0 del:55P03"
+	"$(followcheck fc pgcolumnar compact_rewrite)" "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03"
 check "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and recluster moves the new version follows the rewrite's map and is granted at READ COMMITTED, and a DELETE waits" \
-	"$(followcheck fcr pgcolumnar recluster)" "hold:yes rw:moved a:ok:0 spin:0 del:55P03"
+	"$(followcheck fcr pgcolumnar recluster)" "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03"
 check "heap control: a child INSERT whose foreign-key check followed an open non-key UPDATE succeeds, and a DELETE of the parent waits after the UPDATE commits and another non-key UPDATE moves the new version" \
-	"$(followcheck fchk heap - fk)" "hold:- rw:moved a:ok spin:0 del:55P03 orphans:0"
+	"$(followcheck fchk heap - fk)" "hold:- rw:moved a:ok spin:0 tags:0 del:55P03 orphans:0"
 check "a child INSERT whose foreign-key check paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version succeeds at READ COMMITTED, and a DELETE of the parent waits" \
-	"$(followcheck fck pgcolumnar compact_rewrite fk)" "hold:yes rw:moved a:ok spin:0 del:55P03 orphans:0"
+	"$(followcheck fck pgcolumnar compact_rewrite fk)" "hold:yes rw:moved a:ok spin:0 tags:2 del:55P03 orphans:0"
 
 # Two hops. b's non-key UPDATE of row 1 is open, and a pauses at the follow's pin on the
 # new version. b commits, and c updates that version's non-key column and stays open, so
