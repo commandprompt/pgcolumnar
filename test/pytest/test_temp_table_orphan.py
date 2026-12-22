@@ -130,7 +130,7 @@ def _scenario(pgc_cluster, r):
         c = Cluster(pgc_cluster.pg_config, "temporphan", work / "d", port)
         c.initdb()
         with open(work / "d" / "postgresql.conf", "a") as fh:
-            fh.write("\nautovacuum=off\nautovacuum_naptime=1\n")
+            fh.write("\nmax_connections=30\nautovacuum=off\nautovacuum_naptime=1\n")
 
         def crash():
             # the holders are closed only after the crash: a clean exit drops their temp tables
@@ -181,21 +181,42 @@ def _scenario(pgc_cluster, r):
         r["drop schema"] = _try(dsn, f"DROP SCHEMA {n2} CASCADE")
         r["b1 left"] = _left(dsn, b1_ids, _num(b1))
 
-        # 3. short sessions each create a temp table until one is given a2's namespace
+        # 3. hold open probe sessions until one is given a2's namespace, then close
+        # them all (#2533). On PG 15 and 16 a new session takes the lowest free
+        # backend id, so holding each session open occupies lower free ids until one
+        # reaches n1; on PG 17+ a freed slot goes to the back of the max_connections
+        # (30) free list, so two rounds of up to 25 held sessions visit every regular
+        # backend slot while keeping 5 slots spare.
         errs, got, last = 0, "no", []
-        for _ in range(250):
+        for _ in range(2):
+            reuse_held = []
             try:
-                with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as s:
-                    s.execute("CREATE TEMP TABLE z (i int)")
-                    out = "schema " + s.execute("SELECT pg_my_temp_schema()::regnamespace::text").fetchone()[0]
-            except psycopg.Error as exc:
-                out = f"failed: {str(exc).splitlines()[0]}"
-                errs += 1
-            last = (last + [out])[-3:]
-            if out == f"schema {n1}":
-                got = "yes"
-                break
-            if errs >= 3:
+                for _ in range(25):
+                    s = None
+                    try:
+                        s = psycopg.connect(dsn, autocommit=True, connect_timeout=10)
+                        s.execute("CREATE TEMP TABLE z (i int)")
+                        out = "schema " + s.execute(
+                            "SELECT pg_my_temp_schema()::regnamespace::text"
+                        ).fetchone()[0]
+                    except psycopg.Error as exc:
+                        out = f"failed: {str(exc).splitlines()[0]}"
+                        errs += 1
+                        if s is not None:
+                            s.close()
+                            s = None
+                    else:
+                        reuse_held.append(s)
+                    last = (last + [out])[-3:]
+                    if out == f"schema {n1}":
+                        got = "yes"
+                        break
+                    if errs >= 3:
+                        break
+            finally:
+                for s in reuse_held:
+                    s.close()
+            if got == "yes" or errs >= 3:
                 break
         r["reuse errors"] = str(errs)
         r["reuse got"] = got if got == "yes" else f"no: {n1} not reached; last: {' '.join(last)}"
