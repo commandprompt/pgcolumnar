@@ -694,6 +694,28 @@ BEGIN
 	END IF;
 
 	/*
+	 * A VIRTUAL generated column ('v', PG18+) has no stored chunk and no zone
+	 * map, so expire() could never evaluate retention on it and would silently
+	 * return 0 forever (#2531). Nonexistent columns and non-time types are
+	 * still left to expire() (42703 / 42804), as test/ttl_expire.sh pins.
+	 * attgenerated is '' or 's' before PG18, so "= 'v'" is inert on older
+	 * majors. Stored generated columns are fine.
+	 */
+	IF ttl_column IS NOT NULL AND
+	   EXISTS (SELECT 1 FROM pg_attribute a
+			   WHERE a.attrelid = table_name
+				 AND a.attname = ttl_column
+				 AND a.attnum > 0
+				 AND NOT a.attisdropped
+				 AND a.attgenerated = 'v') THEN
+		RAISE EXCEPTION 'column "%" is a virtual generated column and cannot be used as ttl_column for table %',
+			ttl_column, table_name
+			USING ERRCODE = 'invalid_parameter_value',
+				HINT = 'Virtual generated columns are not stored and have no zone maps, '
+				'so pgcolumnar.expire() cannot evaluate retention on them.';
+	END IF;
+
+	/*
 	 * sort_by declares the physical sort key applied by vacuum_sorted() with no
 	 * explicit columns (#288). This is a cheap early check only: each named
 	 * column must exist, not be dropped, and not be a VIRTUAL generated column

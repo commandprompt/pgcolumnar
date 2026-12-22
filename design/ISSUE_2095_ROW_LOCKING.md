@@ -140,10 +140,16 @@ takes the storage pin instead of more group pins.
   deadlock (R2).
 - What remains, documented with an arm: escalator X waits on M's row, and M
   then asks the gate for another row. That is 40P01.
-- The same cycle with a writer is also documented with an arm (#2095 review,
-  finding 7). Escalator E holds the gate. Writer W publishes its mark for row
-  1 and waits at the gate. E then asks for row 1 and waits on W's mark. That
-  is 40P01. On heap W does not wait, and E waits for W.
+- The same cycle with a writer had an arm too (#2095 review, finding 7).
+  Escalator E holds the gate. Writer W published its mark for row 1 and waited
+  at the gate. E then asked for row 1 and waited on W's mark. That was 40P01.
+  Since #2471 (review, B3) W tests the gate without waiting first. Refused, it
+  takes its mark back and only then waits (section 5). So E locks row 1, and
+  both commit, as on heap. On heap W does not wait, and E waits for W.
+  The cycle is gone while the shared table of marks has room. When it is
+  full, W writes its mark to the catalog, and a mark there cannot be taken
+  back. So W waits at the gate with its mark, E waits on that mark, and the
+  40P01 remains (#2471 review).
 - Below the budget, the same cycle could form on a row's tag (#2461). A
   locker that held its fresh tag across a wait (the group pin, or
   `XactLockTableWait` on a writer, in the first row or in the follow) made a
@@ -220,9 +226,11 @@ survived every other arm on step 1.
 - **Class 101 at the first real write (R4).** `tuple_lock` takes no group lock.
   B5's cycle comes back, documented with an arm. A writes the group, and B holds
   a row lock that A then wants. B then writes the same group.
-- **The lock-upgrade deadlock**, documented with an arm: L holds `FOR SHARE`,
-  W marks the row and waits for L, then L updates the same row. That is 40P01,
-  where heap lets L update first.
+- **The lock-upgrade deadlock**, documented with an arm. W has written the
+  row's group, L holds `FOR SHARE`, W waits for L, then L updates the same row.
+  L then waits on W's group lock (R4). That is 40P01, where heap lets L update
+  first. Without the group lock there is no cycle (#2471 review, B3). W took
+  its mark back before it waited, so L's write reads no open writer and goes on.
 
 **Key or non-key (Q7, M2).** `tuple_update` compares the old and new values of
 the `INDEX_ATTR_BITMAP_KEY` columns with `datum_image_eq`, as heap does. The old
@@ -253,6 +261,37 @@ A delete-vector mark is buffered in the writer's memory until statement end
   tranche. `pgcolumnar.row_lock_mark_usage()` reports `entries_in_use` and
   `overflow_flushes`.
 - A writer fills its entry **before** it tests the row tag.
+- **The writer waits holding nothing (#2471 review, B3).** Its first test of
+  the gates and the tag does not wait. When that test passes and its entry is
+  still its own, it writes. Otherwise it takes its mark back, gives back an
+  identity bucket it took fresh, and waits for the tag. Then it starts the
+  row again: it reads the row, marks, publishes and tests once more. Heap's
+  updater holds nothing on the row while it waits for a row lock either.
+- **A writer whose mark is taken back meets no wait (#2471 review, B5).**
+  A holder's publish can be refused by a writer's entry that is gone by the
+  time the holder looks it up. That writer took its mark back and may wait
+  for the holder's tag, so waiting for its transaction would close a cycle
+  (40P01). The holder publishes again instead. If the writer had flushed
+  its mark, the publish succeeds and the holder waits for it after the
+  publish. If the writer committed, the liveness read below meets it.
+- **A writer that committed before the publish (#2471 review, B6).** At READ
+  COMMITTED a writer passes its precheck, and another writer then changes the
+  row and commits. The publish then finds no entry and no open flushed mark,
+  so nothing waits. Before, the first writer went on and its flush raised
+  40001, where heap follows the row. Now every publish reads the row's
+  liveness once more. A row that is gone is taken back and reported, as at
+  the precheck.
+- Before, a writer kept its mark and its bucket while it waited. A holder of
+  the tag that then wrote the row waited on that writer. The writer waited
+  on the holder's tag, so the two deadlocked. Measured with 4 sessions that
+  each ran 30 `UPDATE`s of one row: 40P01 in most runs, with or without a
+  primary key. Heap had none.
+- **A holder writes past a waiting writer.** A backend that holds the row's
+  tag may then write the row and find another writer's mark. When its tag
+  conflicts with that mark's kind, that writer waits for it, or soon will. So
+  the holder does not wait on it in the precheck, and in the publish it takes
+  the entry over. The waiting writer then fails its later test of the entry
+  and starts again, so it sees the holder's write.
 - **The flush** inserts or updates the catalog row first, then removes the
   entries. A dirty read sees the catalog row at once, so there is no gap.
 - **Full table.** The writer flushes its own delete buffer for that storage and

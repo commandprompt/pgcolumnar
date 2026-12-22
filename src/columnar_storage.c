@@ -33,6 +33,7 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
@@ -220,12 +221,62 @@ PgColumnarReadMetapage(Relation rel, PgColumnarMetapage *meta)
 						meta->versionMajor, meta->versionMinor)));
 }
 
+/*
+ * PgColumnarStorageId
+ *		The storage id the relation's metapage names.
+ *
+ * THE CACHE (#2518). Reading the metapage goes through the buffer manager,
+ * and a DELETE asked for the storage id several times a row: a 500k-row
+ * DELETE spent about a fifth of its time here. So each backend keeps the
+ * answer in rd_amcache, with the relation's physical id it was read under.
+ *
+ * The storage id changes only with the relation's file: a rewrite, TRUNCATE
+ * or a new file of any kind writes a new metapage into a new file. Every such
+ * change sends a relcache invalidation, which frees rd_amcache before this
+ * backend next opens the relation. That invalidation is what keeps the entry
+ * right, and test/storage_id_cache.sh tests it. A TRUNCATE rolled back to a
+ * savepoint gives the old file back, and its invalidation clears the entry too.
+ *
+ * The physical id kept in the entry is a backstop, not the mechanism. It
+ * covers a change of file this backend makes itself, if anything reads the
+ * storage id before the backend processes that change's invalidation. No
+ * test reaches that window: a mutant without the comparison passes every arm
+ * (TESTS.md section 462, NOLOC).
+ *
+ * The one change in place: crash recovery resets an unlogged relation to its
+ * init fork, which names no storage, and the first writer then moves it to a
+ * fresh one (PgColumnarSetUnloggedStorage) in the same file. So an unlogged
+ * relation is never cached, nor any metapage still marked for that move.
+ */
+typedef struct PgColumnarStorageIdCache
+{
+	RelFileLocator locator;		/* the file the metapage was read from */
+	uint64		storageId;
+}			PgColumnarStorageIdCache;
+
 uint64
 PgColumnarStorageId(Relation rel)
 {
+	PgColumnarStorageIdCache *cache = (PgColumnarStorageIdCache *) rel->rd_amcache;
 	PgColumnarMetapage meta;
 
+	if (cache != NULL &&
+		COLUMNAR_LOCATOR_EQUALS(cache->locator, COLUMNAR_REL_LOCATOR(rel)))
+		return cache->storageId;
+
 	PgColumnarReadMetapage(rel, &meta);
+	if (rel->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED &&
+		!meta.unloggedReset)
+	{
+		if (cache == NULL)
+		{
+			cache = MemoryContextAlloc(CacheMemoryContext,
+									   sizeof(PgColumnarStorageIdCache));
+			rel->rd_amcache = cache;
+		}
+		cache->locator = COLUMNAR_REL_LOCATOR(rel);
+		cache->storageId = meta.storageId;
+	}
 	return meta.storageId;
 }
 

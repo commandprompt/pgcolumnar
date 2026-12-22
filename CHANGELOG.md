@@ -768,6 +768,15 @@ true until the next version shipped.
   heap's message ("could not serialize access due to concurrent update"). A
   statement whose BEFORE ROW trigger, or a volatile function, changed the row in
   a later command now raises `27000` as on heap, where it raised `40001`.
+- **Each session caches a table's storage id (#2518).** So a bulk `DELETE` is
+  about a fifth faster. Every write looked up the storage id by reading the
+  table's metapage through the buffer manager, several times for each row.
+  The id now stays in the session's relcache entry until the table's file
+  changes. On PG 18, a 500k-row `DELETE` went from 607 ms to 467 ms, and a
+  500k-row `UPDATE` from 2309 ms to 2080 ms. A 1000-row `DELETE` reads the
+  table's buffers 3 times instead of 2008. An unlogged table is never cached,
+  because crash recovery changes its storage id in place. New suite
+  `storage_id_cache`, and two arms in `unlogged`.
 
 - **`read_parquet` and the `pgcolumnar_parquet` foreign table bind declared
   columns to file columns by name, not by position (#2109).** Each column of
@@ -1252,6 +1261,35 @@ true until the next version shipped.
   a version its writer deleted, and in `INSERT ... ON CONFLICT DO UPDATE`. Every
   lock that finds its version deleted now gives back the tag and the pin it took
   on it, as the follow already does for a dead version it passes.
+- `pgcolumnar.expire` now retires a row group written before `ALTER TABLE ...
+  ADD COLUMN` added the retention column, when the default given there is past the
+  retention (#2538). Such a group stores no value for the column, and `expire`
+  kept it forever. On a table where that applies, the next `expire` can drop
+  groups it kept before. The maintenance daemon's `expire` does the same. A
+  column added with `DEFAULT now()` is such a case: every older row holds the
+  time of the `ALTER TABLE`, and expires once the retention has passed since
+  then. `expire` still keeps a group whose value is inside the retention, or is
+  NULL because the column was added with no default.
+- `ALTER TABLE` and `ALTER MATERIALIZED VIEW` with multiple `SET (...)` /
+  `RESET (...)` subcommands on pgColumnar storage options now execute those
+  subcommands in statement order (#2536). Previously, `PgColumnarOptionsBefore`
+  merged all `SET` clauses into one list and `PgColumnarOptionsAfter` always
+  applied `SET`s before `RESET`s, so `ALTER TABLE t RESET (opt), SET (opt = v)`
+  silently cleared the option to `NULL` and sequential `SET (opt = v1), SET
+  (opt = v2)` clauses raised a spurious `22023` duplicate-parameter error,
+  diverging from heap. Duplicate parameters within a single `SET (...)` clause
+  remain refused with `22023`. Added 10 arms to `test/create_with_options.sh`
+  and `test/pytest/test_create_with_options.py`.
+- `pgcolumnar.set_options` (including `CREATE TABLE ... WITH`, `ALTER TABLE ...
+  SET`, and partitioned parents) and `pgcolumnar.expire` now refuse PostgreSQL
+  18+ `VIRTUAL` generated columns (`attgenerated = 'v'`) as `ttl_column` with
+  SQLSTATE 22023 (#2531). Because virtual generated columns store no column
+  chunks and no zone maps, accepting them caused `expire()` to silently retire 0
+  row groups forever. `expire()` checks for virtual generated columns before its
+  time-type check (42804). `STORED` generated columns and non-virtual timestamp
+  columns on the same table continue to expire normally. Updated
+  `docs/sql-reference.md`; added `test/ttl_virtual_generated.sh` and
+  `test/pytest/test_ttl_virtual_generated.py`.
 - A second `UPDATE ... WHERE CURRENT OF` at one cursor position, or a positioned
   `DELETE` after a positioned `UPDATE`, changed nothing on a columnar table and
   reported 0 rows, where heap changes the new version (#2513). The write was

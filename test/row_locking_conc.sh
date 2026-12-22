@@ -533,17 +533,24 @@ N=$((N + 1)); check "a DELETE that marked row 1 and paused waits at row 2 for an
 	"$(flushwait2 pgcolumnar)" "wait:transactionid|a:1|0"
 
 # #2095 review, finding 3: the writer publishes its mark before it tests the row's
-# lockers (section 5). While W waits for b's FOR SHARE, its mark is already in use.
+# lockers (section 5). W pauses at the 'test' hold, after its publish and before its
+# test of b's FOR SHARE, and its mark is in use there. Refused by b's lock, it takes
+# the mark back and waits holding none (#2471 review, B3), as heap's writer sets no
+# xmax before a locker ends. The hold also pauses W in its unique serialization, before
+# the publish. pubfirst HOLD -> entries in use once W has one in use (HOLD on) or waits
+# for b on a lock
 pubfirst() {
-	local t i used
+	local t i used hold="$1" pre=""
 	t="pf${N}"
 	fresh "$t" pgcolumnar
+	[ "$hold" = on ] && pre="SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'test'; "
 	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR SHARE;"
 	sess_sync b "pfb$N" >/dev/null
-	bgw "pw$N" "UPDATE $t SET v = 5 WHERE id = 1;"
+	bgw "pw$N" "${pre}UPDATE $t SET v = 5 WHERE id = 1;"
 	for i in $(seq 1 200); do
-		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
-		        WHERE s.application_name = 'rl_pw$N' AND NOT l.granted")" -gt 0 ] && break
+		[ "$(q "SELECT count(*) FROM pg_stat_activity s WHERE s.application_name = 'rl_pw$N'
+		        AND (('$hold' = 'on' AND (SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()) > 0)
+		             OR EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = s.pid AND NOT l.granted))")" -gt 0 ] && break
 		sleep 0.05
 	done
 	used="$(q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")"
@@ -552,7 +559,8 @@ pubfirst() {
 	wait "${BGW[pw$N]}"
 	echo "$used"
 }
-N=$((N + 1)); check "a writer waiting for a FOR SHARE holder has published its mark first: one entry is in use while it waits" "$(pubfirst)" "1"
+N=$((N + 1)); check "a writer about to test a FOR SHARE holder's lock has published its mark first: one entry is in use at its test" "$(pubfirst on)" "1"
+N=$((N + 1)); check "a writer waiting for a FOR SHARE holder has taken its mark back: no entry is in use while it waits" "$(pubfirst off)" "0"
 
 # #2095 review, finding 4: past the budget the gate alone guards the escalated rows,
 # so a DELETE tests it in AccessExclusive, which an escalated FOR KEY SHARE blocks.
@@ -704,13 +712,15 @@ N=$((N + 1)); check "heap control: documented: an escalated locker waits for B's
 N=$((N + 1)); check "documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here" \
 	"$(stepsdl pgcolumnar "${ESC[@]}")" "deadlock: one session"
 # #2095 review, finding 7: E escalates its FOR KEY SHARE (rows 1501..3000), so it holds
-# the gate. W's DELETE of row 1 publishes its mark, then waits at the gate. E then asks
-# for row 1 and waits on W's mark. Heap's W never waits, so its control lets E wait instead.
+# the gate. W's DELETE of row 1 publishes its mark and is refused at the gate. E then
+# asks for row 1 and waited on W's mark: 40P01. Refused, W now takes its mark back and
+# waits holding none (#2471 review, B3), so E locks row 1 and both commit, as on heap.
+# Heap's W never waits, so its control lets E wait instead.
 ESCK="SELECT count(*) FROM (SELECT 1 FROM %s WHERE id >= 1501 FOR KEY SHARE) s;"
-N=$((N + 1)); check "heap control: documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here" \
+N=$((N + 1)); check "heap control: a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock" \
 	"$(stepsdl heap "b:$ESCK" "c:DELETE FROM %s WHERE id = 1;" "b&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "a=ok b=ok c=ok"
-N=$((N + 1)); check "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here" \
-	"$(stepsdl pgcolumnar "b:$ESCK" "c&:DELETE FROM %s WHERE id = 1;" "b:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "deadlock: one session"
+N=$((N + 1)); check "a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock" \
+	"$(stepsdl pgcolumnar "b:$ESCK" "c&:DELETE FROM %s WHERE id = 1;" "b:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "a=ok b=ok c=ok"
 # #2095 review, finding 5: the carried-record cache. A's first DELETE caches "no records"
 # for the table. B takes FOR KEY SHARE on row 5, and C's non-key UPDATE of row 5 commits,
 # carrying B to the new version. A's next DELETE, in the same transaction but a new

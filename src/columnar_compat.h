@@ -38,11 +38,16 @@
 /* xl_smgr_truncate's physical-id field was named rnode before PG16 */
 #define COLUMNAR_XLREC_SET_LOCATOR(xlrec, srel) \
 	((xlrec).rnode = COLUMNAR_SMGR_LOCATOR(srel))
+/* a relation's physical id, and the test that two are the same (#2518) */
+#define COLUMNAR_REL_LOCATOR(rel) ((rel)->rd_node)
+#define COLUMNAR_LOCATOR_EQUALS(a, b) RelFileNodeEquals(a, b)
 #else
 #include "storage/relfilelocator.h"
 #define COLUMNAR_SMGR_LOCATOR(srel) ((srel)->smgr_rlocator.locator)
 #define COLUMNAR_XLREC_SET_LOCATOR(xlrec, srel) \
 	((xlrec).rlocator = COLUMNAR_SMGR_LOCATOR(srel))
+#define COLUMNAR_REL_LOCATOR(rel) ((rel)->rd_locator)
+#define COLUMNAR_LOCATOR_EQUALS(a, b) RelFileLocatorEquals(a, b)
 #endif
 
 /* -------------------------------------------------------------------------

@@ -376,6 +376,7 @@ restore_caller(OwnerSwitch *sw)
 
 /* Clustering helpers (defined later, used by the online recluster below) */
 static bool cluster_type_supported(Oid typid);
+static bool group_stores_column(uint64 storageId, uint64 groupNumber, int columnIndex);
 static bool group_has_live_null(Relation rel, NativeRowGroupMetadata *rg,
 								AttrNumber attno);
 
@@ -3922,6 +3923,10 @@ pgcolumnar_cluster_hilbert(PG_FUNCTION_ARGS)
  *		timestamps are all past the cutoff can still hold rows whose retention
  *		is unknown. Dropping it would delete those rows.
  *
+ *		A group written before the retention column was added stores no chunk and
+ *		no zone map for it. Every one of its rows reads as the column's missing
+ *		value, so that one value is compared instead (#2538).
+ *
  *		Retiring a live group also clears the visibility-map bits covering its
  *		row numbers. VACUUM may already have marked the group all-visible, and
  *		an index-only scan would then return the expired keys from the index
@@ -3948,6 +3953,8 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	uint64		storageId;
 	List	   *groups;
 	bool		anyDeletes;
+	Datum		missingVal;
+	bool		missingNull;
 	ListCell   *lc;
 	int64		retired = 0;
 	bool		storagePinTried = false;
@@ -4012,6 +4019,23 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	}
 
 	att = TupleDescAttr(tupdesc, attno - 1);
+
+	/*
+	 * A virtual generated column ('v', PG18+) has no stored chunk and no zone
+	 * map, so expire() could never retire a group on it (#2531). Checked before
+	 * the type switch so a non-time virtual column reports 22023 (virtual)
+	 * rather than 42804 (datatype mismatch). The literal is inert on PG < 18,
+	 * where attgenerated is only '\0' or 's'. Stored generated columns are fine.
+	 */
+	if (att->attgenerated == 'v')
+	{
+		table_close(rel, ShareUpdateExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("retention column \"%s\" is a virtual generated column and cannot be used for expiration",
+						ttlColumn),
+				 errhint("Virtual generated columns are not stored and have no zone maps, so pgcolumnar.expire() cannot evaluate retention on them.")));
+	}
 
 	/*
 	 * The cutoff is computed in the column's own type, so the comparison below
@@ -4179,6 +4203,13 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	 */
 	anyDeletes = PgColumnarStorageHasDeleteVector(storageId, GetActiveSnapshot());
 
+	/*
+	 * What the reader supplies for a group older than the column (#2538). A later
+	 * SET DEFAULT or DROP DEFAULT does not change it. NULL when the column was
+	 * added with no default.
+	 */
+	missingVal = getmissingattr(tupdesc, attno, &missingNull);
+
 	foreach(lc, groups)
 	{
 		NativeRowGroupMetadata *rg = (NativeRowGroupMetadata *) lfirst(lc);
@@ -4191,11 +4222,13 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 										   attno - 1, GetActiveSnapshot(), NULL);
 
 		/*
-		 * No zone map, or one without min/max, means nothing is known about what
-		 * this group holds. Keeping it is the only safe reading: dropping on an
-		 * absent bound would drop groups whose contents were never examined.
+		 * A zone map without min/max means nothing is known about what this group
+		 * holds. Keeping it is the only safe reading: dropping on an absent bound
+		 * would drop groups whose contents were never examined. A group with no
+		 * zone map is kept too, unless it is older than the column and the
+		 * missing value is not NULL (#2538). A NULL has an unknown retention.
 		 */
-		if (z == NULL || !z->hasMinMax)
+		if (z == NULL ? missingNull : !z->hasMinMax)
 			continue;
 
 		/*
@@ -4214,18 +4247,33 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 		 * and expire still reads nothing. Only a group with recorded NULLs AND
 		 * deletes is ambiguous, and only that group is looked at.
 		 */
-		if (z->nullCount > 0)
+		if (z != NULL && z->nullCount > 0)
 		{
 			if (!anyDeletes || group_has_live_null(rel, rg, attno))
 				continue;
 		}
 
-		cur = (char *) z->maximum;
-		maxv = PgColumnarDecodeValue(att, &cur, z->maximum + z->maximumLen,
-									 CurrentMemoryContext);
+		if (z == NULL)
+			maxv = missingVal;
+		else
+		{
+			cur = (char *) z->maximum;
+			maxv = PgColumnarDecodeValue(att, &cur, z->maximum + z->maximumLen,
+										 CurrentMemoryContext);
+		}
 
 		c = DatumGetInt32(FunctionCall2Coll(&tce->cmp_proc_finfo,
 										   att->attcollation, maxv, cutoff));
+
+		/*
+		 * The missing value describes the group only when the group stores no
+		 * chunk for the column. A chunk with no zone map holds values that were
+		 * never examined. Asked last, so a group that stays costs no chunk scan.
+		 */
+		if (c < 0 && z == NULL &&
+			group_stores_column(storageId, rg->groupNumber, attno - 1))
+			continue;
+
 		if (c < 0)
 		{
 			/*
@@ -4297,6 +4345,26 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	table_close(rel, NoLock);
 
 	PG_RETURN_INT64(retired);
+}
+
+/*
+ * group_stores_column
+ *		Does this group hold a chunk for the column? It does not when the group
+ *		was written before ALTER TABLE ... ADD COLUMN added it.
+ */
+static bool
+group_stores_column(uint64 storageId, uint64 groupNumber, int columnIndex)
+{
+	List	   *chunks = PgColumnarReadColumnChunkList(storageId, groupNumber,
+													   GetActiveSnapshot());
+	ListCell   *lc;
+
+	foreach(lc, chunks)
+	{
+		if (((NativeColumnChunkMetadata *) lfirst(lc))->columnIndex == columnIndex)
+			return true;
+	}
+	return false;
 }
 
 /*
