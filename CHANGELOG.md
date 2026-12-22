@@ -1231,6 +1231,17 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- `pgcolumnar.expire` now evaluates `pg_attribute.attmissingval` (via
+  `getmissingattr()`) for row groups written before `ALTER TABLE ... ADD COLUMN
+  ... DEFAULT` (#2538). Previously, pre-`ADD COLUMN` row groups had no
+  `column_chunk` and no `zone_map` for the new column, so `expire()` skipped
+  them forever even when their fast-default timestamp, timestamptz, or date was
+  past retention (and after subsequent `SET DEFAULT` / `DROP DEFAULT`, which
+  leave `attmissingval` unchanged). Groups whose fast default is still inside
+  retention, whose added column defaults to `NULL`, or that carry a real
+  `column_chunk` without a `zone_map` continue to be kept. Updated
+  `docs/sql-reference.md`; added 12 checks to `test/ttl_expire.sh` and
+  `test/pytest/test_ttl_expire.py`.
 - `ALTER TABLE` and `ALTER MATERIALIZED VIEW` with multiple `SET (...)` /
   `RESET (...)` subcommands on pgColumnar storage options now execute those
   subcommands in statement order (#2536). Previously, `PgColumnarOptionsBefore`

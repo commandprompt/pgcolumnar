@@ -1165,3 +1165,164 @@ def test_a_rename_leaves_a_null_retention_column_null(pgc_conn, expect):
     state = _sqlstate(pgc_conn, "SELECT pgcolumnar.expire('ttl_rniv')")
     expect.text(f"{state}|{_one(pgc_conn, 'SELECT count(*) FROM ttl_rniv')}", "55000|3000",
                 "after a rename, a table with no retention column is still refused (55000) and keeps every row (#2070)")
+
+
+def test_expire_handles_fast_default_retention_columns(pgc_conn, expect):
+    """Row groups predating `ALTER TABLE ... ADD COLUMN ... DEFAULT` expire on `attmissingval` (#2538).
+
+    PostgreSQL 11+ metadata-only `ADD COLUMN ... DEFAULT` stores the default in
+    `pg_attribute.attmissingval` without rewriting pre-existing row groups. Those
+    groups carry no `column_chunk` and no `zone_map` for the new column, while
+    reads supply the missing value through `getmissingattr()`. `expire` must
+    evaluate the same missing value for those groups—including after subsequent
+    `SET DEFAULT` / `DROP DEFAULT`, and for `date` and `timestamp` retention
+    columns as well as `timestamptz`.
+    """
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE ttl_py_fd_exp (id int) USING pgcolumnar")
+        cur.execute(f"SELECT pgcolumnar.set_options('ttl_py_fd_exp', stripe_row_limit => {GROUP})")
+        cur.execute(f"INSERT INTO ttl_py_fd_exp SELECT g FROM generate_series(1, {3 * GROUP}) g")
+        cur.execute("ALTER TABLE ttl_py_fd_exp ADD COLUMN ts timestamptz NOT NULL"
+                    " DEFAULT '2019-06-01 00:00:00+00'")
+        cur.execute(f"INSERT INTO ttl_py_fd_exp SELECT g, now()"
+                    f" FROM generate_series({3 * GROUP + 1}, {4 * GROUP}) g")
+        cur.execute("SELECT pgcolumnar.set_options('ttl_py_fd_exp', ttl_column => 'ts', ttl_interval => '10 days')")
+    expect.text(
+        _one(pgc_conn,
+             "SELECT (SELECT count(*) FROM pgcolumnar.row_group"
+             " WHERE storage_id = pgcolumnar.get_storage_id('ttl_py_fd_exp'))"
+             " || '/' ||"
+             " (SELECT count(*) FROM pgcolumnar.zone_map"
+             " WHERE storage_id = pgcolumnar.get_storage_id('ttl_py_fd_exp')"
+             " AND column_index = 1 AND vector_index = -1)"),
+        "4/1",
+        "premise: fast-default fixture has pre-add groups with no zone map for the retention column (#2538)",
+    )
+    expect.num(_one(pgc_conn, "SELECT pgcolumnar.expire('ttl_py_fd_exp')"), 3,
+               "expire retires pre-ADD COLUMN groups whose fast-default timestamptz is past retention (#2538)")
+    expect.num(_one(pgc_conn, "SELECT count(*) FROM ttl_py_fd_exp"), GROUP,
+               "and keeps post-ADD COLUMN live rows intact after expiring fast-default groups (#2538)")
+
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE ttl_py_fd_chg (id int) USING pgcolumnar")
+        cur.execute(f"SELECT pgcolumnar.set_options('ttl_py_fd_chg', stripe_row_limit => {GROUP})")
+        cur.execute(f"INSERT INTO ttl_py_fd_chg SELECT g FROM generate_series(1, {3 * GROUP}) g")
+        cur.execute("ALTER TABLE ttl_py_fd_chg ADD COLUMN ts timestamptz NOT NULL"
+                    " DEFAULT '2019-06-01 00:00:00+00'")
+        cur.execute("ALTER TABLE ttl_py_fd_chg ALTER COLUMN ts SET DEFAULT now()")
+        cur.execute(f"INSERT INTO ttl_py_fd_chg (id) SELECT g"
+                    f" FROM generate_series({3 * GROUP + 1}, {4 * GROUP}) g")
+        cur.execute("ALTER TABLE ttl_py_fd_chg ALTER COLUMN ts DROP DEFAULT")
+        cur.execute("SELECT pgcolumnar.set_options('ttl_py_fd_chg', ttl_column => 'ts', ttl_interval => '10 days')")
+    expect.num(_one(pgc_conn, "SELECT pgcolumnar.expire('ttl_py_fd_chg')"), 3,
+               "expire still retires pre-ADD COLUMN groups after SET DEFAULT and DROP DEFAULT (#2538)")
+    expect.num(_one(pgc_conn, "SELECT count(*) FROM ttl_py_fd_chg"), GROUP,
+               "and keeps post-SET DEFAULT live rows intact (#2538)")
+
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE ttl_py_fd_date (id int) USING pgcolumnar")
+        cur.execute(f"SELECT pgcolumnar.set_options('ttl_py_fd_date', stripe_row_limit => {GROUP})")
+        cur.execute(f"INSERT INTO ttl_py_fd_date SELECT g FROM generate_series(1, {2 * GROUP}) g")
+        cur.execute("ALTER TABLE ttl_py_fd_date ADD COLUMN d date NOT NULL DEFAULT '2019-06-01'")
+        cur.execute(f"INSERT INTO ttl_py_fd_date SELECT g, CURRENT_DATE"
+                    f" FROM generate_series({2 * GROUP + 1}, {3 * GROUP}) g")
+        cur.execute("SELECT pgcolumnar.set_options('ttl_py_fd_date', ttl_column => 'd', ttl_interval => '10 days')")
+    expect.text(
+        f'{_one(pgc_conn, "SELECT pgcolumnar.expire(\'ttl_py_fd_date\')")}|'
+        f"{_one(pgc_conn, 'SELECT count(*) FROM ttl_py_fd_date')}",
+        f"2|{GROUP}",
+        "expire retires pre-ADD COLUMN groups on a fast-default date retention column (#2538)",
+    )
+
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE ttl_py_fd_ts (id int) USING pgcolumnar")
+        cur.execute(f"SELECT pgcolumnar.set_options('ttl_py_fd_ts', stripe_row_limit => {GROUP})")
+        cur.execute(f"INSERT INTO ttl_py_fd_ts SELECT g FROM generate_series(1, {2 * GROUP}) g")
+        cur.execute("ALTER TABLE ttl_py_fd_ts ADD COLUMN ts timestamp NOT NULL DEFAULT '2019-06-01 00:00:00'")
+        cur.execute(f"INSERT INTO ttl_py_fd_ts SELECT g, localtimestamp"
+                    f" FROM generate_series({2 * GROUP + 1}, {3 * GROUP}) g")
+        cur.execute("SELECT pgcolumnar.set_options('ttl_py_fd_ts', ttl_column => 'ts', ttl_interval => '10 days')")
+    expect.text(
+        f'{_one(pgc_conn, "SELECT pgcolumnar.expire(\'ttl_py_fd_ts\')")}|'
+        f"{_one(pgc_conn, 'SELECT count(*) FROM ttl_py_fd_ts')}",
+        f"2|{GROUP}",
+        "expire retires pre-ADD COLUMN groups on a fast-default timestamp retention column (#2538)",
+    )
+
+
+def test_expire_keeps_safe_and_ambiguous_fast_default_groups(pgc_conn, expect):
+    """Safety checks for fast-default `expire` (#2538).
+
+    Groups must NEVER be retired when:
+    - `attmissingval` is inside the retention window (`DEFAULT now()`);
+    - the added column has no default or `DEFAULT NULL` (every pre-add row is NULL);
+    - the group actually has a `column_chunk` for the retention column and only
+      lacks its `zone_map` row (falling back to `attmissingval` there would drop
+      live post-`ADD COLUMN` data).
+    """
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE ttl_py_fd_live (id int) USING pgcolumnar")
+        cur.execute(f"SELECT pgcolumnar.set_options('ttl_py_fd_live', stripe_row_limit => {GROUP})")
+        cur.execute(f"INSERT INTO ttl_py_fd_live SELECT g FROM generate_series(1, {2 * GROUP}) g")
+        cur.execute("ALTER TABLE ttl_py_fd_live ADD COLUMN ts timestamptz NOT NULL DEFAULT now()")
+        cur.execute("SELECT pgcolumnar.set_options('ttl_py_fd_live', ttl_column => 'ts', ttl_interval => '10 days')")
+    expect.text(
+        f'{_one(pgc_conn, "SELECT pgcolumnar.expire(\'ttl_py_fd_live\')")}|'
+        f"{_one(pgc_conn, 'SELECT count(*) FROM ttl_py_fd_live')}",
+        f"0|{2 * GROUP}",
+        "expire keeps pre-ADD COLUMN groups whose fast-default timestamp is still inside retention (#2538)",
+    )
+
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE ttl_py_fd_null (id int) USING pgcolumnar")
+        cur.execute(f"SELECT pgcolumnar.set_options('ttl_py_fd_null', stripe_row_limit => {GROUP})")
+        cur.execute(f"INSERT INTO ttl_py_fd_null SELECT g FROM generate_series(1, {2 * GROUP}) g")
+        cur.execute("ALTER TABLE ttl_py_fd_null ADD COLUMN ts timestamptz")
+        cur.execute("SELECT pgcolumnar.set_options('ttl_py_fd_null', ttl_column => 'ts', ttl_interval => '10 days')")
+    expect.text(
+        f'{_one(pgc_conn, "SELECT pgcolumnar.expire(\'ttl_py_fd_null\')")}|'
+        f"{_one(pgc_conn, 'SELECT count(*) FROM ttl_py_fd_null')}",
+        f"0|{2 * GROUP}",
+        "expire keeps pre-ADD COLUMN groups when the added retention column has no default (NULL) (#2538)",
+    )
+
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE ttl_py_fd_dnull (id int) USING pgcolumnar")
+        cur.execute(f"SELECT pgcolumnar.set_options('ttl_py_fd_dnull', stripe_row_limit => {GROUP})")
+        cur.execute(f"INSERT INTO ttl_py_fd_dnull SELECT g FROM generate_series(1, {2 * GROUP}) g")
+        cur.execute("ALTER TABLE ttl_py_fd_dnull ADD COLUMN ts timestamptz DEFAULT NULL")
+        cur.execute("SELECT pgcolumnar.set_options('ttl_py_fd_dnull', ttl_column => 'ts', ttl_interval => '10 days')")
+    expect.text(
+        f'{_one(pgc_conn, "SELECT pgcolumnar.expire(\'ttl_py_fd_dnull\')")}|'
+        f"{_one(pgc_conn, 'SELECT count(*) FROM ttl_py_fd_dnull')}",
+        f"0|{2 * GROUP}",
+        "expire keeps pre-ADD COLUMN groups when the added retention column defaults to NULL (#2538)",
+    )
+
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE ttl_py_fd_chunk (id int) USING pgcolumnar")
+        cur.execute(f"SELECT pgcolumnar.set_options('ttl_py_fd_chunk', stripe_row_limit => {GROUP})")
+        cur.execute("ALTER TABLE ttl_py_fd_chunk ADD COLUMN ts timestamptz NOT NULL"
+                    " DEFAULT '2019-06-01 00:00:00+00'")
+        cur.execute(f"INSERT INTO ttl_py_fd_chunk SELECT g, now() FROM generate_series(1, {GROUP}) g")
+        cur.execute("SELECT pgcolumnar.set_options('ttl_py_fd_chunk', ttl_column => 'ts', ttl_interval => '10 days')")
+        cur.execute("DELETE FROM pgcolumnar.zone_map"
+                    " WHERE storage_id = pgcolumnar.get_storage_id('ttl_py_fd_chunk') AND column_index = 1")
+        cur.execute("DELETE FROM pgcolumnar.column_extent"
+                    " WHERE storage_id = pgcolumnar.get_storage_id('ttl_py_fd_chunk') AND column_index = 1")
+    expect.text(
+        _one(pgc_conn,
+             "SELECT (SELECT count(*) FROM pgcolumnar.column_chunk"
+             " WHERE storage_id = pgcolumnar.get_storage_id('ttl_py_fd_chunk') AND column_index = 1)"
+             " || '/' ||"
+             " (SELECT count(*) FROM pgcolumnar.zone_map"
+             " WHERE storage_id = pgcolumnar.get_storage_id('ttl_py_fd_chunk') AND column_index = 1)"),
+        "1/0",
+        "premise: a post-ADD COLUMN live group has a column chunk even with its zone map removed (#2538)",
+    )
+    expect.text(
+        f'{_one(pgc_conn, "SELECT pgcolumnar.expire(\'ttl_py_fd_chunk\')")}|'
+        f"{_one(pgc_conn, 'SELECT count(*) FROM ttl_py_fd_chunk')}",
+        f"0|{GROUP}",
+        "expire keeps a group that has a column chunk but no zone map instead of falling back to attmissingval (#2538)",
+    )

@@ -871,6 +871,100 @@ psql_run "CREATE TABLE ttl_rniv (id int, created timestamptz) USING pgcolumnar;
 check "a rename on a table with no retention column leaves ttl_column NULL (#2070)" \
 	"$(q "SELECT coalesce(ttl_column::text, 'NULL') || '|' || coalesce(ttl_interval::text, '-') FROM pgcolumnar.options WHERE regclass = 'ttl_rniv'::regclass;")" "NULL|7 days"
 
+# ---- fast-default (ADD COLUMN ... DEFAULT, atthasmissing) retention (#2538) ----
+# PostgreSQL 11+ metadata-only ADD COLUMN ... DEFAULT records the default in
+# pg_attribute.attmissingval without rewriting pre-existing row groups. Those
+# groups have no column_chunk and no zone_map for the new column, while every
+# row in them reads as the missing value through getmissingattr().
+psql_run "CREATE TABLE ttl_fd_exp (id int) USING pgcolumnar;
+	INSERT INTO ttl_fd_exp SELECT g FROM generate_series(1, 2000) g;
+	ALTER TABLE ttl_fd_exp ADD COLUMN ts timestamptz NOT NULL DEFAULT '2020-01-01 00:00:00+00';
+	INSERT INTO ttl_fd_exp SELECT g, now() FROM generate_series(2001, 3000) g;
+	SELECT pgcolumnar.set_options('ttl_fd_exp', ttl_column => 'ts', ttl_interval => '7 days');"
+check "premise: fast-default fixture has pre-add groups with no zone map for the retention column (#2538)" \
+	"$(q "SELECT (SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('ttl_fd_exp'))
+	          || '/' ||
+	          (SELECT count(*) FROM pgcolumnar.zone_map WHERE storage_id = pgcolumnar.get_storage_id('ttl_fd_exp') AND column_index = 1 AND vector_index = -1);")" \
+	"3/1"
+check_num "expire retires pre-ADD COLUMN groups whose fast-default timestamptz is past retention (#2538)" \
+	"$(q "SELECT pgcolumnar.expire('ttl_fd_exp');")" "2"
+check_num "and keeps post-ADD COLUMN live rows intact after expiring fast-default groups (#2538)" \
+	"$(q "SELECT count(*) FROM ttl_fd_exp;")" "1000"
+
+# SET DEFAULT and DROP DEFAULT change pg_attrdef for future inserts without
+# changing attmissingval for pre-ADD COLUMN rows.
+psql_run "CREATE TABLE ttl_fd_chg (id int) USING pgcolumnar;
+	INSERT INTO ttl_fd_chg SELECT g FROM generate_series(1, 2000) g;
+	ALTER TABLE ttl_fd_chg ADD COLUMN ts timestamptz NOT NULL DEFAULT '2020-01-01 00:00:00+00';
+	ALTER TABLE ttl_fd_chg ALTER COLUMN ts SET DEFAULT now();
+	INSERT INTO ttl_fd_chg (id) SELECT g FROM generate_series(2001, 3000) g;
+	ALTER TABLE ttl_fd_chg ALTER COLUMN ts DROP DEFAULT;
+	SELECT pgcolumnar.set_options('ttl_fd_chg', ttl_column => 'ts', ttl_interval => '7 days');"
+check_num "expire still retires pre-ADD COLUMN groups after SET DEFAULT and DROP DEFAULT (#2538)" \
+	"$(q "SELECT pgcolumnar.expire('ttl_fd_chg');")" "2"
+check_num "and keeps post-SET DEFAULT live rows intact (#2538)" \
+	"$(q "SELECT count(*) FROM ttl_fd_chg;")" "1000"
+
+# date and timestamp fast-default retention columns too.
+psql_run "CREATE TABLE ttl_fd_date (id int) USING pgcolumnar;
+	INSERT INTO ttl_fd_date SELECT g FROM generate_series(1, 1000) g;
+	ALTER TABLE ttl_fd_date ADD COLUMN d date NOT NULL DEFAULT '2020-01-01';
+	INSERT INTO ttl_fd_date SELECT g, CURRENT_DATE FROM generate_series(1001, 2000) g;
+	SELECT pgcolumnar.set_options('ttl_fd_date', ttl_column => 'd', ttl_interval => '7 days');"
+check "expire retires pre-ADD COLUMN groups on a fast-default date retention column (#2538)" \
+	"$(q "SELECT pgcolumnar.expire('ttl_fd_date');")|$(q "SELECT count(*) FROM ttl_fd_date;")" \
+	"1|1000"
+
+psql_run "CREATE TABLE ttl_fd_ts (id int) USING pgcolumnar;
+	INSERT INTO ttl_fd_ts SELECT g FROM generate_series(1, 1000) g;
+	ALTER TABLE ttl_fd_ts ADD COLUMN ts timestamp NOT NULL DEFAULT '2020-01-01 00:00:00';
+	INSERT INTO ttl_fd_ts SELECT g, localtimestamp FROM generate_series(1001, 2000) g;
+	SELECT pgcolumnar.set_options('ttl_fd_ts', ttl_column => 'ts', ttl_interval => '7 days');"
+check "expire retires pre-ADD COLUMN groups on a fast-default timestamp retention column (#2538)" \
+	"$(q "SELECT pgcolumnar.expire('ttl_fd_ts');")|$(q "SELECT count(*) FROM ttl_fd_ts;")" \
+	"1|1000"
+
+# SAFETY: non-expired fast-default, NULL-default, explicit DEFAULT NULL, and a
+# post-ADD COLUMN chunked group whose zone map was removed must all be kept.
+psql_run "CREATE TABLE ttl_fd_live (id int) USING pgcolumnar;
+	INSERT INTO ttl_fd_live SELECT g FROM generate_series(1, 2000) g;
+	ALTER TABLE ttl_fd_live ADD COLUMN ts timestamptz NOT NULL DEFAULT now();
+	SELECT pgcolumnar.set_options('ttl_fd_live', ttl_column => 'ts', ttl_interval => '7 days');"
+check "expire keeps pre-ADD COLUMN groups whose fast-default timestamp is still inside retention (#2538)" \
+	"$(q "SELECT pgcolumnar.expire('ttl_fd_live');")|$(q "SELECT count(*) FROM ttl_fd_live;")" \
+	"0|2000"
+
+psql_run "CREATE TABLE ttl_fd_null (id int) USING pgcolumnar;
+	INSERT INTO ttl_fd_null SELECT g FROM generate_series(1, 2000) g;
+	ALTER TABLE ttl_fd_null ADD COLUMN ts timestamptz;
+	SELECT pgcolumnar.set_options('ttl_fd_null', ttl_column => 'ts', ttl_interval => '7 days');"
+check "expire keeps pre-ADD COLUMN groups when the added retention column has no default (NULL) (#2538)" \
+	"$(q "SELECT pgcolumnar.expire('ttl_fd_null');")|$(q "SELECT count(*) FROM ttl_fd_null;")" \
+	"0|2000"
+
+psql_run "CREATE TABLE ttl_fd_dnull (id int) USING pgcolumnar;
+	INSERT INTO ttl_fd_dnull SELECT g FROM generate_series(1, 2000) g;
+	ALTER TABLE ttl_fd_dnull ADD COLUMN ts timestamptz DEFAULT NULL;
+	SELECT pgcolumnar.set_options('ttl_fd_dnull', ttl_column => 'ts', ttl_interval => '7 days');"
+check "expire keeps pre-ADD COLUMN groups when the added retention column defaults to NULL (#2538)" \
+	"$(q "SELECT pgcolumnar.expire('ttl_fd_dnull');")|$(q "SELECT count(*) FROM ttl_fd_dnull;")" \
+	"0|2000"
+
+psql_run "CREATE TABLE ttl_fd_chunk (id int) USING pgcolumnar;
+	ALTER TABLE ttl_fd_chunk ADD COLUMN ts timestamptz NOT NULL DEFAULT '2020-01-01 00:00:00+00';
+	INSERT INTO ttl_fd_chunk SELECT g, now() FROM generate_series(1, 1000) g;
+	SELECT pgcolumnar.set_options('ttl_fd_chunk', ttl_column => 'ts', ttl_interval => '7 days');
+	DELETE FROM pgcolumnar.zone_map WHERE storage_id = pgcolumnar.get_storage_id('ttl_fd_chunk') AND column_index = 1;
+	DELETE FROM pgcolumnar.column_extent WHERE storage_id = pgcolumnar.get_storage_id('ttl_fd_chunk') AND column_index = 1;"
+check "premise: a post-ADD COLUMN live group has a column chunk even with its zone map removed (#2538)" \
+	"$(q "SELECT (SELECT count(*) FROM pgcolumnar.column_chunk WHERE storage_id = pgcolumnar.get_storage_id('ttl_fd_chunk') AND column_index = 1)
+	          || '/' ||
+	          (SELECT count(*) FROM pgcolumnar.zone_map WHERE storage_id = pgcolumnar.get_storage_id('ttl_fd_chunk') AND column_index = 1);")" \
+	"1/0"
+check "expire keeps a group that has a column chunk but no zone map instead of falling back to attmissingval (#2538)" \
+	"$(q "SELECT pgcolumnar.expire('ttl_fd_chunk');")|$(q "SELECT count(*) FROM ttl_fd_chunk;")" \
+	"0|1000"
+
 # The interval-only half (#1341), LAST IN THE SUITE ON PURPOSE: with the reader's
 # column test removed, expire on ttl_hiv crashed the backend (PG17), and a crash
 # mid-suite takes the checks after it down with it, premises included. The

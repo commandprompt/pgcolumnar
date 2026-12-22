@@ -57,6 +57,7 @@
 #include "utils/date.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/relcache.h"
 #include "utils/timestamp.h"
 #include "utils/rls.h"
@@ -378,6 +379,8 @@ restore_caller(OwnerSwitch *sw)
 static bool cluster_type_supported(Oid typid);
 static bool group_has_live_null(Relation rel, NativeRowGroupMetadata *rg,
 								AttrNumber attno);
+static bool group_has_column_chunk(uint64 storageId, uint64 groupNumber,
+								   int columnIndex, Snapshot snapshot);
 
 /*
  * One row's clustering key, for one curve. Both curves produce the same width
@@ -3841,6 +3844,8 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	uint64		storageId;
 	List	   *groups;
 	bool		anyDeletes;
+	bool		hasMissing = false;
+	Datum		missingVal = (Datum) 0;
 	ListCell   *lc;
 	int64		retired = 0;
 	bool		storagePinTried = false;
@@ -4089,50 +4094,81 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	 */
 	anyDeletes = PgColumnarStorageHasDeleteVector(storageId, GetActiveSnapshot());
 
+	if (att->atthasmissing)
+	{
+		bool		missingNull = false;
+
+		missingVal = getmissingattr(tupdesc, attno, &missingNull);
+		hasMissing = !missingNull;
+	}
+
 	foreach(lc, groups)
 	{
 		NativeRowGroupMetadata *rg = (NativeRowGroupMetadata *) lfirst(lc);
 		NativeZoneMapMetadata *z;
-		char	   *cur;
 		Datum		maxv;
 		int32		c;
 
 		z = PgColumnarReadZoneMapForColumn(storageId, rg->groupNumber,
 										   attno - 1, GetActiveSnapshot(), NULL);
 
-		/*
-		 * No zone map, or one without min/max, means nothing is known about what
-		 * this group holds. Keeping it is the only safe reading: dropping on an
-		 * absent bound would drop groups whose contents were never examined.
-		 */
-		if (z == NULL || !z->hasMinMax)
-			continue;
-
-		/*
-		 * Keep any group that holds a LIVE NULL in the retention column. The
-		 * maximum cannot speak for those rows, and treating "every timestamp we
-		 * can see is expired" as "the group is expired" drops them.
-		 *
-		 * z->nullCount is recorded at WRITE time and never revised, so it still
-		 * counts rows a later DELETE marked. Reading it as the live count keeps
-		 * a group whose every live row is past retention and whose NULL rows
-		 * have all been deleted -- and keeps it FOREVER, because nothing
-		 * rewrites a zone map on delete. That trades data loss for permanent
-		 * over-retention, which is quieter and not better.
-		 *
-		 * With no deletes the two counts agree, so the metadata answer stands
-		 * and expire still reads nothing. Only a group with recorded NULLs AND
-		 * deletes is ambiguous, and only that group is looked at.
-		 */
-		if (z->nullCount > 0)
+		if (z == NULL)
 		{
-			if (!anyDeletes || group_has_live_null(rel, rg, attno))
+			/*
+			 * A group written before ALTER TABLE ... ADD COLUMN ... DEFAULT
+			 * has no column_chunk and no zone_map for the added column
+			 * (#2538). Every row in it reads as getmissingattr(), so a
+			 * non-NULL fast default gives the group's exact constant value.
+			 * A missing column with no default (or DEFAULT NULL) reads as
+			 * NULL and pins the group; a group that DOES carry a
+			 * column_chunk despite having no zone map has unknown stored
+			 * contents and must also be kept.
+			 */
+			if (!hasMissing ||
+				group_has_column_chunk(storageId, rg->groupNumber, attno - 1,
+									   GetActiveSnapshot()))
 				continue;
+			maxv = missingVal;
 		}
+		else
+		{
+			char	   *cur;
 
-		cur = (char *) z->maximum;
-		maxv = PgColumnarDecodeValue(att, &cur, z->maximum + z->maximumLen,
-									 CurrentMemoryContext);
+			/*
+			 * A zone map without min/max means nothing is known about what
+			 * this group holds (e.g. all NULLs). Keeping it is the only
+			 * safe reading: dropping on an absent bound would drop groups
+			 * whose contents were never examined.
+			 */
+			if (!z->hasMinMax)
+				continue;
+
+			/*
+			 * Keep any group that holds a LIVE NULL in the retention column. The
+			 * maximum cannot speak for those rows, and treating "every timestamp we
+			 * can see is expired" as "the group is expired" drops them.
+			 *
+			 * z->nullCount is recorded at WRITE time and never revised, so it still
+			 * counts rows a later DELETE marked. Reading it as the live count keeps
+			 * a group whose every live row is past retention and whose NULL rows
+			 * have all been deleted -- and keeps it FOREVER, because nothing
+			 * rewrites a zone map on delete. That trades data loss for permanent
+			 * over-retention, which is quieter and not better.
+			 *
+			 * With no deletes the two counts agree, so the metadata answer stands
+			 * and expire still reads nothing. Only a group with recorded NULLs AND
+			 * deletes is ambiguous, and only that group is looked at.
+			 */
+			if (z->nullCount > 0)
+			{
+				if (!anyDeletes || group_has_live_null(rel, rg, attno))
+					continue;
+			}
+
+			cur = (char *) z->maximum;
+			maxv = PgColumnarDecodeValue(att, &cur, z->maximum + z->maximumLen,
+										 CurrentMemoryContext);
+		}
 
 		c = DatumGetInt32(FunctionCall2Coll(&tce->cmp_proc_finfo,
 										   att->attcollation, maxv, cutoff));
@@ -4247,6 +4283,45 @@ group_has_live_null(Relation rel, NativeRowGroupMetadata *rg, AttrNumber attno)
 
 	pfree(values);
 	pfree(isnull);
+	return found;
+}
+
+/*
+ * group_has_column_chunk
+ *		Does this row group carry a stored column_chunk row for columnIndex?
+ *
+ * Used only when pgcolumnar_expire sees no zone_map row for a fast-default
+ * (atthasmissing) retention column (#2538). A group written before
+ * ALTER TABLE ... ADD COLUMN has no chunk for the new column, so every row in
+ * it reads as getmissingattr(). If a chunk DOES exist despite the absent zone
+ * map, the rows hold stored data whose bounds are unknown and the group must
+ * be kept.
+ */
+static bool
+group_has_column_chunk(uint64 storageId, uint64 groupNumber, int columnIndex,
+					   Snapshot snapshot)
+{
+	MemoryContext tmp = AllocSetContextCreate(CurrentMemoryContext,
+											  "pgcolumnar expire chunk check",
+											  ALLOCSET_SMALL_SIZES);
+	MemoryContext old = MemoryContextSwitchTo(tmp);
+	List	   *chunks = PgColumnarReadColumnChunkList(storageId, groupNumber,
+													   snapshot);
+	ListCell   *lc;
+	bool		found = false;
+
+	foreach(lc, chunks)
+	{
+		NativeColumnChunkMetadata *cc = (NativeColumnChunkMetadata *) lfirst(lc);
+
+		if (cc->columnIndex == columnIndex)
+		{
+			found = true;
+			break;
+		}
+	}
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(tmp);
 	return found;
 }
 

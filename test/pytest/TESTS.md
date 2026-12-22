@@ -7024,8 +7024,10 @@ restored byte-identical.
 | `test_the_retention_column_follows_rename_attribute_on_a_typed_table` | #2177: on a typed table, where `ALTER TABLE ... RENAME COLUMN` is refused (`42809`), `ALTER TYPE ... RENAME ATTRIBUTE ... CASCADE` moves `ttl_column`; `expire` still runs, a year-old column that takes the old name is not cut on, and every row is kept |
 | `test_the_retention_column_follows_rename_attribute_on_every_typed_table` | #2177, #2237 review: with two columnar typed tables of one type, `ALTER TYPE ... RENAME ATTRIBUTE` moves `ttl_column` on both, and neither `expire` cuts on the column that then takes the old name |
 | `test_a_rename_leaves_a_null_retention_column_null` | #2070: renaming a column on a table that declares only an interval leaves `ttl_column` NULL, and `expire` still refuses it with `55000`, every year-old row kept. Seen red first under the #2136 review's mutant M3c (`!isnull &&` -> `isnull \|\|`): `ttl_column` became `created_at` |
+| `test_expire_handles_fast_default_retention_columns` | #2538: row groups predating `ALTER TABLE ... ADD COLUMN ... DEFAULT` have no `column_chunk` and no `zone_map` for the new column; `expire` evaluates `getmissingattr()` and retires expired pre-`ADD COLUMN` groups for `timestamptz`, `date`, and `timestamp` (including after `SET DEFAULT` / `DROP DEFAULT`, while keeping post-`ADD COLUMN` live groups intact) |
+| `test_expire_keeps_safe_and_ambiguous_fast_default_groups` | #2538: safety guards for fast-default `expire` — keeps pre-`ADD COLUMN` groups when `DEFAULT now()` is inside retention, when the column has no default or `DEFAULT NULL`, and when a post-`ADD COLUMN` group carries a real `column_chunk` whose `zone_map` row was deleted |
 
-The shell twin is `test/ttl_expire.sh`, 120 checks since #2174, all in the mutation ledger. The two halves share no code:
+The shell twin is `test/ttl_expire.sh`, 132 checks since #2538, all in the mutation ledger. The two halves share no code:
 different tables, different row counts, different retention windows, and the
 refusals asserted by SQLSTATE here (`55000` for no declared retention, `22023` for
 a non-positive interval) where the shell greps its message.

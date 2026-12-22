@@ -343,7 +343,10 @@ that retention dropped (#1294). No other operation writes there.
 
 It reads no data. A row group records the maximum value of each of its columns.
 A group whose maximum is older than the cutoff holds no row still inside the
-retention. Its metadata is dropped without decoding anything.
+retention. Its metadata is dropped without decoding anything. A group written
+before `ALTER TABLE ... ADD COLUMN ... DEFAULT` has no chunk or zone map for the
+added column. For those groups, `expire` uses the column's fast-default missing
+value (#2538). A group stays when that value is `NULL` or inside the retention.
 
 A group is kept whole or dropped whole. A group holding rows on both sides of the
 cutoff is kept, and its expired rows stay until every row in that group has
