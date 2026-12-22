@@ -20611,8 +20611,8 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_unique_window_held` | once a's statement ends, its transaction open, a holds one identity bucket, the new version's: the dead version's went back when a followed |
 | `test_rc_follow_unique_window_rewrite_heap_control` | heap: a's UPDATE, stopped by `rf_pause()` after it read row 1, acts on the version b's non-key UPDATE of the same rows committed |
 | `test_rc_follow_unique_window_rewrite` | the same on pgcolumnar: a pauses in its unique serialization while b's `compact_rewrite` moves row 1 and commits, and a updates the moved row, not 40001 |
-| `test_rc_follow_holder_writes_heap_control` | heap: a holds a lock on row 1, by `FOR UPDATE` (`lock`, `test`) or by following b's UPDATE (`follow`), while c's UPDATE waits on it; a updates the row and c then updates a's version; each with a primary key and without (`_nopk`) |
-| `test_rc_follow_holder_writes` | the same on pgcolumnar, where c has published its mark and waits on a's row tag, or (`test`) pauses after its publish, before its tag test: no 40P01 between a's write and c's mark or identity bucket (#2471, B3) |
+| `test_rc_follow_holder_writes_heap_control` | heap: a holds a lock on row 1, by `FOR UPDATE` (`lock`, `test`) or by following b's UPDATE (`follow`), while c's UPDATE waits on it; a updates the row and c then updates a's version; and (`testdel`) c DELETEs instead and then deletes a's version; each with a primary key and without (`_nopk`) |
+| `test_rc_follow_holder_writes` | the same on pgcolumnar, where c has published its mark and waits on a's row tag, or (`test`) pauses after its publish, before its tag test: no 40P01 between a's write and c's mark or identity bucket (#2471, B3); for `testdel`, a takes c's mark over and c sees it is no longer its own, so neither 40P01 nor 40001 |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
 
 ## 463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage

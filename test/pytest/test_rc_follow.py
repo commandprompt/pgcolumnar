@@ -1326,6 +1326,12 @@ LW_ARMS = [(name + sfx, shape, kind, f"{cw}|a:ok:UPDATE 1|c:ok:UPDATE 1|{row}")
            for shape, name, cw, row in (("lock", LW_LOCK, "yes", "1:20"), ("follow", LW_FOLLOW, "yes,yes", "1:21"),
                                         ("test", LW_TEST, "yes", "1:20"))
            for kind, sfx in (("", ""), ("nopk", " (no primary key)"))]
+# testdel: as test, but c DELETEs the row: a's UPDATE takes c's mark over, and c, once a
+# commits, must see the mark is no longer its own and follow to delete the new version.
+LW_TESTDEL = ("READ COMMITTED DELETE of a row another transaction locked FOR UPDATE, published and not yet "
+              "tested when that transaction updates the row, then deletes the new version")
+LW_ARMS += [(LW_TESTDEL + sfx, "testdel", kind, "yes|a:ok:UPDATE 1|c:ok:DELETE 1|0:-1")
+            for kind, sfx in (("", ""), ("nopk", " (no primary key)"))]
 
 
 def _lockwrite(dsn, t, am, kind, shape):
@@ -1352,11 +1358,12 @@ def _lockwrite(dsn, t, am, kind, shape):
         else:
             a.execute("BEGIN")
             a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
-        hold = shape == "test" and am == "pgcolumnar"
+        hold = shape in ("test", "testdel") and am == "pgcolumnar"
         if hold:
             c.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
             c.execute("SET pgcolumnar.row_lock_count_hold = 'test'")
-        tc = _start(c, [AU.format(t=t)], got, "c", f"{am} c")
+        cstmt = f"DELETE FROM {t} WHERE id = 1" if shape == "testdel" else AU.format(t=t)
+        tc = _start(c, [cstmt], got, "c", f"{am} c")
         if hold:
             cw.append("yes" if _poll(watch, PAUSED, c.info.backend_pid, 10) == "yes" else "no")
         else:

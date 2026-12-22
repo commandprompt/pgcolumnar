@@ -1351,10 +1351,14 @@ check "$SR_U" "$(serrw pgcolumnar)" "a:yes,yes|ok:UPDATE 1|1:10:moved"
 #     contention takes (4 sessions x 30 UPDATEs of one row).
 #   testwrite: as lockwrite, but on pgcolumnar c pauses at the 'test' hold, after its
 #     publish and before its tag test, so a's UPDATE meets c's published mark.
+#   testdel: as testwrite, but c DELETEs the row: a's UPDATE takes c's mark over, and
+#     c, once a commits, must see the mark is no longer its own and follow.
 # -> "<c waits or paused>|a:<a's outcome>|c:<c's outcome>|<ROW>"
 lockwrite() {
-	local am="$1" kind="$2" shape="$3" t cw ao co
+	local am="$1" kind="$2" shape="$3" t cw ao co cstmt="$AU" held=no
 	t="rf${N}_${am:0:1}"
+	[ "$shape" = testdel ] && cstmt="DELETE FROM %s WHERE id = 1;"
+	case "$shape" in test | testdel) [ "$am" = pgcolumnar ] && held=yes ;; esac
 	fresh "$t" "$am" "$kind"
 	if [ "$shape" = follow ]; then
 		send b "BEGIN; ${U1//%s/$t}"
@@ -1372,12 +1376,12 @@ lockwrite() {
 		send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
 		sess_sync a "l$N" >/dev/null
 	fi
-	[ "$shape" = test ] && [ "$am" = pgcolumnar ] && \
+	[ "$held" = yes ] && \
 		send c "SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'test';"
 	send c "\\echo <<c$N>>"
-	send c "${AU//%s/$t}"
+	send c "${cstmt//%s/$t}"
 	send c "\\echo <<cd$N>>"
-	if [ "$shape" = test ] && [ "$am" = pgcolumnar ]; then
+	if [ "$held" = yes ]; then
 		[ "$(paused c)" = yes ] && cw=yes || cw=no
 	else
 		[ "$(observe c "cd$N")" = waits ] && cw="${cw:+$cw,}yes" || cw="${cw:+$cw,}no"
@@ -1415,6 +1419,16 @@ for lw in "lock|$LW_LOCK|yes|1:20" "follow|$LW_FOLLOW|yes,yes|1:21" "test|$LW_TE
 		N=$((N + 1))
 		check "$arm" "$(lockwrite pgcolumnar "$kind" "$shape")" "$cwant|a:ok:UPDATE 1|c:ok:UPDATE 1|$rwant"
 	done
+done
+LW_TESTDEL="READ COMMITTED DELETE of a row another transaction locked FOR UPDATE, published and not yet tested when that transaction updates the row, then deletes the new version"
+for kind in "" nopk; do
+	sfx=""
+	[ "$kind" = nopk ] && sfx=" (no primary key)"
+	arm="$LW_TESTDEL$sfx"
+	N=$((N + 1))
+	check "heap control: $arm" "$(lockwrite heap "$kind" testdel)" "yes|a:ok:UPDATE 1|c:ok:DELETE 1|0:-1"
+	N=$((N + 1))
+	check "$arm" "$(lockwrite pgcolumnar "$kind" testdel)" "yes|a:ok:UPDATE 1|c:ok:DELETE 1|0:-1"
 done
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
