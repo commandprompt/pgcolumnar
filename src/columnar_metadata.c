@@ -183,11 +183,13 @@
 #define Anum_delete_vector_storage_id 1
 #define Anum_delete_vector_group_number 2
 /* pgcolumnar.row_forward (#2095, step 4c): see PgColumnarRowForwardInsert */
-#define Natts_row_forward 4
+#define Natts_row_forward 6
 #define Anum_row_forward_storage_id 1
 #define Anum_row_forward_group_number 2
-#define Anum_row_forward_offsets 3
-#define Anum_row_forward_rows 4
+#define Anum_row_forward_first_row 3	/* #2425 M2: found by row, not group */
+#define Anum_row_forward_offsets 4
+#define Anum_row_forward_rows 5
+#define Anum_row_forward_map_row_count 6	/* #2425 M1: an online rewrite's map */
 #define Anum_delete_vector_bitmap 3
 #define Anum_delete_vector_deleted_count 4
 #define Anum_delete_vector_updated 5
@@ -1208,9 +1210,12 @@ PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber)
 
 	delete_group_rows("delete_vector", "delete_vector_pkey", Anum_delete_vector_storage_id,
 					  Anum_delete_vector_group_number, storageId, groupNumber);
-	if (PgColumnarRowForwardPresent())
-		delete_group_rows("row_forward", "row_forward_idx", Anum_row_forward_storage_id,
-						  Anum_row_forward_group_number, storageId, groupNumber);
+	/*
+	 * #2425 M3: the group's row_forward rows stay. They are found by row
+	 * number, and a READ COMMITTED writer or locker whose snapshot still saw a
+	 * row of this group follows them after the group is gone. Lazy VACUUM
+	 * prunes them once no snapshot can need them (PgColumnarPruneRowLockCatalog).
+	 */
 	delete_group_rows("column_chunk", "column_chunk_pkey", Anum_column_chunk_storage_id,
 					  Anum_column_chunk_group_number, storageId, groupNumber);
 	delete_group_rows("zone_map", "zone_map_pkey", Anum_zone_map_storage_id,
@@ -2639,12 +2644,20 @@ delete_rows_by_storage_id(const char *tableName, AttrNumber storageAttno,
 /* -------------------------------------------------------------------------
  * pgcolumnar.row_forward: the forward pointer (#2095, section 6, step 4c)
  *
- * For each row a non-key UPDATE deleted, the new version's row number, so a
- * KeyShare locker that skips the wait for that UPDATE can lock the new version
- * too. One row per group per flush, with the flush's pointers sorted by offset.
- * A flush only appends: rewriting one growing array per group would cost each
- * single-row UPDATE statement in proportion to the earlier ones (P1). Rows go
- * with their group when it is retired, and with the storage.
+ * For each row an UPDATE deleted, the new version's row number, so a KeyShare
+ * locker that skips the wait for a non-key UPDATE can lock the new version too,
+ * and a READ COMMITTED writer or locker that waited for any UPDATE follows it, as
+ * heap follows t_ctid (#2425 B). One row per group per flush, with the flush's
+ * pointers sorted by offset. A flush only appends: rewriting one growing array
+ * per group would cost each single-row UPDATE statement in proportion to the
+ * earlier ones (P1).
+ *
+ * An online rewrite adds its map of each group it retires (#2425 M1, M4): one
+ * row, with map_row_count the group's row count, in runs (see
+ * PgColumnarRowForwardWriteMap). Every row is keyed by the group's first row
+ * number (M2), so it is found by row number after its group is retired, and a
+ * retirement leaves it (M3). Lazy VACUUM prunes a row once its writer precedes
+ * OldestXmin; DROP and TRUNCATE remove the storage's rows.
  * ------------------------------------------------------------------------- */
 bool
 PgColumnarRowForwardPresent(void)
@@ -2662,13 +2675,12 @@ row_forward_cmp(const void *a, const void *b)
 }
 
 /*
- * PgColumnarRowForwardInsert
- *		Store n pointers of one group: pairs[2i] is the old row's offset in the
- *		group, pairs[2i + 1] the new version's row number. Sorts pairs.
+ * row_forward_store
+ *		Append one row_forward row. mapRowCount < 0: a user's pointers.
  */
-void
-PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber,
-						   int64 *pairs, int n)
+static void
+row_forward_store(uint64 storageId, uint64 groupNumber, uint64 firstRow,
+				  const int64 *pairs, int n, int64 mapRowCount)
 {
 	Relation	rel;
 	Datum		values[Natts_row_forward];
@@ -2678,11 +2690,8 @@ PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber,
 	HeapTuple	tuple;
 	int			i;
 
-	if (n <= 0 || !PgColumnarRowForwardPresent())
-		return;
-	qsort(pairs, n, sizeof(int64) * 2, row_forward_cmp);
-	offs = palloc(sizeof(Datum) * n);
-	rows = palloc(sizeof(Datum) * n);
+	offs = palloc(sizeof(Datum) * Max(n, 1));
+	rows = palloc(sizeof(Datum) * Max(n, 1));
 	for (i = 0; i < n; i++)
 	{
 		offs[i] = Int32GetDatum((int32) pairs[2 * i]);
@@ -2692,10 +2701,18 @@ PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber,
 	memset(nulls, false, sizeof(nulls));
 	values[Anum_row_forward_storage_id - 1] = Int64GetDatum((int64) storageId);
 	values[Anum_row_forward_group_number - 1] = Int64GetDatum((int64) groupNumber);
+	values[Anum_row_forward_first_row - 1] = Int64GetDatum((int64) firstRow);
 	values[Anum_row_forward_offsets - 1] =
 		PointerGetDatum(construct_array_builtin(offs, n, INT4OID));
 	values[Anum_row_forward_rows - 1] =
 		PointerGetDatum(construct_array_builtin(rows, n, INT8OID));
+	if (mapRowCount < 0)
+	{
+		values[Anum_row_forward_map_row_count - 1] = (Datum) 0;
+		nulls[Anum_row_forward_map_row_count - 1] = true;
+	}
+	else
+		values[Anum_row_forward_map_row_count - 1] = Int64GetDatum(mapRowCount);
 	tuple = heap_form_tuple(RelationGetDescr(rel), values, nulls);
 	CatalogTupleInsert(rel, tuple);
 	heap_freetuple(tuple);
@@ -2705,75 +2722,329 @@ PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber,
 }
 
 /*
- * PgColumnarRowForwardRead
- *		The new version of the row at offset in a group, under snapshot, or 0.
+ * PgColumnarRowForwardInsert
+ *		Store n pointers of one group, whose first row number is firstRow:
+ *		pairs[2i] is the old row's offset in the group, pairs[2i + 1] the new
+ *		version's row number. Sorts pairs.
  */
-uint64
-PgColumnarRowForwardRead(uint64 storageId, uint64 groupNumber, uint32 offset,
-						 Snapshot snapshot)
+void
+PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber, uint64 firstRow,
+						   int64 *pairs, int n)
 {
-	Relation	rel;
-	Oid			idx;
+	if (n <= 0 || !PgColumnarRowForwardPresent())
+		return;
+	qsort(pairs, n, sizeof(int64) * 2, row_forward_cmp);
+	row_forward_store(storageId, groupNumber, firstRow, pairs, n, -1);
+}
+
+/*
+ * PgColumnarDeleteVectorKinds
+ *		The kind of the mark of each of a group's rowCount rows under snapshot,
+ *		as PgColumnarDeleteVectorRowKind gives one row's, in one read: an array
+ *		of rowCount kinds, PGCOLUMNAR_ROW_MARK_UNKNOWN where nothing marks a row.
+ */
+static uint8 *
+PgColumnarDeleteVectorKinds(uint64 storageId, uint64 groupNumber, uint64 rowCount,
+							Snapshot snapshot)
+{
+	Relation	rel = open_columnar_table("delete_vector", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
 	ScanKeyData key[2];
 	SysScanDesc scan;
 	HeapTuple	tuple;
-	uint64		found = 0;
+	uint8	   *kinds = palloc0(Max(rowCount, 1));
+	Oid			dvIdx = pgcolumnar_index_oid("delete_vector_pkey");
 
-	if (!PgColumnarRowForwardPresent())
-		return 0;
-	rel = open_columnar_table("row_forward", AccessShareLock);
-	idx = pgcolumnar_index_oid("row_forward_idx");
-	ScanKeyInit(&key[0], Anum_row_forward_storage_id, BTEqualStrategyNumber,
+	ScanKeyInit(&key[0], Anum_delete_vector_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	ScanKeyInit(&key[1], Anum_row_forward_group_number, BTEqualStrategyNumber,
+	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) groupNumber));
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 2, key);
-	while (found == 0 && HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
-		bool		n1;
-		bool		n2;
-		Datum		od = heap_getattr(tuple, Anum_row_forward_offsets,
-									  RelationGetDescr(rel), &n1);
-		Datum		rd = heap_getattr(tuple, Anum_row_forward_rows,
-									  RelationGetDescr(rel), &n2);
-		ArrayType  *oa;
-		ArrayType  *ra;
-		int32	   *o;
-		int64	   *r;
-		int			n;
-		int			lo;
-		int			hi;
+		static const AttrNumber attnos[4] = {Anum_delete_vector_bitmap,
+			Anum_delete_vector_updated, Anum_delete_vector_moved,
+			Anum_delete_vector_key_updated};
+		char	   *bits[4] = {NULL, NULL, NULL, NULL};
+		uint32		lens[4] = {0, 0, 0, 0};
+		uint64		r;
+		int			i;
 
-		if (n1 || n2)
+		for (i = 0; i < 4; i++)
+		{
+			bool		isnull = true;
+			Datum		d = (Datum) 0;
+			bytea	   *b;
+
+			if (attnos[i] <= tupdesc->natts)
+				d = heap_getattr(tuple, attnos[i], tupdesc, &isnull);
+			if (isnull)
+				continue;
+			b = DatumGetByteaP(d);
+			lens[i] = VARSIZE(b) >= VARHDRSZ ? (uint32) (VARSIZE(b) - VARHDRSZ) : 0;
+			bits[i] = VARDATA(b);
+		}
+		if (bits[0] == NULL)
 			continue;
-		oa = DatumGetArrayTypeP(od);
-		ra = DatumGetArrayTypeP(rd);
-		n = ArrayGetNItems(ARR_NDIM(oa), ARR_DIMS(oa));
-		if (n != ArrayGetNItems(ARR_NDIM(ra), ARR_DIMS(ra)) ||
-			ARR_HASNULL(oa) || ARR_HASNULL(ra))
-			continue;
-		o = (int32 *) ARR_DATA_PTR(oa);
-		r = (int64 *) ARR_DATA_PTR(ra);
+		for (r = 0; r < rowCount; r++)
+		{
+			uint8		kind;
+
+			if (!dv_row_deleted(bits[0], lens[0], r))
+				continue;
+			kind = PGCOLUMNAR_ROW_MARK_DELETE;
+			if (dv_row_deleted(bits[1], lens[1], r))
+				kind = dv_row_deleted(bits[3], lens[3], r)
+					? PGCOLUMNAR_ROW_MARK_UPDATE : PGCOLUMNAR_ROW_MARK_NOKEY;
+			if (dv_row_deleted(bits[2], lens[2], r))
+				kind = PGCOLUMNAR_ROW_MARK_MOVE;
+			kinds[r] = kind;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return kinds;
+}
+
+/*
+ * PgColumnarRowForwardWriteMap
+ *		#2425 M1: an online rewrite's map of one group it is about to retire,
+ *		while the group's delete_vector row is still there. pairs holds n pairs
+ *		(old row number, new row number) of the rows it moved out of the group,
+ *		the group's first row number firstRow and its row count rowCount; it is
+ *		sorted here.
+ *
+ *		The map covers every offset of the group, in runs. A run of rows that
+ *		moved to consecutive new row numbers is one entry, its first offset and
+ *		its first new row number: new numbers are consecutive only within one
+ *		reservation, so a run ends where the numbers jump. A run of rows the
+ *		rewrite did not move, because a committed mark removed them, is one
+ *		entry too, with no new row and the mark's kind as -kind (#2425 G2): a
+ *		READ COMMITTED writer that reaches a row deleted and then compacted gets
+ *		TM_Deleted, as on heap, not 40001; a row moved to another partition
+ *		keeps heap's 40001; an UPDATE's row is followed by its own pointer.
+ */
+void
+PgColumnarRowForwardWriteMap(uint64 storageId, uint64 groupNumber, uint64 firstRow,
+							 uint64 rowCount, int64 *pairs, int n, Snapshot snapshot)
+{
+	uint8	   *kinds;
+	int64	   *runs;
+	int			nruns = 0;
+	int			maxruns;
+	int			p = 0;
+	uint64		off = 0;
+
+	if (rowCount == 0 || !PgColumnarRowForwardPresent())
+		return;
+	if (n > 0)
+		qsort(pairs, n, sizeof(int64) * 2, row_forward_cmp);
+	kinds = PgColumnarDeleteVectorKinds(storageId, groupNumber, rowCount, snapshot);
+	maxruns = 2 * n + 16;
+	runs = palloc(sizeof(int64) * 2 * maxruns);
+	while (off < rowCount)
+	{
+		if (nruns == maxruns)
+		{
+			maxruns *= 2;
+			runs = repalloc(runs, sizeof(int64) * 2 * maxruns);
+		}
+		runs[2 * nruns] = (int64) off;
+		if (p < n && (uint64) pairs[2 * p] - firstRow == off)
+		{
+			/* moved: as far as both numbers stay consecutive */
+			int64		newRow = pairs[2 * p + 1];
+
+			runs[2 * nruns + 1] = newRow;
+			do
+			{
+				off++;
+				p++;
+				newRow++;
+			} while (off < rowCount && p < n &&
+					 (uint64) pairs[2 * p] - firstRow == off &&
+					 pairs[2 * p + 1] == newRow);
+		}
+		else
+		{
+			/* not moved: as far as the next moved row or another kind */
+			uint8		kind = kinds[off] != PGCOLUMNAR_ROW_MARK_UNKNOWN
+				? kinds[off] : PGCOLUMNAR_ROW_MARK_DELETE;
+			uint64		stop = p < n ? (uint64) pairs[2 * p] - firstRow : rowCount;
+
+			runs[2 * nruns + 1] = -(int64) kind;
+			do
+				off++;
+			while (off < stop &&
+				   (kinds[off] != PGCOLUMNAR_ROW_MARK_UNKNOWN
+					? kinds[off] : PGCOLUMNAR_ROW_MARK_DELETE) == kind);
+		}
+		nruns++;
+	}
+	row_forward_store(storageId, groupNumber, firstRow, runs, nruns, (int64) rowCount);
+	pfree(runs);
+	pfree(kinds);
+}
+
+/*
+ * row_forward_entry
+ *		Read one row_forward row for offset. A user's pointer sets
+ *		fate->updateNext; a rewrite's map that covers the offset sets
+ *		fate->mapped and either fate->rewriteNext or fate->mapKind.
+ */
+static void
+row_forward_entry(HeapTuple tuple, TupleDesc desc, uint64 offset,
+				  PgColumnarRowForwardFate *fate)
+{
+	bool		n1;
+	bool		n2;
+	bool		n3;
+	Datum		od = heap_getattr(tuple, Anum_row_forward_offsets, desc, &n1);
+	Datum		rd = heap_getattr(tuple, Anum_row_forward_rows, desc, &n2);
+	Datum		md = heap_getattr(tuple, Anum_row_forward_map_row_count, desc, &n3);
+	ArrayType  *oa;
+	ArrayType  *ra;
+	int32	   *o;
+	int64	   *r;
+	int			n;
+	int			lo;
+	int			hi;
+
+	if (n1 || n2)
+		return;
+	oa = DatumGetArrayTypeP(od);
+	ra = DatumGetArrayTypeP(rd);
+	n = ArrayGetNItems(ARR_NDIM(oa), ARR_DIMS(oa));
+	if (n == 0 || n != ArrayGetNItems(ARR_NDIM(ra), ARR_DIMS(ra)) ||
+		ARR_HASNULL(oa) || ARR_HASNULL(ra))
+		return;
+	o = (int32 *) ARR_DATA_PTR(oa);
+	r = (int64 *) ARR_DATA_PTR(ra);
+
+	if (n3)
+	{
+		/* a user's pointers: the offset itself */
 		lo = 0;
 		hi = n - 1;
 		while (lo <= hi)
 		{
 			int			mid = lo + (hi - lo) / 2;
 
-			if ((uint32) o[mid] == offset)
+			if ((uint64) (uint32) o[mid] == offset)
 			{
-				found = (uint64) r[mid];
-				break;
+				fate->updateNext = (uint64) r[mid];
+				return;
 			}
-			if ((uint32) o[mid] < offset)
+			if ((uint64) (uint32) o[mid] < offset)
 				lo = mid + 1;
 			else
 				hi = mid - 1;
 		}
+		return;
 	}
-	systable_endscan(scan);
+
+	/* a rewrite's map: the last run that starts at or before the offset */
+	if (offset >= (uint64) DatumGetInt64(md) || (uint64) (uint32) o[0] > offset)
+		return;
+	lo = 0;
+	hi = n - 1;
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo + 1) / 2;
+
+		if ((uint64) (uint32) o[mid] <= offset)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+	fate->mapped = true;
+	if (r[lo] > 0)
+		fate->rewriteNext = (uint64) r[lo] + (offset - (uint64) (uint32) o[lo]);
+	else
+		fate->mapKind = (uint8) (-r[lo]);
+}
+
+/*
+ * PgColumnarRowForwardFind
+ *		#2425 M2: what row_forward says of row, under snapshot, found by row
+ *		number, so it serves a row whose group is retired. The rows with the
+ *		greatest first_row at or below row are its group's, if it has any: row
+ *		numbers are never reused within a storage, so groups' ranges never
+ *		overlap. Their user pointers and their map then answer for the offset;
+ *		a map that does not cover it says nothing. False when nothing does.
+ */
+bool
+PgColumnarRowForwardFind(uint64 storageId, uint64 row, Snapshot snapshot,
+						 PgColumnarRowForwardFate *fate)
+{
+	Relation	rel;
+	Relation	idx;
+	Oid			idxOid;
+	ScanKeyData key[2];
+	HeapTuple	tuple;
+	int64		best = -1;
+
+	memset(fate, 0, sizeof(*fate));
+	if (!PgColumnarRowForwardPresent())
+		return false;
+	rel = open_columnar_table("row_forward", AccessShareLock);
+	idxOid = pgcolumnar_index_oid("row_forward_idx");
+	if (OidIsValid(idxOid))
+	{
+		/* backward from row: the first first_row met is the greatest */
+		SysScanDesc scan;
+
+		idx = index_open(idxOid, AccessShareLock);
+		ScanKeyInit(&key[0], Anum_row_forward_storage_id, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum((int64) storageId));
+		ScanKeyInit(&key[1], Anum_row_forward_first_row, BTLessEqualStrategyNumber,
+					F_INT8LE, Int64GetDatum((int64) row));
+		scan = systable_beginscan_ordered(rel, idx, snapshot, 2, key);
+		while (HeapTupleIsValid(tuple = systable_getnext_ordered(scan, BackwardScanDirection)))
+		{
+			bool		isnull;
+			int64		fr = DatumGetInt64(heap_getattr(tuple, Anum_row_forward_first_row,
+														RelationGetDescr(rel), &isnull));
+
+			if (isnull)
+				continue;
+			if (best >= 0 && fr != best)
+				break;
+			best = fr;
+			row_forward_entry(tuple, RelationGetDescr(rel), row - (uint64) fr, fate);
+		}
+		systable_endscan_ordered(scan);
+		index_close(idx, AccessShareLock);
+	}
+	else
+	{
+		SysScanDesc scan;
+		PgColumnarRowForwardFate cur;
+
+		memset(&cur, 0, sizeof(cur));
+		ScanKeyInit(&key[0], Anum_row_forward_storage_id, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum((int64) storageId));
+		scan = systable_beginscan(rel, InvalidOid, false, snapshot, 1, key);
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			bool		isnull;
+			int64		fr = DatumGetInt64(heap_getattr(tuple, Anum_row_forward_first_row,
+														RelationGetDescr(rel), &isnull));
+
+			if (isnull || fr > (int64) row || fr < best)
+				continue;
+			if (fr > best)
+			{
+				memset(&cur, 0, sizeof(cur));
+				best = fr;
+			}
+			row_forward_entry(tuple, RelationGetDescr(rel), row - (uint64) fr, &cur);
+		}
+		systable_endscan(scan);
+		*fate = cur;
+	}
 	table_close(rel, AccessShareLock);
-	return found;
+	return fate->updateNext != 0 || fate->mapped;
 }
 
 /* -------------------------------------------------------------------------
@@ -2983,9 +3254,12 @@ PgColumnarRowLockRecordAny(uint64 storageId, Snapshot snapshot)
  * PgColumnarPruneRowLockCatalog
  *		Lazy VACUUM (#2095 step 4 review, finding 5): delete the records of
  *		storageId whose holders all precede oldestXmin, and its forward pointers
- *		whose writer does. A record is read only for holders still in progress,
- *		and a pointer only while its writer is (section 6), so neither can be
- *		needed once no transaction that old runs. Returns how many rows went.
+ *		and rewrite maps whose writer does. A record is read only for holders
+ *		still in progress. A pointer or a map is read by a transaction whose
+ *		snapshot still saw the row it starts from, so its writer had not
+ *		committed when that snapshot was taken, and the snapshot holds
+ *		oldestXmin at or below the writer (#2425 M3). Neither can be needed once
+ *		no transaction that old runs. Returns how many rows went.
  */
 int64
 PgColumnarPruneRowLockCatalog(uint64 storageId, TransactionId oldestXmin)

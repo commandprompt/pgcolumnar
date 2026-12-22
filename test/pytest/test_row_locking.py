@@ -11,8 +11,8 @@ its statements and stays open; c, when a scenario has one, runs and commits afte
 statement then runs on a thread, while the main thread reads whether a has an ungranted
 lock: "waits", or "none" if a finished first. Then b ends, and the check reads a's
 outcome (SQLSTATE, ok, or ok:<a's last row>) and the row a touched. "documented" arms
-expect the agreed design's 40001 where heap re-reads a committed UPDATE through
-EvalPlanQual. a gives up after 30 s (statement_timeout, 57014). Fixture: 3000 rows in
+expect the agreed design's 40001 where heap reads a row an online rewrite moved; a
+committed user UPDATE is followed to its new version as on heap since #2425. a gives up after 30 s (statement_timeout, 57014). Fixture: 3000 rows in
 row groups of 1000. ON A PRIVATE DATABASE.
 """
 import threading
@@ -136,11 +136,12 @@ ARMS = [
      "waits|ok|0:-1", "waits|ok|0:-1", "", "DELETE FROM {t} WHERE id = 1;", "COMMIT", f"{LK} FOR UPDATE;", {}),
     ("FOR UPDATE waits for an open UPDATE of the row and, once it rolls back, returns the old row",
      "waits|ok:0|1:0", "waits|ok:0|1:0", "", U1, "ROLLBACK", f"{LK} FOR UPDATE;", {}),
-    ("documented: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits gets the new row on heap and 40001 here",
-     "waits|ok:5|1:5", "waits|40001|1:5", "", U1, "COMMIT", f"{LK} FOR UPDATE;", {}),
-    # the second statement's flush must keep the first one's UPDATE kind (#2095, step 3)
-    ("documented: FOR UPDATE waiting for a transaction that updated the row, then deleted another row of its group, gets the new row on heap and 40001 here",
-     "waits|ok:5|1:5", "waits|40001|1:5", "", [U1, "DELETE FROM {t} WHERE id = 2;"], "COMMIT", f"{LK} FOR UPDATE;", {}),
+    ("READ COMMITTED FOR UPDATE waiting for an UPDATE that commits gets the new row, as on heap",
+     "waits|ok:5|1:5", "waits|ok:5|1:5", "", U1, "COMMIT", f"{LK} FOR UPDATE;", {}),
+    # the second statement's flush must keep the first one's UPDATE kind (#2095, step 3);
+    # since #2425 the READ COMMITTED lock follows the UPDATE to the new version
+    ("FOR UPDATE waiting for a transaction that updated the row, then deleted another row of its group, gets the new row, as on heap",
+     "waits|ok:5|1:5", "waits|ok:5|1:5", "", [U1, "DELETE FROM {t} WHERE id = 2;"], "COMMIT", f"{LK} FOR UPDATE;", {}),
     ("REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001",
      "waits|40001|1:5", "waits|40001|1:5", "", U1, "COMMIT", f"{LK} FOR UPDATE;",
      {"pre": RR, "post": "ROLLBACK;"}),
@@ -155,8 +156,8 @@ ARMS = [
      "none|ok:0|1:0", "none|ok:0|1:0", "", f"SAVEPOINT s; {U1} ROLLBACK TO s;", "COMMIT", f"{LK} FOR SHARE;", {}),
     ("FOR SHARE waits for an UPDATE in a released savepoint until its transaction rolls back",
      "waits|ok:0|1:0", "waits|ok:0|1:0", "", f"SAVEPOINT s; {U1} RELEASE s;", "ROLLBACK", f"{LK} FOR SHARE;", {}),
-    ("documented: FOR SHARE waiting for an UPDATE in a released savepoint gets the new row on heap and 40001 here once it commits",
-     "waits|ok:5|1:5", "waits|40001|1:5", "", f"SAVEPOINT s; {U1} RELEASE s;", "COMMIT", f"{LK} FOR SHARE;", {}),
+    ("FOR SHARE waiting for an UPDATE in a released savepoint gets the new row once it commits, as on heap",
+     "waits|ok:5|1:5", "waits|ok:5|1:5", "", f"SAVEPOINT s; {U1} RELEASE s;", "COMMIT", f"{LK} FOR SHARE;", {}),
     # key and non-key updates
     ("FOR KEY SHARE does not wait for an open UPDATE that sets the key to itself",
      "none|ok:0|1:0", "none|ok:0|1:0", "", "UPDATE {t} SET id = id WHERE id = 1;", "ROLLBACK",
@@ -336,8 +337,8 @@ ARMS = [
     ("documented: at REPEATABLE READ, a child INSERT after a committed rewrite moved its parent row gets 40001, where heap's control, a committed non-key UPDATE, gives ok",
      "none|ok|1:0", "none|40001|1:0", "fk", "SELECT 1;", "COMMIT", "INSERT INTO {t}_c VALUES (1);",
      {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK", "c": "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');"}),
-    ("documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits",
-     "waits|ok:0|1:0", "waits|40001|1:0", "", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');",
+    ("FOR UPDATE waiting for an open rewrite that moved the row gets the moved row once it commits, as on heap",
+     "waits|ok:0|1:0", "waits|ok:0|1:0", "", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');",
      "COMMIT", f"{LK} FOR UPDATE;", {}),
     # #2094: INSERT ... ON CONFLICT DO UPDATE, the acceptance arms. A count from
     # RETURNING stands for the command tag: 1 for INSERT 0 1, 0 for INSERT 0 0.

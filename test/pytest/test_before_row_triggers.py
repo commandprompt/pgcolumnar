@@ -16,8 +16,8 @@ SQLSTATE, joined with '|'. Both runs must give heap's result. bt_by_index and bt
 run a count with the planner held to an index or a sequential scan and name the scan.
 
 The concurrent arm: b updates row 7 and stays open, a's UPDATE of row 7 waits (an
-ungranted lock in pg_locks, polled), b commits. Heap re-reads the row (EvalPlanQual);
-the columnar design raises 40001 (#2425), so that arm is "documented (#2425)".
+ungranted lock in pg_locks, polled), b commits. Heap re-reads the row (EvalPlanQual)
+and applies a's update on b's version, and so does columnar since #2425.
 ON A PRIVATE DATABASE.
 """
 import threading
@@ -361,9 +361,9 @@ def test_waited_heap_control(bt, expect):
                 "heap control: at READ COMMITTED, an UPDATE of a table with a BEFORE ROW UPDATE trigger that waited for a committed UPDATE of the same row applies on the new version")
 
 
-def test_waited_documented_2425(bt, expect):
-    expect.text(bt[("waited", "pgcolumnar")], "waits|40001|1",
-                "documented (#2425): at READ COMMITTED, an UPDATE of a table with a BEFORE ROW UPDATE trigger that waited for a committed UPDATE of the same row fails with 40001, where heap applies on the new version")
+def test_waited(bt, expect):
+    expect.text(bt[("waited", "pgcolumnar")], "waits|ok|11",
+                "at READ COMMITTED, an UPDATE of a table with a BEFORE ROW UPDATE trigger that waited for a committed UPDATE of the same row applies on the new version")
 
 
 def test_before_row_triggers_no_crash(bt, expect):

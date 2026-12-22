@@ -397,7 +397,8 @@ def nfc(pgc_cluster):
         r["for update"] = _sqlstate(dsn, "SELECT id FROM nf WHERE id = 50 FOR UPDATE")
         held, loser = _concurrent_update(dsn)
         r["concurrent"] = f"{held}|{loser}"
-        _run(dsn, ["UPDATE nfh SET last = 'winner', p2 = 'w2' WHERE id = 60"], IDX)
+        _run(dsn, ["UPDATE nfh SET last = 'winner', p2 = 'w2' WHERE id = 60",
+                   "UPDATE nfh SET last = nfh.last || '-loser', p2 = nfh.p16 WHERE id = 60"], IDX)
         r["winner row"] = _both(dsn, f"SELECT md5(string_agg(ROW({rowlist})::text, ',' ORDER BY TBL.id)) FROM TBL "
                                      "WHERE TBL.id BETWEEN 55 AND 65")
         after = _crashes(pgc_cluster)
@@ -627,13 +628,13 @@ def test_needed_cols_for_update_granted(nfc, expect):
 
 
 def test_needed_cols_concurrent_update(nfc, expect):
-    expect.text(nfc["concurrent"], "yes|40001",
-                "a concurrent UPDATE through the index of a row another session changed waits, then fails with 40001")
+    expect.text(nfc["concurrent"], "yes|ok",
+                "a concurrent UPDATE through the index of a row another session changed waits, then updates the new version, as on heap")
 
 
 def test_needed_cols_winner_row(nfc, expect):
     expect.text(nfc["winner row"], "same",
-                "after the refused UPDATE the row holds the winner's values in every column, as on heap")
+                "after the second UPDATE the row holds the winner's values with the second writer's change on top, in every column, as on heap")
 
 
 def test_needed_cols_no_crash(nfc, expect):

@@ -604,6 +604,8 @@ check "G both DELETEs and both UPDATEs took effect" \
 # committed conflict, and both new versions of that row survive. s1's read flushed
 # its marks, so since #2095 s2 waits for s1's transaction when it publishes its mark
 # (a dirty read finds s1's catalog mark), before its flush would take the group lock.
+# Since #2425, at READ COMMITTED s2 then follows s1's UPDATE to its new version, as
+# heap: -6 no longer matches s2's WHERE, so s2 skips it and updates only row 2.
 ctl_q "CREATE TABLE t8 (id int) USING pgcolumnar;" >/dev/null
 ctl_q "INSERT INTO t8 SELECT g FROM generate_series(1,4) g;" >/dev/null
 ctl_q "INSERT INTO t8 SELECT g FROM generate_series(5,8) g;" >/dev/null
@@ -617,10 +619,10 @@ check "premise: H s2's UPDATE waits for s1's transaction while s1 is open, holdi
 	"$(ctl_q "SELECT wait_event FROM pg_stat_activity WHERE application_name = 'cc_s2';")|$(lks cc_s2 101)" "transactionid|<none>"
 send_wait s1 h_commit "COMMIT;"
 wait_sentinel s2 h_upd2
-check "H once s1 commits, s2's UPDATE of the same row fails with serialization_failure" \
-	"$(errs_since "$mark")/$(grep -c 'ERROR:  40001: columnar: could not serialize access due to concurrent update or delete of the same row' "$WORKDIR/s2.out")" "1/1"
-check "H the row s1 updated has one version, and s2 changed nothing" \
-	"$(ctl_q "SELECT string_agg(id::text, ',' ORDER BY id) FROM t8;")" "-6,1,2,3,4,5,7,8"
+check "H once s1 commits, s2's UPDATE skips the row s1's version took out of its WHERE and updates the other, with no error, as heap" \
+	"$(errs_since "$mark")/$(grep -c 'ERROR:  40001: columnar: could not serialize access due to concurrent update or delete of the same row' "$WORKDIR/s2.out")" "0/0"
+check "H the row s1 updated has one version, s1's, and s2 updated only the other row" \
+	"$(ctl_q "SELECT string_agg(id::text, ',' ORDER BY id) FROM t8;")" "-6,1,3,4,5,7,8,102"
 
 # I: two first writers at REPEATABLE READ. The second waits for the first to
 # insert the storage row; once it has committed, the re-check under the lock must
@@ -748,8 +750,8 @@ wait_sentinel s1 l_upd1
 send_wait s1 l_c1 "COMMIT;"
 wait_sentinel s2 l_upd2
 send_wait s2 l_c2 "COMMIT;"
-check "L once s1 commits, s2's UPDATE of the same row fails with serialization_failure" \
-	"$(errs_since "$mark")/$(( $(grep -c 'ERROR:  40001: columnar: could not serialize access due to concurrent update or delete of the same row' "$WORKDIR/s2.out") - serial_before ))" "1/1"
+check "L once s1 commits, s2's UPDATE of the same row finds s1's version out of its WHERE and updates nothing, with no error, as heap" \
+	"$(errs_since "$mark")/$(( $(grep -c 'ERROR:  40001: columnar: could not serialize access due to concurrent update or delete of the same row' "$WORKDIR/s2.out") - serial_before ))" "0/0"
 check "L the row both updated has one version, s1's" \
 	"$(ctl_q "SELECT string_agg(id::text, ',' ORDER BY id) FROM tl;")" "1,3,4,5,8,102,107"
 

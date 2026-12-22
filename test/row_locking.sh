@@ -21,9 +21,9 @@
 #
 # Where the agreed design differs from heap on purpose, the check is marked
 # "documented" and expects the design's result. Under READ COMMITTED, heap follows a
-# committed UPDATE to the new version (EvalPlanQual), and the design raises 40001
-# instead (#683's Option B stays deferred). The row a rewrite moved is reported the
-# same way.
+# committed UPDATE to the new version (EvalPlanQual), and so does pgcolumnar since
+# #2425 for a user's UPDATE, non-key or key. A row an online rewrite moved still gets 40001,
+# until #2425's rewrite map.
 #
 # Fixture: 3000 rows, id 1..3000, v = 0, in row groups of 1000 (stripe_row_limit) on
 # pgcolumnar. Row 1 is the row the scenarios lock, row 2 its neighbour in the same
@@ -288,13 +288,14 @@ both "FOR UPDATE waits for an open DELETE of the row and returns nothing once it
 	"waits|ok|0:-1" "waits|ok|0:-1" "" "DELETE FROM %s WHERE id = 1;" COMMIT "$LK FOR UPDATE;"
 both "FOR UPDATE waits for an open UPDATE of the row and, once it rolls back, returns the old row" \
 	"waits|ok:0|1:0" "waits|ok:0|1:0" "" "$U1" ROLLBACK "$LK FOR UPDATE;"
-both "documented: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits gets the new row on heap and 40001 here" \
-	"waits|ok:5|1:5" "waits|40001|1:5" "" "$U1" COMMIT "$LK FOR UPDATE;"
+both "READ COMMITTED FOR UPDATE waiting for an UPDATE that commits gets the new row, as on heap" \
+	"waits|ok:5|1:5" "waits|ok:5|1:5" "" "$U1" COMMIT "$LK FOR UPDATE;"
 # The second statement's flush rewrites the group's delete_vector row, so the
 # first one's UPDATE kind survives only if the upsert keeps the stored kinds.
 # Lost, the row reads as deleted and FOR UPDATE returns nothing (#2095, step 3).
-both "documented: FOR UPDATE waiting for a transaction that updated the row, then deleted another row of its group, gets the new row on heap and 40001 here" \
-	"waits|ok:5|1:5" "waits|40001|1:5" "" "$U1 DELETE FROM %s WHERE id = 2;" COMMIT "$LK FOR UPDATE;"
+# Since #2425 a READ COMMITTED lock follows the UPDATE to the new version.
+both "FOR UPDATE waiting for a transaction that updated the row, then deleted another row of its group, gets the new row, as on heap" \
+	"waits|ok:5|1:5" "waits|ok:5|1:5" "" "$U1 DELETE FROM %s WHERE id = 2;" COMMIT "$LK FOR UPDATE;"
 both "REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001" \
 	"waits|40001|1:5" "waits|40001|1:5" "" "$U1" COMMIT "$LK FOR UPDATE;" \
 	"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;"
@@ -308,8 +309,8 @@ both "FOR SHARE does not wait for an UPDATE rolled back to a savepoint in a tran
 	"none|ok:0|1:0" "none|ok:0|1:0" "" "SAVEPOINT s; $U1 ROLLBACK TO s;" COMMIT "$LK FOR SHARE;"
 both "FOR SHARE waits for an UPDATE in a released savepoint until its transaction rolls back" \
 	"waits|ok:0|1:0" "waits|ok:0|1:0" "" "SAVEPOINT s; $U1 RELEASE s;" ROLLBACK "$LK FOR SHARE;"
-both "documented: FOR SHARE waiting for an UPDATE in a released savepoint gets the new row on heap and 40001 here once it commits" \
-	"waits|ok:5|1:5" "waits|40001|1:5" "" "SAVEPOINT s; $U1 RELEASE s;" COMMIT "$LK FOR SHARE;"
+both "FOR SHARE waiting for an UPDATE in a released savepoint gets the new row once it commits, as on heap" \
+	"waits|ok:5|1:5" "waits|ok:5|1:5" "" "SAVEPOINT s; $U1 RELEASE s;" COMMIT "$LK FOR SHARE;"
 
 # ---- key and non-key updates (FOR KEY SHARE) ------------------------------------------
 both "FOR KEY SHARE does not wait for an open UPDATE that sets the key to itself" \
@@ -651,11 +652,12 @@ N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for 
 N=$((N + 1)); check "compact_rewrite skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar)" "1|waits|ok|1:7"
 N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for the holder, beside a recluster" "$(rw heap rl_recluster)" "57014|waits|ok|1:7"
 N=$((N + 1)); check "recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar rl_recluster)" "skipped,2901 moved|waits|ok|1:7"
-both "documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits" \
-	"waits|ok:0|1:0" "waits|40001|1:0" "" "DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');" COMMIT "$LK FOR UPDATE;"
+both "FOR UPDATE waiting for an open rewrite that moved the row gets the moved row once it commits, as on heap" \
+	"waits|ok:0|1:0" "waits|ok:0|1:0" "" "DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');" COMMIT "$LK FOR UPDATE;"
 # Step 5b (agreed): a's snapshot predates the rewrite, which c runs and commits. On
 # heap rl_rewrite is a non-key UPDATE, which a REPEATABLE READ FK check passes. Here
-# it holds for the rest of a's transaction, until #2425's follow (docs/limitations.md).
+# it holds for the rest of a's transaction (docs/limitations.md): #2425's follow is
+# READ COMMITTED's.
 both "documented: at REPEATABLE READ, a child INSERT after a committed rewrite moved its parent row gets 40001, where heap's control, a committed non-key UPDATE, gives ok" \
 	"none|ok|1:0" "none|40001|1:0" fk "SELECT 1;" COMMIT "INSERT INTO %s_c VALUES (1);" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;" "$ROW1" \
 	"DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');"

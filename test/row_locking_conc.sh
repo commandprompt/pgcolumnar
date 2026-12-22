@@ -385,8 +385,8 @@ both1 "a FOR KEY SHARE (an FK insert) does not wait for a running statement that
 
 # dirty AM: B updates row 1 to 5 and commits 0.7 s later. A, at READ COMMITTED,
 # starts FOR UPDATE of row 1 meanwhile, and its filter sleeps 2 s, so its snapshot
-# predates B's commit. Heap follows the update and returns 5. The design (#683)
-# refuses with 40001; reading the old version would return 0.
+# predates B's commit. Heap follows the update and returns 5, and so does pgcolumnar
+# since #2425 (before, 40001, #683); reading the old version would return 0.
 dirty() {
 	local am="$1" t out
 	t="dr${N}_${am:0:1}"
@@ -399,10 +399,10 @@ dirty() {
 	if grep -q '^ERROR' <<<"$out"; then sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1
 	else echo "ok:$(tail -1 <<<"$out")"; fi
 }
-N=$((N + 1)); check "heap control: documented: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit gets 40001; heap returns the new row" \
+N=$((N + 1)); check "heap control: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit returns the new row, as on heap" \
 	"$(dirty heap)" "ok:5"
-N=$((N + 1)); check "documented: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit gets 40001; heap returns the new row" \
-	"$(dirty pgcolumnar)" "40001"
+N=$((N + 1)); check "a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit returns the new row, as on heap" \
+	"$(dirty pgcolumnar)" "ok:5"
 
 # subrb AM: one statement's nested UPDATE of row 1 fails itself (division by zero in
 # its RETURNING), so it never reaches its ExecutorEnd and its mark is never flushed
@@ -485,7 +485,7 @@ flushwait() {
 N=$((N + 1)); check "heap control: a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second" \
 	"$(flushwait heap)" "wait:transactionid|a:0|b:ok|0"
 N=$((N + 1)); check "a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second" \
-	"$(flushwait pgcolumnar)" "wait:transactionid|a:40001|b:ok|0"
+	"$(flushwait pgcolumnar)" "wait:transactionid|a:0|b:ok|0"
 
 # The same wait when the writer has already written the group in this statement. a marks
 # row 1 and pauses in a gate before row 2. b then deletes row 2, and its statement's flush
@@ -530,20 +530,27 @@ flushwait2() {
 N=$((N + 1)); check "heap control: a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile" \
 	"$(flushwait2 heap)" "wait:transactionid|a:1|0"
 N=$((N + 1)); check "a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile" \
-	"$(flushwait2 pgcolumnar)" "wait:transactionid|a:40001|1"
+	"$(flushwait2 pgcolumnar)" "wait:transactionid|a:1|0"
 
 # #2095 review, finding 3: the writer publishes its mark before it tests the row's
-# lockers (section 5). While W waits for b's FOR SHARE, its mark is already in use.
+# lockers (section 5). W pauses at the 'test' hold, after its publish and before its
+# test of b's FOR SHARE, and its mark is in use there. Refused by b's lock, it takes
+# the mark back and waits holding none (#2471 review, B3), as heap's writer sets no
+# xmax before a locker ends. The hold also pauses W in its unique serialization, before
+# the publish. pubfirst HOLD -> entries in use once W has one in use (HOLD on) or waits
+# for b on a lock
 pubfirst() {
-	local t i used
+	local t i used hold="$1" pre=""
 	t="pf${N}"
 	fresh "$t" pgcolumnar
+	[ "$hold" = on ] && pre="SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'test'; "
 	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR SHARE;"
 	sess_sync b "pfb$N" >/dev/null
-	bgw "pw$N" "UPDATE $t SET v = 5 WHERE id = 1;"
+	bgw "pw$N" "${pre}UPDATE $t SET v = 5 WHERE id = 1;"
 	for i in $(seq 1 200); do
-		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
-		        WHERE s.application_name = 'rl_pw$N' AND NOT l.granted")" -gt 0 ] && break
+		[ "$(q "SELECT count(*) FROM pg_stat_activity s WHERE s.application_name = 'rl_pw$N'
+		        AND (('$hold' = 'on' AND (SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()) > 0)
+		             OR EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = s.pid AND NOT l.granted))")" -gt 0 ] && break
 		sleep 0.05
 	done
 	used="$(q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")"
@@ -552,7 +559,8 @@ pubfirst() {
 	wait "${BGW[pw$N]}"
 	echo "$used"
 }
-N=$((N + 1)); check "a writer waiting for a FOR SHARE holder has published its mark first: one entry is in use while it waits" "$(pubfirst)" "1"
+N=$((N + 1)); check "a writer about to test a FOR SHARE holder's lock has published its mark first: one entry is in use at its test" "$(pubfirst on)" "1"
+N=$((N + 1)); check "a writer waiting for a FOR SHARE holder has taken its mark back: no entry is in use while it waits" "$(pubfirst off)" "0"
 
 # #2095 review, finding 4: past the budget the gate alone guards the escalated rows,
 # so a DELETE tests it in AccessExclusive, which an escalated FOR KEY SHARE blocks.
@@ -704,13 +712,15 @@ N=$((N + 1)); check "heap control: documented: an escalated locker waits for B's
 N=$((N + 1)); check "documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here" \
 	"$(stepsdl pgcolumnar "${ESC[@]}")" "deadlock: one session"
 # #2095 review, finding 7: E escalates its FOR KEY SHARE (rows 1501..3000), so it holds
-# the gate. W's DELETE of row 1 publishes its mark, then waits at the gate. E then asks
-# for row 1 and waits on W's mark. Heap's W never waits, so its control lets E wait instead.
+# the gate. W's DELETE of row 1 publishes its mark and is refused at the gate. E then
+# asks for row 1 and waited on W's mark: 40P01. Refused, W now takes its mark back and
+# waits holding none (#2471 review, B3), so E locks row 1 and both commit, as on heap.
+# Heap's W never waits, so its control lets E wait instead.
 ESCK="SELECT count(*) FROM (SELECT 1 FROM %s WHERE id >= 1501 FOR KEY SHARE) s;"
-N=$((N + 1)); check "heap control: documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here" \
+N=$((N + 1)); check "heap control: a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock" \
 	"$(stepsdl heap "b:$ESCK" "c:DELETE FROM %s WHERE id = 1;" "b&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "a=ok b=ok c=ok"
-N=$((N + 1)); check "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here" \
-	"$(stepsdl pgcolumnar "b:$ESCK" "c&:DELETE FROM %s WHERE id = 1;" "b:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "deadlock: one session"
+N=$((N + 1)); check "a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock" \
+	"$(stepsdl pgcolumnar "b:$ESCK" "c&:DELETE FROM %s WHERE id = 1;" "b:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "a=ok b=ok c=ok"
 # #2095 review, finding 5: the carried-record cache. A's first DELETE caches "no records"
 # for the table. B takes FOR KEY SHARE on row 5, and C's non-key UPDATE of row 5 commits,
 # carrying B to the new version. A's next DELETE, in the same transaction but a new
@@ -738,8 +748,8 @@ DFOL=("b:UPDATE %s SET v = 5 WHERE id = 1;" "b:DELETE FROM %s WHERE id = 1;" "c&
 N=$((N + 1)); check "heap control: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits" "$(steps heap "${DFOL[@]}")" "a=ok b=ok c=ok"
 N=$((N + 1)); check "FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits" "$(steps pgcolumnar "${DFOL[@]}")" "a=ok b=ok c=ok"
 KFOL=("b:UPDATE %s SET v = 5 WHERE id = 1;" "b:UPDATE %s SET id = 9001 WHERE id = 1;" "c&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")
-N=$((N + 1)); check "heap control: documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here" "$(steps heap "${KFOL[@]}")" "a=ok b=ok c=ok"
-N=$((N + 1)); check "documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here" "$(steps pgcolumnar "${KFOL[@]}")" "a=ok b=ok c=40001"
+N=$((N + 1)); check "heap control: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key, and returns no row once it commits" "$(steps heap "${KFOL[@]}")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key, and returns no row once it commits" "$(steps pgcolumnar "${KFOL[@]}")" "a=ok b=ok c=ok"
 # #2095 step 4 review, finding 4: arms for the mutants CAPNOSUB, FWDANY and CACHENOCURCID
 CAPSUB=("a:SAVEPOINT s; SELECT v FROM %s WHERE id = 5 FOR KEY SHARE;" "b:UPDATE %s SET v = 7 WHERE id = 5; COMMIT; BEGIN;" "c&:DELETE FROM %s WHERE id = 5;")
 N=$((N + 1)); check "heap control: a DELETE waits for a FOR KEY SHARE taken inside a savepoint that stays open, after a committed non-key UPDATE carried it to the row" "$(steps heap "${CAPSUB[@]}")" "a=ok b=ok c=ok"

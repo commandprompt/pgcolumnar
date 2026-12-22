@@ -326,8 +326,9 @@ check "AFTER UPDATE and AFTER DELETE triggers read the OLD and NEW rows heap's t
 	"$(agree "$(q "SELECT count(*) || '|' || md5(string_agg(x, ',' ORDER BY n)) FROM tlog WHERE tab = 'nf'")" \
 	"$(q "SELECT count(*) || '|' || md5(string_agg(x, ',' ORDER BY n)) FROM tlog WHERE tab = 'nfh'")")" "same"
 
-# A concurrent UPDATE of the same row. There is no EvalPlanQual recheck: the
-# second writer waits, then fails with 40001.
+# A concurrent UPDATE of the same row. The second writer waits, then at READ
+# COMMITTED updates the winner's version (EvalPlanQual), as heap does (#2425);
+# before, it failed with 40001. Heap's table gets both updates, in the same order.
 # sqlstate_of SQL -> "ok" or the SQLSTATE
 sqlstate_of() {
 	local out
@@ -358,10 +359,11 @@ for _ in $(seq 1 200); do
 done
 loser="$(sqlstate_of "SET lock_timeout = '20s'; SET statement_timeout = '30s'; UPDATE nf SET last = nf.last || '-loser', p2 = nf.p16 WHERE id = 60")"
 wait "$HOLDER"
-check "a concurrent UPDATE through the index of a row another session changed waits, then fails with 40001" \
-	"$held|$loser" "yes|40001"
+check "a concurrent UPDATE through the index of a row another session changed waits, then updates the new version, as on heap" \
+	"$held|$loser" "yes|ok"
 qi "UPDATE nfh SET last = 'winner', p2 = 'w2' WHERE id = 60" >/dev/null
-check "after the refused UPDATE the row holds the winner's values in every column, as on heap" \
+qi "UPDATE nfh SET last = nfh.last || '-loser', p2 = nfh.p16 WHERE id = 60" >/dev/null
+check "after the second UPDATE the row holds the winner's values with the second writer's change on top, in every column, as on heap" \
 	"$(both "SELECT md5(string_agg(ROW($ROWLIST)::text, ',' ORDER BY TBL.id)) FROM TBL WHERE TBL.id BETWEEN 55 AND 65")" "same"
 
 crashes_after="$(crashes)"

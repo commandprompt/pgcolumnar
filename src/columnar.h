@@ -26,6 +26,7 @@
 #include "nodes/pg_list.h"
 #include "nodes/extensible.h"
 #include "storage/bufpage.h"
+#include "storage/lock.h"
 #include "utils/rel.h"
 #include "utils/snapshot.h"
 
@@ -1422,7 +1423,8 @@ extern bool PgColumnarRowWriteConflict(Relation rel, ItemPointer otid,
 									   TM_FailureData *tmfd, TM_Result *result);
 extern void PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows,
 										 int nrows);
-extern void PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber);
+extern bool PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber, bool *taken);
+extern void PgColumnarSerializeRowGiveBack(Relation rel, uint64 rowNumber);
 extern void PgColumnarRowLockHold(void);
 
 /* dev/test: where step 4d pauses for pgcolumnar.row_lock_hold_ms (#2095) */
@@ -1433,12 +1435,18 @@ extern void PgColumnarRowLockHold(void);
 #define PGCOLUMNAR_COUNT_HOLD_PIN		4	/* a locker, after its tag, before its pin (step 5) */
 #define PGCOLUMNAR_COUNT_HOLD_TEST		5	/* a writer, between publish and tag test (#2461) */
 #define PGCOLUMNAR_COUNT_HOLD_GATE		6	/* a writer, holding its own mode's gate in its tag test */
+#define PGCOLUMNAR_COUNT_HOLD_REWRITTEN	7	/* a follow, once it read that a rewrite moved its row */
+#define PGCOLUMNAR_COUNT_HOLD_RETAKE	8	/* a follow, after its wait, before it takes the tag again */
+#define PGCOLUMNAR_COUNT_HOLD_REFUSED	9	/* a writer, after a refused publish, before its lookup */
 extern int	pgcolumnar_row_lock_count_hold;
 extern void PgColumnarRowCountHold(int point);
 extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,
 									TransactionId **xids);
 extern void PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber,
 									  LockTupleMode mode);
+extern bool PgColumnarRowTagTestWriteTry(Relation rel, uint64 rowNumber,
+										 LockTupleMode mode);
+extern bool PgColumnarRowTagHeldAgainst(Relation rel, uint64 rowNumber, uint8 kind);
 /*
  * flags for *fresh returned by PgColumnarRowTagLock (#2095, #2474 review).
  * The gate bits record every acquisition taken by this call (LOCKACQUIRE_OK or
@@ -1458,6 +1466,19 @@ extern void PgColumnarRowTagRelease(Relation rel, uint64 rowNumber,
 extern TM_Result PgColumnarRowGroupPin(Relation rel, uint64 rowNumber,
 									   LockTupleMode mode,
 									   LockWaitPolicy waitPolicy, uint8 *fresh);
+/* the one pin acquisition a call made, to give back (#2425) */
+typedef struct PgColumnarPinTaken
+{
+	bool		held;			/* the call took tag once more */
+	bool		counted;		/* ... newly, counted against the budget */
+	LOCKTAG		tag;
+} PgColumnarPinTaken;
+extern TM_Result PgColumnarRowGroupPinTaken(Relation rel, uint64 rowNumber,
+											LockTupleMode mode,
+											LockWaitPolicy waitPolicy, uint8 *fresh,
+											PgColumnarPinTaken *taken);
+extern void PgColumnarRowGroupPinGiveBack(PgColumnarPinTaken *taken);
+extern void PgColumnarRowGroupPinPass(uint64 storageId, uint64 groupNumber);
 extern bool PgColumnarRewriteTryStoragePin(uint64 storageId);
 extern bool PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber);

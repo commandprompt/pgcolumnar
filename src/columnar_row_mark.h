@@ -14,6 +14,8 @@
 #define PGCOLUMNAR_ROW_MARK_UPDATE	2
 #define PGCOLUMNAR_ROW_MARK_MOVE	3	/* moved to another partition */
 #define PGCOLUMNAR_ROW_MARK_NOKEY	4	/* an UPDATE that changed no key column (K2) */
+/* never a mark: an online rewrite moved the row (#2425 M4), from pgcolumnar_row_fate */
+#define PGCOLUMNAR_ROW_MARK_REWRITTEN	5
 
 extern int	pgcolumnar_row_lock_marks;
 
@@ -21,7 +23,9 @@ extern void PgColumnarRowMarkInit(void);
 extern bool PgColumnarRowMarkAvailable(void);
 extern int	pgcolumnar_row_lock_count_entries;
 extern bool PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
-									 TransactionId *owner, Oid relid, bool *holders);
+									 TransactionId *owner, Oid relid, bool *holders,
+									 TransactionId takeover);
+extern bool PgColumnarRowMarkStillMine(uint64 storageId, uint64 rowNumber);
 extern void PgColumnarRowCountRaise(Oid relid);
 extern void PgColumnarRowCountBeforeWrite(void);
 extern void PgColumnarRowCountFastWrite(void);
@@ -29,6 +33,9 @@ extern void PgColumnarRowMarkCountOverflow(void);
 extern void PgColumnarRowMarkNoteFlush(void);
 extern void PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid);
 extern uint64 PgColumnarRowMarkFlushCount(void);
+extern void PgColumnarRowMarkNoteRewritePin(void);
+extern uint64 PgColumnarRowMarkRewritePinCount(void);
+extern void PgColumnarRowMarkWithdraw(uint64 storageId, uint64 rowNumber);
 extern bool PgColumnarRowCountRaisedByMe(Oid relid);
 extern bool PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
 									TransactionId *xid, uint8 *kind,

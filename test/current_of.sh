@@ -16,9 +16,9 @@
 # that changed, and only that row.
 #
 # A positioned statement follows the row to its newest version, as heap does (#2513):
-# a non-key UPDATE records a forward pointer, and tuple_get_latest_tid walks them. A
-# key UPDATE records none yet (#2425 phase B), and an online rewrite moves rows
-# without one. Those differences are pinned below and listed in docs/limitations.md.
+# every UPDATE records a forward pointer (a key UPDATE too since #2425 phase B), and
+# tuple_get_latest_tid walks them. An online rewrite moves rows without one; that
+# difference is pinned below and listed in docs/limitations.md.
 #
 # Usage:  test/current_of.sh [PG_CONFIG]
 # Written fresh for pgColumnar.
@@ -363,16 +363,17 @@ check "on columnar, at REPEATABLE READ, after another session updates the fetche
 # the cursor's ACCESS SHARE, so they move every row under an open cursor; so can the
 # maintenance daemon. #2346 refuses them only in the cursor's own session. Heap's
 # rewrite, VACUUM FULL, waits for the cursor instead.
-# rewrite_beside TABLE AM ISOLATION OTHER
+# rewrite_beside TABLE AM ISOLATION OTHER [PRE]
 #   -> "other:<OTHER's last line or SQLSTATE>|changed:<ids>|row7:<v>", or with
-#      "error:<SQLSTATE>" in place of changed when the UPDATE failed
+#      "error:<SQLSTATE>" in place of changed when the UPDATE failed. PRE, when
+#      given, runs first in the other session, as its own transaction.
 rewrite_beside() {
 	local t=$1 am=$2 iso=$3 o="$PGC_WORKDIR/co_rewrite_other.out" out err other res
 	psql_run "DROP TABLE IF EXISTS $t; CREATE TABLE $t (id int, v text) USING $am;" >/dev/null
 	[ "$am" = pgcolumnar ] && q "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);" >/dev/null
 	# a deleted row in every group, never row 7, so compact_rewrite has every group to rewrite
 	q "INSERT INTO $t SELECT g, g::text FROM generate_series(1, 3000) g; DELETE FROM $t WHERE id % 10 = 0; ANALYZE $t;" >/dev/null
-	other="env PATH='$PGC_BINDIR:$PATH' psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -X -qAt -v VERBOSITY=sqlstate -c \"SET lock_timeout = '2s'\" -c \"$4\" > $o 2>&1"
+	other="env PATH='$PGC_BINDIR:$PATH' psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -X -qAt -v VERBOSITY=sqlstate -c \"SET lock_timeout = '2s'\"${5:+ -c \"$5\"} -c \"$4\" > $o 2>&1"
 	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
 		-X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
 BEGIN ISOLATION LEVEL $iso;
@@ -401,6 +402,17 @@ for verb in "compact_rewrite('cr', 0.0)" "recluster('cr', 'id')"; do
 	check "on columnar, at READ COMMITTED, after another session's pgcolumnar.${verb%%(*} commits, UPDATE ... WHERE CURRENT OF changes nothing, without an error, and the row keeps its value" \
 		"${rb#*|}" "changed:|row7:7"
 done
+# The other session updates the fetched row and then rewrites. Row 7's old version
+# is in a group the rewrite retires, and the UPDATE's forward pointer outlives the
+# group (#2425 M3), so the walk still finds the new version, as heap's t_ctid does.
+rb="$(rewrite_beside hr heap 'READ COMMITTED' "VACUUM FULL hr" "UPDATE hr SET v = 'other' WHERE id = 7")"
+check "premise: on heap, after another session updates the fetched row and its VACUUM FULL times out on the open cursor (55P03), UPDATE ... WHERE CURRENT OF changes the new version" \
+	"$rb" "other:55P03|changed:7|row7:cur"
+rb="$(rewrite_beside cr pgcolumnar 'READ COMMITTED' "SELECT pgcolumnar.compact_rewrite('cr', 0.0)" "UPDATE cr SET v = 'other' WHERE id = 7")"
+check "premise: another session's UPDATE of the fetched row and then pgcolumnar.compact_rewrite run beside the open cursor, and the rewrite rewrites" \
+	"${rb%%|*}" "other:rewrote"
+check "on columnar, at READ COMMITTED, after another session updates the fetched row and then a pgcolumnar.compact_rewrite retires the old version's group, UPDATE ... WHERE CURRENT OF changes the new version, as heap does (#2425 phase M)" \
+	"${rb#*|}" "changed:7|row7:cur"
 for verb in "compact_rewrite('cr', 0.0)" "recluster('cr', 'id')"; do
 	rb="$(rewrite_beside cr pgcolumnar 'REPEATABLE READ' "SELECT pgcolumnar.$verb")"
 	check "premise: at REPEATABLE READ too, another session's pgcolumnar.${verb%%(*} runs beside the open cursor and rewrites" \
@@ -639,12 +651,12 @@ check "premise: on heap, currtid2 called from the RETURNING list of the UPDATE t
 	"$(in_returning vh)" "t"
 check "on columnar, currtid2 called from the RETURNING list of the UPDATE that moved the row returns its new ctid, as heap does (#2513)" \
 	"$(in_returning vc)" "t"
-# A key UPDATE records no forward pointer yet (#2425 phase B), so the walk stops at
-# the old version, which the key UPDATE removed: the second UPDATE changes nothing.
+# A key UPDATE records its forward pointer too since #2425 phase B, so the walk goes on
+# to the new version and the second UPDATE changes it, as heap's does.
 check "premise: on heap, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version" \
 	"$(chain vh "" k u2)" "counts:1,1|row:40=2"
-check "documented: on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes nothing until #2425 phase B records its forward pointer; heap changes the new version" \
-	"$(chain vc "" k u2)" "counts:1,0|row:40=0"
+check "on columnar, a second UPDATE ... WHERE CURRENT OF after a key UPDATE changes the new version, as heap does (#2425 phase B)" \
+	"$(chain vc "" k u2)" "counts:1,1|row:40=2"
 
 check_num "no backend was terminated by a signal during the cursors" \
 	"$(grep -c 'terminated by signal' "$PGC_LOGFILE")" "0"
