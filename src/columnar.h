@@ -1437,6 +1437,7 @@ extern void PgColumnarRowLockHold(void);
 #define PGCOLUMNAR_COUNT_HOLD_GATE		6	/* a writer, holding its own mode's gate in its tag test */
 #define PGCOLUMNAR_COUNT_HOLD_REWRITTEN	7	/* a follow, once it read that a rewrite moved its row */
 #define PGCOLUMNAR_COUNT_HOLD_RETAKE	8	/* a follow, after its wait, before it takes the tag again */
+#define PGCOLUMNAR_COUNT_HOLD_REFUSED	9	/* a writer, after a refused publish, before its lookup */
 extern int	pgcolumnar_row_lock_count_hold;
 extern void PgColumnarRowCountHold(int point);
 extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,

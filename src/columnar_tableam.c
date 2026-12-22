@@ -142,6 +142,7 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"gate", PGCOLUMNAR_COUNT_HOLD_GATE, false},
 	{"rewritten", PGCOLUMNAR_COUNT_HOLD_REWRITTEN, false},
 	{"retake", PGCOLUMNAR_COUNT_HOLD_RETAKE, false},
+	{"refused", PGCOLUMNAR_COUNT_HOLD_REFUSED, false},
 	{NULL, 0, false}
 };
 
@@ -4293,6 +4294,8 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 		}
 		if (!TransactionIdIsValid(owner))
 			break;				/* the table is full */
+		/* a test pauses here, refused and not yet looking the owner up */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_REFUSED);
 
 		/*
 		 * #2471 review, B3: an owner that waits for this transaction's lock of
@@ -9753,7 +9756,7 @@ _PG_init(void)
 
 	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
 							 "Dev/test: the step 4d, step 5, #2461 or gate point that pauses for row_lock_hold_ms.",
-							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again. refused: a DELETE or UPDATE whose publish another writer's mark refused, before it looks that mark up.",
 							 &pgcolumnar_row_lock_count_hold,
 							 PGCOLUMNAR_COUNT_HOLD_NONE,
 							 pgcolumnar_count_hold_options,

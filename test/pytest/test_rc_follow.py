@@ -1357,12 +1357,15 @@ def _lockwrite(dsn, t, am, kind, shape):
                 cw[-1] += ",a never stopped in its recheck"
         else:
             a.execute("BEGIN")
-            a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
-        hold = shape in ("test", "testdel") and am == "pgcolumnar"
+            mode = "KEY SHARE" if shape == "refusedks" else "UPDATE"
+            a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR {mode}")
+        refused = shape.startswith("refused") and am == "pgcolumnar"
+        hold = (shape in ("test", "testdel") and am == "pgcolumnar") or refused
         if hold:
             c.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
             c.execute("SET pgcolumnar.row_lock_count_hold = 'test'")
-        cstmt = f"DELETE FROM {t} WHERE id = 1" if shape == "testdel" else AU.format(t=t)
+        dels = ("testdel", "refuseddel", "refusedks")
+        cstmt = f"DELETE FROM {t} WHERE id = 1" if shape in dels else AU.format(t=t)
         tc = _start(c, [cstmt], got, "c", f"{am} c")
         if hold:
             cw.append("yes" if _poll(watch, PAUSED, c.info.backend_pid, 10) == "yes" else "no")
@@ -1371,7 +1374,12 @@ def _lockwrite(dsn, t, am, kind, shape):
         if shape == "follow":
             g.execute("COMMIT")
         else:
+            if refused:
+                a.execute("SET pgcolumnar.row_lock_hold_ms = 6000")
+                a.execute("SET pgcolumnar.row_lock_count_hold = 'refused'")
             ta = _start(a, [AU.format(t=t)], got, "a", f"{am} a")
+            if refused and _poll(watch, PAUSED, a.info.backend_pid, 10) != "yes":
+                cw.append("a never paused")
         ta.join(60)
         if ta.is_alive():
             cw.append("a never finished")
@@ -1386,9 +1394,139 @@ def _lockwrite(dsn, t, am, kind, shape):
             return f"{','.join(cw)}|a:{got.get('a', 'no outcome')}|c:no outcome|not read"
         for st in UNHOLD:
             c.execute(st)
+            a.execute(st)
         return f"{','.join(cw)}|a:{got.get('a', 'no outcome')}|c:{got.get('c', 'no outcome')}|{_read(dsn, ROW1.format(t=t))}"
     finally:
         for conn, th in ((a, ta), (c, tc), (b, None), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+
+# 19. the writer whose mark refused the holder's publish takes it back (#2471, B5), as
+# the shell's lockwrite: as test, but on pgcolumnar a pauses at the 'refused' hold,
+# after c's published mark refused a's publish and before a looks that mark up. c's own
+# pause ends inside a's, so c takes its mark back and waits for a's lock, and a's lookup
+# finds no mark: waiting for c's transaction would close a cycle (40P01). No primary
+# key: with one, a waits for c's identity bucket before it publishes. refused: a locks
+# FOR UPDATE, c UPDATEs; refuseddel: c DELETEs; refusedks: a locks FOR KEY SHARE, which
+# a DELETE's test meets, c DELETEs, and a's UPDATE of v is a non-key UPDATE.
+LW_REFUSED = ("READ COMMITTED UPDATE of a row this transaction locked FOR UPDATE, whose publish another UPDATE's "
+              "mark refused and which that UPDATE then took back, updates it, and the other then updates the new "
+              "version (no primary key)")
+LW_REFUSEDDEL = ("READ COMMITTED UPDATE of a row this transaction locked FOR UPDATE, whose publish a DELETE's mark "
+                 "refused and which that DELETE then took back, updates it, and the DELETE then deletes the new "
+                 "version (no primary key)")
+LW_REFUSEDKS = ("READ COMMITTED UPDATE of a row this transaction locked FOR KEY SHARE, whose publish a DELETE's "
+                "mark refused and which that DELETE then took back, updates it, and the DELETE then deletes the "
+                "new version (no primary key)")
+RF_ARMS = [(LW_REFUSED, "refused", "nopk", "yes|a:ok:UPDATE 1|c:ok:UPDATE 1|1:20"),
+           (LW_REFUSEDDEL, "refuseddel", "nopk", "yes|a:ok:UPDATE 1|c:ok:DELETE 1|0:-1"),
+           (LW_REFUSEDKS, "refusedks", "nopk", "yes|a:ok:UPDATE 1|c:ok:DELETE 1|0:-1")]
+
+# 20. a writer that commits between the precheck and the publish (#2471, B6), as the
+# shell's commitwin: on pgcolumnar the 'publish' hold pauses a after its precheck found
+# row 1 live and before it publishes, on heap rf_pause() waits for g's advisory lock.
+# b's UPDATE commits inside that pause, so a's publish finds no open mark and no open
+# writer in the catalog; heap's a follows to b's version. With a primary key b's UPDATE
+# waits for the identity bucket a's UPDATE holds: that arm is a control.
+CW_DEL = "READ COMMITTED DELETE that passed its precheck before another UPDATE of the row committed deletes the new version"
+CW_UPD = "READ COMMITTED UPDATE that passed its precheck before another UPDATE of the row committed updates the new version"
+CW_ARMS = [(name + sfx, kind, asql, want)
+           for name, asql, want in ((CW_DEL, "DELETE FROM {t} WHERE id = 1 AND rf_pause() = 0", "a:yes|ok:DELETE 1|0:-1"),
+                                    (CW_UPD, AUP, "a:yes|ok:UPDATE 1|1:11"))
+           for kind, sfx in (("nopk", " (no primary key)"), ("", " (primary key)"))]
+
+
+def _commitwin(dsn, t, am, kind, asql):
+    """commitwin -> "a:<paused>|<a's outcome>|<row 1>"."""
+    _fresh(dsn, t, am, kind)
+    a, b, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b, g):
+            conn.execute("SET statement_timeout = '30s'")
+        if am == "heap":
+            g.execute("BEGIN")
+            g.execute("SELECT pg_advisory_xact_lock(4243)")
+        else:
+            for st in HOLDA:
+                a.execute(st)
+        got = {}
+        ta = _start(a, [asql.format(t=t)], got, "a", f"{am} a")
+        pa = _poll(watch, PAUSED, a.info.backend_pid, 10)
+        try:
+            b.execute(f"UPDATE {t} SET v = v + 1 WHERE id = 1")
+        except psycopg.Error as exc:
+            _note(f"{am} b", exc)
+        if am == "heap":
+            g.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            return f"a:{pa},a never finished|no outcome|not read"
+        for st in UNHOLD:
+            a.execute(st)
+        return f"a:{pa}|{got.get('a', 'no outcome')}|{_read(dsn, ROW1.format(t=t))}"
+    finally:
+        for conn, th in ((a, ta), (b, None), (g, None), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
+# 21. a writer that meets a committed DELETE after its precheck gives its bucket back
+# (#2471 review, E4NOBUCKET), as the shell's bucketback. A table with a unique index:
+# an UPDATE takes the row's identity bucket (class 104) before it publishes, and so does
+# a DELETE that moves the row to another partition. a pauses after its precheck, b's
+# DELETE publishes and stays open, a's publish waits for b, b commits, and a reports the
+# row deleted (UPDATE 0). With a's transaction open it must hold no lock on the deleted
+# row: no identity bucket on pgcolumnar, no tuple lock on heap. upd: a updates v; move:
+# a moves row 1 to the other partition (id 9001).
+BB_UPD = ("READ COMMITTED UPDATE on a table with a primary key that met a committed DELETE after its precheck "
+          "holds no lock on the deleted row")
+BB_MOVE = ("READ COMMITTED UPDATE that moves a row to another partition and met a committed DELETE after its "
+           "precheck holds no lock on the deleted row")
+BB_ARMS = [(BB_UPD, "upd"), (BB_MOVE, "move")]
+BB_LOCKS = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND (locktype = 'tuple' "
+            "OR (locktype = 'advisory' AND objsubid = 104))")
+
+
+def _bucketback(dsn, t, am, shape):
+    """bucketback -> "a:<paused>,<a waits on a transaction>|<a's outcome>|locks:<n>|<rows 1 and 9001>"."""
+    kind, asql = "", "UPDATE {t} SET v = v + 10 + rf_pause() WHERE id = 1"
+    if shape == "move":
+        kind, asql = "part", "UPDATE {t} SET id = 9001 + rf_pause() WHERE id = 1"
+    _fresh(dsn, t, am, kind)
+    a, b, g, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    ta = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b, g):
+            conn.execute("SET statement_timeout = '30s'")
+        if am == "heap":
+            g.execute("BEGIN")
+            g.execute("SELECT pg_advisory_xact_lock(4243)")
+        else:
+            for st in HOLDA:
+                a.execute(st)
+        a.execute("BEGIN")
+        got = {}
+        ta = _start(a, [asql.format(t=t)], got, "a", f"{am} a")
+        pa = _poll(watch, PAUSED, a.info.backend_pid, 10)
+        b.execute("BEGIN")
+        b.execute(f"DELETE FROM {t} WHERE id = 1")
+        if am == "heap":
+            g.execute("COMMIT")
+        xa = _poll(watch, ONXID, a.info.backend_pid, 15)
+        b.execute("COMMIT")
+        ta.join(60)
+        if ta.is_alive():
+            return f"a:{pa},{xa},a never finished|no outcome|not read"
+        n = watch.execute(BB_LOCKS, (a.info.backend_pid,)).fetchone()[0]
+        a.execute("COMMIT")
+        for st in UNHOLD:
+            a.execute(st)
+        return f"a:{pa},{xa}|{got.get('a', 'no outcome')}|locks:{n}|{_read(dsn, PROW.format(t=t))}"
+    finally:
+        for conn, th in ((a, ta), (b, None), (g, None), (watch, None)):
             if th is None or not th.is_alive():
                 conn.close()
 
@@ -1461,6 +1599,18 @@ def rf(pgc_cluster):
         for i, (name, shape, kind, _want) in enumerate(LW_ARMS):
             for am in ("heap", "pgcolumnar"):
                 r[(name, am)] = _lockwrite(dsn, f"rf{n + i}_{am[0]}", am, kind, shape)
+        n += len(LW_ARMS)
+        for i, (name, shape, kind, _want) in enumerate(RF_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _lockwrite(dsn, f"rf{n + i}_{am[0]}", am, kind, shape)
+        n += len(RF_ARMS)
+        for i, (name, kind, asql, _want) in enumerate(CW_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _commitwin(dsn, f"rf{n + i}_{am[0]}", am, kind, asql)
+        n += len(CW_ARMS)
+        for i, (name, shape) in enumerate(BB_ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _bucketback(dsn, f"rf{n + i}_{am[0]}", am, shape)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -1659,6 +1809,36 @@ def test_rc_follow_holder_writes_heap_control(rf, expect, arm):
 @pytest.mark.parametrize("arm", LW_ARMS, ids=[f"{a[1]}{'_nopk' if a[2] else ''}" for a in LW_ARMS])
 def test_rc_follow_holder_writes(rf, expect, arm):
     expect.text(rf[(arm[0], "pgcolumnar")], arm[3], arm[0])
+
+
+@pytest.mark.parametrize("arm", RF_ARMS, ids=[a[1] for a in RF_ARMS])
+def test_rc_follow_refused_holder_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")], arm[3], f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", RF_ARMS, ids=[a[1] for a in RF_ARMS])
+def test_rc_follow_refused_holder(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")], arm[3], arm[0])
+
+
+@pytest.mark.parametrize("arm", CW_ARMS, ids=["del_nopk", "del_pk", "upd_nopk", "upd_pk"])
+def test_rc_follow_commit_window_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")], arm[3], f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", CW_ARMS, ids=["del_nopk", "del_pk", "upd_nopk", "upd_pk"])
+def test_rc_follow_commit_window(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")], arm[3], arm[0])
+
+
+@pytest.mark.parametrize("arm", BB_ARMS, ids=[a[1] for a in BB_ARMS])
+def test_rc_follow_bucket_back_heap_control(rf, expect, arm):
+    expect.text(rf[(arm[0], "heap")], "a:yes,yes|ok:UPDATE 0|locks:0|0:-1", f"heap control: {arm[0]}")
+
+
+@pytest.mark.parametrize("arm", BB_ARMS, ids=[a[1] for a in BB_ARMS])
+def test_rc_follow_bucket_back(rf, expect, arm):
+    expect.text(rf[(arm[0], "pgcolumnar")], "a:yes,yes|ok:UPDATE 0|locks:0|0:-1", arm[0])
 
 
 def test_rc_follow_no_crash(rf, expect):

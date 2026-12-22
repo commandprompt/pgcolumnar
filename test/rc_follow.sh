@@ -1355,10 +1355,12 @@ check "$SR_U" "$(serrw pgcolumnar)" "a:yes,yes|ok:UPDATE 1|1:10:moved"
 #     c, once a commits, must see the mark is no longer its own and follow.
 # -> "<c waits or paused>|a:<a's outcome>|c:<c's outcome>|<ROW>"
 lockwrite() {
-	local am="$1" kind="$2" shape="$3" t cw ao co cstmt="$AU" held=no
+	local am="$1" kind="$2" shape="$3" t cw ao co cstmt="$AU" held=no mode=UPDATE ahold=no
 	t="rf${N}_${am:0:1}"
-	[ "$shape" = testdel ] && cstmt="DELETE FROM %s WHERE id = 1;"
-	case "$shape" in test | testdel) [ "$am" = pgcolumnar ] && held=yes ;; esac
+	case "$shape" in testdel | refuseddel | refusedks) cstmt="DELETE FROM %s WHERE id = 1;" ;; esac
+	case "$shape" in test | testdel | refused*) [ "$am" = pgcolumnar ] && held=yes ;; esac
+	case "$shape" in refused*) [ "$am" = pgcolumnar ] && ahold=yes ;; esac
+	[ "$shape" = refusedks ] && mode="KEY SHARE"
 	fresh "$t" "$am" "$kind"
 	if [ "$shape" = follow ]; then
 		send b "BEGIN; ${U1//%s/$t}"
@@ -1373,7 +1375,7 @@ lockwrite() {
 		sess_sync b "be$N" >/dev/null
 		[ "$(paused a)" = yes ] || cw="$cw,a never stopped in its recheck"
 	else
-		send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
+		send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR $mode;"
 		sess_sync a "l$N" >/dev/null
 	fi
 	[ "$held" = yes ] && \
@@ -1390,9 +1392,12 @@ lockwrite() {
 		send g "COMMIT;"
 		sess_sync g "ge$N" >/dev/null
 	else
+		[ "$ahold" = yes ] && \
+			send a "SET pgcolumnar.row_lock_hold_ms = 6000; SET pgcolumnar.row_lock_count_hold = 'refused';"
 		send a "\\echo <<a$N>>"
 		send a "UPDATE $t SET v = v + 10 WHERE id = 1;"
 		send a "\\echo <<ad$N>>"
+		[ "$ahold" = yes ] && { [ "$(paused a)" = yes ] || cw="$cw,a never paused"; }
 	fi
 	[ "$(sess_sync a "ae$N")" = yes ] || cw="$cw,a never finished"
 	[ "$shape" = follow ] || { send a "COMMIT;"; sess_sync a "ac$N" >/dev/null; }
@@ -1403,6 +1408,8 @@ lockwrite() {
 	case "$co" in ok*) ;; *) echo "note: $am arm $N: c's error: $co" >&2; co="${co%% *}" ;; esac
 	send c "$UNHOLD"
 	sess_sync c "cu$N" >/dev/null
+	send a "$UNHOLD"
+	sess_sync a "au$N" >/dev/null
 	echo "$cw|a:$ao|c:$co|$(q "${ROW1//%s/$t}")"
 }
 LW_LOCK="READ COMMITTED UPDATE of a row this transaction locked FOR UPDATE, while another UPDATE waits on that lock, updates it, and the other then updates the new version"
@@ -1429,6 +1436,135 @@ for kind in "" nopk; do
 	check "heap control: $arm" "$(lockwrite heap "$kind" testdel)" "yes|a:ok:UPDATE 1|c:ok:DELETE 1|0:-1"
 	N=$((N + 1))
 	check "$arm" "$(lockwrite pgcolumnar "$kind" testdel)" "yes|a:ok:UPDATE 1|c:ok:DELETE 1|0:-1"
+done
+
+# ---- 19. the writer whose mark refused the holder's publish takes it back (#2471, B5) --
+# As testwrite, but on pgcolumnar a pauses at the 'refused' hold, after c's published
+# mark refused a's publish and before a looks that mark up. c's own pause ends inside
+# a's: c's tag test meets a's lock, so c takes its mark back and waits for that lock.
+# a's lookup then finds no mark. Waiting for c's transaction would close a cycle
+# (40P01), so a publishes again. No primary key: with one, a's unique serialization
+# waits for c's identity bucket before it publishes, and c gives the bucket back with
+# its mark, so a's publish meets no mark.
+#   refused:    a locks row 1 FOR UPDATE, c UPDATEs it;
+#   refuseddel: a locks row 1 FOR UPDATE, c DELETEs it;
+#   refusedks:  a locks row 1 FOR KEY SHARE, which a DELETE's test meets, c DELETEs it,
+#               and a's UPDATE of v is a non-key UPDATE.
+LW_REFUSED="READ COMMITTED UPDATE of a row this transaction locked FOR UPDATE, whose publish another UPDATE's mark refused and which that UPDATE then took back, updates it, and the other then updates the new version (no primary key)"
+LW_REFUSEDDEL="READ COMMITTED UPDATE of a row this transaction locked FOR UPDATE, whose publish a DELETE's mark refused and which that DELETE then took back, updates it, and the DELETE then deletes the new version (no primary key)"
+LW_REFUSEDKS="READ COMMITTED UPDATE of a row this transaction locked FOR KEY SHARE, whose publish a DELETE's mark refused and which that DELETE then took back, updates it, and the DELETE then deletes the new version (no primary key)"
+for lw in "refused|$LW_REFUSED|ok:UPDATE 1|1:20" "refuseddel|$LW_REFUSEDDEL|ok:DELETE 1|0:-1" \
+	"refusedks|$LW_REFUSEDKS|ok:DELETE 1|0:-1"; do
+	IFS='|' read -r shape name cwant rwant <<<"$lw"
+	N=$((N + 1))
+	check "heap control: $name" "$(lockwrite heap nopk "$shape")" "yes|a:ok:UPDATE 1|c:$cwant|$rwant"
+	N=$((N + 1))
+	check "$name" "$(lockwrite pgcolumnar nopk "$shape")" "yes|a:ok:UPDATE 1|c:$cwant|$rwant"
+done
+
+# ---- 20. a writer that commits between the precheck and the publish (#2471, B6) ------
+# a decides to write row 1; on pgcolumnar the 'publish' hold pauses it after its
+# precheck found row 1 live and before it publishes its mark, on heap rf_pause() waits
+# for g's advisory lock 4243. b's UPDATE of row 1 commits inside that pause, so a's
+# publish finds no open mark and no open writer in the catalog. Heap's a follows to b's
+# version: 0 + 1 (b) + 10 (a), or deletes it. With a primary key b's UPDATE serializes
+# on the row's identity bucket, which a's UPDATE holds from before its pause, so b
+# waits for a there instead: that arm is a control, the same row either way.
+# -> "a:<paused>|<a's outcome>|<ROW>"
+commitwin() {
+	local am="$1" kind="$2" stmt="$3" t pa ao
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am" "$kind"
+	if [ "$am" = heap ]; then
+		send g "BEGIN; SELECT pg_advisory_xact_lock(4243);"
+		sess_sync g "g$N" >/dev/null
+	else
+		send a "$HOLDA"
+	fi
+	send a "\\echo <<a$N>>"
+	send a "${stmt//%s/$t}"
+	send a "\\echo <<ad$N>>"
+	pa="$(paused a)"
+	send b "UPDATE $t SET v = v + 1 WHERE id = 1;"
+	sess_sync b "bd$N" >/dev/null
+	[ "$am" = heap ] && { send g "COMMIT;"; sess_sync g "ge$N" >/dev/null; }
+	[ "$(sess_sync a "ae$N")" = yes ] || pa="$pa,a never finished"
+	ao="$(span a "a$N" "ad$N")"
+	case "$ao" in ok*) ;; *) echo "note: $am arm $N: a's error: $ao" >&2; ao="${ao%% *}" ;; esac
+	send a "$UNHOLD"
+	sess_sync a "au$N" >/dev/null
+	echo "a:$pa|$ao|$(q "${ROW1//%s/$t}")"
+}
+CW_DEL="READ COMMITTED DELETE that passed its precheck before another UPDATE of the row committed deletes the new version"
+CW_UPD="READ COMMITTED UPDATE that passed its precheck before another UPDATE of the row committed updates the new version"
+for cw in "DELETE FROM %s WHERE id = 1 AND rf_pause() = 0;|$CW_DEL|ok:DELETE 1|0:-1" \
+	"$AUP|$CW_UPD|ok:UPDATE 1|1:11"; do
+	IFS='|' read -r stmt name owant rwant <<<"$cw"
+	for kind in nopk ""; do
+		sfx=" (no primary key)"
+		[ -z "$kind" ] && sfx=" (primary key)"
+		arm="$name$sfx"
+		N=$((N + 1))
+		check "heap control: $arm" "$(commitwin heap "$kind" "$stmt")" "a:yes|$owant|$rwant"
+		N=$((N + 1))
+		check "$arm" "$(commitwin pgcolumnar "$kind" "$stmt")" "a:yes|$owant|$rwant"
+	done
+done
+
+# ---- 21. a writer that meets a committed DELETE after its precheck gives its bucket back
+# (#2471 review, E4NOBUCKET) ------------------------------------------------------------
+# On a table with a unique index an UPDATE takes the row's identity bucket (class 104)
+# before it publishes, and so does a DELETE that moves the row to another partition.
+# Here a pauses after its precheck, b's DELETE of row 1 publishes its mark and stays
+# open, a's publish meets that mark and waits for b, and b commits. a takes its mark
+# back and reports the row deleted: UPDATE 0. With a's transaction still open it must
+# hold no lock on the deleted row, as heap's holds none: no identity bucket on
+# pgcolumnar, no tuple lock on heap. A kept bucket makes every later writer of a row
+# that hashes to it wait for a's commit.
+#   upd:  a's UPDATE of v;
+#   move: a's UPDATE moves row 1 to the other partition (id 9001).
+# -> "a:<paused>,<a waits on a transaction>|<a's outcome>|locks:<n>|<rows 1 and 9001>"
+bucketback() {
+	local am="$1" shape="$2" t kind="" stmt pa xa ao n
+	t="rf${N}_${am:0:1}"
+	stmt="UPDATE %s SET v = v + 10 + rf_pause() WHERE id = 1;"
+	[ "$shape" = move ] && { kind=part; stmt="UPDATE %s SET id = 9001 + rf_pause() WHERE id = 1;"; }
+	fresh "$t" "$am" "$kind"
+	if [ "$am" = heap ]; then
+		send g "BEGIN; SELECT pg_advisory_xact_lock(4243);"
+		sess_sync g "g$N" >/dev/null
+	else
+		send a "$HOLDA"
+	fi
+	send a "BEGIN;"
+	send a "\\echo <<a$N>>"
+	send a "${stmt//%s/$t}"
+	send a "\\echo <<ad$N>>"
+	pa="$(paused a)"
+	send b "BEGIN; DELETE FROM $t WHERE id = 1;"
+	sess_sync b "bd$N" >/dev/null
+	[ "$am" = heap ] && { send g "COMMIT;"; sess_sync g "ge$N" >/dev/null; }
+	xa="$(onxid a)"
+	send b "COMMIT;"
+	sess_sync b "be$N" >/dev/null
+	[ "$(sess_sync a "ae$N")" = yes ] || pa="$pa,a never finished"
+	ao="$(span a "a$N" "ad$N")"
+	case "$ao" in ok*) ;; *) echo "note: $am arm $N: a's error: $ao" >&2; ao="${ao%% *}" ;; esac
+	n="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+	        WHERE s.application_name = 'rf_a' AND (l.locktype = 'tuple'
+	              OR (l.locktype = 'advisory' AND l.objsubid = 104))")"
+	send a "COMMIT; $UNHOLD"
+	sess_sync a "au$N" >/dev/null
+	echo "a:$pa,$xa|$ao|locks:$n|$(q "${PROW//%s/$t}")"
+}
+BB_UPD="READ COMMITTED UPDATE on a table with a primary key that met a committed DELETE after its precheck holds no lock on the deleted row"
+BB_MOVE="READ COMMITTED UPDATE that moves a row to another partition and met a committed DELETE after its precheck holds no lock on the deleted row"
+for bb in "upd|$BB_UPD" "move|$BB_MOVE"; do
+	IFS='|' read -r shape name <<<"$bb"
+	N=$((N + 1))
+	check "heap control: $name" "$(bucketback heap "$shape")" "a:yes,yes|ok:UPDATE 0|locks:0|0:-1"
+	N=$((N + 1))
+	check "$name" "$(bucketback pgcolumnar "$shape")" "a:yes,yes|ok:UPDATE 0|locks:0|0:-1"
 done
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
