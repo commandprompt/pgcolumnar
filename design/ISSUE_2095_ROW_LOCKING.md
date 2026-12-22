@@ -353,7 +353,12 @@ xmax.
   `GetLockConflicts`, and its array is freed per row. Measured cost to be
   reported for a 1M-row non-key UPDATE.
 - **Only KeyShare holders are ever recorded.** A non-key update tests in
-  Exclusive first, so Share and stronger holders have ended. A key update or a
+  Exclusive first, so Share and stronger holders have ended. A stronger locker
+  can still take the tag after that test, on its way to read W's mark and wait
+  for W (#2545). Carried, it made a DELETE of #2 wait for it while it waited for
+  the DELETE's tag: 40P01. So the capture waits for any such holder to give the
+  tag back, and records a transaction only if it holds the tag at a read before
+  and at a read after a check that finds none. A key update or a
   DELETE tests in AccessExclusive, so its record is always empty.
 - **An open delete in the chain (step 4 review, finding 2).** The follow can
   reach a version that another open transaction deleted, key-updated or moved.

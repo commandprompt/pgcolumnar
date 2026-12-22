@@ -1258,6 +1258,18 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- A `SELECT ... FOR UPDATE` and a `DELETE` of the same row no longer deadlock
+  (`40P01`) behind a non-key `UPDATE` of that row (#2545). Heap has no such
+  deadlock. A row lock stronger than `FOR KEY SHARE` that took the row's lock tag
+  just as the `UPDATE` read the tag's holders was recorded as carried to the new
+  version. Such a lock is only on its way to wait for the `UPDATE`. A `DELETE`
+  of the new version then waited for it, while it waited for the `DELETE`'s lock
+  on that version. Heap keeps only the `FOR KEY SHARE` lockers in an updated
+  row's `xmax`, and now so does pgColumnar. The `UPDATE` waits for such a lock
+  to give the tag back, which it does once it reads the `UPDATE`'s mark. Then it
+  carries only the transactions that still hold the tag. A `FOR KEY SHARE`
+  holder that also asked for a stronger lock is still carried. The test setting
+  `pgcolumnar.row_lock_count_hold` gains `capture`.
 - `pgcolumnar.expire` now retires a row group written before `ALTER TABLE ...
   ADD COLUMN` added the retention column, when the default given there is past the
   retention (#2538). Such a group stores no value for the column, and `expire`
