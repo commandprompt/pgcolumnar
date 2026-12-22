@@ -3322,4 +3322,6 @@ guard_tests 973
 # #2536 (jdatcmd): 11206 + 10 (test_create_with_options.py: two heap controls and eight
 # ALTER TABLE / ALTER MATERIALIZED VIEW SET/RESET subcommand ordering and atomicity arms) = 11216.
 # test/2425-rc-follow-arms merged onto main 8d9f799e: 11389 + 10 (#2536 since 7bdfecf9) = 11399.
-cluster_tests 11399
+# #2471 review B2 (warm memo): 11389 + 6 (test_rc_follow.py: a writer in a rewrite's pin window behind a warm liveness memo, UPDATE and DELETE each with a heap control, the premise and the lock class) = 11395.
+# #2471 with B2 merged: 11399 + 6 = 11405.
+cluster_tests 11405
