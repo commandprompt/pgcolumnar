@@ -3208,6 +3208,12 @@ CREATE TABLE pgcolumnar.row_forward (
 );
 CREATE INDEX row_forward_idx
 	ON pgcolumnar.row_forward USING btree (storage_id, first_row);
+-- A rewrite's map of a reclustered group is one run per row, megabytes of
+-- arrays that compress poorly: stored out of line uncompressed, as pglz cost
+-- recluster about 350 ms per million rows (#2524).
+ALTER TABLE pgcolumnar.row_forward
+	ALTER COLUMN offsets SET STORAGE EXTERNAL,
+	ALTER COLUMN rows SET STORAGE EXTERNAL;
 
 CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
 											   OUT overflow_flushes bigint)

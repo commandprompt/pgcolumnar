@@ -323,6 +323,51 @@ both1 "with another writer's 16 marks filling the table, FOR SHARE NOWAIT on a s
 check "writer Y's 16 marks fill the 16-entry table, and writer X's mark overflows it once" \
 	"$(cat "$W/tw_usage" 2>/dev/null || echo 'not measured')" "in use=16 overflows=1"
 
+# fulldead AM OP (#2471 review, FULLDEADNORET): writer Y's 16 marks fill the table.
+# B's UPDATE (OP update) or DELETE (OP delete) of row 1 of another table, with no
+# unique index, passes its precheck and pauses at the 'publish' hold. A's UPDATE of
+# row 1 commits meanwhile, its mark flushed to the full table's catalog. B's publish is
+# refused, the table being full, and the liveness read after it finds row 1 gone: B
+# takes its mark back unflushed and follows A's version under READ COMMITTED, as
+# heap's writer follows a committed update. A B that flushed its mark anyway met A's
+# committed one in its flush and raised 40001. On heap B runs at once and A follows
+# it: both add 1, so the row is the same either way.
+# -> "a:<A's outcome> b:<B's outcome>|<row 1>"
+fulldead() {
+	local am="$1" op="$2" t i bsql held=no ao bo ov0 ov1
+	t="fd${N}_${am:0:1}"
+	fresh "${t}x" "$am" nokey; fresh "${t}y" "$am"
+	bgw "y$N" "BEGIN; $(printf "$SLEEPUP" "${t}y" 1 16 30) ROLLBACK;"
+	[ "$(asleep "y$N")" = yes ] || { wait "${BGW[y$N]}"; echo "writer Y never slept: $(head -1 "$W/bg_y$N.out")"; return; }
+	ov0="$(q "$OVQ")"
+	if [ "$op" = delete ]; then bsql="DELETE FROM ${t}x WHERE id = 1;"; else bsql="UPDATE ${t}x SET v = v + 1 WHERE id = 1;"; fi
+	bgw "b$N" "SET pgcolumnar.row_lock_hold_ms = 2000; SET pgcolumnar.row_lock_count_hold = 'publish'; $bsql"
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rl_b$N' AND wait_event_type = 'Extension'")" = 1 ] && { held=yes; break; }
+		kill -0 "${BGW[b$N]}" 2>/dev/null || break
+		sleep 0.05
+	done
+	ao="$(q_state "UPDATE ${t}x SET v = v + 1 WHERE id = 1")"
+	wait "${BGW[b$N]}"
+	if grep -q '^ERROR' "$W/bg_b$N.out"; then
+		bo="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' "$W/bg_b$N.out" | head -1)"
+	else
+		bo=ok
+	fi
+	ov1="$(q "$OVQ")"
+	q "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_y$N'" >/dev/null
+	wait "${BGW[y$N]}"
+	[ "$am" = pgcolumnar ] && echo "held=$held overflows=$(( ${ov1:-0} - ${ov0:-0} ))$([ -z "$ov1" ] && echo ' (no usage function)')" > "$W/fd_usage_$op"
+	echo "a:$ao b:$bo|$(q "SELECT count(*) || ':' || coalesce(min(v), -1) FROM ${t}x WHERE id = 1")"
+}
+both1 "with the table full, an UPDATE that passed its precheck while another UPDATE of the row committed follows the new version" \
+	"a:ok b:ok|1:2" fulldead update
+both1 "with the table full, a DELETE that passed its precheck while an UPDATE of the row committed deletes the new version" \
+	"a:ok b:ok|0:-1" fulldead delete
+check "the full table's UPDATE and DELETE each paused at the publish, and only A's flush and B's write of the new version overflowed it" \
+	"update:$(cat "$W/fd_usage_update" 2>/dev/null || echo 'not measured') delete:$(cat "$W/fd_usage_delete" 2>/dev/null || echo 'not measured')" \
+	"update:held=yes overflows=2 delete:held=yes overflows=2"
+
 # reclaim: W1 updates 10 rows in a sleeping statement and is terminated; then W2
 # updates 10 rows in one. W1's entries must be gone, not overflowed. A terminated
 # backend runs its abort, so this pins the abort's cleanup, not a sweep: a backend

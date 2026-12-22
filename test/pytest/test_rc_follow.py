@@ -1580,6 +1580,9 @@ def rf(pgc_cluster):
             r[("g2lock", am)] = _g2lock(dsn, f"rf{n}_{am[0]}", am)
         n += 1
         r["maprange"] = _maprange(dsn, f"rf{n}_p")
+        r["mapshape"] = _read(dsn, "SELECT string_agg(offsets::text || '|' || array_lower(rows, 1) || ':' || cardinality(rows), ',') "
+                                   "FROM pgcolumnar.row_forward WHERE map_row_count IS NOT NULL "
+                                   f"AND storage_id = pgcolumnar.get_storage_id('rf{n}_p')")
         n += 1
         for i, (name, asql, _want) in enumerate(PW_ARMS):
             for am in ("heap", "pgcolumnar"):
@@ -1699,6 +1702,14 @@ def test_rc_follow_map_range_premise(rf, expect):
 def test_rc_follow_map_range(rf, expect):
     expect.text(rf["maprange"][0], "waits|40001",
                 "READ COMMITTED FOR UPDATE whose snapshot predates an expire that retired the row's group fails with 40001, not reading an earlier group's map past its rows")
+
+
+# The map's arrays are written in place (#2524), not by construct_array: they must be
+# what SQL builds, one dimension from 1. Group 1's map is three runs: row 1 moved, row 2
+# deleted, rows 3..1000 moved on from row 1's new number.
+def test_rc_follow_map_shape(rf, expect):
+    expect.text(rf["mapshape"], "{0,1,2}|1:3",
+                "compact_rewrite's map of a group that lost one row is three runs, its offsets and rows arrays from 1 as SQL builds them")
 
 
 def test_rc_follow_followed_lock_heap_control(rf, expect):
