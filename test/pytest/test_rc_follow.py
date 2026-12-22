@@ -1625,9 +1625,10 @@ def _delheld(dsn, t, am, shape):
 
 # The lock without FIND_LAST_VERSION: ON CONFLICT DO UPDATE locks the conflicting row with
 # flags 0 and, on TM_Deleted, starts again and inserts. On pgcolumnar
-# pgcolumnar.row_lock_count_hold = 'pin' pauses a's lock after it took row 1's tag and
-# before its pin; b's DELETE of row 1 then commits (it waits on a's tag until a, seeing
-# b's mark, gives the tag back to wait for b), and a finds the row deleted. Heap has no
+# pgcolumnar.row_lock_count_hold = 'pretag' pauses a's lock before it takes row 1's tag;
+# b's DELETE of row 1 then commits, and a finds the row deleted. ('pin', after the tag,
+# no longer opens this window: since #2471 a writer that meets a locker's tag takes its
+# mark back and waits, so a sees no mark and updates the row.) Heap has no
 # pause there, so its control is the same conflict met earlier: b's DELETE is open when
 # a's INSERT comes, a waits for it, and b commits. Either way a inserts, and with a still
 # open "held" counts its locks on the table, as above.
@@ -1649,7 +1650,7 @@ def _onconf(dsn, t, am):
         if am == "pgcolumnar":
             sid = watch.execute("SELECT pgcolumnar.get_storage_id(%s)", (t,)).fetchone()[0]
             a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
-            a.execute("SET pgcolumnar.row_lock_count_hold = 'pin'")
+            a.execute("SET pgcolumnar.row_lock_count_hold = 'pretag'")
         else:
             b.execute("BEGIN")
             b.execute(AD.format(t=t))
@@ -2028,7 +2029,7 @@ def test_rc_follow_deleted_lock_on_conflict_heap_premise(rf, expect):
 
 def test_rc_follow_deleted_lock_on_conflict_premise(rf, expect):
     expect.text(rf[("onconf", "pgcolumnar")][1], "yes",
-                "premise: a's ON CONFLICT lock pauses after it took the conflicting row's tag, before b's DELETE")
+                "premise: a's ON CONFLICT lock pauses before it takes the conflicting row's tag, and b's DELETE commits inside the pause")
 
 
 def test_rc_follow_deleted_lock_on_conflict(rf, expect):

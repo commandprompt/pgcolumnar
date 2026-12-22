@@ -1662,9 +1662,10 @@ done
 
 # The lock without FIND_LAST_VERSION: ON CONFLICT DO UPDATE locks the conflicting row
 # with flags 0 and, on TM_Deleted, starts again and inserts. On pgcolumnar
-# pgcolumnar.row_lock_count_hold = 'pin' pauses a's lock after it took row 1's tag and
-# before its pin; b's DELETE of row 1 then commits (it waits on a's tag until a, seeing
-# b's mark, gives the tag back to wait for b), and a finds the row deleted. Heap has no
+# pgcolumnar.row_lock_count_hold = 'pretag' pauses a's lock before it takes row 1's tag;
+# b's DELETE of row 1 then commits, and a finds the row deleted. ('pin', after the tag,
+# no longer opens this window: since #2471 a writer that meets a locker's tag takes its
+# mark back and waits, so a sees no mark and updates the row.) Heap has no
 # pause there, so its control is the same conflict met earlier: b's DELETE is open when
 # a's INSERT comes, a waits for it, and b commits. Either way a inserts, and with a
 # still open "held" counts its locks on the table, as above.
@@ -1675,7 +1676,7 @@ onconf() {
 	fresh "$t" "$am"
 	if [ "$am" = pgcolumnar ]; then
 		sid="$(q "SELECT pgcolumnar.get_storage_id('$t')")"
-		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin';"
+		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pretag';"
 	else
 		send b "BEGIN; DELETE FROM $t WHERE id = 1;"
 		sess_sync b "bd$N" >/dev/null
@@ -1714,7 +1715,7 @@ check "heap control: $DH_ONCONF" "${fh%%#*}" "ok:INSERT 0 1|held:0|1:5"
 check "premise: heap control: a's INSERT waits for b's open DELETE of the conflicting row" "${fh#*#}" "waits"
 N=$((N + 1))
 fh="$(onconf pgcolumnar)"
-check "premise: a's ON CONFLICT lock pauses after it took the conflicting row's tag, before b's DELETE" "${fh#*#}" "yes"
+check "premise: a's ON CONFLICT lock pauses before it takes the conflicting row's tag, and b's DELETE commits inside the pause" "${fh#*#}" "yes"
 check "$DH_ONCONF" "${fh%%#*}" "ok:INSERT 0 1|held:0|1:5"
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }

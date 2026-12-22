@@ -13361,7 +13361,7 @@ rc_follow	rc_follow	premise (map range): compact_rewrite left one map, for group
 rc_follow	rc_follow	premise (pin window): compact_rewrite, stopped in its index entry for the first row it moves, holds row 1's group pin, and its row_group row is not yet deleted	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise (unique window): a waits for b's identity bucket (class 104) while b pauses in its unique serialization, before its publish	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise (warm pin window): the transaction's first statement waited for a committed DELETE of row 1 of the group and changed nothing, both statements ran in one transaction on one group, and compact_rewrite, stopped in its index entry, holds the group's pin	15;16;17;18;19	never	-
-rc_follow	rc_follow	premise: a's ON CONFLICT lock pauses after it took the conflicting row's tag, before b's DELETE	15;16;17;18;19	never	-
+rc_follow	rc_follow	premise: a's ON CONFLICT lock pauses before it takes the conflicting row's tag, and b's DELETE commits inside the pause	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise: an INSERT writes its row group when its statement ends, so no other session can wait on a still-buffered row	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise: b's steps left row 1 moved and deleted it (keyshare)	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise: b's steps left row 1 moved and deleted it (rewrite)	15;16;17;18;19	never	-
