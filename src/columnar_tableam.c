@@ -5035,6 +5035,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 	{
 		TM_Result	r;
 		uint8		fresh;
+		bool		pinHeld;
 		TransactionId xwait;
 		uint8		kind;
 
@@ -5076,7 +5077,8 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		}
 		r = PgColumnarRowGroupPinTaken(rel, forward, mode, wait_policy, &fresh,
 									   &pins[npins]);
-		if (pins[npins].held)
+		pinHeld = pins[npins].held;
+		if (pinHeld)
 			npins++;
 		if (fresh != 0)
 		{
@@ -5100,6 +5102,35 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		/* step 5 review B2: then checked, as the first row is (D2) */
 		if (!pgcolumnar_version_in_place(rel, storageId, forward, writer))
 		{
+			uint64		moved = 0;
+
+			/*
+			 * #2522: an online rewrite moved the version before the pin. Under
+			 * READ COMMITTED the follow goes on to the row the rewrite's map
+			 * names, as the first row's lock does (#2425 M): it is the same
+			 * version, so heap's chain walk would lock it in place. What this
+			 * call took on the retired row number goes now, its tag and its
+			 * pin (a storage pin, as no group holds that number), as heap
+			 * holds nothing on a version it does not lock. writer stays: it
+			 * wrote the moved row's contents too.
+			 */
+			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0 &&
+				pgcolumnar_row_fate(storageId, forward,
+									PGCOLUMNAR_ROW_MARK_UNKNOWN,
+									&moved) == PGCOLUMNAR_ROW_MARK_REWRITTEN &&
+				moved != 0)
+			{
+				if (pinHeld)
+					PgColumnarRowGroupPinGiveBack(&pins[--npins]);
+				if (ntaken > 0 && taken[ntaken - 1].row == forward)
+				{
+					ntaken--;
+					PgColumnarRowTagRelease(rel, forward, mode,
+											taken[ntaken].fresh);
+				}
+				forward = moved;
+				continue;
+			}
 			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
