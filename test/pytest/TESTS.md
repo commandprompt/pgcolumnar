@@ -21043,6 +21043,7 @@ Mutants of the fix, PG 18 debug, each in its own tree with the new tests. The sa
 | test | what it holds |
 | --- | --- |
 | `test_under_a_for_all_tables_publication[fixtures]` | premise: the tables for the C writes got their options, and `sk` is ordered on `a` and `b`, before the publication |
+| `test_under_a_for_all_tables_publication[rollup_before]` | premise: the rollup made before the publication holds its first rows |
 | `test_under_a_for_all_tables_publication[publication]` | premise: the publication covers `pgcolumnar.options` and publishes updates and deletes |
 | `test_under_a_for_all_tables_publication[set_new]` | `set_options` on a table with no options row succeeds and records the option |
 | `test_under_a_for_all_tables_publication[set_again]` | `set_options` on a table with an options row succeeds and records the option |
@@ -21054,7 +21055,7 @@ Mutants of the fix, PG 18 debug, each in its own tree with the new tests. The sa
 | `test_under_a_for_all_tables_publication[drop_sort_column]` | `DROP COLUMN` of a column the table is ordered on clears the ordering mark (a C write) |
 | `test_under_a_for_all_tables_publication[drop_ttl_column]` | `DROP COLUMN` of the retention column clears the retention (a C write) |
 | `test_under_a_for_all_tables_publication[projection]` | `add_projection` and `drop_projection` succeed, and the declaration goes |
-| `test_under_a_for_all_tables_publication[rebuild]` | `rebuild_projections` succeeds |
+| `test_under_a_for_all_tables_publication[rebuild]` | `rebuild_projections()` with nothing to rebuild succeeds and builds nothing |
 | `test_under_a_for_all_tables_publication[dml]` | INSERT, UPDATE and DELETE on a columnar table with a primary key succeed, with the right rows |
 | `test_under_a_for_all_tables_publication[compact]` | `compact_rewrite` rewrites the partly deleted groups |
 | `test_under_a_for_all_tables_publication[merge]` | `merge_small_groups` succeeds |
@@ -21062,11 +21063,21 @@ Mutants of the fix, PG 18 debug, each in its own tree with the new tests. The sa
 | `test_under_a_for_all_tables_publication[vacuum]` | `VACUUM` succeeds |
 | `test_under_a_for_all_tables_publication[pgc_vacuum]` | `pgcolumnar.vacuum` succeeds |
 | `test_under_a_for_all_tables_publication[intact]` | the rows are intact after every maintenance verb |
+| `test_under_a_for_all_tables_publication[rename]` | `ALTER TABLE ... RENAME COLUMN` succeeds |
 | `test_under_a_for_all_tables_publication[columns]` | `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` succeed |
 | `test_under_a_for_all_tables_publication[truncate]` | `TRUNCATE` succeeds and empties the table |
 | `test_under_a_for_all_tables_publication[expire]` | `expire` retires the expired rows of a table with a declared retention |
 | `test_under_a_for_all_tables_publication[set_ttl]` | `set_options` of the retention succeeds and records it |
 | `test_under_a_for_all_tables_publication[drop_table]` | `DROP TABLE` of a table with options succeeds and removes its options row |
+| `test_under_a_for_all_tables_publication[rename_ttl]` | `RENAME COLUMN` of the retention column succeeds, and the retention follows it (a C write) |
+| `test_under_a_for_all_tables_publication[create_rollup]` | `create_rollup` succeeds under the publication |
+| `test_under_a_for_all_tables_publication[refresh_first]` | the first `refresh_rollup` of a rollup made under the publication succeeds and fills it |
+| `test_under_a_for_all_tables_publication[refresh_append_rb]` | `refresh_rollup` after an append, for a rollup made before the publication, folds the new row |
+| `test_under_a_for_all_tables_publication[refresh_delete_rb]` | `refresh_rollup` after a delete, for a rollup made before the publication, recomputes the bucket |
+| `test_under_a_for_all_tables_publication[refresh_append_ra]` | `refresh_rollup` after an append, for a rollup made under the publication, folds the new row |
+| `test_under_a_for_all_tables_publication[refresh_delete_ra]` | `refresh_rollup` after a delete, for a rollup made under the publication, recomputes the bucket |
+| `test_under_a_for_all_tables_publication[partials_identity]` | each rollup's partials table has replica identity `FULL` |
+| `test_under_a_for_all_tables_publication[rebase]` | `rebase_rollup` succeeds and keeps the rollup's rows |
 | `test_under_a_for_all_tables_publication[heap_pk]` | heap control: a heap table with a primary key takes UPDATE and DELETE under the same publication |
 | `test_under_a_for_all_tables_publication[heap_none]` | heap control: an UPDATE of a heap table without a replica identity is refused with 55000 |
 | `test_under_a_for_all_tables_publication[sql_written]` | premise: the catalogs that the extension's SQL updates or deletes from are found in its function bodies |

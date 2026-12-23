@@ -70,7 +70,23 @@ psql_run "CREATE TABLE sk (a int, b int, ts timestamptz) USING pgcolumnar;
           CREATE TABLE e (id int, ts timestamptz) USING pgcolumnar;
           INSERT INTO e SELECT g, now() - interval '2 days' FROM generate_series(1, 1000) g;
           SELECT pgcolumnar.set_options('e', ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+# rb: a rollup made and filled before the publication, over its own source.
+# Three rows: two in bucket 00:00 for dev 1 (10 and 20), one in 01:00 for dev 2.
+ROWS1="('2026-01-01 00:10+00', 1, 10), ('2026-01-01 00:20+00', 1, 20), ('2026-01-01 01:10+00', 2, 5)"
+# Each source has replica identity FULL, so the publication lets the arms
+# below delete from it.
+psql_run "CREATE TABLE rsb (ts timestamptz, dev int, v int) USING pgcolumnar;
+          ALTER TABLE rsb REPLICA IDENTITY FULL;
+          INSERT INTO rsb VALUES $ROWS1;
+          SELECT pgcolumnar.create_rollup('rb', 'rsb', 'ts', '1 hour', '2026-01-01 00:00+00',
+                 '{dev}', '{count,sum}', '{*,v}');
+          SELECT pgcolumnar.refresh_rollup('rb');" >/dev/null
 TD_OID=$(q "SELECT 'td'::regclass::oid;")
+# rollup R -> its rows as bucket/dev/count/sum, in order
+rollup() {
+	q "SELECT coalesce(string_agg(format('%s/%s/%s/%s', to_char(bucket AT TIME ZONE 'UTC', 'HH24:MI'), dev, count, sum_v),
+	                              ' ' ORDER BY bucket, dev), 'empty') FROM $1;"
+}
 # sorted -> the ordering mark of sk's storage row
 sorted() {
 	q "SELECT coalesce((SELECT coalesce(s.sorted_by::text, 'null') || '|' || coalesce(s.sorted_kind, 'null')
@@ -79,6 +95,8 @@ sorted() {
 check "premise: the tables for the C writes have their options, and sk is ordered on a and b" \
 	"$(opt sk sort_by,ttl_column)|$(opt td compression)|$(opt e ttl_column)|$(sorted)" \
 	"{a,b}|ts|zstd|ts|{a,b}|lexicographic"
+check "premise: the rollup made before the publication holds its first rows" \
+	"$(rollup rb)" "00:00/1/2/30 01:00/2/1/5"
 q "SET client_min_messages = error; CREATE PUBLICATION pgc_pub_all FOR ALL TABLES;" >/dev/null
 check "premise: the publication covers pgcolumnar.options and publishes updates and deletes" \
 	"$(q "SELECT count(*) || '|' || bool_and(p.pubupdate) || '|' || bool_and(p.pubdelete)
@@ -136,7 +154,9 @@ s2=$(st "SELECT pgcolumnar.drop_projection('t', 'p1')")
 check "add_projection and drop_projection succeed and drop_projection removes the declaration" \
 	"$s1|$n1|$s2|$(q "SELECT count(*) FROM pgcolumnar.projection_declaration WHERE rel = 't'::regclass;")" \
 	"ok|1|ok|0"
-check "rebuild_projections succeeds" "$(st "SELECT pgcolumnar.rebuild_projections()")" "ok"
+s=$(st "SELECT pgcolumnar.rebuild_projections()")
+check "rebuild_projections() with nothing to rebuild succeeds and builds nothing" \
+	"$s|$(q "SELECT pgcolumnar.rebuild_projections();")" "ok|0"
 
 # ---- DML and maintenance on a columnar table with a primary key -------------
 # 6000 rows in groups of 1000. Every third row is updated, then every even row
@@ -156,6 +176,9 @@ check "VACUUM succeeds" "$(st "VACUUM k")" "ok"
 check "pgcolumnar.vacuum succeeds" "$(st "SELECT pgcolumnar.vacuum('k')")" "ok"
 check "the rows are intact after every maintenance verb" \
 	"$(q "SELECT count(*) || '|' || sum(v) || '|' || count(DISTINCT id) FROM k;")" "3000|9001000|3000"
+s1=$(st "ALTER TABLE k RENAME COLUMN v TO v2")
+s2=$(st "ALTER TABLE k RENAME COLUMN v2 TO v")
+check "ALTER TABLE ... RENAME COLUMN succeeds" "$s1|$s2|$(q "SELECT sum(v) FROM k;")" "ok|ok|9001000"
 s1=$(st "ALTER TABLE k ADD COLUMN w int DEFAULT 7")
 s2=$(st "ALTER TABLE k DROP COLUMN w")
 check "ALTER TABLE ... ADD COLUMN and DROP COLUMN succeed" "$s1|$s2" "ok|ok"
@@ -168,9 +191,39 @@ check "expire retires the expired rows of a table with a declared retention" \
 s=$(st "SELECT pgcolumnar.set_options('e', ttl_interval => '2 days')")
 check "set_options of the retention succeeds and records it" \
 	"$s|$(opt e ttl_column,ttl_interval)" "ok|ts|2 days"
+s=$(st "ALTER TABLE e RENAME COLUMN ts TO ts2")
+check "RENAME COLUMN of the retention column succeeds and the retention follows it" \
+	"$s|$(opt e ttl_column)" "ok|ts2"
 s=$(st "DROP TABLE td")
 check "DROP TABLE of a table with options succeeds and removes its options row" \
 	"$s|$(q "SELECT count(*) FROM pgcolumnar.options WHERE regclass::oid = $TD_OID;")" "ok|0"
+
+# ---- rollups ---------------------------------------------------------------------
+# ra is made under the publication. Both then take a fourth row in bucket 00:00
+# (an append, a new row group), and then lose the row with v = 20 (a delete).
+s1=$(st "CREATE TABLE rsa (ts timestamptz, dev int, v int) USING pgcolumnar;
+          ALTER TABLE rsa REPLICA IDENTITY FULL; INSERT INTO rsa VALUES $ROWS1")
+s2=$(st "SELECT pgcolumnar.create_rollup('ra', 'rsa', 'ts', '1 hour', '2026-01-01 00:00+00', '{dev}', '{count,sum}', '{*,v}')")
+check "create_rollup succeeds under the publication" "$s1|$s2" "ok|ok"
+s=$(st "SELECT pgcolumnar.refresh_rollup('ra')")
+check "the first refresh_rollup of a rollup made under the publication succeeds and fills it" \
+	"$s|$(rollup ra)" "ok|00:00/1/2/30 01:00/2/1/5"
+for r in rb ra; do
+	when=$([ "$r" = rb ] && echo "made before the publication" || echo "made under the publication")
+	s1=$(st "INSERT INTO rs${r#r} VALUES ('2026-01-01 00:30+00', 1, 1)")
+	s2=$(st "SELECT pgcolumnar.refresh_rollup('$r')")
+	check "refresh_rollup after an append, rollup $when, succeeds and folds the new row" \
+		"$s1|$s2|$(rollup "$r")" "ok|ok|00:00/1/3/31 01:00/2/1/5"
+	s1=$(st "DELETE FROM rs${r#r} WHERE v = 20")
+	s2=$(st "SELECT pgcolumnar.refresh_rollup('$r')")
+	check "refresh_rollup after a delete, rollup $when, succeeds and recomputes the bucket" \
+		"$s1|$s2|$(rollup "$r")" "ok|ok|00:00/1/2/11 01:00/2/1/5"
+done
+check "each rollup's partials table has a replica identity, so its refresh can delete from it" \
+	"$(q "SELECT string_agg(c.relname || '=' || c.relreplident::text, ',' ORDER BY c.relname) FROM pg_class c WHERE c.relname IN ('ra__partials', 'rb__partials');")" \
+	"ra__partials=f,rb__partials=f"
+check "rebase_rollup succeeds and keeps the rollup's rows" \
+	"$(st "SELECT pgcolumnar.rebase_rollup('rb')")|$(rollup rb)" "ok|00:00/1/2/11 01:00/2/1/5"
 
 # ---- heap controls ------------------------------------------------------------
 check "heap control: under the same publication a heap table with a primary key takes UPDATE and DELETE" \

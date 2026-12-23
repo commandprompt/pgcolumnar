@@ -27,6 +27,7 @@ import psycopg
 import pytest
 
 DB = "pgc_publication_all_tables"
+ROWS1 = "('2026-01-01 00:10+00', 1, 10), ('2026-01-01 00:20+00', 1, 20), ('2026-01-01 01:10+00', 2, 5)"
 
 
 class Db:
@@ -76,6 +77,11 @@ class Db:
         return self.q(f"SELECT coalesce((SELECT {expr} FROM pgcolumnar.options o "
                       f"WHERE o.regclass = '{rel}'::regclass), 'no row')")
 
+    def rollup(self, rel):
+        """-> the rollup's rows as bucket/dev/count/sum, in order, or "empty"."""
+        return self.q("SELECT coalesce(string_agg(format('%s/%s/%s/%s', to_char(bucket AT TIME ZONE 'UTC', "
+                      "'HH24:MI'), dev, count, sum_v), ' ' ORDER BY bucket, dev), 'empty') FROM " + rel)
+
     def sorted(self):
         return self.q("SELECT coalesce((SELECT coalesce(s.sorted_by::text, 'null') || '|' || "
                       "coalesce(s.sorted_kind, 'null') FROM pgcolumnar.storage s "
@@ -120,9 +126,19 @@ def _measure(d):
           "CREATE TABLE e (id int, ts timestamptz) USING pgcolumnar; "
           "INSERT INTO e SELECT g, now() - interval '2 days' FROM generate_series(1, 1000) g; "
           "SELECT pgcolumnar.set_options('e', ttl_column => 'ts', ttl_interval => '1 day')")
+    # rb: a rollup made and filled before the publication, over its own source. Three
+    # rows: two in bucket 00:00 for dev 1 (10 and 20), one in 01:00 for dev 2.
+    # Each source has replica identity FULL, so the publication lets the arms delete from it.
+    d.run(f"CREATE TABLE rsb (ts timestamptz, dev int, v int) USING pgcolumnar; "
+          "ALTER TABLE rsb REPLICA IDENTITY FULL; "
+          f"INSERT INTO rsb VALUES {ROWS1}; "
+          "SELECT pgcolumnar.create_rollup('rb', 'rsb', 'ts', '1 hour', '2026-01-01 00:00+00', "
+          "'{dev}', '{count,sum}', '{*,v}'); "
+          "SELECT pgcolumnar.refresh_rollup('rb')")
     td_oid = d.q("SELECT 'td'::regclass::oid")
     r["fixtures"] = (f"{d.opt('sk', ['sort_by', 'ttl_column'])}|{d.opt('td', ['compression'])}|"
                      f"{d.opt('e', ['ttl_column'])}|{d.sorted()}")
+    r["rollup before"] = d.rollup("rb")
     d.run("SET client_min_messages = error; CREATE PUBLICATION pgc_pub_all FOR ALL TABLES")
     r["publication"] = d.q(
         "SELECT count(*) || '|' || bool_and(p.pubupdate) || '|' || bool_and(p.pubdelete) "
@@ -164,7 +180,8 @@ def _measure(d):
     s2 = d.st("SELECT pgcolumnar.drop_projection('t', 'p1')")
     n2 = d.q("SELECT count(*) FROM pgcolumnar.projection_declaration WHERE rel = 't'::regclass")
     r["projection"] = f"{s1}|{n1}|{s2}|{n2}"
-    r["rebuild"] = d.st("SELECT pgcolumnar.rebuild_projections()")
+    s = d.st("SELECT pgcolumnar.rebuild_projections()")
+    r["rebuild"] = f"{s}|{d.q('SELECT pgcolumnar.rebuild_projections()')}"
 
     # ---- DML and maintenance on a columnar table with a primary key. 6000 rows in
     # groups of 1000; every third row updated, then every even row deleted: 3000 rows
@@ -180,6 +197,9 @@ def _measure(d):
     r["vacuum"] = d.st("VACUUM k")
     r["pgc vacuum"] = d.st("SELECT pgcolumnar.vacuum('k')")
     r["intact"] = d.q("SELECT count(*) || '|' || sum(v) || '|' || count(DISTINCT id) FROM k")
+    s1 = d.st("ALTER TABLE k RENAME COLUMN v TO v2")
+    s2 = d.st("ALTER TABLE k RENAME COLUMN v2 TO v")
+    r["rename"] = f"{s1}|{s2}|{d.q('SELECT sum(v) FROM k')}"
     s1 = d.st("ALTER TABLE k ADD COLUMN w int DEFAULT 7")
     s2 = d.st("ALTER TABLE k DROP COLUMN w")
     r["columns"] = f"{s1}|{s2}"
@@ -191,8 +211,32 @@ def _measure(d):
     r["expire"] = f"{s}|{d.q('SELECT count(*) FROM e')}"
     s = d.st("SELECT pgcolumnar.set_options('e', ttl_interval => '2 days')")
     r["set ttl"] = f"{s}|{d.opt('e', ['ttl_column', 'ttl_interval'])}"
+    s = d.st("ALTER TABLE e RENAME COLUMN ts TO ts2")
+    r["rename ttl"] = f"{s}|{d.opt('e', ['ttl_column'])}"
     s = d.st("DROP TABLE td")
     r["drop table"] = f"{s}|{d.q(f'SELECT count(*) FROM pgcolumnar.options WHERE regclass::oid = {td_oid}')}"
+
+    # ---- rollups. ra is made under the publication. Both then take a fourth row in
+    # bucket 00:00 (an append, a new row group), and then lose the row with v = 20.
+    s1 = d.st(f"CREATE TABLE rsa (ts timestamptz, dev int, v int) USING pgcolumnar; "
+              f"ALTER TABLE rsa REPLICA IDENTITY FULL; INSERT INTO rsa VALUES {ROWS1}")
+    s2 = d.st("SELECT pgcolumnar.create_rollup('ra', 'rsa', 'ts', '1 hour', '2026-01-01 00:00+00', "
+              "'{dev}', '{count,sum}', '{*,v}')")
+    r["create rollup"] = f"{s1}|{s2}"
+    s = d.st("SELECT pgcolumnar.refresh_rollup('ra')")
+    r["refresh first"] = f"{s}|{d.rollup('ra')}"
+    for rel, src in (("rb", "rsb"), ("ra", "rsa")):
+        s1 = d.st(f"INSERT INTO {src} VALUES ('2026-01-01 00:30+00', 1, 1)")
+        s2 = d.st(f"SELECT pgcolumnar.refresh_rollup('{rel}')")
+        r[f"refresh append {rel}"] = f"{s1}|{s2}|{d.rollup(rel)}"
+        s1 = d.st(f"DELETE FROM {src} WHERE v = 20")
+        s2 = d.st(f"SELECT pgcolumnar.refresh_rollup('{rel}')")
+        r[f"refresh delete {rel}"] = f"{s1}|{s2}|{d.rollup(rel)}"
+    r["partials identity"] = d.q(
+        "SELECT string_agg(c.relname || '=' || c.relreplident::text, ',' ORDER BY c.relname) FROM pg_class c "
+        "WHERE c.relname IN ('ra__partials', 'rb__partials')")
+    s = d.st("SELECT pgcolumnar.rebase_rollup('rb')")
+    r["rebase"] = f"{s}|{d.rollup('rb')}"
 
     # ---- heap controls
     r["heap pk"] = d.st("CREATE TABLE h (id int PRIMARY KEY, v int); INSERT INTO h VALUES (1, 1); "
@@ -226,6 +270,8 @@ def pat(pgc_cluster):
 CHECKS = [
     ("premise: the tables for the C writes have their options, and sk is ordered on a and b",
      "fixtures", "{a,b}|ts|zstd|ts|{a,b}|lexicographic"),
+    ("premise: the rollup made before the publication holds its first rows", "rollup before",
+     "00:00/1/2/30 01:00/2/1/5"),
     ("premise: the publication covers pgcolumnar.options and publishes updates and deletes",
      "publication", "1|true|true"),
     ("set_options on a table with no options row succeeds and records the option", "set new", "ok|lz4"),
@@ -241,7 +287,7 @@ CHECKS = [
     ("DROP COLUMN of the retention column succeeds and clears the retention", "drop ttl column", "ok|null|null"),
     ("add_projection and drop_projection succeed and drop_projection removes the declaration",
      "projection", "ok|1|ok|0"),
-    ("rebuild_projections succeeds", "rebuild", "ok"),
+    ("rebuild_projections() with nothing to rebuild succeeds and builds nothing", "rebuild", "ok|0"),
     ("INSERT, UPDATE and DELETE on a columnar table with a primary key succeed", "dml", "ok|ok|ok|3000|9001000"),
     ("compact_rewrite succeeds and rewrites the partly deleted groups", "compact", "t"),
     ("merge_small_groups succeeds", "merge", "ok"),
@@ -249,11 +295,27 @@ CHECKS = [
     ("VACUUM succeeds", "vacuum", "ok"),
     ("pgcolumnar.vacuum succeeds", "pgc vacuum", "ok"),
     ("the rows are intact after every maintenance verb", "intact", "3000|9001000|3000"),
+    ("ALTER TABLE ... RENAME COLUMN succeeds", "rename", "ok|ok|9001000"),
     ("ALTER TABLE ... ADD COLUMN and DROP COLUMN succeed", "columns", "ok|ok"),
     ("TRUNCATE succeeds and empties the table", "truncate", "ok|0"),
     ("expire retires the expired rows of a table with a declared retention", "expire", "ok|0"),
     ("set_options of the retention succeeds and records it", "set ttl", "ok|ts|2 days"),
+    ("RENAME COLUMN of the retention column succeeds and the retention follows it", "rename ttl", "ok|ts2"),
     ("DROP TABLE of a table with options succeeds and removes its options row", "drop table", "ok|0"),
+    ("create_rollup succeeds under the publication", "create rollup", "ok|ok"),
+    ("the first refresh_rollup of a rollup made under the publication succeeds and fills it", "refresh first",
+     "ok|00:00/1/2/30 01:00/2/1/5"),
+    ("refresh_rollup after an append, rollup made before the publication, succeeds and folds the new row",
+     "refresh append rb", "ok|ok|00:00/1/3/31 01:00/2/1/5"),
+    ("refresh_rollup after a delete, rollup made before the publication, succeeds and recomputes the bucket",
+     "refresh delete rb", "ok|ok|00:00/1/2/11 01:00/2/1/5"),
+    ("refresh_rollup after an append, rollup made under the publication, succeeds and folds the new row",
+     "refresh append ra", "ok|ok|00:00/1/3/31 01:00/2/1/5"),
+    ("refresh_rollup after a delete, rollup made under the publication, succeeds and recomputes the bucket",
+     "refresh delete ra", "ok|ok|00:00/1/2/11 01:00/2/1/5"),
+    ("each rollup's partials table has a replica identity, so its refresh can delete from it",
+     "partials identity", "ra__partials=f,rb__partials=f"),
+    ("rebase_rollup succeeds and keeps the rollup's rows", "rebase", "ok|00:00/1/2/11 01:00/2/1/5"),
     ("heap control: under the same publication a heap table with a primary key takes UPDATE and DELETE",
      "heap pk", "ok"),
     ("heap control: under the same publication an UPDATE of a heap table without a replica identity "
