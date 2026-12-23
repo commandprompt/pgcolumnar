@@ -5214,11 +5214,24 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			 * contents too. #2523: at REPEATABLE READ too, with no
 			 * FIND_LAST_VERSION, as a move is not a change to the row and heap
 			 * grants this lock (#2550 review).
+			 *
+			 * #2553: a committed non-key UPDATE replaced the version before the
+			 * rewrite retired its group, so its fate is NOKEY with the UPDATE's
+			 * pointer. That is DEF-2's case with the group gone: heap's chain
+			 * walk goes on to the newer version and locks it, at either level
+			 * (a KeyShare lock behind a committed non-key UPDATE is granted at
+			 * REPEATABLE READ too, #2526). The retired number's tag and pin go
+			 * as for a move. writer stays here too: the check above found it
+			 * committed, as the UPDATE's own writer is, so the next version is
+			 * read at the latest snapshot either way, and its own rewrite, if
+			 * any, is still caught here. InvalidTransactionId would skip that.
 			 */
-			if (pgcolumnar_row_fate(storageId, forward,
-									PGCOLUMNAR_ROW_MARK_UNKNOWN,
-									&moved) == PGCOLUMNAR_ROW_MARK_REWRITTEN &&
-				moved != 0)
+			uint8		fate = pgcolumnar_row_fate(storageId, forward,
+												   PGCOLUMNAR_ROW_MARK_UNKNOWN,
+												   &moved);
+
+			if ((fate == PGCOLUMNAR_ROW_MARK_REWRITTEN ||
+				 fate == PGCOLUMNAR_ROW_MARK_NOKEY) && moved != 0)
 			{
 				if (pinHeld)
 					PgColumnarRowGroupPinGiveBack(&pins[--npins]);

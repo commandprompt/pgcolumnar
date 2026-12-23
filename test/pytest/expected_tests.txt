@@ -3340,4 +3340,5 @@ guard_tests 973
 # test_row_locking_conc.py, its heap control and its pgcolumnar check (KEYSHAREWAIT). By collection: 12556 collected
 # minus 973 guard_tests.
 # restated by jdatcmd onto 94322891: 11583 + 91 (this branch's tests) = 11674.
-cluster_tests 11674
+# restated by jdatcmd onto 5d807e93: 11674 + 10 (this branch's tests) = 11684.
+cluster_tests 11684

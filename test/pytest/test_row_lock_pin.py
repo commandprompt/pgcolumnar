@@ -273,11 +273,15 @@ def _in_hold_tags(dsn, pid, n):
     return "timeout"
 
 
-def _follow_check(dsn, t, am, verb, fk=False, rr=False):
+def _follow_check(dsn, t, am, verb, fk=False, rr=False, nokey=False):
     """B2, #2522: a pauses before the follow's pin on the new version while b commits and
     an online rewrite moves it, or on heap a non-key UPDATE does; as the shell's
     followcheck(). rr: a runs at REPEATABLE READ (#2523), and heap's FOR KEY SHARE is a
-    cursor declared while b is open and fetched after the stand-in UPDATE."""
+    cursor declared while b is open and fetched after the stand-in UPDATE. nokey (#2553):
+    a committed non-key UPDATE of row 1 replaces the new version before the rewrite, rows
+    2..9 are deleted, and rw is row 10's position. Heap runs no rewrite (rw "-") and takes
+    its lock from a cursor; with fk, the cursor holds the check's own query, and the child
+    INSERT follows its FETCH."""
     _fresh(dsn, t, am)
     if fk:
         rl1._one(dsn, f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id))")
@@ -285,13 +289,16 @@ def _follow_check(dsn, t, am, verb, fk=False, rr=False):
     a = psycopg.connect(dsn, autocommit=True)
     got = {}
     h = "-"
-    cursor = rr and am == "heap" and not fk
+    cursor = am == "heap" and ((rr and not fk) or nokey)
     try:
         a.execute("SET statement_timeout = '30s'")
         a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
         a.execute("SET pgcolumnar.row_lock_count_hold = 'pin'")
         a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ" if rr else "BEGIN")
-        if fk:
+        if fk and cursor:
+            th = rl1._run_a(a, f"DECLARE {t}k CURSOR FOR SELECT 1 FROM ONLY {t} x WHERE id = 1 "
+                               "FOR KEY SHARE OF x", got)
+        elif fk:
             th = rl1._run_a(a, f"INSERT INTO {t}_c VALUES (1)", got)
         elif cursor:
             th = rl1._run_a(a, f"DECLARE {t}k CURSOR FOR SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got)
@@ -302,17 +309,33 @@ def _follow_check(dsn, t, am, verb, fk=False, rr=False):
         else:
             th.join(60)
         b.commit()
-        rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 10")
-        c0 = _ctid(dsn, t, 1)
-        if am == "heap":
+        moving = 10 if nokey else 1
+        if nokey:
+            rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 9")
+            rl1._one(dsn, f"UPDATE {t} SET v = 7 WHERE id = 1")
+        else:
+            rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 10")
+        c0 = _ctid(dsn, t, moving)
+        if am == "heap" and nokey:
+            pass
+        elif am == "heap":
             rl1._one(dsn, f"UPDATE {t} SET v = v WHERE id = 1")
         elif verb == "compact_rewrite":
             _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
         else:
             _q(dsn, f"SELECT pgcolumnar.recluster('{t}', 'v', 'id')")
-        rw = "stayed" if _ctid(dsn, t, 1) == c0 else "moved"
+        if am == "heap" and nokey:
+            rw = "-"
+        else:
+            rw = "stayed" if _ctid(dsn, t, moving) == c0 else "moved"
         th.join(60)
-        if cursor:
+        if cursor and fk:
+            th = rl1._run_a(a, f"FETCH {t}k", got)
+            th.join(60)
+            if got.get("a", "").startswith("ok"):
+                th = rl1._run_a(a, f"INSERT INTO {t}_c VALUES (1)", got)
+                th.join(60)
+        elif cursor:
             th = rl1._run_a(a, f"FETCH {t}k", got)
             th.join(60)
         sp = rl1._read(dsn, "SELECT count(*) FROM pg_locks WHERE pid = %d AND locktype = 'advisory' "
@@ -1452,6 +1475,16 @@ def rp(pgc_cluster):
         r["followcheckrrrc"] = _follow_check(dsn, "fcrrr", "pgcolumnar", "recluster", False, True)
         r["followcheckrrfkheap"] = _follow_check(dsn, "fchkrr", "heap", "-", True, True)
         r["followcheckrrfk"] = _follow_check(dsn, "fckrr", "pgcolumnar", "compact_rewrite", True, True)
+        r["nokeyheap"] = _follow_check(dsn, "fnh", "heap", "-", False, False, True)
+        r["nokey"] = _follow_check(dsn, "fn", "pgcolumnar", "compact_rewrite", False, False, True)
+        r["nokeyrc"] = _follow_check(dsn, "fnr", "pgcolumnar", "recluster", False, False, True)
+        r["nokeyfkheap"] = _follow_check(dsn, "fnhk", "heap", "-", True, False, True)
+        r["nokeyfk"] = _follow_check(dsn, "fnk", "pgcolumnar", "compact_rewrite", True, False, True)
+        r["nokeyrrheap"] = _follow_check(dsn, "fnhrr", "heap", "-", False, True, True)
+        r["nokeyrr"] = _follow_check(dsn, "fnrr", "pgcolumnar", "compact_rewrite", False, True, True)
+        r["nokeyrrrc"] = _follow_check(dsn, "fnrrr", "pgcolumnar", "recluster", False, True, True)
+        r["nokeyrrfkheap"] = _follow_check(dsn, "fnhkrr", "heap", "-", True, True, True)
+        r["nokeyrrfk"] = _follow_check(dsn, "fnkrr", "pgcolumnar", "compact_rewrite", True, True, True)
         r["followtwo"] = _follow_two(dsn)
         r["gonedel"] = _follow_gone(dsn, "fgd", False, "DELETE FROM {t} WHERE id = 1 RETURNING 'ok'")
         r["gonefk"] = _follow_gone(dsn, "fgf", True, "DELETE FROM {t} WHERE id = 1 RETURNING 'ok'")
@@ -1604,6 +1637,56 @@ def test_follow_check_rr_fk_heap_control(rp, expect):
 def test_follow_check_rr_fk(rp, expect):
     expect.text(rp["followcheckrrfk"], "hold:yes rw:moved a:ok spin:0 tags:2 del:55P03 orphans:0",
                 "a child INSERT at REPEATABLE READ whose foreign-key check paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version succeeds, and a DELETE of the parent waits")
+
+
+def test_follow_nokey_heap_control(rp, expect):
+    expect.text(rp["nokeyheap"], "hold:- rw:- a:ok:0 spin:0 tags:0 del:55P03",
+                "heap control: a FOR KEY SHARE from a cursor declared while a non-key UPDATE is open and fetched after it commits and a second non-key UPDATE replaces the new version is granted, and a DELETE waits")
+
+
+def test_follow_nokey_after_rewrite(rp, expect):
+    expect.text(rp["nokey"], "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03",
+                "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits, a non-key UPDATE replaces the new version and compact_rewrite retires its group follows the UPDATE's pointer and is granted at READ COMMITTED, and a DELETE waits")
+
+
+def test_follow_nokey_after_recluster(rp, expect):
+    expect.text(rp["nokeyrc"], "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03",
+                "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits, a non-key UPDATE replaces the new version and recluster retires its group follows the UPDATE's pointer and is granted at READ COMMITTED, and a DELETE waits")
+
+
+def test_follow_nokey_fk_heap_control(rp, expect):
+    expect.text(rp["nokeyfkheap"], "hold:- rw:- a:ok spin:0 tags:0 del:55P03 orphans:0",
+                "heap control: a foreign-key check's query from a cursor declared while a non-key UPDATE is open and fetched after it commits and a second non-key UPDATE replaces the new version, then the child INSERT, succeeds, and a DELETE of the parent waits")
+
+
+def test_follow_nokey_fk(rp, expect):
+    expect.text(rp["nokeyfk"], "hold:yes rw:moved a:ok spin:0 tags:2 del:55P03 orphans:0",
+                "a child INSERT whose foreign-key check paused between the follow's tag and its pin while the writer commits, a non-key UPDATE replaces the new version and compact_rewrite retires its group succeeds at READ COMMITTED, and a DELETE of the parent waits")
+
+
+def test_follow_nokey_rr_heap_control(rp, expect):
+    expect.text(rp["nokeyrrheap"], "hold:- rw:- a:ok:0 spin:0 tags:0 del:55P03",
+                "heap control: a FOR KEY SHARE at REPEATABLE READ from a cursor declared while a non-key UPDATE is open and fetched after it commits and a second non-key UPDATE replaces the new version is granted, and a DELETE waits")
+
+
+def test_follow_nokey_rr(rp, expect):
+    expect.text(rp["nokeyrr"], "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03",
+                "a FOR KEY SHARE at REPEATABLE READ paused between the follow's tag and its pin while the writer commits, a non-key UPDATE replaces the new version and compact_rewrite retires its group follows the UPDATE's pointer and is granted, and a DELETE waits")
+
+
+def test_follow_nokey_rr_recluster(rp, expect):
+    expect.text(rp["nokeyrrrc"], "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03",
+                "a FOR KEY SHARE at REPEATABLE READ paused between the follow's tag and its pin while the writer commits, a non-key UPDATE replaces the new version and recluster retires its group follows the UPDATE's pointer and is granted, and a DELETE waits")
+
+
+def test_follow_nokey_rr_fk_heap_control(rp, expect):
+    expect.text(rp["nokeyrrfkheap"], "hold:- rw:- a:ok spin:0 tags:0 del:55P03 orphans:0",
+                "heap control: a foreign-key check's query at REPEATABLE READ from a cursor declared while a non-key UPDATE is open and fetched after it commits and a second non-key UPDATE replaces the new version, then the child INSERT, succeeds, and a DELETE of the parent waits")
+
+
+def test_follow_nokey_rr_fk(rp, expect):
+    expect.text(rp["nokeyrrfk"], "hold:yes rw:moved a:ok spin:0 tags:2 del:55P03 orphans:0",
+                "a child INSERT at REPEATABLE READ whose foreign-key check paused between the follow's tag and its pin while the writer commits, a non-key UPDATE replaces the new version and compact_rewrite retires its group succeeds, and a DELETE of the parent waits")
 
 
 def test_follow_two_hops(rp, expect):

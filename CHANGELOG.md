@@ -1263,6 +1263,15 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- A `FOR KEY SHARE` lock that follows another transaction's non-key `UPDATE` to
+  the row's new version raised `40001` in one more case (#2553). While the lock
+  was part-way along the chain, a committed non-key `UPDATE` replaced that
+  version, and `compact_rewrite` or `recluster` then retired its row group.
+  Heap's chain walk goes on to the newest version and locks it. Columnar now
+  does the same, at READ COMMITTED and at REPEATABLE READ: the lock is granted,
+  and a later `DELETE` of the row waits for it. A child `INSERT`'s foreign-key
+  check of such a row now succeeds too. Ten arms in `test/row_lock_pin.sh` and
+  `test/pytest/test_row_lock_pin.py`, four of them heap controls.
 - At REPEATABLE READ and SERIALIZABLE, `SELECT ... FOR KEY SHARE` of a row an
   online rewrite (`compact_rewrite`, `recluster`, `merge_small_groups`) moved
   after the snapshot failed with `40001`, and so did a child `INSERT`, whose
