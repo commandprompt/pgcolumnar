@@ -8,8 +8,8 @@ settings see the [configuration reference](configuration.md); for constraints se
 ## Storage and format
 
 - Column-oriented storage in the relation's main fork, so the buffer manager,
-  WAL, and page checksums apply. Data is stored in the native format, PGCN v1,
-  specified in
+  WAL, and page checksums apply. Data is stored in the native format, PGCN v1. A new table
+  records format version 2, a revision of it. The format is specified in
   [../design/NATIVE_FORMAT_AND_INTERFACE_SPEC.md](https://github.com/commandprompt/pgcolumnar/blob/main/design/NATIVE_FORMAT_AND_INTERFACE_SPEC.md).
 - The writer selects the value encoding for each vector. It estimates each
   candidate on a strided sample and then applies only the best two. It does not
@@ -70,10 +70,11 @@ stronger codec writes less.
   nondeterministic collation, because two equal values there need not share a
   hash. The executor always re-applies the full qualifier, so skipping never
   changes results.
-- Vectorized aggregate. The zone-map metadata answers an ungrouped `count`,
-  `sum`, `avg`, `min` or `max` with no filter, on a supported column type. With
-  `pgcolumnar.enable_ungrouped_vector_agg` on (it is off by default), a fold over the
-  decoded values also answers filtered aggregates. `count(*)` with no filter is one case of
+- Vectorized aggregate. The zone-map metadata answers an ungrouped `count`, `min` or
+  `max` with no filter, and `sum` and `avg` on `smallint` and `integer`. With
+  `pgcolumnar.enable_ungrouped_vector_agg` on, a fold over the decoded values answers
+  more: filtered aggregates, and `sum` and `avg` on `bigint` and floating-point columns.
+  That setting is off by default. `count(*)` with no filter is one case of
   this: it is answered from each row group's stored row count and reads no column
   data. Set `pgcolumnar.enable_vectorization` to `off` to force an ordinary
   aggregate over the scan instead. `GROUP BY` is vectorized too, by default. The
@@ -252,7 +253,7 @@ in [limitations](limitations.md#gin-and-brin-are-read-through-bitmap-heap-scans)
   groups. The sort key also compresses better under the RLE and delta encodings. It is a one-time reorder, like `CLUSTER`: rows inserted afterward
   append in insert order until the next call.
 - `pgcolumnar.cluster(table, col [, col ...])` orders the rows by a Z-order
-  (Morton) curve on several columns at once. They can be numbers, dates, times, booleans, `uuid`
+  (Morton) curve on several columns at once. They can be numbers, dates, timestamps, booleans, `uuid`
   or text. Point and range filters on
   more than one clustered column then skip more groups. It holds
   `AccessExclusiveLock`, like core `CLUSTER`, so it is an eager bulk operation.

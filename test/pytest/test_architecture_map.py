@@ -1,7 +1,7 @@
 """docs/ARCHITECTURE.md's module map names every source file and every catalog.
 
 The map is how a new developer finds the code, and nothing held it to the tree.
-By 1.0-alpha6 it named none of eleven source files in src/ (parallel copy and
+During the 1.0-alpha5 development cycle it named none of eleven source files in src/ (parallel copy and
 export, the row lock, the extent, the sketch, the curve keys, index maintenance
 for executor-less inserts, the export sink, and the Thrift, FlatBuffers and
 Parquet-codec readers), nor the object-store module's own source. Seven
