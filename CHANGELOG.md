@@ -1263,6 +1263,33 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- At READ COMMITTED, a `FOR KEY SHARE` lock that follows another transaction's
+  non-key `UPDATE` to the row's new version now follows an online rewrite's
+  record of where that version went, when `compact_rewrite` or `recluster`
+  moved it while the lock was part-way along the chain (#2522). It locks the
+  moved row and is granted, as heap locks the version in place. Before, it
+  raised `40001` ("columnar: could not serialize access due to concurrent
+  update or delete of the same row"). A child `INSERT`'s foreign-key check of
+  such a row raised it too, and now succeeds. The window was narrow. Five arms
+  in `test/row_lock_pin.sh` and `test/pytest/test_row_lock_pin.py`, two of
+  them heap controls.
+- A READ COMMITTED `SELECT ... FOR UPDATE` (or another lock mode) that found its
+  row deleted returned no row, as heap does, but kept its row tag and its row
+  group's pin on the deleted version until it committed (#2520). Heap holds no
+  tuple lock there. The kept pin counted against the row-lock budget and kept
+  an online rewrite off that row group. This happened after a plain DELETE,
+  after an UPDATE or a `compact_rewrite` that the lock followed to a version
+  then deleted (#2425), after `FOR KEY SHARE` followed an open non-key UPDATE to
+  a version its writer deleted, and in `INSERT ... ON CONFLICT DO UPDATE`. Every
+  lock that finds its version deleted now gives back the tag and the pin it took
+  on it, as the follow already does for a dead version it passes.
+- At REPEATABLE READ and SERIALIZABLE, `SELECT ... FOR KEY SHARE` of a row
+  another session changed after the snapshot with a committed non-key `UPDATE`
+  failed with `40001`, and so did a child `INSERT`, whose foreign-key check takes
+  that lock (#2526). Heap locks the version the snapshot sees and returns it.
+  Columnar now does the same, and carries the lock to the new version, so
+  another session's `DELETE` or key `UPDATE` of it waits. A key `UPDATE`, a
+  `DELETE` or a stronger lock mode still gives `40001`, as on heap.
 - `pgcolumnar.expire` now retires a row group written before `ALTER TABLE ...
   ADD COLUMN` added the retention column, when the default given there is past the
   retention (#2538). Such a group stores no value for the column, and `expire`

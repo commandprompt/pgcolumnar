@@ -1575,7 +1575,158 @@ for bb in "upd|$BB_UPD" "move|$BB_MOVE"; do
 	check "$name" "$(bucketback pgcolumnar "$shape")" "a:yes,yes|ok:UPDATE 0|locks:0|0:-1"
 done
 
-# ---- 15. the map of a recluster whose rows are sparse (#2547 review) -----------------
+# ---- 22. a lock that finds its row deleted holds nothing on it (#2520) ----------------
+# A READ COMMITTED FOR UPDATE that finds its row deleted returns no row, as heap does,
+# and heap holds no tuple lock on it afterwards. Nor may columnar: a gives back the row
+# tag (class 114, objid the row number) and the group pin (class 116, objid the group
+# number; class 117, the storage's pin, when the row has no group) it took on the
+# deleted version. The table loses ids 2..900 first, so a compact_rewrite moves row 1's
+# group (101 live rows) to a new group. Four shapes:
+#   delete:   a's FOR UPDATE takes its snapshot and stops at the gate (rf_gate); b's
+#             DELETE of row 1 commits; g lets a go, and a finds the row deleted;
+#   update:   the same, behind b's committed non-key UPDATE and then its DELETE, so a
+#             follows the UPDATE to the new version and finds that deleted (#2425 1);
+#   rewrite:  the same, behind b's rf_rewrite (compact_rewrite(t, 0.0); on heap the
+#             control's UPDATE of rows 1..1000) and then its DELETE, so a follows the
+#             move (#2425 M);
+#   keyshare: no gate: b opens, updates row 1's v and deletes the new version; a's FOR
+#             KEY SHARE skips the non-key UPDATE, follows it to the new version, waits
+#             for b's DELETE of it, and b commits (pgcolumnar_follow_forward).
+# With a still open, "held" counts a's locks on the table, read from pg_locks: on heap
+# its tuple locks; on pgcolumnar its row tags and pins (classes 114, 116, 117, classid
+# the storage id's low 32 bits). The premise reads b's moves and the row: "moved" when
+# row 1 had another item pointer before its DELETE, and the count of row 1 after.
+# delheld AM SHAPE -> "<a's wait>|<a>|held:<n>" and, after "#", "<moved>|gone:<n>"
+delheld() {
+	local am="$1" shape="$2" t w out sid held orow nrow mode=UPDATE asql moved
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	psql_run "DELETE FROM $t WHERE id BETWEEN 2 AND 900;" >/dev/null
+	[ "$am" = pgcolumnar ] && sid="$(q "SELECT pgcolumnar.get_storage_id('$t')")"
+	orow="$(q "SELECT ctid FROM $t WHERE id = 1")"
+	nrow="$orow"
+	[ "$shape" = keyshare ] && mode="KEY SHARE"
+	asql="SELECT v FROM $t WHERE id = 1 AND rf_gate() FOR $mode;"
+	if [ "$shape" = keyshare ]; then
+		asql="SELECT v FROM $t WHERE id = 1 FOR $mode;"
+		send b "\\echo <<b$N>>"
+		send b "BEGIN; UPDATE $t SET v = 1 WHERE id = 1; SELECT 'at:' || ctid FROM $t WHERE id = 1; DELETE FROM $t WHERE id = 1;"
+		sess_sync b "bd$N" >/dev/null
+		nrow="$(sed -n "/^<<b$N>>\$/,/^<<bd$N>>\$/p" "$W/b.out" | sed -n 's/^at://p' | tail -1)"
+	else
+		send g "BEGIN; SELECT pg_advisory_xact_lock(4242);"
+		sess_sync g "g$N" >/dev/null
+	fi
+	send a "BEGIN;"
+	send a "\\echo <<a$N>>"
+	send a "$asql"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
+	if [ "$shape" = keyshare ]; then
+		send b "COMMIT;"
+		sess_sync b "be$N" >/dev/null
+	else
+		case "$shape" in
+			update) psql_run "UPDATE $t SET v = 1 WHERE id = 1;" >/dev/null ;;
+			rewrite) psql_run "SELECT rf_rewrite('$t');" >/dev/null ;;
+		esac
+		nrow="$(q "SELECT ctid FROM $t WHERE id = 1")"
+		psql_run "DELETE FROM $t WHERE id = 1;" >/dev/null
+		send g "COMMIT;"
+		sess_sync g "ge$N" >/dev/null
+	fi
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	if [ "$am" = pgcolumnar ]; then
+		held="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'advisory'
+		             AND l.classid::bigint = $sid % 4294967296 AND l.objsubid IN (114, 116, 117)")"
+	else
+		held="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'tuple' AND l.relation = '$t'::regclass")"
+	fi
+	send a "COMMIT;"
+	sess_sync a "ac$N" >/dev/null
+	if [ -z "$nrow" ]; then moved="not read"
+	elif [ "$nrow" = "$orow" ]; then moved=stayed
+	else moved=moved; fi
+	echo "$w|$out|held:$held#$moved|gone:$(q "SELECT count(*) FROM $t WHERE id = 1")"
+}
+DH_DELETE="READ COMMITTED FOR UPDATE that finds its row deleted by a committed DELETE returns no row and holds no lock on it"
+DH_UPDATE="READ COMMITTED FOR UPDATE that follows a committed UPDATE to a version a committed DELETE removed returns no row and holds no lock on it"
+DH_REWRITE="READ COMMITTED FOR UPDATE that follows a committed compact_rewrite's move to a version a committed DELETE removed returns no row and holds no lock on it"
+DH_KEYSHARE="READ COMMITTED FOR KEY SHARE that follows an open non-key UPDATE to a version the same transaction deletes returns no row and holds no lock on it once that commits"
+for dh in "delete|stayed|$DH_DELETE" "update|moved|$DH_UPDATE" "rewrite|moved|$DH_REWRITE" "keyshare|moved|$DH_KEYSHARE"; do
+	IFS='|' read -r dhshape dhmoved dhname <<<"$dh"
+	N=$((N + 1))
+	fh="$(delheld heap "$dhshape")"
+	check "heap control: $dhname" "${fh%%#*}" "waits|ok|held:0"
+	N=$((N + 1))
+	fh="$(delheld pgcolumnar "$dhshape")"
+	check "premise: b's steps left row 1 $dhmoved and deleted it ($dhshape)" "${fh#*#}" "$dhmoved|gone:0"
+	check "$dhname" "${fh%%#*}" "waits|ok|held:0"
+done
+
+# The lock without FIND_LAST_VERSION: ON CONFLICT DO UPDATE locks the conflicting row
+# with flags 0 and, on TM_Deleted, starts again and inserts. On pgcolumnar
+# pgcolumnar.row_lock_count_hold = 'pretag' pauses a's lock before it takes row 1's tag;
+# b's DELETE of row 1 then commits, and a finds the row deleted. ('pin', after the tag,
+# no longer opens this window: since #2471 a writer that meets a locker's tag takes its
+# mark back and waits, so a sees no mark and updates the row.) Heap has no
+# pause there, so its control is the same conflict met earlier: b's DELETE is open when
+# a's INSERT comes, a waits for it, and b commits. Either way a inserts, and with a
+# still open "held" counts its locks on the table, as above.
+# onconf AM -> "<a>|held:<n>|<ROW>" and, after "#", "<a paused or waited>"
+onconf() {
+	local am="$1" t pa out sid held
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	if [ "$am" = pgcolumnar ]; then
+		sid="$(q "SELECT pgcolumnar.get_storage_id('$t')")"
+		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pretag';"
+	else
+		send b "BEGIN; DELETE FROM $t WHERE id = 1;"
+		sess_sync b "bd$N" >/dev/null
+	fi
+	send a "BEGIN;"
+	send a "\\echo <<a$N>>"
+	send a "INSERT INTO $t VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = 5;"
+	send a "\\echo <<ad$N>>"
+	if [ "$am" = pgcolumnar ]; then
+		pa="$(paused a)"
+		send b "DELETE FROM $t WHERE id = 1;"
+	else
+		pa="$(observe a "ad$N")"
+		send b "COMMIT;"
+	fi
+	sess_sync b "be$N" >/dev/null
+	[ "$(sess_sync a "ae$N")" = yes ] || pa="$pa,a never finished"
+	out="$(span a "a$N" "ad$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	if [ "$am" = pgcolumnar ]; then
+		held="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'advisory'
+		             AND l.classid::bigint = $sid % 4294967296 AND l.objsubid IN (114, 116, 117)")"
+	else
+		held="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rf_a' AND l.locktype = 'tuple' AND l.relation = '$t'::regclass")"
+	fi
+	send a "COMMIT; $UNHOLD"
+	sess_sync a "ac$N" >/dev/null
+	echo "$out|held:$held|$(q "${ROW1//%s/$t}")#$pa"
+}
+DH_ONCONF="READ COMMITTED INSERT ... ON CONFLICT DO UPDATE whose lock finds the conflicting row deleted inserts the row and holds no lock on the deleted one"
+N=$((N + 1))
+fh="$(onconf heap)"
+check "heap control: $DH_ONCONF" "${fh%%#*}" "ok:INSERT 0 1|held:0|1:5"
+check "premise: heap control: a's INSERT waits for b's open DELETE of the conflicting row" "${fh#*#}" "waits"
+N=$((N + 1))
+fh="$(onconf pgcolumnar)"
+check "premise: a's ON CONFLICT lock pauses before it takes the conflicting row's tag, and b's DELETE commits inside the pause" "${fh#*#}" "yes"
+check "$DH_ONCONF" "${fh%%#*}" "ok:INSERT 0 1|held:0|1:5"
+
+# ---- 23. the map of a recluster whose rows are sparse (#2547 review) -----------------
 # rewrite_map_sort places each pair at its old row's slot when the old rows fill at
 # least a quarter of their range, and sorts them with qsort otherwise. Here every group
 # of 1000 keeps one row in eight, so recluster's 1250 pairs span about 10000 old rows

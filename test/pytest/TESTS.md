@@ -512,6 +512,7 @@ behaviour, the source of that number is named.
 - [464. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version](#464-test_ci_pyarrow_pinnedpy-every-pip-install-in-the-workflows-names-a-version)
 - [465. test_ttl_virtual_generated.py: set_options and expire refuse PG 18+ VIRTUAL generated ttl_column](#465-test_ttl_virtual_generatedpy-set_options-and-expire-refuse-pg-18-virtual-generated-ttl_column)
 - [466. test_ttl_fast_default.py: expire judges a row group older than the retention column by the column's missing value](#466-test_ttl_fast_defaultpy-expire-judges-a-row-group-older-than-the-retention-column-by-the-columns-missing-value)
+- [467. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results](#467-test_rr_key_sharepy-for-key-share-and-a-foreign-key-check-at-repeatable-read-after-a-concurrent-non-key-update-give-heaps-results)
 
 ## 1. How to read a test in here
 
@@ -20098,7 +20099,7 @@ Removal proof, PG 18, both harnesses with the same names and the same values. On
 
 ## 456. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
-The twin of `test/row_locking_conc.sh`, with the same 93 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
+The twin of `test/row_locking_conc.sh`, with the same 99 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
 The arms cover P: a locker waits for a running statement's marks, and with the table full, where the overflow count must rise. Another writer's 16 marks fill the table while a second writer, on another table, updates one row. The table must read 16 entries in use, and the second writer's mark must overflow it once. A FOR KEY SHARE inside a running statement leaves no orphan. A READ COMMITTED locker whose snapshot predates the writer's commit gets 40001, not the old row. A row updated in a rolled-back block of a running statement is not locked. The nested UPDATE fails itself, so its mark is never flushed to the catalog and stays in the table. A terminated writer's entries are gone. The terminated backend runs its abort, so this pins the abort's cleanup, not a sweep.
 
@@ -20111,6 +20112,8 @@ Batch 4, steps 2 and 3, on `df8dea45`, PG 18, both harnesses with the same names
 One mutant survives by design. Without the sweep of entries whose transaction has ended (NOSWEEP), every check still passes. The sweep is a backup: each way a transaction ends already forgets its own marks, and the three mutants above prove each of those paths. It is there for a backend that dies without running its abort.
 
 Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The two flushed-mark arms: a writer whose row an open DELETE marked and flushed waits for that DELETE's xid, then gets 40001 when it commits. Without the wait (NOFLUSHWAIT) a writer waits on the delete-vector lock, and `index_only` deadlocks. NOFLUSHWAIT and NOBUSY redden both arms, and NOCOUNT reddens the second, whose flush happens while the writer pauses. Two ordering mutants survive, because no hold point reaches their windows. COUNTAFTER reads the flush count after the lock test. COUNTEARLY raises it before the flush takes its group locks. Comments at both call sites name the order.
+
+The #2471 review, FULLDEADNORET, PG 18 with assertions, both harnesses with the same names. Another writer's 16 marks fill the table. B's UPDATE or DELETE of row 1, on a table with no unique index, passes its precheck and pauses at the `publish` hold. A's UPDATE of the row commits meanwhile. B's publish is refused, and the liveness read after it finds the row gone. B must take its mark back unflushed and follow A's version, as heap does. With the take-back's return removed, B flushes its mark, the flush meets A's committed mark, and B gets 40001. That mutant reddens the two pgcolumnar arms and the usage arm, which then counts 1 overflow flush, not 2.
 
 ### Every test
 
@@ -20125,6 +20128,11 @@ Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The t
 | `test_two_writers_heap_control` | another writer's 16 marks fill the table; NOWAIT on a second writer's row of another table gives 55P03, on heap |
 | `test_two_writers` | the same on pgcolumnar |
 | `test_two_writers_usage` | Y's 16 marks fill the table, and X's mark overflows it once |
+| `test_full_dead_update_heap_control` | an UPDATE that passed its precheck while another UPDATE of the row committed follows the new version, on heap |
+| `test_full_dead_update` | the same on pgcolumnar, with the table full |
+| `test_full_dead_delete_heap_control` | a DELETE that passed its precheck while an UPDATE of the row committed deletes the new version, on heap |
+| `test_full_dead_delete` | the same on pgcolumnar, with the table full |
+| `test_full_dead_usage` | both writers paused at the publish, and each arm overflowed the table twice: A's flush and B's write of the new version |
 | `test_esc_rewrite_heap_control` | a rewrite waits for an escalated locker of 1490 rows, on heap |
 | `test_esc_rewrite` | compact_rewrite skips the escalated locker's storage |
 | `test_reclaim` | a terminated writer's entries are reclaimed: no overflow flush for the next writer |
@@ -20287,7 +20295,7 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 
 ## 459. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
-The twin of `test/row_lock_pin.sh`, with the same 70 check names (#2095 step 5, #2461, the #2095 gate review, and the #2474 review). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
+The twin of `test/row_lock_pin.sh`, with the same 75 check names (#2095 step 5, #2461, the #2095 gate review, the #2474 review, and #2522). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
 `compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. After each pin the follow checks its version, as the first row does (step 5 review, B2). Once the version's writer has committed, the latest snapshot must show it in a group. No group means a rewrite moved it before the pin, and the follow gets 40001. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
 
@@ -20338,6 +20346,16 @@ Step 5 review D1 and D2 (OffgridwithJD, on `01aa0680`): five arms, red on the he
 | LIVENOPROC | the liveness check reads a version whose writer is still in the procarray | 5, the two D1 arms and the three follow arms whose writer is open |
 
 DEF-2 (the same review): a committed non-key UPDATE replaces the followed version while the locker pauses at the follow's catalog read. Heap's chain walk moves on to the newest version and locks it. Before the fix, columnar gave 40001 for both FOR KEY SHARE and the child INSERT. Now the follow moves on through the catalog's forward pointer, and a DELETE of row 1 then waits for the locker. FOLLOWNOKEY40001, which drops the move, turns both arms red again.
+
+**The follow follows a rewrite's map (#2522).** The follow-check arm pauses a FOR KEY SHARE at the follow's pin on the new version of an open non-key UPDATE. The UPDATE commits, and `compact_rewrite` moves the version. Since B2 the follow found the version gone and raised 40001 at READ COMMITTED. Now it reads the version's fate from `row_forward` and goes on to the row the rewrite's map names, inside the chain walk. It gives back the tag and the storage pin it took on the retired row number, and it is granted without a traversal, as heap's chain walk locks the version in place. So `a:ok:0`, `spin:0`, `tags:2` (row 1's tag and the moved row's, counted as class 114 in `pg_locks`; heap's controls take no advisory locks, so 0), and a DELETE of the row waits (`del:55P03`). The tag count was added in the #2550 review: before it, a follow that kept the retired number's tag passed all 75 checks. The arm runs for `compact_rewrite` and `recluster`, and for a child INSERT's foreign-key check, each with heap's control, in which a non-key UPDATE moves the version instead. `merge_small_groups` cannot reach the window: it moves only a group committed before every running snapshot, and the locker's statement snapshot predates the UPDATE's commit. On main `44bd823d` the three columnar arms fail in both harnesses with `a:40001 del:ok`, and both heap controls pass.
+
+Mutants, on `0eff28ef`, the PG 18 cassert build, both harnesses with the same names and values. The head passes all 75:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| RESTORE40001 | the follow raises 40001 again for a version an online rewrite moved | 3, the three columnar follow-check arms (`a:40001 del:ok`) |
+| FOLLOWMAPKEEPSPIN | the follow keeps the storage pin it took on the retired row number | 3, the same arms (`spin:1`) |
+| FOLLOWMAPKEEPTAG | (#2550 review) the follow keeps the fresh row tag it took on the retired row number | 3, the same arms (`tags:3`) |
 
 **A locker gives its fresh tag back before it waits (#2461).** A writer tests a row's tag after it publishes its mark. A locker that waited while holding the tag it took fresh in this call made that writer wait on the tag, and then waited on the writer: 40P01, where heap has none. Under `LockWaitBlock` the locker now gives the tag back before the wait, takes it again after, and reads the row's marks again. Six arms cover the three waits:
 
@@ -20415,7 +20433,11 @@ Mutants, on the heads named, the PG 18 build, both harnesses with the same names
 | `test_rewrite_skips_a_live_record` | a moved row with a live record is not moved, a DELETE waits, and once the holder ends the row moves |
 | `test_follow_pins_the_new_version` | a FOR KEY SHARE that followed an open non-key UPDATE pins only the new version's group, so a rewrite takes another group and a DELETE waits |
 | `test_follow_pins_a_buffered_version` | a FOR KEY SHARE that followed a buffered new version takes the storage pin, so no rewrite runs and a DELETE waits |
-| `test_follow_checks_after_its_pin` | a follow paused before its pin while the writer commits and a rewrite moves the version gets 40001 |
+| `test_follow_check_heap_control` | heap control: a FOR KEY SHARE that followed an open non-key UPDATE is granted, and a DELETE waits after the UPDATE commits and another non-key UPDATE moves the new version |
+| `test_follow_checks_after_its_pin` | a follow paused before its pin while the writer commits and compact_rewrite moves the version follows the rewrite's map and is granted, and a DELETE waits (#2522) |
+| `test_follow_check_recluster` | the same when recluster moves the version (#2522) |
+| `test_follow_check_fk_heap_control` | heap control: a child INSERT whose foreign-key check followed an open non-key UPDATE succeeds, and a DELETE of the parent waits after another non-key UPDATE moves the new version |
+| `test_follow_check_fk` | a child INSERT whose foreign-key check paused there succeeds when compact_rewrite moves the version, and a DELETE of the parent waits (#2522) |
 | `test_follow_two_hops` | a follow through a committed writer to an open writer's buffered version is granted |
 | `test_follow_gone_delete` | a FOR KEY SHARE whose follow reaches a version a committed DELETE removed returns no row |
 | `test_follow_gone_fk_delete` | a child INSERT whose foreign-key check reaches a version a committed DELETE removed fails with 23503, and leaves no orphan |
@@ -20589,6 +20611,21 @@ Two arms hold the bucket a writer gives back when it meets a committed writer af
 | E4NOBUCKET (update): `tuple_update`'s give-back after a committed writer is dropped | the `upd` bucket arm (one bucket held) |
 | E4NOBUCKET (delete): `tuple_delete`'s give-back after a committed writer is dropped | the `move` bucket arm (one bucket held) |
 
+Five arms hold that a lock that finds its row deleted holds nothing on it (#2520). A READ COMMITTED `FOR UPDATE` that finds its row deleted returns no row, as heap does, and heap holds no tuple lock on the row afterwards. With a still open, `pg_locks` must show a holding no row tag (advisory class 114), group pin (class 116) or storage pin (class 117) of the table, classid the storage id's low 32 bits; heap's control counts a's tuple locks on the table. The table loses ids 2..900 first, so a `compact_rewrite` moves row 1's group, which then holds 101 live rows, to a new group. In `delete`, `update` and `rewrite`, a's `FOR UPDATE` takes its snapshot and stops at the gate (`rf_gate`), and b's committed DELETE of row 1 comes alone, after a committed non-key UPDATE, or after a committed `compact_rewrite(t, 0.0)` (on heap the control's UPDATE of rows 1..1000). So a finds the row deleted at once, or follows the UPDATE (#2425 phase 1) or the rewrite's map (#2425 phase M) to a version it finds deleted. In `keyshare`, b opens, updates row 1's v and deletes the new version; a's `FOR KEY SHARE` skips the non-key UPDATE, follows it to the new version, and waits for b's DELETE there (`pgcolumnar_follow_forward`). A premise per shape checks that b's steps moved row 1 (or left it in place, for `delete`) and deleted it. The fifth arm is a lock without `FIND_LAST_VERSION`: `INSERT ... ON CONFLICT DO UPDATE` locks the conflicting row with flags 0 and, on `TM_Deleted`, starts again and inserts. `pgcolumnar.row_lock_count_hold = 'pretag'` pauses a's lock before it takes row 1's tag; b's DELETE then commits, and a finds the row deleted. The `pin` hold, after the tag, no longer opens this window: since #2471 a writer that meets a locker's tag takes its mark back and waits, so a sees no mark and updates the row. Heap has no pause there, so its control is the same conflict met earlier: b's DELETE is open when a's INSERT comes, and a waits for it; a premise checks that wait. PG 18 debug, both harnesses, the same names red in each:
+
+| build | red |
+| --- | --- |
+| `855ecc45` (#2516's head, before #2520) | all five lock checks: `held:2` (the row tag and pin), and `held:4` for `keyshare` (the first row's and the new version's) |
+| KEEPTAG: `pgcolumnar_deleted_give_back` keeps the row tag | all five lock checks (`held:1`) |
+| KEEPPIN: `pgcolumnar_deleted_give_back` keeps the group pin | all five lock checks (`held:1`) |
+| CHAINKEEP: `follow_chain` returns `TM_Deleted` for a deleted fate and gives nothing back | the `delete`, `update` and `rewrite` lock checks |
+| NOFLAGKEEP: a lock without `FIND_LAST_VERSION` returns `pgcolumnar_gone_result`'s `TM_Deleted` holding its tag and pin | the `ON CONFLICT` lock check |
+| FOLLOWKEEP: the caller keeps the first row's tag and pin when `pgcolumnar_follow_forward` gives `TM_Deleted` | the `keyshare` lock check |
+| FWDKEEPTAG: `pgcolumnar_follow_forward` keeps the fresh tags it took when it ends in `TM_Deleted` | the `keyshare` lock check |
+| FWDKEEPPIN: `pgcolumnar_follow_forward` keeps the group pins it took when it ends in `TM_Deleted` | the `keyshare` lock check |
+
+One mutant survives: KEEPHANDPINS, which drops the give-back of a hand-back's pins in `pgcolumnar_deleted_give_back`. A hand-back sets `*restart` only on a key UPDATE, so the fate `follow_chain` reads for that version is an UPDATE, never a DELETE, and no arm reaches the give-back with a hand-back's pins still held. It stays as a guard.
+
 No arm runs on a still-buffered row. A premise shows why: an INSERT writes its row group when its statement ends, even inside an open transaction, so no other session can wait on a buffered row.
 
 ### Every test
@@ -20643,6 +20680,14 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_commit_window` | the same on pgcolumnar, where a pauses before its publish: its publish finds no open writer, and it reads the row again and follows, not 40001 (#2471 review, B6) |
 | `test_rc_follow_bucket_back_heap_control` | heap: a's UPDATE (`upd`) or partition move (`move`) waits for b's DELETE, which commits: `UPDATE 0`, and a holds no tuple lock |
 | `test_rc_follow_bucket_back` | the same on pgcolumnar, where a's publish waits for b's mark: a holds no identity bucket (class 104) afterwards (#2471 review, E4NOBUCKET) |
+
+| `test_rc_follow_deleted_lock_heap_control` | heap, per shape (`delete`, `update`, `rewrite`, `keyshare`): a lock that finds its row deleted returns no row and holds no tuple lock |
+| `test_rc_follow_deleted_lock_premise` | premise, per shape: b's steps moved row 1 (or left it, for `delete`) and deleted it |
+| `test_rc_follow_deleted_lock` | the same on pgcolumnar: no row tag, group pin or storage pin of the table, read from `pg_locks` by lock class |
+| `test_rc_follow_deleted_lock_on_conflict_heap_control` | heap: `ON CONFLICT DO UPDATE` whose conflicting row is deleted inserts and holds no tuple lock |
+| `test_rc_follow_deleted_lock_on_conflict_heap_premise` | premise: heap's INSERT waits for b's open DELETE |
+| `test_rc_follow_deleted_lock_on_conflict_premise` | premise: a's lock pauses at the `pin` hold, after its tag, before b's DELETE |
+| `test_rc_follow_deleted_lock_on_conflict` | pgcolumnar: the lock finds the row deleted, the INSERT goes ahead, and a holds no tag or pin |
 | `test_rc_follow_sparse_map_shape` | `recluster` of a table that keeps one row in eight writes a map for each of its 10 groups, offsets ascending from 0, holding the 1250 rows it moved (the `qsort` branch of `rewrite_map_sort`) |
 | `test_rc_follow_sparse_map_rows` | that map sends each kept row's old row number to the row that now holds its `id` |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
@@ -20769,3 +20814,43 @@ Mutants of the fix on PG 18, the same checks red in both harnesses:
 | `test_set_default_later_to_now` | a later `SET DEFAULT now()` does not keep the expired old group |
 | `test_set_default_later_to_old` | a later `SET DEFAULT` to an expired value does not retire the old group |
 | `test_drop_default_later` | a later `DROP DEFAULT` does not keep the expired old group |
+## 467. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results
+
+The twin of `test/rr_key_share.sh`, with the same 49 check names (#2526). Connection a takes its snapshot. Another connection then commits a non-key `UPDATE` of a row, and a runs `SELECT ... FOR KEY SHARE` on it, or a child `INSERT` whose foreign-key check locks it the same way. A key share lock does not conflict with a non-key `UPDATE`. So heap locks the version a's snapshot sees, returns it, and carries the lock to the row's new version (`heap_lock_updated_tuple`). Columnar raised `40001` at `REPEATABLE READ` and `SERIALIZABLE`. Since the fix, `tuple_lock` reads the row's fate when a `FOR KEY SHARE` finds it gone at the latest snapshot. When a committed non-key `UPDATE` replaced it, the lock keeps its tag and pin on the version a sees, follows the forward pointer to the new version as for an open non-key `UPDATE`, and returns `TM_Ok` with a's row.
+
+While a is still open, connection b runs a statement on a thread against the row's new version. A wait is a `Lock` wait event on b's backend in `pg_stat_activity`, polled at most 100 times. Heap makes b's `DELETE` and key `UPDATE` wait for a, and lets b's non-key `UPDATE` through. After a's child `INSERT`, b's `DELETE` of the parent fails `23503`, both when b starts after a commits and when b starts before and waits. When a's own statement fails, the arm does not run b and reports `-` for b's part, so it is red and not skipped.
+
+The controls raise `40001` on both tables: the concurrent change was a key `UPDATE` or a `DELETE`, or the lock is `FOR SHARE`. At `READ COMMITTED` both tables lock the new version and return it. Every expected value was measured on heap first, on PG 18.
+
+On main's code (`fa08d1ec`), PG 18 and PG 15, both harnesses: the seven columnar arms at each of `REPEATABLE READ` and `SERIALIZABLE` are red, 14 in all. Every heap control, every columnar control and the crash check pass, 35 in all.
+
+The fix sits on #2516 (`855ecc45`). On that code with these tests, PG 18 debug and PG 15, both harnesses: the same 14 are red and 35 pass. With the fix all 49 pass. Mutants of the fix, PG 18 debug, both harnesses with the same names red:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| NEWROW | the lock follows to the new version and returns it, as at `READ COMMITTED` | 2: the old-row arm at each level |
+| NOCARRY | the lock is not carried to the new version | 6: b's `DELETE` and key `UPDATE` wait, and the parent `DELETE` during the child `INSERT` waits, at each level. Under it that `DELETE` removes the parent the child refers to |
+| STRONGCARRY | `FOR SHARE` takes the same path | 2: the `FOR SHARE` control at each level |
+
+One mutant survives. NEWROWSLOT fills the lock's slot with the new version but keeps the old version's lock. No arm sees it. `LockRows` reads the lock's slot only for EvalPlanQual, which runs only after a lock sets `traversed`, and that never happens at `REPEATABLE READ`. It returns the row the scan read. The foreign-key check reads no column of the row.
+
+### Every test
+
+Each test runs on heap and on columnar at `REPEATABLE READ` and at `SERIALIZABLE`, except the `READ COMMITTED` pair and the crash check. A heap run's name starts `heap control: `, and a columnar control's starts `control: `.
+
+| test | what it holds |
+| --- | --- |
+| `test_key_share_returns_old_row` | `FOR KEY SHARE` after another session's committed non-key `UPDATE` returns the old row |
+| `test_child_insert_commits` | a child `INSERT` after another session's committed non-key `UPDATE` of the parent commits |
+| `test_delete_waits_for_locker` | after that `FOR KEY SHARE`, another session's `DELETE` of the row waits for the locker and then deletes it |
+| `test_key_update_waits_for_locker` | after that `FOR KEY SHARE`, another session's key `UPDATE` of the row waits for the locker and then updates it |
+| `test_non_key_update_does_not_wait` | after that `FOR KEY SHARE`, another session's non-key `UPDATE` of the row does not wait |
+| `test_parent_delete_after_child_commit_fails` | after that child `INSERT` commits, another session's `DELETE` of the parent fails `23503` |
+| `test_parent_delete_during_child_insert_waits_then_fails` | a `DELETE` of the parent started before that child `INSERT` commits waits, then fails `23503` |
+| `test_control_key_update_raises` | control: `FOR KEY SHARE` after another session's committed key `UPDATE` raises `40001` |
+| `test_control_delete_raises` | control: `FOR KEY SHARE` after another session's committed `DELETE` raises `40001` |
+| `test_control_for_share_raises` | control: `FOR SHARE` after another session's committed non-key `UPDATE` raises `40001` |
+| `test_control_child_after_key_update_raises` | control: a child `INSERT` after another session's committed key `UPDATE` of the parent raises `40001` |
+| `test_read_committed_key_share_new_row` | control: at `READ COMMITTED`, `FOR KEY SHARE` after another session's committed non-key `UPDATE` returns the new row |
+| `test_read_committed_child_insert_commits` | control: at `READ COMMITTED`, a child `INSERT` after another session's committed non-key `UPDATE` of the parent commits |
+| `test_rr_key_share_no_crash` | no backend was terminated by a signal |
