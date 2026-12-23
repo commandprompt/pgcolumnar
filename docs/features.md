@@ -71,9 +71,9 @@ stronger codec writes less.
   hash. The executor always re-applies the full qualifier, so skipping never
   changes results.
 - Vectorized aggregate. The zone-map metadata answers an ungrouped `count`,
-  `sum`, `avg`, `min` or `max` on a supported column type. If the group has
-  deletes, a fold over the decoded values answers it, one column at a time.
-  Neither path uses the per-tuple executor path. `count(*)` with no filter is one case of
+  `sum`, `avg`, `min` or `max` with no filter, on a supported column type. With
+  `pgcolumnar.enable_ungrouped_vector_agg` on (it is off by default), a fold over the
+  decoded values also answers filtered aggregates. `count(*)` with no filter is one case of
   this: it is answered from each row group's stored row count and reads no column
   data. Set `pgcolumnar.enable_vectorization` to `off` to force an ordinary
   aggregate over the scan instead. `GROUP BY` is vectorized too, by default. The
@@ -109,7 +109,8 @@ stronger codec writes less.
   The GUC `pgcolumnar.enable_join_runtime_filter` is on by default.
   Group skip needs the fact table clustered on the join key.
   It does not wrap LEFT, SEMI, ANTI, CROSS, parallel, or projection scans.
-- Ungrouped vectorized aggregate over a unique-key inner Hash Join.
+- Ungrouped vectorized aggregate over a unique-key inner Hash Join, when
+  `pgcolumnar.enable_ungrouped_vector_agg` is on.
   A unique dimension is a filter of the fact table, so the fold can keep running.
   Duplicate-key dimensions and LEFT joins stay on the core Agg plan.
 - Parallel scan across a table's row groups.
@@ -195,11 +196,39 @@ in [limitations](limitations.md#gin-and-brin-are-read-through-bitmap-heap-scans)
   PostgreSQL 15 and 16 they are a syntax error before the access method sees
   them.
 - A `MERGE` costs what its arms cost. Its updates and deletes mark rows rather
-  than rewriting row groups, exactly as a plain `UPDATE` or `DELETE` does, so
-  space returns only after `pgcolumnar.vacuum`. See
+  than rewriting row groups, exactly as a plain `UPDATE` or `DELETE` does.
+  `VACUUM` frees a row group once every row in it is deleted. `pgcolumnar.vacuum` and
+  `pgcolumnar.compact_rewrite` also reclaim partly deleted groups. See
   [workload and access patterns](limitations.md#workload-and-access-patterns).
 
+## Transactions, locks and constraints
+
+- `SELECT ... FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with
+  `NOWAIT` and `SKIP LOCKED` (#2095).
+- `INSERT ... ON CONFLICT DO NOTHING` and `DO UPDATE`.
+- Primary keys, unique and exclusion constraints, and foreign keys in both directions.
+- `UPDATE` and `DELETE ... WHERE CURRENT OF` a cursor.
+- All four isolation levels. `SERIALIZABLE` takes a predicate lock on the whole table.
+- A columnar table can receive logical replication, with inserts, updates and deletes.
+  It cannot be the source; see [limitations](limitations.md).
+
+## Time series
+
+- `pgcolumnar.expire` drops row groups past a declared retention, and the maintenance
+  daemon can run it.
+- `pgcolumnar.partition_create_ahead` and `pgcolumnar.partition_drop_plan` manage time
+  partitions.
+- `pgcolumnar.tier_partition` moves a cold partition to a Parquet file.
+- `pgcolumnar.create_rollup` and `pgcolumnar.refresh_rollup` keep per-bucket aggregates.
+- `pgcolumnar.approx_count_distinct` estimates distinct values, from stored sketches on
+  a column named in `sketch_columns`.
+
 ## Schema changes
+
+- Storage options in `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET (...)`. On
+  PostgreSQL 17 and later, a partition copies its parent's options (#2115).
+- `CREATE INDEX CONCURRENTLY` and `REINDEX CONCURRENTLY`, `ALTER TABLE ... SET
+  TABLESPACE`, and unlogged tables.
 
 - `ALTER TABLE ... ADD COLUMN` on a table that holds rows, with no rewrite. A row
   group that the writer wrote before the column existed carries no chunk for that
@@ -207,11 +236,13 @@ in [limitations](limitations.md#gin-and-brin-are-read-through-bitmap-heap-scans)
   NULL, or the constant default declared with the column. This matches the
   fast-default behavior of a heap table.
 - `pgcolumnar.alter_table_set_access_method(table, method)` converts a table to or
-  from columnar storage. See [limitations](limitations.md) for the PostgreSQL 13
-  and 14 behavior.
+  from columnar storage. The table keeps its identity and the objects that depend on it.
 
 ## Maintenance
 
+- `VACUUM FULL` and `CLUSTER`, and `REPACK` on PostgreSQL 19, rewrite a table as on heap.
+- `pgcolumnar.merge_small_groups(table)` joins runs of small row groups while other
+  sessions read and write.
 - `pgcolumnar.vacuum(table)` rewrites a table's live rows into full row groups,
   combining small row groups, reclaiming deleted-row space, and rebuilding indexes.
   `pgcolumnar.vacuum_full(schema)` does the same across a schema.
@@ -221,7 +252,8 @@ in [limitations](limitations.md#gin-and-brin-are-read-through-bitmap-heap-scans)
   groups. The sort key also compresses better under the RLE and delta encodings. It is a one-time reorder, like `CLUSTER`: rows inserted afterward
   append in insert order until the next call.
 - `pgcolumnar.cluster(table, col [, col ...])` orders the rows by a Z-order
-  (Morton) curve on several numeric columns at once. Point and range filters on
+  (Morton) curve on several columns at once. They can be numbers, dates, times, booleans, `uuid`
+  or text. Point and range filters on
   more than one clustered column then skip more groups. It holds
   `AccessExclusiveLock`, like core `CLUSTER`, so it is an eager bulk operation.
 - `pgcolumnar.cluster_hilbert(table, col [, col ...])` does the same on the
@@ -308,8 +340,9 @@ and writes continue.
   constraints and the exclusion constraints. It therefore cannot leave the table
   in a state that ordinary DML would refuse. The Parquet reader parses the Thrift
   metadata. It reads uncompressed pages and pages compressed with Snappy, GZIP,
-  ZSTD, LZ4_RAW, or BROTLI. It decodes the PLAIN encoding and the dictionary encoding, from
-  data-page version 1 and version 2.
+  ZSTD, LZ4_RAW, or BROTLI. It decodes
+  the PLAIN, dictionary, delta and byte-stream-split encodings, from data-page version 1
+  and version 2.
 - Both directions cover scalar types, one-dimensional arrays, and composite types
   (Arrow List and Struct, Parquet LIST and group), with nulls at every level. The
   functions require a server-file role, `pg_read_server_files` to read or
@@ -318,10 +351,15 @@ and writes continue.
   [SQL reference](sql-reference.md#import-and-export) and the
   [type-coverage table](limitations.md#import-and-export-type-coverage).
 
+- `pgcolumnar.read_arrow(path)` reads an Arrow file without importing it. The Arrow
+  functions read the stream and file formats, including Feather v2.
+- A Parquet export is compressed and dictionary-encoded by default (#2116).
+
 ## Reading external Parquet in place
 
 - `pgcolumnar.read_parquet(path) AS t(...)` reads a server-side Parquet file's
-  rows without importing them. `pgcolumnar.parquet_schema(path)` reports its
+  rows without importing them. It matches columns by name, or by position with
+  `match_by => 'position'`. `pgcolumnar.parquet_schema(path)` reports its
   columns, one row per column `read_parquet` declares, and the PostgreSQL type
   each maps to.
 - The `pgcolumnar_parquet` foreign-data wrapper exposes a Parquet file as a
@@ -335,8 +373,8 @@ and writes continue.
   maximum statistics exclude the query predicate, and it decodes only the columns
   the query refers to. `EXPLAIN ANALYZE` reports the row groups read, skipped, and
   decoded, the columns read, and the number of files.
-  Skipping applies to `column op constant` clauses over integer and
-  floating-point columns; see [limitations.md](limitations.md) for the exact
+  Skipping covers numbers, dates, timestamps and text under byte order. It also uses
+  bloom filters and the page index; see [limitations.md](limitations.md) for the exact
   conditions.
 - Hive-style partitioning. A foreign table that declares `partition_columns`,
   or sets `hive_partitioning 'true'` to infer them, reads a `col=value`
@@ -358,8 +396,8 @@ and writes continue.
 - Every path that reads or writes a Parquet file also accepts an `s3://`,
   `http://`, or `https://` URL. This covers `read_parquet`, `export_parquet`,
   `import_parquet`, `parquet_schema`, the `pgcolumnar_parquet` foreign-data
-  wrapper, and the Iceberg reader. `export_arrow` writes a remote URL too.
-  `import_arrow` reads local files only. The support lives in a separate
+  wrapper, and the Iceberg reader. `export_arrow`, `import_arrow` and `read_arrow` take a
+  URL too. A `gs://` URL reaches Google Cloud Storage. The support lives in a separate
   module, `pgcolumnar_objstore`, loaded on the first remote use.
 - `s3://` requests are signed with AWS Signature Version 4. An `https://` request
   verifies the server certificate when the module is built with OpenSSL. An export
@@ -367,8 +405,9 @@ and writes continue.
   that is visible only when it completes.
 - Credentials come from the server process environment: `AWS_ACCESS_KEY_ID`,
   `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, and
-  `AWS_ENDPOINT_URL`. The `pgcolumnar_parquet` foreign-data wrapper can read them
-  from its server and user mapping instead. The `pgcolumnar_iceberg` wrapper
+  `AWS_ENDPOINT_URL`. With no access key, a web
+  identity token gives temporary credentials (#2123). The `pgcolumnar_parquet`
+  foreign-data wrapper can read them from its server and user mapping instead. The `pgcolumnar_iceberg` wrapper
   always uses the server process environment.
 - `pgcolumnar.objstore_allowed_endpoints` gates every remote scheme. It is empty
   by default, so no host is reachable until an administrator lists it. The
@@ -378,7 +417,9 @@ and writes continue.
 
 ## Apache Iceberg
 
-Read-only support for Apache Iceberg tables at their current snapshot.
+Read-only support for Apache Iceberg tables, at the current snapshot or at one chosen by
+id, time, branch or tag (#2113). `pgcolumnar.iceberg_snapshots` and
+`pgcolumnar.iceberg_refs` list them. Struct, list and map columns read (#2118).
 
 - `pgcolumnar.iceberg_scan(metadata_path) AS t(...)` reads a table given a column
   definition list. It resolves each output column to a schema field id, so a data

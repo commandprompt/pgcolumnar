@@ -40,8 +40,9 @@ SELECT pgcolumnar.alter_table_set_access_method('events', 'pgcolumnar');
 
 ### pgcolumnar.set_options(...) and pgcolumnar.reset_options(...)
 
-Set or reset per-table storage options (row group and vector row limits,
-compression codec and level, encode effort, and the declared `sort_by` key). The
+Set or reset per-table storage options. They cover the row group and chunk group row
+limits, the compression codec and level, and the encode effort. They also cover the
+`sort_by` key, bloom and sketch columns, and the retention. The
 same options can be given in `CREATE TABLE ... USING pgcolumnar WITH (...)`,
 `ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)`, which store them
 through `set_options`. On a partitioned table that uses `pgcolumnar`
@@ -128,7 +129,7 @@ instead.
 ## Maintenance
 
 `vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`,
-`recluster_hilbert` and `compact_rewrite` rewrite row groups. Each reads the
+`recluster_hilbert`, `compact_rewrite` and `merge_small_groups` rewrite row groups. Each reads the
 newest committed rows, and the calling transaction then sees the copies as its
 own. At `REPEATABLE READ` and `SERIALIZABLE`, each one checks first that the
 groups it rewrites are as the transaction's snapshot sees them. Another session
@@ -150,7 +151,8 @@ may not use the table gets that error, and learns nothing about the table.
 ### pgcolumnar.vacuum(tablename regclass, stripe_count int DEFAULT 0)
 
 Compacts a columnar table by combining small row groups and reclaiming space held
-by rows that were deleted or updated. Use it after bulk deletes or updates, or
+by rows that were deleted or updated. It holds `AccessExclusiveLock`, so other sessions
+cannot read the table while it runs. Use it after bulk deletes or updates, or
 after many small load transactions have produced many small row groups.
 
 `stripe_count` is not supported and a non-zero value raises an error. The
@@ -176,8 +178,7 @@ Compacts a columnar table and stores its rows sorted ascending (NULLS LAST) on
 the given columns. Sorted storage makes the per-chunk minimum and
 maximum values tight on the sort columns, and it stops them overlapping.
 Equality filters and range filters on those columns therefore skip more chunk
-groups. Any column with a btree ordering works, and this includes **text**. The
-Z-order `cluster()` takes numeric columns only. Use it for a segment
+groups. Any column with a btree ordering works, and this includes **text**. `cluster()` takes the key types listed under it. Use it for a segment
 key (e.g. `customer_id`, `hostname`) whose values are scattered in insertion
 order but are often filtered on.
 
@@ -427,12 +428,31 @@ table's owner, in a security-restricted operation, whichever role calls it. This
 is what `VACUUM` and `CLUSTER` do, and it covers the maintenance daemon, which
 calls this function as a superuser.
 
-`pgcolumnar.merge_small_groups(tablename regclass, min_fill float8 DEFAULT 0.5)`
-moves rows the same way: it puts every row of each run it merges back into
+### pgcolumnar.merge_small_groups(tablename regclass, min_fill float8 DEFAULT 0.5) returns bigint
+
+Merges runs of small row groups into full ones, and returns the number of groups it
+retired. A group is small when it holds fewer rows than `min_fill` times
+`stripe_row_limit`. A run is merged only when it holds at least that many rows in all:
+75,000 at the defaults. On a smaller table it returns 0; lower `min_fill` to merge there.
+`min_fill` must be above 0 and at most 1.
+
+```sql
+SELECT pgcolumnar.merge_small_groups('events', 0.1);
+```
+
+It moves rows as `compact_rewrite` does: it puts every row of each run it merges back into
 every index. It too runs the table's index expressions and partial-index
 predicates as the table's owner, in a security-restricted operation, whichever
 role calls it. A superuser may call it on any table. See
 [administration](administration.md) for what it merges.
+
+### pgcolumnar.row_lock_mark_usage() and pgcolumnar.row_lock_holder_usage()
+
+Report how full the two shared tables of row locks are. `row_lock_mark_usage` returns
+`entries_in_use` and `overflow_flushes`, against `pgcolumnar.row_lock_marks`.
+`row_lock_holder_usage` returns `relations_counted`, `overflow`, `fast_writes` and
+`prepared_entries`, against `pgcolumnar.row_lock_count_entries`. If `overflow_flushes`
+or `overflow` rises, raise that setting and restart the server.
 
 ### pgcolumnar.truncate(tablename regclass) returns bigint
 
@@ -465,7 +485,8 @@ SELECT pgcolumnar.vacuum_full('public');
 Collects planner statistics for named columns of a columnar table. It reads each
 column once instead of sampling whole rows. **PostgreSQL 18 or later.** On 17 and
 below it raises an error. It writes through `pg_restore_attribute_stats`, which does
-not exist before 18.
+not exist before 18. It needs a superuser at present: the table's owner gets `42501`
+(#2561).
 
 <!-- doc-run: needs: PostgreSQL 18 or later -->
 ```sql
@@ -554,7 +575,7 @@ Reports how much of a table's sorted order is still in place. Returns one row:
 | Column | Type | Meaning |
 | --- | --- | --- |
 | `sort_key` | name[] | The clustering key in effect. It is the key the last ordering rewrite recorded, or the `sort_by` declared by `set_options`, or NULL. |
-| `sorted_kind` | text | How that key is applied: `lexicographic`, `zorder`, or NULL. NULL means the table was never ordered, or was ordered before pgColumnar recorded this. |
+| `sorted_kind` | text | How that key is applied: `lexicographic`, `zorder`, `hilbert`, or NULL. NULL means the table was never ordered, or was ordered before pgColumnar recorded this. |
 | `total_groups` | bigint | Row groups in the table. |
 | `sorted_groups` | bigint | Row groups written by the last ordering rewrite. |
 | `appended_groups` | bigint | Row groups written after it. |
@@ -584,9 +605,9 @@ without ordering it.
 `sort_key` names the columns, not the arrangement. `pgcolumnar.vacuum_sorted`
 sorts on those columns in order. `pgcolumnar.cluster` and
 `pgcolumnar.recluster` arrange the same columns on a Z-order curve, which is not
-a sort on any one of them.
+a sort on any one of them. The `_hilbert` forms use a Hilbert curve.
 
-Read `sorted_kind` to tell the two apart. Before 1.0-alpha3 this function could
+Read `sorted_kind` to tell them apart. Before 1.0-alpha3 this function could
 not report it, and the documented way to read it was `pgcolumnar.storage`. That
 table carries no `GRANT`, so only a superuser could follow that advice.
 
@@ -642,7 +663,8 @@ SELECT minimum, maximum FROM pgcolumnar.column_extent('events', 'ts');
 ### pgcolumnar.maintenance_due(rel regclass, compact_due_fraction float8 DEFAULT 0.2, recluster_due_fraction float8 DEFAULT 0.05)
 
 Reports whether an online maintenance verb is worth running on a table, from its
-statistics alone. It takes no lock and rewrites nothing. This is the policy the
+statistics alone. It takes only `AccessShareLock`, as a `SELECT` does, and
+rewrites nothing. This is the policy the
 `pgcolumnar.autovacuum` daemon consults on each sweep. You can also call it from a
 monitoring query. Returns one row:
 
@@ -757,7 +779,8 @@ each table in the database.
 
 `pg_dump` carries the projection declarations, in
 `pgcolumnar.projection_declaration`, but it cannot carry the projection storage.
-Run this after a logical restore. A second run builds nothing, so it is safe to
+Run this after a logical restore. It needs a superuser at present: the table's owner
+gets `42501` (#2561). A second run builds nothing, so it is safe to
 run at any time.
 
 You no longer need it after a rewrite. `TRUNCATE`, a rewriting `ALTER TABLE`,
@@ -1370,11 +1393,15 @@ FROM pgcolumnar.read_arrow('/tmp/events.arrow')
 ### pgcolumnar.import_parquet(rel regclass, path text) returns bigint
 
 Inserts the rows of a Parquet file at `path` into the existing table `rel`. The
-reader handles uncompressed, Snappy, GZIP, ZSTD, LZ4_RAW, and BROTLI pages, PLAIN and
-dictionary encodings, and data-page versions 1 and 2. `path` may name a single
+reader handles uncompressed, Snappy, GZIP, ZSTD, LZ4_RAW, and BROTLI pages, the
+PLAIN, dictionary, delta and byte-stream-split encodings, and data-page versions 1
+and 2. `path` may name a single
 file, a directory (every `*.parquet` file below it is imported, at any depth),
-  or a glob
-pattern. Returns the number of rows inserted.
+  or a glob pattern. Returns the number of rows inserted.
+
+**Columns bind by position**, not by name as in `read_parquet`. Check that the file's
+columns are in the table's order. The import applies constraints and fires triggers, as
+`COPY FROM` does.
 
 A partitioned table is refused with `42809`, because it has no storage of its
 own. Import into each partition instead.

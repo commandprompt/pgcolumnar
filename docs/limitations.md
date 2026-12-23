@@ -186,16 +186,10 @@ Use ordinary SQL against the table when policies must apply.
 pgColumnar builds from one source tree on PostgreSQL 15, 16, 17, 18, and
 19. Every test suite runs on all five majors. The project validates 19 against 19beta4 and not against a final release. It will
 validate 19 again after the release. It validates 15 through 18 against released
-versions. PostgreSQL 13 and 14 still
-build but are out of the tested matrix.
+versions. PostgreSQL 14 and earlier are not supported, and the extension does not build there.
 
-Three behaviors depend on the major:
+These behaviors depend on the major:
 
-- `ALTER TABLE ... SET ACCESS METHOD` exists on PostgreSQL 15 and later. On 13 and
-  14, `pgcolumnar.alter_table_set_access_method` builds a new table, copies rows,
-  and exchanges the names. This keeps the columns, the defaults, the constraints
-  and the indexes. It does not keep the OID of the original relation. It also
-  does not keep the objects that depend on it, such as views and foreign keys.
 - The read stream prefetch path (`pgcolumnar.enable_read_stream`) is effective on
   PostgreSQL 17 and later. On earlier majors the setting has no effect.
 - To set the access method of a *partitioned* table, you need PostgreSQL 17. On
@@ -225,8 +219,9 @@ check that could refuse such a move. See
 ## Workload and access patterns
 
 - Columnar storage is for data that you mostly append. Updates and deletes
-  operate, but they mark the rows and do not rewrite the data. Only
-  `pgcolumnar.vacuum` makes the space available again.
+  operate, but they mark the rows and do not rewrite the data. `VACUUM` frees a row group for reuse once every
+  row in it is deleted. `pgcolumnar.vacuum`, `VACUUM FULL` and `CLUSTER` also reclaim the
+  space in partly deleted groups and make the file smaller.
 - Point lookups are slower than heap, but much less slow than before. A fetch by
   item pointer finds the group of the row, and it keeps the decoded group for the
   rest of the statement. The cost no longer increases with the position of the row
@@ -322,9 +317,8 @@ It has these constraints.
   counts, even a partial index that no loaded row matches. That includes
   deferrable indexes, indexes on expressions or on more than one column, and
   indexes with INCLUDE columns or NULLS NOT DISTINCT. So does an exclusion
-  constraint of any index type, such as gist. So do invalid unique indexes, such
-  as the one a failed `CREATE UNIQUE INDEX CONCURRENTLY` leaves behind: such an
-  index still checks every insert. A caller without INSERT on the table gets
+  constraint of any index type, such as gist. So does an invalid unique index, such
+  as the one a failed `CREATE UNIQUE INDEX CONCURRENTLY` leaves behind. Drop it first. A caller without INSERT on the table gets
   `42501` first, and a URL gets the refusal for remote files first. A heap
   table with a primary key gets `42809` first, because the function loads no
   heap table with any worker count (#2209). The refusal comes before the
@@ -348,9 +342,10 @@ It has these constraints.
   error. Load such a table with `workers => 1`.
 - A `CREATE INDEX` that starts while the workers open the table waits until the
   load ends. It used to be able to hang the load.
-- For a partitioned target the file must be sorted ascending by the partition
-  key. The key type must be numeric or a date/time type. The function reports an
-  error for a text key and for an unsorted file.
+- For a partitioned target, the rows of each partition must stand together in the file,
+  with the partitions in ascending order. A file sorted by the partition key always meets
+  this. The key type must be numeric or a date/time type. The function reports an
+  error for a text key, and for a file that goes back to an earlier partition.
 - Into a partitioned target, a row that `COPY` refuses before it reads a value
   gets `COPY`'s SQLSTATE and message, behind `pgcolumnar.parallel_copy worker N
   failed:` (#2222). Such a row has bytes that are not valid in the caller's
@@ -363,7 +358,8 @@ It has these constraints.
   `COPY` reads it. The `\.` ends the line, so `1200\.` is the key 1200 (#2260).
   With the line end the rest of the file does not use, such a row gets `COPY`'s
   `22P04`.
-  A file that also has a row out of order is refused for its order (`22000`).
+  A file that also goes back to an earlier partition is refused for its order
+  (`22000`).
   The order is checked before any worker starts.
 - The caller needs membership in the `pg_read_server_files` role and INSERT on
   the target. The file is read on the server host.
@@ -597,8 +593,8 @@ sample sees exactly the rows a sequential scan sees.
   records only the part of its output it can prove is one contiguous ordered
   run. A table reclustered while another session was inserting therefore reports
   more decay than it has. PostgreSQL `CLUSTER` behaves the same way and is also not
-  maintained on insert. An online re-sort for text keys that does not block, and
-  automatic maintenance, are not implemented yet. A sort key is also a trade. It
+  maintained on insert. `pgcolumnar.recluster` sorts again
+  online, text keys included, and the maintenance daemon can run it. A sort key is also a trade. It
   puts the values of one dimension together, and it spreads the other dimensions
   across each chunk group. A query that filters a *different* dimension can
   therefore skip fewer groups than the natural insertion order permits. Sort by
@@ -625,8 +621,8 @@ sample sees exactly the rows a sequential scan sees.
 ## Parallel scans
 
 A columnar scan can run in parallel, and the planner builds a parallel path for
-it. On a wide projection it chooses that path when
-`max_parallel_workers_per_gather` is 4. The decode cost is priced by column
+it. On a wide projection it can choose that path when
+`max_parallel_workers_per_gather` is raised, for example to 4. The decode cost is priced by column
 width, and a parallel plan divides it across workers. At the default of 2 the
 planner still chooses the serial plan for the wide query below.
 
@@ -814,11 +810,11 @@ The answer is the same, and the scan can be slower. A plan made this way is
 replanned once the transaction ends. Before #2291 the planner chose the
 projection, and the scan returned no rows.
 
-A snapshot older than `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`,
-`cluster_hilbert` or a rewriting `ALTER TABLE` reads no rows of the rewritten
-table, with or without a projection. The rewrite writes new row groups under its
-own transaction, which that snapshot cannot see. `test/projections.sh` pins this
-for `pgcolumnar.vacuum`.
+A snapshot older than `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` or
+`cluster_hilbert` cannot read the rewritten table, with or without a projection. The read
+fails with SQLSTATE 40001 (#2298); `test/projections.sh` pins this for
+`pgcolumnar.vacuum`. After a rewriting `ALTER TABLE`, such a snapshot reads no rows and
+gets no error, as on heap.
 
 A declaration can name a column the table no longer has. `ALTER TABLE ... RENAME
 COLUMN` used to leave one behind, and no longer does: the rename is carried into
@@ -920,7 +916,9 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   It writes them at the end of each statement. It also writes them when a nested
   statement that names the table starts, such as a trigger that reads it (#2169).
   From then on, a second writer of the same rows waits for the first, as on a
-  heap. It then gets the `serialization_failure` described above.
+  heap. At `READ COMMITTED` it then acts on the new version of the row. At
+  `REPEATABLE READ` and `SERIALIZABLE` it gets the `serialization_failure` described
+  above.
   Before that fix, a second writer that ran while the nested statement was still
   running did not wait. It committed, and the first writer failed instead.
 - `SERIALIZABLE` works on columnar tables: a write skew between two serializable
@@ -1073,7 +1071,7 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   compacted concurrently`) when a rewrite retires the row group it read. Retry
   it, as with any serialization failure. It happens when the writer read the
   group before the rewrite committed and then deleted in it after the rewrite
-  took its lock. A writer can fail this way on main too. Two cases lead there.
+  took its lock. Two cases lead there.
   Its wait ended at `deadlock_timeout` first. Or it reused a plan without
   planning, a generic plan of a prepared statement or of PL/pgSQL, which skips
   the wait. An `UPDATE` of a table with a unique index gets this `40001` too
@@ -1147,8 +1145,7 @@ heap's conflicts and waits. So do the features that lock rows:
 - Logical replication of `UPDATE` and `DELETE` into a columnar table.
 - A cursor declared `FOR UPDATE`, and `WHERE CURRENT OF` through it.
 
-Row locks need `pgcolumnar` in `shared_preload_libraries`. Without it, a row
-lock fails with `0A000`.
+The extension must be in `shared_preload_libraries`, as for every other feature.
 
 ### Where the results differ from heap
 
@@ -1227,12 +1224,11 @@ committed update at `READ COMMITTED`. `currtid2()` returns the ID of the newest
 version too. At `REPEATABLE READ` both raise `40001` for a row another session
 changed.
 
-One case differs from heap, because no forward pointer is recorded:
+One case differs from heap, because a positioned change does not follow a rewrite:
 
 - Another session, or the maintenance daemon, can rewrite the table while the
   cursor is open. `pgcolumnar.compact_rewrite` and `pgcolumnar.recluster` do not
-  wait for an open cursor, and they move every row they rewrite without a
-  forward pointer. At `READ COMMITTED` the positioned `UPDATE` then changes
+  wait for an open cursor, and they move every row they rewrite. At `READ COMMITTED` the positioned `UPDATE` then changes
   nothing, and the row keeps its value. At `REPEATABLE READ` it raises `40001`.
   Heap's `VACUUM FULL` waits for the cursor instead. In the cursor's own session
   these verbs are refused while the cursor is open.
@@ -1251,8 +1247,9 @@ group, and no transaction adds rows to another transaction's row group. So:
 
 - `xmin` is the ID of the transaction that wrote the row. A row written in a
   savepoint reports the subtransaction's ID, as on heap.
-- `xmax`, `cmin` and `cmax` are always 0. Columnar never locks a row version or
-  replaces one in place, and it keeps no command ID for a row. So `DELETE ...
+- `cmin` and `cmax` are always 0, because columnar keeps no command ID for a row.
+  `xmax` of a stored row reads 0. `RETURNING xmax` gives the transaction's own ID when
+  an `UPDATE` changed a row that the same transaction had locked, as on heap. So `DELETE ...
   RETURNING xmax` gives 0, where heap gives the ID of the deleting transaction.
   `INSERT` and `UPDATE ... RETURNING xmin` give the writer's ID, as on heap.
 
@@ -1280,7 +1277,8 @@ such a check matches no row, and the application reads the row again.
 A scan prunes chunk groups and vectors by reading zone maps. It can only do that
 for an operator it can place in an ordering. The scan resolves the operator
 through the column type's **btree** operator family. It then accepts the five
-btree strategies: `<`, `<=`, `=`, `>=` and `>`.
+btree strategies: `<`, `<=`, `=`, `>=` and `>`. An `IN` list, `= ANY (array)` and
+`LIKE 'prefix%'` under byte order prune through them too.
 
 Everything else is filtered after the values are decoded. The rows returned are
 correct either way. What differs is how much the scan reads to find them.
@@ -1292,7 +1290,7 @@ order, so the zone maps would not bound the rows. A `timestamptz` column compare
 with a `timestamp` constant still skips, and so does a comparison of two values of
 one type.
 
-Range overlap (`&&`) and containment (`@>`) are the exception. They prune through
+Range overlap (`&&`) and containment (`@>`) are another exception. They prune through
 a second path. Those operators belong to GiST operator families rather than
 btree. The scan resolves them through the range type's default GiST opclass, and
 answers them from a statistic the btree minimum and maximum cannot supply.
@@ -1358,7 +1356,8 @@ What is different from heap:
   ERROR:  columnar: partial-range index build is not supported
   ```
 
-  A second call returns 0 and the range is still unsummarized. Do not read that 0
+  Each call fails on one range more. After the last one, a call returns 0 and the
+  ranges are still unsummarized. Do not read that 0
   as a repair. A bitmap scan includes every unsummarized range whole and rechecks
   its rows. So answers stay correct, but those ranges are read in full. In one
   measurement, 40,000 rows were written after an empty table's BRIN index was
@@ -1468,25 +1467,23 @@ The vectorized aggregate path covers one ungrouped shape. That shape is
 `SELECT agg(col) FROM t [WHERE ...]`, on one relation or a unique-key inner
 Hash Join, with no grouping.
 
-The target list may contain expressions over those aggregates. `count(*)::text`,
-`avg(a)+avg(b)`, `round(avg(a), 2)` and `max(a)-min(a)` all take the path. What
-matters is that every aggregate in the list is a supported one, not that the list
-holds nothing else. The
-path also needs each aggregate, each column type and each filter clause to be
-supported. The supported set is:
+By default the path takes only an aggregate that stored metadata can answer, with no
+`WHERE` clause. Set `pgcolumnar.enable_ungrouped_vector_agg` to `on` for the rest of
+the shapes below. It is `off` by default.
+
+The target list may contain expressions over the aggregates, such as `count(*)::text`
+or `round(avg(a), 2)`. Every aggregate in the list must be a supported one:
 
 - `count`, which includes `count(*)` and `count(col)`.
-- `sum` and `avg` on `smallint` and `integer` columns.
+- `sum` and `avg` on integer and floating-point columns.
 - `min` and `max` on any type that has a default ordering.
-- `WHERE` clauses that are conjunctions of simple `column op const` comparisons.
 
-Each other query uses the scalar plan and stays correct. These include `sum` or
-`avg` on `bigint`, `numeric` or floating point. They also include these:
+Each other query uses the scalar plan and stays correct. These include:
 
+- `sum` and `avg` on `numeric` (#785)
 - ordered-set aggregates and string aggregates
 - aggregates with `DISTINCT`
-- `GROUP BY` (unless the opt-in grouped path below is enabled) and `HAVING`
-- filters that are not simple
+- `GROUP BY` (which has its own path, below) and `HAVING`
 - joins other than a unique-key inner Hash Join
 - a reference to a whole row or to a system column
 
@@ -1504,9 +1501,8 @@ bounds it, and so do the time buckets for a time-bucket key. It covers
 `SELECT <keys>, agg(col) ... [WHERE ...] GROUP BY <keys>` on one columnar
 relation. Each key must be non-volatile, hashable, and computable from that
 relation. A collatable key must use a deterministic collation. Each output must
-be a supported aggregate or a bare key reference. This path also accepts `sum`
-and `avg` on `bigint`, `numeric`, and floating-point columns, which the ungrouped
-path rejects. `pgcolumnar.groupagg_max_groups` caps the group count, default
+be a supported aggregate or a bare key reference. This path also accepts `sum` and `avg` on
+`numeric` columns, which the ungrouped path rejects. `pgcolumnar.groupagg_max_groups` caps the group count, default
 1,000,000. The cap is checked again at execution against the real count. A
 plan made before the cap was lowered, or before the table grew past it, does not
 error there. A partial node hands its groups to a core `Finalize HashAggregate`
@@ -1609,8 +1605,8 @@ into the table. It also records the table's declared projections again, empty. U
 declared projection. Indexes are unlogged too and come back empty.
 
 As on heap, a physical standby does not receive an unlogged table's rows and
-cannot read the table. `ALTER TABLE ... SET TABLESPACE` is still refused for a
-columnar table, unlogged or not (#2102).
+cannot read the table. `ALTER TABLE ... SET TABLESPACE` moves either
+kind of table (#2102).
 
 ## Statements made only of storage options
 
@@ -1720,24 +1716,9 @@ The `create_with_options` suite checks the event-trigger part.
   now fails, while `pg_upgrade` skips the check (`test/pg_upgrade.sh` holds
   that).
 
-  A columnar table can be the **target** of logical replication, with one
-  restriction. An INSERT-only publication works end to end. The initial table
-  sync and streamed inserts both use paths that take no row lock. A heap table
-  on the publisher can therefore be mirrored into a columnar table on the
-  subscriber. This suits append-only fact tables and event logs.
-
-  A publication that carries UPDATE or DELETE does not work, and the failure is
-  permanent rather than temporary. Applying either one requires a row lock,
-  which columnar storage does not support. PostgreSQL does not advance the
-  replication origin when a transaction fails to apply. The subscription
-  therefore retries the same transaction indefinitely, roughly every five
-  seconds. No later change is applied and the mirror stops at that point.
-
-  Create the publication with `publish = 'insert'` when the target is columnar.
-
-  ```sql
-  CREATE PUBLICATION p FOR TABLE t WITH (publish = 'insert');
-  ```
+  A columnar table can be the **target** of logical replication. Inserts, updates and
+  deletes all apply (#2095). A heap table on the publisher can therefore be mirrored
+  into a columnar table on the subscriber.
 
   **This is a decision and not an open item.** pgColumnar uses only the WAL
   mechanisms and record types that PostgreSQL already defines. A decodable
@@ -1751,10 +1732,6 @@ The `create_with_options` suite checks the event-trigger part.
   Tests pin both halves. `test/logical_decoding_source.sh` asserts that a
   columnar table emits nothing. `test/logical_decoding_cdc_recipe.sh` asserts
   that the capture recipe works and decodes.
-
-  Updates and deletes are then skipped by design and the subscription keeps
-  running. If a subscription is already wedged, the error in the subscriber log
-  names this restriction and the option above.
 
   To capture changes from a columnar table today, use a row trigger that writes
   to a heap table and decode that. The recipe is in
@@ -2007,12 +1984,14 @@ not raise an error of its own for this case.
 
 A remote export holds one multipart part in memory. `pgcolumnar.objstore_part_size`
 is at most 512 MiB, because PostgreSQL caps one allocation at 1 GiB. S3 sets its own
-limits, which pgColumnar does not check:
+limits, which pgColumnar checks before it uploads past them:
 
-- Each part but the last must be at least 5 MiB. The test suites use smaller parts
+- Each part but the last must be at least 5 MiB. Against AWS S3, Google Cloud Storage
+  and Cloudflare R2, a smaller part size is refused with `22023`. The test suites use smaller parts
   against a local test server; against S3, keep the setting at `0` (8 MiB) or at
   5242880 and above.
-- An upload holds at most 10000 parts. At the default 8 MiB part, that is an object
+- An upload holds at most 10000 parts. An export that needs more is refused with
+  `54000`. At the default 8 MiB part, that is an object
   of about 78 GiB. Raise the part size for a larger export.
 
 ## Compression codecs
@@ -2373,15 +2352,17 @@ carry:
 - A file exported by 1.0-alpha2 or earlier carries no statistics. Nothing
   rewrites it in place. Export it again to make it skippable.
 
-This exporter writes every `numeric` as a byte-array DECIMAL, so a `numeric`
+This exporter writes a `numeric(p,s)` with `p` up to 38 as a byte-array DECIMAL, and any
+other `numeric` as text. So a `numeric`
 column in a file we wrote never skips. Another writer may store the same column
 as an INT32 or INT64 DECIMAL, which does skip.
 
 ## Reading Apache Iceberg
 
-The Iceberg read surface (`iceberg_scan`, `iceberg_data_files`, the
-`pgcolumnar_iceberg` foreign-data wrapper, and the REST catalog client) reads a
-table at its current snapshot. It has these limits:
+The Iceberg read surface is `iceberg_scan`, `iceberg_data_files`, the
+`pgcolumnar_iceberg` foreign-data wrapper, and the REST catalog client. It reads a
+table at its current snapshot, or at one chosen by id, time, branch or tag. It has
+these limits:
 
 - The metadata, manifests, and manifest lists are written by whoever authored the
   table. They are input without trust, parsed by code this project wrote. An
@@ -2466,9 +2447,9 @@ table at its current snapshot. It has these limits:
   parsed. A document under both limits can still cost a few hundred MB: 990,000
   empty arrays cost about 250 MB. Each unexpired snapshot adds 3 objects and
   arrays and 21 values to a metadata file that pyiceberg 0.12.0 writes. So the
-  defaults refuse a table with more than about 333,000 unexpired snapshots. A
-  superuser can raise `pgcolumnar.iceberg_json_max_containers` and
-  `pgcolumnar.iceberg_json_max_values` to read one; see the
+  defaults allow about 333,000 unexpired snapshots. The fixed cap of 64 MiB on the
+  metadata file is usually reached first, near 120,000. No setting raises that cap. A
+  superuser can raise the other two; see the
   [configuration reference](configuration.md#iceberg-metadata).
 - A struct, list or map column reads into a composite or array type (#2118),
   with at most one repeated level on any path. A list of lists, a list of maps
@@ -2497,7 +2478,8 @@ table at its current snapshot. It has these limits:
 - The reader does not write or commit to an Iceberg table, and it does not
   create or delete branches or tags. It reads any snapshot by id, time, branch
   or tag (#2113), but not the changes between two snapshots. It does not prune
-  files written under an older partition spec; it reads them in full. The REST
+  files written under an older partition spec by partition. Column bounds still prune
+  them. The REST
   catalog has no `iceberg_snapshots` or `iceberg_refs` form of its own. Pass
   `iceberg_rest_table_location(...)` as the path instead. That read uses the
   server's own credentials, not vended ones. There is no REST foreign table, so

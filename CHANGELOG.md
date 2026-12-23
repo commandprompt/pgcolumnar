@@ -121,7 +121,6 @@ true until the next version shipped.
   prints `Row Groups Skipped by Bloom Filter` and `Pages Skipped` when a filter
   or a page index was read. docs/limitations.md, docs/sql-reference.md.
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
-
 - `pgcolumnar.create_rollup` and `refresh_rollup` accept a partitioned table
   whose partitions are all columnar (#2112). A refresh folds each partition's
   new row groups and reads only the partitions that have them. A partition that
@@ -148,7 +147,6 @@ true until the next version shipped.
   rows early (#1360), `pgcolumnar.row_group.source_xmin` records the writer, as
   it records the source of a rewrite's rows (#2166). docs/limitations.md.
   `test/system_columns.sh` and `test_system_columns.py`.
-
 - `export_arrow` writes the Arrow IPC file format, `read_arrow` reads an Arrow
   file in place, and `import_arrow` and `read_arrow` read from object storage
   (#2121). The export wrote the stream format only, which
@@ -200,7 +198,6 @@ true until the next version shipped.
   refusal arms for these layouts now assert the values import, and its type matrix
   expects the large layouts where it expects their 32-bit ones; the Arrow fuzzer's
   corpus gains large, view and run-end encoded seeds.
-
 - `import_arrow` reads Arrow files whose record-batch bodies are compressed with
   `LZ4_FRAME` or `ZSTD`, and dictionary-encoded columns (#2117). Both were refused
   with 0A000, so the default output of `pyarrow.feather.write_feather`
@@ -225,7 +222,6 @@ true until the next version shipped.
   from `test/arrow_codec_fixtures.py`; `arrow_import`'s two refusal arms now
   assert the values import; the Arrow fuzzer's corpus gains compressed and
   dictionary seeds.
-
 - `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
   CONCURRENTLY` work on a columnar table (#2099). Each raised `columnar: concurrent
   index validate is not supported yet` and left an invalid index behind (a `_ccnew`
@@ -251,7 +247,6 @@ true until the next version shipped.
   leaves. `test/index_concurrently.sh` and `test_index_concurrently.py`;
   `am_contracts` now pins a valid index from `CREATE INDEX CONCURRENTLY` where it
   pinned the refusal.
-
 - Hive partition columns are inferred from the path, by `read_parquet` and the
   Parquet foreign table (#2107, the 1.0-alpha6 roadmap item). Over a tree written
   as `year=2024/region=eu/part-0.parquet`, a `region` declared in the column list
@@ -281,7 +276,6 @@ true until the next version shipped.
   docs/limitations.md, docs/how-to.md, docs/features.md, the roadmaps.
   `test/parquet_hive_partitioning.sh` and `test_parquet_hive_partitioning.py`,
   compared by md5 with pyarrow's own dataset read of the tree.
-
 - `pgcolumnar.parallel_copy` reads CSV and takes `COPY`'s options (#2110). It
   read COPY text format only, so a CSV file that `COPY ... (FORMAT csv)` loads
   failed on its first row, and a file with a header line could not be loaded.
@@ -370,7 +364,6 @@ true until the next version shipped.
   design/ROADMAP.md. `test/vacuum_full.sh` and `test_vacuum_full.py`;
   `native_repack` now asserts REPACK works, and `rewrite_storage_oid` asserts that
   VACUUM FULL and CLUSTER rewrite and keep the storage row on the table.
-
 - Storage options in `CREATE TABLE ... USING pgcolumnar WITH (...)`,
   `ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)`, and a
   partitioned parent's defaults for its new partitions (#2115). All nine options
@@ -404,7 +397,6 @@ true until the next version shipped.
   docs/sql-reference.md. `test/cluster_key_types.sh` and
   `test_cluster_key_types.py`; `native_cluster` now checks the refusal with a
   `jsonb` key.
-
 - `ALTER TABLE ... SET TABLESPACE` moves a columnar table (#2102). It raised
   `relation copy (ALTER TABLE SET TABLESPACE) is not supported yet` for every
   columnar table, even an empty one, so `ALTER TABLE ALL IN TABLESPACE` failed too
@@ -483,7 +475,6 @@ true until the next version shipped.
   method that visits blocks out of order reads a row group again each time it
   comes back to it, which docs/limitations.md quantifies. `test/tablesample.sh`
   and `test_tablesample.py`, which used to pin the error, now pin the sample.
-
 - `pgcolumnar.objstore_pin_reads`, a new setting, turns off the version pin of a
   remote read (#1866). It is on by default. Since #1805 a remote read sends the
   HEAD's ETag as `If-Match`, so a server whose ETag changes on every request for
@@ -492,7 +483,6 @@ true until the next version shipped.
   again. The read can then mix two versions of an object overwritten with the
   same length. docs/configuration.md and docs/limitations.md.
   `test/objstore_http_read.sh` and `test_objstore_http_read.py`.
-
 - `pgcolumnar.export_group_bytes`, a new setting, caps the bytes `export_parquet`,
   `export_arrow` and `parallel_export_parquet` buffer for one Parquet row group or
   Arrow record batch (#1811). It is 256 MiB by default, which is also its maximum,
@@ -529,7 +519,6 @@ true until the next version shipped.
   time zone. A partition moved to Parquet by `tier_partition` is dropped as a
   foreign table, and its file stays.
   `test/partition_lifecycle.sh` and `test_partition_lifecycle.py`.
-
 - A `pgcolumnar.expire` that has nothing to retire now answers from the
   retention column's extent in one index lookup, instead of one zone-map probe
   per row group (#1310). Most passes of the maintenance daemon are such passes. When
@@ -537,7 +526,6 @@ true until the next version shipped.
   `expire` decides group by group as before. Measured as zone-map scans for a
   no-op `expire` over 50 groups: 50 before, 0 after. `test/ttl_expire.sh` and
   `test_ttl_expire.py`; `ttl_expire` now enters the mutation ledger.
-
 - The planner's estimate of how many time buckets a `GROUP BY date_trunc(...)`
   or `date_bin(...)` produces now reads a per-column extent
   (`pgcolumnar.column_extent`) in one index lookup, instead of every row group's
@@ -552,7 +540,6 @@ true until the next version shipped.
   - **Inspection:** `pgcolumnar.column_extent(rel, col)` shows the bound.
   - **Tests:** `test/column_extent.sh` and an independent
     `test_column_extent.py`.
-
 - Approximate distinct counts and percentiles over columnar tables are tested
   with the `hll` and `tdigest` extensions (#1296 phase 2), and a how-to section
   states the tested versions: hll 2.19 on PostgreSQL 15 to 18 (it does not build
@@ -600,7 +587,6 @@ true until the next version shipped.
   `test/timeseries_recipes.sh` and an independent `test_timeseries_recipes.py`
   read each recipe from the document and hold it to a reference computed another
   way, over a fixture with leading, inner and trailing gaps and an all-NULL hour.
-
 - `test/format_downgrade.sh` and `test_format_downgrade.py` test #1137's promise
   with both real libraries. They build `v1.0-alpha4`, write with it, upgrade to the
   tree under test, write again, and then put the alpha4 library back under the
@@ -612,7 +598,6 @@ true until the next version shipped.
   pytest twin runs in CI on every major. It fetches the tag when the checkout is
   shallow, and it puts the install prefix back exactly: same files, same bytes,
   same mtimes.
-
 - `native_agg.sh` and a new `test_native_agg.py` test that `max(ts)` and `min(ts)`
   over `timestamptz` read no data (#1293). The suite proved that the metadata node
   is chosen and that the answer matches heap, but a build that kept the node and
@@ -736,7 +721,6 @@ true until the next version shipped.
   partition that a view, a policy, its own trigger or its own foreign key
   depends on. A path a foreign table in the database reads is refused; a retry
   over a failed attempt's file is allowed.
-
 - Three object-storage and row-group behaviours that the docs state now have
   checks (#1887). `iceberg_current_snapshot` reads an `s3://` metadata file
   (`test/iceberg_objstore.sh`). A role with no user mapping reads through a
@@ -745,8 +729,168 @@ true until the next version shipped.
   on an int2 column, an int8 constant on an int4 column, a float8 constant on a
   float4 column and a date constant on a timestamp column each skip row groups
   (`test/parquet_skip_cross_type.sh`). Each has a pytest twin.
+- A nightly sweep that refuses a check vanishing when an optional capability is
+  absent (#1185). `test/capability_sweep.sh`, twelve checks.
+
+  A suite that runs fewer checks because a capability is missing reads exactly
+  like a suite that has fewer checks. The accounting reconciles what ran against
+  what was recorded, so a block that records nothing when it does not run is
+  invisible by construction. Measured on `arrow_import.sh` before #1159 fixed it:
+
+  ```
+    with pyarrow     72 passed + 0 failed + 0 unrunnable + 0 skipped   PASSED
+    without          16 passed + 0 failed + 0 unrunnable + 0 skipped   PASSED
+  ```
+
+  **The invariant is not that the name sets must match.** Measured over all 30
+  pyarrow suites, 25 decline as a whole with one failure record and nothing else
+  runs. That is loud, and it is not this defect. A guard demanding equality would
+  refuse 25 correct suites, and a guard that refuses correct code gets switched
+  off and takes its rule with it. So: either the absent run records every name the
+  present run does, or it records a refusal.
+
+  ```
+    A  names preserved, a skip under each arm's own name     5
+    B  loud refusal: one FAIL record, nothing else ran      25
+    C  SILENT LOSS                                           0
+  ```
+
+  Both directions are driven. Putting one suite back into category C gives
+  `got [1] want [0]` and names it in the log, while the 25 category-B suites stay
+  classified as refusals in the same run -- so the guard is known not to fire on
+  correct code as well as known to fire on the defect.
+
+  **Emptying the mask reddens three arms**, which is the one that matters: a
+  failed mask makes both runs the present run, every name set matches trivially,
+  and the sweep passes having compared nothing. Its pass and its vacuity are
+  otherwise indistinguishable.
+
+  It runs as its own nightly job rather than as a registered suite. Two runs of 30
+  suites is 224 seconds, a nightly cost rather than one every pull request pays,
+  and it would otherwise nest inside a runner that already runs six suites at
+  once. It is not behind `PGC_SKIP_TIMING`: `ci.yml` and `nightly.yml` both set
+  that, so a guard behind it never runs anywhere.
+
+  Two things it had to learn about itself. It excludes itself from the population
+  it sweeps -- it names pyarrow in its own shim, so the first run swept itself, one
+  recursive call per suite. And it derives the population with `grep -c` rather
+  than `grep -q`, which under `pipefail` closes the pipe on `sed` and drops a
+  different file each run: measured at 30, 29, 29, 29, 30 over one unchanging tree.
+- `ttl_expire` ships in both harnesses (#1188).
+
+  `pgcolumnar.expire` is the one function in the tree that DELETES ROWS, so a wrong
+  answer there loses data rather than reporting a wrong number. It had a shell suite
+  and no pytest twin, which is the worst place in the corpus for single-harness
+  coverage.
+
+  `test/pytest/test_ttl_expire.py` asserts all 51 of the shell suite's properties:
+  the straddling group that constrains the feature, a live NULL the zone map's
+  maximum cannot speak for, a deleted NULL that must stop pinning its group forever,
+  the index-only scan over a group `expire` removed without touching the delete
+  vector, the `date` rounding, and the session-zone cutoff.
+
+  **Two substitutions, both asserted rather than assumed.** The shell suite bakes
+  `pgcolumnar.stripe_row_limit=1000` into the cluster config before the postmaster
+  starts; this corpus has one connection, so it uses per-table
+  `set_options(..., stripe_row_limit => 1000)` and pins the resulting group count on
+  every fixture. `ALTER DATABASE ... SET` becomes a session `SET`, and the plan it is
+  meant to produce is asserted. A procedural substitute for a structural guarantee
+  can fail silently where the original cannot.
+
+  **Measured, not argued.** Changing the retire decision to read a group's `minimum`
+  instead of its `maximum` is the data-loss implementation, and it reddens the
+  straddle arm in both halves: `NO row still inside the retention was dropped: got
+  [3000] want [3560]`. Removing the live-NULL guard reddens two tests; neutering the
+  deleted-NULL arm reddens one. Each mutation was asserted to match its anchor
+  exactly once and to compile, the `.so` moved and returned, and the source was
+  restored byte-identical.
+
+  The issue asked for 43 checks. The suite runs 51: a `^check "` sweep anchored at
+  column 0 misses four call sites indented inside the timezone loop, and those four
+  interpolate the zone into the check name, so 47 call sites yield 51 runtime names.
+  The suite's own `checks run:` line is what settles it.
+- Range columns prune on overlap and containment (#1144).
+
+  A zone map recorded `minimum` and `maximum` only. Those are the range type's own
+  btree ordering, which sorts by lower bound and then upper bound, so the largest
+  range is not the one reaching furthest right. A chunk holding `[1,2)` and
+  `[3,100)` has the same `maximum` as one holding `[1,2)` and `[3,4)`. Neither
+  `&&` nor `@>` could be answered from that, so both read every chunk group.
+
+  `zone_map` gains `max_upper`, the greatest upper bound in the unit. It is a
+  `bytea` with three states, because two cannot express what a reader needs:
+
+  | value | meaning | pruning |
+  | --- | --- | --- |
+  | NULL | no summary was recorded | do not prune |
+  | zero length | the unit holds a range unbounded above | do not prune |
+  | any other length | the bound, in the element type's encoding | may prune |
+
+  Every row written before this column existed reads as NULL, so an upgraded
+  install prunes nothing until its data is rewritten, and never prunes wrongly.
+
+  Measured on 200,000 rows in 20 chunk groups, `tstzrange` over three months:
+
+  | fixture | groups read, before | groups read, after |
+  | --- | ---: | ---: |
+  | clustered on the range | 20 | 1 |
+  | scattered | 20 | 20 |
+
+  The scattered result is the documented one, not a shortfall. Every group holds
+  a bound near the maximum, so no summary can exclude any of them.
+  `docs/limitations.md` states which predicates prune and which do not.
+
+  The column is added in `pgcolumnar--1.0-alpha4--1.0-alpha6.sql` and in
+  `pgcolumnar--1.0-alpha6.sql`, so a fresh install and an upgraded one converge.
+  `test/native_upgrade_converge.sh` is what asserts that.
+- `pgcolumnar.expire` accepts a `date` retention column (#1135).
+
+  `ttl_column` took `timestamp` or `timestamptz` only. `date` is not an unsupported
+  type in that file: the same source handles `DATEOID` in its zone-map key and
+  sortability paths. Only the retention cutoff refused it, and a date
+  partition key is an ordinary shape for the retention case the feature exists to
+  serve.
+
+  The cutoff is computed in the column's own type, as the two existing arms are. For
+  `date` that means truncating. No date-minus-interval yields a date, because
+  PostgreSQL's `date_mi_interval` returns a timestamp. **Truncation is load-bearing
+  even for a whole-day interval**, because the cutoff is measured from the current
+  instant rather than from midnight:
+
+  | | value |
+  | --- | --- |
+  | `now() - interval '3 days'` | `2026-09-19 00:47:25` |
+  | truncated to a date | `2026-09-19` |
+  | `CURRENT_DATE - interval '3 days'` | `2026-09-19 00:00:00` |
+
+  A row dated `2026-09-19` is midnight, so it falls before the untruncated cutoff and
+  survives the truncated one. Truncation therefore moves the cutoff earlier by the
+  current time of day. It keeps a row up to a day older than the retention window
+  rather than dropping one younger. That is the direction to err in for a function
+  whose failure mode is deleting data.
+
+  `test/ttl_expire.sh` pins the rounding with an arm that reddens when the cutoff
+  moves a day. Its fixture puts 1,000 rows exactly on the cutoff.
+
+  **The cutoff is the calling session's date, not the server's.** `expire` converts
+  the current instant through the session's `TimeZone`. Two sessions can therefore
+  retire different groups. Take a three-day retention with the server at
+  `2026-09-22 03:21+00`. A `UTC` session cuts at `2026-09-19` and retires three
+  groups of the six. A `Pacific/Midway` session cuts at `2026-09-18` and retires
+  two. The
+  behaviour is inherited rather than introduced: `timestamptz` is zone-independent,
+  and the `timestamp` arm already converts through the session zone. What changes
+  is the granularity, from hours to a whole day of rows. Found by @OffgridwithJD
+  reviewing this change, documented in `docs/sql-reference.md`, and pinned by an
+  arm that runs `expire` under two zones.
 
 ### Changed
+- The docs are checked against the code for `1.0-alpha6`. About 400 claims were run or
+  read against the source, and some 60 were corrected. The largest corrections: a columnar
+  table can receive replicated updates and deletes, a waiting `UPDATE` at `READ
+  COMMITTED` acts on the new row version, and filtered ungrouped aggregates are
+  vectorized only with `pgcolumnar.enable_ungrouped_vector_agg` on. PostgreSQL 13 and
+  14 are no longer listed as building. `docs/features.md` now lists what this release adds.
 - The next release is `1.0-alpha6`, and there is no `1.0-alpha5` release.
   `1.0-alpha5` was only the version marker of the development tree and was never
   tagged. The install script and the `1.0-alpha4` upgrade script are renamed, and
@@ -755,7 +899,6 @@ true until the next version shipped.
   A database whose extension was built from the development tree reports
   `1.0-alpha5`. No upgrade script starts there, so `ALTER EXTENSION pgcolumnar
   UPDATE` fails in it. Published versions are not affected.
-
 - **At READ COMMITTED, an `UPDATE`, `DELETE` or `SELECT ... FOR <mode>` that
   waited for another transaction's `UPDATE` of the row acts on its new version,
   as on heap (#2425).** It rechecks its `WHERE` against the new version
@@ -797,7 +940,6 @@ true until the next version shipped.
   table's buffers 3 times instead of 2008. An unlogged table is never cached,
   because crash recovery changes its storage id in place. New suite
   `storage_id_cache`, and two arms in `unlogged`.
-
 - **`read_parquet` and the `pgcolumnar_parquet` foreign table bind declared
   columns to file columns by name, not by position (#2109).** Each column of
   the column definition list, or of the foreign table, binds the file column of
@@ -842,6 +984,8 @@ true until the next version shipped.
   columns match by position, and that a narrower `numeric` rounds as a cast to
   it does, with no error, as docs/sql-reference.md already stated (#1790). Both
   behaviours have a check. Test and docs only.
+
+  **Later in this release:** Since #2109, `read_parquet` binds columns by name unless `match_by` says otherwise.
 - `test/index_only.sh` and `test_index_only.py` read each race arm's count three
   ways (#2171). #2059 asks that an index-only scan, a plain index scan and a seq
   scan give the same count after the race, and the arms read only the
@@ -941,7 +1085,6 @@ true until the next version shipped.
   rewrites, the export sink, the Thrift, FlatBuffers and Parquet-codec readers, the
   object-store module and rollups. `test_architecture_map.py` holds the map to the
   tree.
-
 - The nightly's ledger gate compares the ceiling against the commit's parent
   (#1104). On the `v1.0-alpha4` tag push every major went red with no suite
   failing: the gate found no prior ceiling, because a tag checkout has no
@@ -1061,7 +1204,6 @@ true until the next version shipped.
   reached. The `Finalize` is priced as
   free, measured on #1300: 0.97 to 1.02 of the bare node's runtime from 10 to 1M
   groups, so no plan choice changes.
-
 - **A Parquet timestamp read into the other PostgreSQL timestamp type is
   converted in the session's time zone.** The reader ignored the file's
   `isAdjustedToUTC` flag. A wall-time column read into `timestamptz` was taken as
@@ -1075,7 +1217,6 @@ true until the next version shipped.
   other timestamp type: its partition values are in the source's type, so they
   no longer bound the converted rows.
   `test/parquet_timestamp_zone.sh`, `test/iceberg_fdw.sh` and their twins.
-
 - `GROUP BY` is vectorized by default (#1292).
   `pgcolumnar.enable_group_vectorization` is now `on`. The planner takes the
   grouped path only when an upper bound on the group count is within
@@ -1093,7 +1234,6 @@ true until the next version shipped.
   pins the grouped path off, because it tests the ungrouped fold. The docs said
   the path took only plain columns and `count`, `sum` and `avg`; it also takes
   `date_bin`, `date_trunc`, `min` and `max`.
-
 - The planner estimates the number of groups for a time-bucket key from the
   table's own data (#1292). `GROUP BY date_trunc(unit, ts)` and, newly,
   `GROUP BY date_bin(stride, ts, origin)` were estimated near the row count
@@ -1105,7 +1245,6 @@ true until the next version shipped.
   the first step towards turning the vectorized grouping path on by default.
   A `timestamp` constant compared against a `timestamptz` column still does not
   set the range.
-
 - Five selftest parts and `rewrite_storage_oid` no longer hold a check that has
   never been red (#1236). Nine checks now carry a mutation that reddens them,
   each measured on all five majors: 570's fold arm, two in 290, one in 560, three
@@ -1119,7 +1258,6 @@ true until the next version shipped.
   arm's comment strip with a raw read left all 1213 selftest checks green on
   every major. The owner decided on 2026-10-12 that such checks are renamed, not
   kept as arms or deleted.
-
 - Four more suites, `catalog_delete_index`, `catalog_plan_index`,
   `projection_scan_cost` and `projection_parallel`, no longer hold a check that
   has never been red (#1236). Nine arms and two premises now carry a mutation
@@ -1209,7 +1347,6 @@ true until the next version shipped.
   if it records a SKIP naming the capability, and `silent` must still be zero.
   The sweep now also asserts that the suites that decline are exactly the ones
   whose code calls `pgc_skip pyarrow`.
-
 - `test/pytest/README.md` now names all four registries a new pytest test has to
   be entered in, and which of them a local run can catch. Adding one test reddens
   CI from `expected_tests.txt`, `TESTS.md`, the ledger plus its budget, and
@@ -1269,6 +1406,487 @@ true until the next version shipped.
   on every version. `maintenance_runs_as_owner` expected the
   caller's path on 15 and 16 and failed in the nightly run; it now expects the
   pin on every version (#2511).
+- A columnar `MATERIALIZED VIEW` may now hold per-table options, and `DROP`
+  clears them (#1265). `pgcolumnar.set_options` and `pgcolumnar.reset_options`
+  accept one; the drop hook deletes its options row.
+
+  **The three sites move together, and that is the whole point.** Before this
+  change `set_options` refused a matview, `reset_options` refused it, and the
+  drop hook returned early for anything that was not an ordinary table. Widening
+  only the two SQL guards would have let a row be recorded that nothing could
+  ever clear. Measured on all five majors before the fix, with an options row
+  planted directly on a columnar matview:
+
+  ```
+    PG15 PG16 PG17 PG18 PG19    matview rows after DROP   1  (orphan)
+    PG15 PG16 PG17 PG18 PG19    control: table after DROP 0  (cleaned)
+  ```
+
+  The control is what identifies the hook rather than the guard: an ordinary
+  columnar table in the same run cleaned up correctly.
+
+  **The hook tests two relkinds, not `RELKIND_HAS_STORAGE`.** That macro also
+  admits indexes, sequences and toast relations, none of which can carry
+  pgcolumnar options. A partitioned table stays refused by all three sites: it
+  holds no rows of its own, so an option set on it could never be read.
+
+  **`CREATE MATERIALIZED VIEW ... USING pgcolumnar` needs no version floor.** It
+  was measured working on 15.18, 16.14, 17.6, 18.4 and 19beta2, with `relkind`
+  `m` on the `pgcolumnar` access method in every case. This is unlike a
+  partitioned table, which cannot carry an access method before PG17.
+
+  **The upgrade path needed its own fix, and a test caught it rather than a
+  reviewer.** `pgcolumnar--1.0-alpha4--1.0-alpha6.sql` did not redefine
+  `set_options`, correctly, because the function had not changed since
+  `alpha2--alpha3`. Widening only `pgcolumnar--1.0-alpha6.sql` left a fresh
+  install accepting a matview while every upgraded install still refused one.
+  `native_upgrade_converge` failed on all four upgrade paths with one diverging
+  line:
+
+  ```
+    116c116
+    < FN|pgcolumnar.set_options(...)|2113853fea4ad7a654560b4e1784045e|...
+    > FN|pgcolumnar.set_options(...)|44abe8992bafb0acd1e809cdb1b0c3d9|...
+  ```
+
+  The upgrade script now carries the function, byte-identical below the `CREATE`
+  line, and the four paths converge again.
+
+  **`pgcolumnar.vacuum_full` was deliberately left alone.** It sweeps
+  `relkind = 'r'`, so it still skips columnar matviews. Whether it should sweep
+  them is a separate question about maintenance, not about options, and
+  answering it inside this change would have widened a second behaviour without
+  measuring it.
+- Eighteen arms across `validity_elision`, selftest part 190 and
+  `native_join_vector_agg` now carry a mutation that reddens them (#1236). No
+  test changed and no code changed: the arms were attacked and the ledger
+  records what happened.
+
+  Six mutations over three parts, each prediction written before it ran:
+
+  ```
+    veC    the elision predicate forced true              5 arms
+    b190A  pgc_build_needs_clean never asks for a clean    5 arms
+    b190B  the stamp writes an escaped literal (#898)      2 arms
+    b190C  pgc_build_needs_clean always demands a clean    2 arms
+    b190D  unknown provenance reported as a major, PG?     2 arms
+    jvaB   the dim-side uniqueness refusal disabled        2 arms
+  ```
+
+  **b190A and b190C are opposites and redden disjoint pairs.** A guard that
+  never cleans loses the five arms about when a clean is required; a guard that
+  always cleans loses exactly two -- "building the same major again needs no
+  clean" and "but a tree with no objects at all needs nothing, stamp or not".
+  Only those two can tell a correct guard from one that is merely fail-closed,
+  and a guard that cleans unconditionally would pass every other arm in the part.
+
+  **Fifteen of the eighteen are newly dated.** The other three are
+  `validity_elision` arms already dated under the inverse mutation -- the
+  predicate forced *false* rather than *true* -- so they now carry both strings.
+  An arm reddened by a predicate in either direction is stronger evidence than
+  one reddened in a single direction, and the ledger keeps both rather than
+  overwriting.
+
+  Re-derived on the merged tree rather than carried forward. All six had been
+  run once before #1240 and #1241 landed, and all six were re-run against
+  `ac80762a`, reproducing their earlier results exactly -- same names, not merely
+  the same counts, with a control showing the comparison can separate unrelated
+  sets. "The check names still exist" and "the mutation still reddens them" are
+  different claims, and only re-running tests the second.
+
+  The two C mutations ran with a forced `make clean`: PGXS here has no
+  `--enable-depend`, so a stale object after a header edit would leave `veC`
+  reddening nothing and reading exactly like a fixture fact.
+- Nine `index_am_support` arms now carry a mutation that reddens them (#1236).
+  No test changed and no code changed.
+
+  Its only dated rows were two premises about `docs/features.md`, reddened by a
+  **docs** mutation, which cannot reach one arm about what an index does. Eight
+  behaviour arms sat `never` beside them -- unattacked rather than vacuous, the
+  same shape as the first batch.
+
+  Two mutations with disjoint predicted sets, both confirmed exactly:
+
+  ```
+    M-1  the build drops two rows in three, so the index misses entries
+         predicted the four "answers its operator" arms, NOT the build arms
+         observed  exactly those four; CREATE INDEX still succeeds
+
+    M-2  the build errors, so CREATE INDEX fails
+         predicted the four "builds an index" arms
+         observed  those four, plus the GiST overlap premise
+  ```
+
+  **M-2 also shows a weakness in the four answer arms.** With no index in
+  existence they all stayed green: the arm compares a count taken with
+  `enable_seqscan = off` against one taken with the custom scan off, and
+  `enable_seqscan` is a preference rather than a prohibition -- so with no index
+  both sides fall back to the same scan and agree. An arm named *answers its
+  operator with the same rows the scan returns* can be satisfied without an index
+  scan happening. Reported on #1236 rather than repaired here, because this
+  change records evidence and alters no test.
+- Three suite comments now say what they counted and why they deviate (#1215).
+
+  `arrow_import.sh` explained why it does not use `pgc_skip` and said "THE OTHER
+  29 pyarrow SUITES USE" it. **29 was honestly counted and attached to the wrong
+  noun.** At `f738dd4d`, the commit that wrote the sentence, 29 suites other than
+  that one ran `import pyarrow` -- but the sentence is about the suites that USE
+  `pgc_skip`, and 25 did. Measured in a worktree at that commit, excluding
+  `arrow_import.sh`, `lib.sh` and the three drivers:
+
+  ```
+                                       at f738dd4d   today
+      names pyarrow anywhere                34          35
+      names pyarrow in CODE                 29          30
+      runs `import pyarrow` in code         29          30
+      imports it AND calls pgc_skip         25          25
+  ```
+
+  **The predicate separating 34 from 29 is comment stripping**, and the five in
+  the gap name pyarrow only to say they do not use it -- two hand-craft their
+  fixtures, three gate on other capabilities. Same house-style trap as searching
+  `arrow_import.sh` for `pgc_skip` and matching the sentence that says why not to
+  use it.
+
+  So 29 was honestly counted, of the suites whose *code* names pyarrow. 25 has not
+  moved. The count that drifted is the one the sentence did not mean --
+  `capability_sweep.sh` joined the population when #1235 landed. All four rows go
+  in the comment, with the predicate named on each, because three rows invite the
+  reader to guess which "names pyarrow" means -- and guessing differently is how
+  two reviewers got different totals for the same tree before reconciling them.
+
+  The recount is also a worked example of the defect it fixes: the first attempt
+  returned 26, because searching `arrow_import.sh` for `pgc_skip` matches the
+  sentence explaining why it does not call `pgc_skip`. With comments stripped
+  that file scores 0.
+
+  `native_parquet_schema.sh` and `parquet_nested_import.sh` decline arm by arm
+  instead of being terminal, like `arrow_import.sh`, but unlike it said nothing
+  about why -- leaving a reader unable to tell a deliberate deviation from an
+  oversight. Both now carry the measurement that justifies it:
+
+  ```
+    native_parquet_schema    with pyarrow  35 passed +  0 skipped = 35
+                             without       29 passed +  6 skipped = 35
+    parquet_nested_import    with pyarrow   7 passed +  0 skipped =  7
+                             without        5 passed +  2 skipped =  7
+  ```
+
+  Identical name sets either way -- 35 and 7 records in both runs -- and both
+  still exit 0. Terminal is right for a suite with nothing else to do, and
+  neither is that suite.
+
+  Comments only. No test changed, no check added, no behaviour changed.
+- Fifteen `native_join_runtime_filter` arms now carry a mutation that reddens
+  them (#1236). No test changed and no code changed: the arms were attacked and
+  the ledger records what happened.
+
+  #1236's reading list is the checks that are `never`, non-premise, and sit in a
+  part where a sibling IS dated -- arms that survived an attack aimed at their
+  neighbours. **Forty-four of the eighty-seven were in this one part**, and the
+  reason was visible as soon as it was asked: the only mutation ever aimed there
+  flipped the GUC's boot value, which can redden "defaults on" and "has a
+  coordinator" and cannot touch a single arm about what the filter does.
+
+  Three mutations, each with its prediction written before it was run:
+
+  ```
+    M-A  the bloom match forced true, so the filter never rejects
+         predicted the pruning arms and not the answer arms
+         observed exactly the three "bloom rejects most non-matches" arms
+
+    M-B  the bloom probe's verdict inverted, so it rejects what matches
+         predicted the answer arms
+         observed nine answer arms, plus the same three pruning arms
+
+    M-C  the join-type gate widened past JOIN_INNER
+         predicted the refusal arms
+         observed ANTI, LEFT and SEMI -- and not CROSS, correctly, since the
+         gate was not widened to it and a cross join carries no clause to use
+  ```
+
+  M-A leaving every answer arm green is the half worth keeping: it says the
+  suite can tell "stopped pruning" from "started lying", which is the property
+  a filter's tests exist to have.
+
+  **The rows come from `pgc_ledger.py merge` rather than from a script.** The
+  first version of them applied a minimal-attribution policy -- each arm recorded
+  against the smallest mutation that kills it -- with a script that edited
+  `check_ledger.tsv` directly. There is no `minimal` in the tool, because there
+  was no `minimal` anywhere except in one head and a note in another file, and a
+  policy applied by hand is a human judgement written into the one file whose
+  value is that its rows come from runs. Redone with the tool, one merge per
+  mutation, `--target` for every arm that reddened. The three pruning arms
+  therefore carry BOTH M-A and M-B, which is what the column is for: the
+  catalogue of which checks share a cause.
+
+  Twenty-nine arms in that part remain `never`. They are not shown to be vacuous;
+  they are unattacked, and they want mutations aimed at plan shape, NULL handling
+  and the baseline join rather than at the filter's verdict.
+- The parallel covering clamp's comment records what was measured rather than
+  "unproven" (#1209). It is reachable, the threshold was predicted before it was
+  observed, and the clamp itself decides nothing.
+
+  Probed at the clamp site. Both sides are linear in `seq_page_cost`, because the
+  CPU term is not, so three constants fitted from six points predict the crossing:
+
+  ```
+    pre = ioRun * projScale = spc * A          A = 3.1
+    projRun                 = C + spc * B      B = 3.0   C = 262.5
+    binding needs spc > C/(A-B) = 2625
+  ```
+
+  Then measured: 2048 does not bind, missing by 0.9%, and 4096 does. When it binds
+  the plan changes from `Gather -> Parallel Custom Scan` to a serial
+  `Custom Scan (PgColumnarScan)`, which is the consequence #1127 wrote down.
+
+  At the default cost settings it cannot bind, and the reason is a constant rather
+  than a property of the fixture: per row, binding needs the projection to save
+  more than `5.12 * W + 82` bytes, where `W` is the analyzed width of the columns
+  read, because `cpu_operator_cost * W/4` is 5.12 times `seq_page_cost * W/8192`.
+  Measured storage runs at 0.13x and 0.04x of `W`.
+
+  A second fixture built to move that margin did not move it. With a blob constant
+  across runs of 500 sort-key values, inserted scrambled so only the clustered
+  projection sees the runs, `basePagesRead - projPages` came out at 2 pages in both
+  fixtures and the threshold landed at 2625 twice. The base compresses the same
+  data almost as well as the projection does, so the margin is structural.
+
+  **The clamp changes no plan**, which is worth stating because it reads as though
+  it should. Removing it leaves every plan in `projection_parallel.sh` identical
+  and the suite green: at the binding point the unclamped total is `startup + pre +
+  (projRun - pre)/divisor`, which is LARGER than `startup + projRun`, so the serial
+  covering path wins either way. The clamp keeps `cpuRunProj` from going negative,
+  an internal quantity no plan exposes.
+
+  The threshold is **not** scale-invariant, which an earlier draft of this entry
+  claimed. That claim rested on two fixtures that agreed and were both 20,000
+  rows, so their agreement said the margin is insensitive to content and said
+  nothing about the row count. Measured on three fixtures at
+  `seq_page_cost = 4096`: 20,000 rows binds, 32,000 and 50,000 do not. It grows
+  with N, because `cpuRun` scales while `basePagesRead - projPages` stayed at 2
+  pages. The arms are safe by margin -- `1000000` is roughly 150x the largest
+  threshold observed -- rather than by invariance, and no rung near a crossover is
+  asserted.
+
+  Two arms in `projection_parallel.sh` and its pytest twin pin the page-cost
+  ladder. They are named for
+  I/O amortisation rather than for the clamp, because the clamp-removal mutation
+  does not redden them and an arm named for it would have been vacuous. What does
+  redden the second is `(ioRunProj + cpuRunProj) / divisor`.
+- `build_all_versions.sh` reads the matrix's major list from `run_all_versions.sh`
+  instead of carrying its own copy (#1219). The two copies were identical, so the
+  rot was latent rather than live -- but a major moving in one and not the other
+  means the build check compiles against a set the gate does not use, and
+  reporting "builds on every major" about the wrong majors is the failure that
+  script exists to prevent, one level up.
+
+  Not hypothetical as a shape: the runner's PG18 is `/usr/local/pgsql`, which is
+  not the path a reader guesses, and picking `pg18_nc` by hand instead of reading
+  the array cost @jdatcmd four probes on a phantom regression. A person choosing
+  majors by hand makes the same mistake a stale copy does.
+
+  A list that could not be READ is now distinguished from a list of zero majors,
+  and a malformed array from an absent one. Without the first, a renamed array
+  gives `built 0 of 0`, which reads exactly like a host with none of the majors
+  installed and sends the reader to their PATH rather than to the array.
+
+  THE CAPTURED BLOCK IS VALIDATED BEFORE IT IS EVALLED (@jdatcmd, review).
+  `/^)/` does not match an indented terminator, and the runner's own `SUITES=(`
+  closes with a tab, so matching that style is a natural edit rather than a
+  hypothetical. With a tabbed `)` the range ran to end of file and `eval`
+  executed about 1500 lines of the runner, clobbering this script's variables
+  and stopping only when `set -u` hit an unbound name: bounded by accident
+  rather than by design. The reader now accepts either terminator and refuses
+  any block whose lines are not the opener, a path, or the closer.
+
+  Driven, four ways:
+
+      paren at column 0             built 1 of 1, PASSED
+      terminator indented           7 lines captured, built 1 of 1, PASSED
+      an assignment smuggled in     refused, 1 line was something else
+      array deleted                 refused, no DEFAULT_CONFIGS array found
+      array present but empty       refused, no default majors could be read
+
+  and on a host lacking the default paths, `built 0 of 5` with exit 1.
+
+  THE DEFAULT LIST IS ONLY READ WHEN IT IS GOING TO BE USED (@jdatcmd, review).
+  Each refusal tells the reader that naming `pg_config` paths as arguments
+  bypasses it. That promise was false while the block was read before `$#` was
+  examined: a reader with a malformed array who did exactly what the message
+  said got the same refusal. A message that sends the reader where the code
+  will not take them is this change's own subject, one level in. The read now
+  happens only in the branch that uses it, and all three refusals were driven
+  again with an explicit `pg_config` argument: smuggled assignment, deleted
+  array and empty array each build and report PASSED.
+- The arm asserting the build path calls `pgc_build_needs_clean` now strips comments
+  before counting, so a comment naming the call cannot satisfy it (#1222). The arm
+  has always been named "rather than merely naming it" and relied on a trailing
+  quote to tell code from prose. That is not enough in a tree whose house style
+  quotes code verbatim in comments. Driven: replacing the call with
+
+      if false; then  # call to pgc_build_needs_clean "$had" "$want" removed
+
+  left the old arm counting 1 -- from the comment -- and reporting yes on a build
+  path that consulted nothing. With the fix the same mutation gives
+  `1094 passed + 1 failed`, on that arm alone, and the tree restores to 1095.
+
+  A second arm drives the difference directly: counting a file whose only mention
+  is a comment must give `raw=1 stripped=0`. Anchoring at `^` is the cheaper fix
+  where it fits -- a comment line begins with `#`, so `grep -cE
+  '^PGC_EXIT_SKIPPED=66$'` is safe by construction -- but it does not fit a call
+  indented inside an `if`.
+
+  No census movement: the existing row leaves `never` with a measured date and the
+  new row enters as `never`, so `checks_never_observed_red` stays 1509.
+- `projection_scan_io` now covers the third return of `pgcolumnar_projection_pages`,
+  which neither harness reached (#1208). The function has three returns and the
+  existing arms reach two: the miss (`proj_storage_id = 0`) and the covering arm.
+  The third is `if (pages < 1) pages = 1`.
+
+  **It is not the "small projection" case.** `COLUMNAR_PAGE_ROUND_UP` rounds every
+  group to a whole page, so one row already gives `pages = 1` through the covering
+  return. Probed at all three returns:
+
+      empty table + projection   bytes=0       pages=0   this return
+      one row                    bytes=8168    pages=1   covering return
+      32000 rows                 bytes=261376  pages=32  covering return
+
+  The state under test is a projection whose storage holds zero row groups. The
+  oracle is the plan rather than a cost: priced at one page the covering path is
+  chosen, and mutating the line to `pages = 997` drops it from the plan. Proven by
+  removal in both harnesses -- 10 passed + 1 failed, the new arm alone, restored to
+  11 and 11. Green on PG 15, 16, 17, 18 and 19.
+- Three suites now record a skip under each arm's own name when pyarrow is absent,
+  so the set of recorded check names no longer depends on the environment (#1185).
+  Measured by running every pyarrow-dependent suite twice, with the capability
+  present and absent, and comparing the recorded `RESULT` names:
+
+      parquet_export_stats.sh    162 -> 160 passed + 2 skipped = 162
+      native_parquet_schema.sh    35 ->  29 passed + 6 skipped =  35
+      parquet_nested_import.sh     7 ->   5 passed + 2 skipped =   7
+
+  `parquet_export_stats.sh` recorded nothing at all -- a bare `echo` in the `else`
+  -- so it reported `160 passed + 0 failed + 0 unrunnable + 0 skipped` and PASSED
+  while both of its `control:` arms had vanished. The other two recorded a single
+  summary skip while six and two named arms disappeared, which reconciles the
+  accounting and hides the shortfall. Check counts with pyarrow present are
+  unchanged at 162, 35 and 7, so no ledger or census movement.
+- The sorted-pathkeys planning-buffer arm now takes each reading in a fresh backend,
+  so a reading cannot carry catalog-cache state accumulated by earlier tests (#1203).
+  `fx` is module-scoped, so the arm was reading two measurements out of a connection
+  that had absorbed the DDL of twenty-nine other tests, and the difference between
+  them had no upper bound and no fixed sign -- five CI failures, on two arms, in
+  opposite directions, including the same commit red then green. **Not reproduced
+  locally**: fourteen runs on a quiet box, five of the full cluster corpus, six of
+  the module and three with an injected catalog invalidation, all gave a difference
+  of exactly 0. This bounds what a reading can carry rather than turning a red green.
+  The arm still discriminates: with the `has_useful_pathkeys` guard removed it reads
+  `differs by 19 (on=235 off=216)` and fails.
+- `docs/limitations.md` now says GIN and BRIN can never be chosen, rather than that
+  nothing has been seen to choose them (#1143).
+
+  The old wording left GIN as an open question and suggested the fixture might have
+  been too small. It is not a cost problem. Both are bitmap-only access methods, and
+  the columnar table access method implements no bitmap-scan callback, so the planner
+  generates no path either index could serve.
+
+  Measured on 200,000 rows, same data and same two indexes on both storages, with
+  `enable_seqscan`, `enable_indexscan` and `enable_indexonlyscan` off. The only
+  difference between the rows is the table access method:
+
+  | storage | GIN plan | BRIN plan |
+  | --- | --- | --- |
+  | heap | Bitmap Heap Scan | Bitmap Heap Scan |
+  | columnar | Seq Scan | Seq Scan |
+
+  The page now also states the maintenance cost, because "never used" understates
+  it. A columnar insert touches very few buffers, so any index maintenance is a large
+  multiple of it: on 100,000 rows an `INSERT` takes 202 shared hits with no index and
+  37,484 with a BRIN index, against 101,468 and 118,923 on heap. The index is essentially
+  the same size on both storages -- equal on this fixture, and about 0.5% apart on a
+  second run on a different fixture. The work is real and buys an index that cannot
+  be chosen.
+  Measured by @jdatcmd and reproduced here, whose columnar delta agreed within 0.8%.
+
+  A BRIN index on a columnar table also never summarizes. `brin_summarize_new_values`
+  returns 0 where heap returns a count, and `brin_summarize_range` on a range that has
+  work raises "columnar: partial-range index build is not supported". The two readings
+  look contradictory and are not: a 0 means BRIN found no range and never called into
+  the access method, so it is silence rather than success. @jdatcmd found the guard in
+  `index_build_range_scan`; the condition that reaches it is reproduced here by naming
+  a range that has work.
+
+  **The refusal is consumable, which is worse than the refusal.** The same range
+  returns 0 on the next call and the index never grows, so a reader who checks twice
+  is told the maintenance function worked. Sweeping ranges 0 to 6 three times gives
+  `0 0 E 0 0 0 0`, then all zeros, then all zeros, with the index at 24,576 bytes
+  throughout. That is also why neither session could reproduce the other's result by
+  re-running the same call: each of us was at a different point in the same
+  consumption sequence.
+
+  On PostgreSQL 18 the columnar plan carries `Disabled: true`, which is the planner
+  reporting that it used a node it had been told not to use because no alternative
+  path existed. A row count cannot change that. BRIN is settled by the same
+  measurement, which #1143 records as never having been probed past the build.
+
+  `src/columnar_tableam.c` gains a comment at the access-method routine, because the
+  callback set is not the same on every major and a half-implementation fails badly:
+  15 to 17 declare `scan_bitmap_next_block` and `scan_bitmap_next_tuple`, 18 removed
+  the former, and `table_scan_bitmap_*` calls through the pointer after guarding only
+  against logical decoding, so a NULL member is a null function-pointer call rather
+  than an error. Reported by @jdatcmd.
+
+  **Later in this release:** Since #2108, the planner reads both through bitmap heap scans.
+- The pytest corpus runs on more than one major (#1163).
+
+  The two harnesses assert the same properties, and the pytest half ran on PG 18
+  alone while the shell half ran the matrix. A five-major gate on a port branch then
+  reddened one arm on PG 15, an arm that had never run on 15 anywhere: not in CI, not
+  nightly, not in `run_all_versions.sh`. Attributing it meant building a baseline from
+  scratch.
+
+  | | before | after |
+  | --- | --- | --- |
+  | per-PR CI | PG 18 | PG 17 and 18 |
+  | nightly | not run | PG 15, 16, 17 and 18 |
+
+  The nightly majors match the shell suites beside them. PG 19 is in neither half of
+  that workflow, only as a from-source build in CI, so matching the list keeps the two
+  halves aligned rather than inventing a gap the other way.
+
+  **The matrix could not land on its own.** The vacuity layer exited
+  `EXIT_INCOMPLETE` whenever anything in a run declared itself unrunnable. Six tests
+  decline on 15, 16 and 17 for a correct reason: `pg_restore_attribute_stats` and
+  `WITHOUT OVERLAPS` both arrived in PostgreSQL 18. So a healthy corpus exited
+  non-zero on three majors, and CI proved it by failing this change's own PG 17 leg.
+
+  The rule is sharpened rather than masked. `test/pytest/expected_unrunnable.txt`
+  names what may decline on which major, and the layer refuses a run whose unrunnable
+  set differs from it **in either direction**. An unexpected decline is a test that
+  stopped running with nobody saying so. An expected one that ran means the feature
+  arrived while the file still claims it did not. Proposed by @OffgridwithJD.
+
+  The shell twin's clean nights do not transfer, which is why this needed the majors
+  rather than an argument. The two halves differ structurally in the relevant
+  place. The shell suite runs each measurement in a fresh `psql` backend. The port
+  runs both on one persistent connection.
+- The `1.0-alpha5` cycle is open (#1144, #1139).
+
+  `pgcolumnar.zone_map` has to gain a nullable column for the summary that overlap
+  and containment pruning needs, and `1.0-alpha4` is published. Adding the column to a shipped
+  script would leave an existing alpha4 install without it. A fresh install would
+  then have a different catalog from an upgraded one. So the column needs an
+  upgrade script, and the upgrade script needs a version.
+
+  This change opens the version and nothing else. `pgcolumnar--1.0-alpha4--1.0-alpha5.sql`
+  is **empty on purpose**. The work already pointed at alpha5 appends to a file that
+  exists rather than racing to create it. The version bump is then reviewable on its
+  own rather than inside a feature diff.
+
+  The install script is renamed rather than duplicated, which is what opening
+  `1.0-alpha4` did in `4b66555`. One full install script covers the current version,
+  and the older versions are reached through the upgrade chain.
 
 ### Fixed
 - Test only: `fsst_verdict_cache` failed a nightly run on a busy machine (#2559).
@@ -1532,7 +2150,6 @@ true until the next version shipped.
   `test_owner_options.py`.
 - A scan now costs what the query's projection is rather than what the
   relation's column count is, so adding columns to a table no longer slows down
-  relation's column count is, so adding columns to a table no longer slows down
   queries that never name them (#2478). The row producer decoded exactly the
   projected columns, as #338 intended, and then walked every other column of the
   relation once per row to write an explicit NULL into it: ~1.4 ns per column
@@ -1690,6 +2307,8 @@ true until the next version shipped.
   applications treat as permanent: the new version's unique check met the
   rewrite's copy of the key before the flush's check was reached. A rewrite still
   open when the `UPDATE` reaches the row can still give `23505`.
+
+  **Later in this release:** Since #2446, a rewrite still open when the `UPDATE` reaches the row gives `40001` too.
 - An object-store endpoint that carries userinfo is refused without quoting it
   (#2424). The refusal used to quote the endpoint, password included, so a
   password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's
@@ -1804,7 +2423,6 @@ true until the next version shipped.
   developer setting, `pgcolumnar.unique_lock_hold_ms`, pauses an insert between its
   two locks for the tests. docs/limitations.md measured the threshold instead of
   bounding it. `test/unique_lock_table.sh` and `test_unique_lock_table.py`.
-
 - `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert` and
   `merge_small_groups` now run a
   table's index expressions and partial-index predicates as the table's owner,
@@ -1872,7 +2490,6 @@ true until the next version shipped.
   docs/limitations.md). The internal setting `pgcolumnar.row_lock_hold_ms`
   pauses inside the same-row wait, for tests. `test/row_lock_table.sh` and
   `test_row_lock_table.py`.
-
 - `REINDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` on a columnar table drop
   the entries of deleted rows while another session holds an older snapshot, as on
   heap (#2379). A concurrent build kept a deleted row's entry unless the row was
@@ -1884,7 +2501,6 @@ true until the next version shipped.
   older snapshot sees. The extra entries were filtered at fetch, so no query
   returned a wrong row. docs/limitations.md. `test/index_concurrently.sh` and
   `test_index_concurrently.py`.
-
 - `iceberg_scan`, the `pgcolumnar_iceberg` foreign table and the REST catalog
   scan hold each position delete in about 8 bytes, not one allocation and one
   copy of its data-file path (#2126). 2,000,000 position deletes peaked 207
@@ -1945,7 +2561,6 @@ true until the next version shipped.
   and DETAIL, and nothing from the call is stored. A `NOT ENFORCED` `CHECK` is
   not applied. docs/limitations.md. `test/import_constraints.sh` and
   `test_import_constraints.py`.
-
 - `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` fire the triggers and
   check the foreign keys that `COPY FROM` fires and checks (#2367). With no index
   on the target they checked no foreign key and fired no `AFTER` row trigger, so
@@ -1960,7 +2575,6 @@ true until the next version shipped.
   table with an index and a row trigger no longer ends with the WARNING
   `resource was not closed: TupleDesc`. docs/limitations.md.
   `test/import_triggers.sh` and `test_import_triggers.py`.
-
 - `pgcolumnar.stats`, `sort_status`, `maintenance_due`, `analyze` and `expire`
   refuse a partitioned table with `42809`, say it is a partitioned table, and hint
   to call them on each partition, naming `pg_partition_tree` (#2337). The first
@@ -1968,7 +2582,6 @@ true until the next version shipped.
   said the table had no declared retention and hinted to declare one, which
   `set_options` refuses on a partitioned table. A parent `USING pgcolumnar` that
   holds a retention default is refused too, rather than read as a retention.
-
 - `pgcolumnar.compact`, `compact_rewrite`, `merge_small_groups`, `vacuum`,
   `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`, `recluster_hilbert`,
   `truncate`, `export_parquet`, `export_arrow`, `add_projection`,
@@ -1977,7 +2590,6 @@ true until the next version shipped.
   every partition of it may be one. `add_projection` now checks ownership before
   the relation's type, as `drop_projection` does: a role that does not own the
   table was told whether it was columnar.
-
 - `pgcolumnar.read_projection` and `reconstruct_via_projection` refuse a
   partitioned table the same way, and `import_arrow` refuses one as
   `import_parquet` does, with `42809`, "cannot import into relation" and the
@@ -1987,7 +2599,6 @@ true until the next version shipped.
   columnar table". `read_projection` and `reconstruct_via_projection` now check
   SELECT before the relation's type, so a role that may not read the table is no
   longer told whether it is columnar.
-
 - A `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION` or `ROLLBACK
   TO SAVEPOINT` that ends an aborted transaction block no longer aborts the
   backend on a server built with assertions (#2358). Since #2115 the utility
@@ -2015,7 +2626,6 @@ true until the next version shipped.
   update now flush the relation's write state first when their target row is
   still buffered, including inside a plpgsql EXCEPTION block (#1360).
   `test/trigger_buffered_rows.sh` and `test_trigger_buffered_rows.py`.
-
 - An Iceberg foreign table read a referenced column as NULL, and a filter on it
   dropped every row, when a column declared before it was dropped or has no
   field in the data file, which is the normal case after a column is added to
@@ -2028,13 +2638,14 @@ true until the next version shipped.
   Parquet foreign table's included. `iceberg_scan` was not affected.
   `test/iceberg_fdw_projection.sh` and `test_iceberg_fdw_projection.py`,
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
-
 - `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a
   columnar table, and so does `currtid2()` (#2100). They failed with `0A000`
   "get latest tid is not supported yet". The statement changes exactly the row the
   cursor last returned, on every scan path. A columnar row keeps no link to its
   updated version, so a second positioned update at one position, or one after a
   concurrent committed update, changes nothing; `docs/limitations.md` lists these.
+
+  **Later in this release:** Since #2513, a second positioned change follows the row to its new version.
 - `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert`,
   `merge_small_groups`, `expire`, `vacuum`, `vacuum_sorted`, `cluster` and
   `cluster_hilbert` refuse a table that an open cursor of the same session
@@ -2071,7 +2682,6 @@ true until the next version shipped.
   `test/parquet_level_bounds.sh` and `test_parquet_level_bounds.py` cover flat
   and list columns, RLE and bit-packed runs, DATA_PAGE and DATA_PAGE_V2, and
   every read path.
-
 - A publication can no longer take a pgcolumnar table in silently (#2106).
   Logical decoding emits no change for a pgcolumnar table, so a subscriber got
   the initial table sync and then missed every INSERT, UPDATE and DELETE, with
@@ -2144,7 +2754,6 @@ true until the next version shipped.
   docs/limitations.md is gone. `test/moved_row_conflict.sh` and
   `test_moved_row_conflict.py`; the two checks in `am_contracts` now expect the
   insert to be skipped.
-
 - A sequential scan no longer sees rows or delete marks written by its own or a
   later command of the same transaction (#2267, #2247 part B). A cursor declared
   before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the
@@ -2229,7 +2838,6 @@ true until the next version shipped.
   per call. docs/administration.md and
   docs/limitations.md. `test/native_fetch_bigcap.sh` and
   `test_native_fetch_bigcap.py`.
-
 - Foreign-key checks on a pgcolumnar referencing table no longer read the whole
   row-group catalog for every row (#2168). Since #2131, `RI_FKey_check` gets a real
   answer from the table under SnapshotSelf. That path was not memoized, so each
@@ -2335,7 +2943,6 @@ true until the next version shipped.
   verbs, and its online verbs keep the storage. docs/limitations.md and
   docs/sql-reference.md. `test/rewrite_snapshot.sh` and
   `test_rewrite_snapshot.py`.
-
 - docs/best-practices.md and docs/limitations.md now quote both refusals a
   `parallel_copy` load gets when it cannot get a worker slot (#2204). With no
   slot free at all, the coordinator fails to register and the message names the
@@ -2364,6 +2971,8 @@ true until the next version shipped.
   still see such rows in four cases, now in docs/limitations.md and tracked in
   #2267, part of #2064.
   `test/statement_self_visibility.sh` and `test_statement_self_visibility.py`.
+
+  **Later in this release:** #2267 fixed the sequential scans too.
 - `pgcolumnar.export_parquet` now refuses a value that Parquet cannot represent,
   instead of writing it as NULL (#2078). These are `infinity` and `-infinity` in a
   `date`, `timestamp` or `timestamptz` column (SQLSTATE 22008), and `NaN` in a
@@ -2382,6 +2991,8 @@ true until the next version shipped.
   docs/how-to.md. `test/parquet_export.sh` and `test_parquet_export.py`;
   `parquet_export_stats` (both harnesses) now holds nulls where its fixture held
   infinities, and its three checks on the old fold are retired.
+
+  **Later in this release:** `export_arrow` refuses them too since #2294.
 - A transaction whose snapshot is older than a projection's storage no longer
   plans that projection (#2291). The planner found the projection in the catalog,
   but its rows were written by a transaction the snapshot could not see, so a
@@ -2402,6 +3013,8 @@ true until the next version shipped.
   the new `pgc_wait_older_xacts` in test/lib.sh and `wait_older_xacts` in
   `pgc_horizon.py`. Without the wait, an autoanalyze or any session holding an
   older xid made such a check read the base plan.
+
+  **Later in this release:** Since #2298, such a snapshot gets `40001` after a rewrite, not an empty table.
 - `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` check
   each unique index when they rebuild it (#2181). They rebuilt the indexes
   without the check, so a table that already held a duplicate key came out with
@@ -2487,7 +3100,6 @@ true until the next version shipped.
   takes its groups' locks and before it writes their rows.
   docs/administration.md and docs/configuration.md. `test/index_only.sh` and
   `test_index_only.py`.
-
 - `pgcolumnar.parallel_copy` into a partitioned target on PostgreSQL 15 to 17
   reads a key followed by `\.` and a line end as `COPY` does (#2260). `COPY`
   ends the line at the `\.` and loads the row, so `a<TAB>1200\.` then LF has
@@ -2681,7 +3293,6 @@ true until the next version shipped.
   with 08006: `connection to ... closed mid-response` over plain TCP, and `TLS
   read from ... failed` over TLS. A close before any answer is still retried.
   `test/objstore_http_read.sh`, `test/objstore_tls_read.sh` and their twins.
-
 - `pgcolumnar.parallel_copy` into a partitioned target now refuses a row that
   `COPY FROM` refuses before it reads a value with `COPY`'s SQLSTATE and
   message (#2222). The splitter reads every row's key before any loader runs,
@@ -2798,7 +3409,6 @@ true until the next version shipped.
   ... failed` and are not retried. A build against an OpenSSL without
   `SSL_R_UNEXPECTED_EOF_WHILE_READING` is unchanged. `test/objstore_tls_read.sh`
   and `test_objstore_tls_read.py`.
-
 - `ORDER BY ... LIMIT` no longer returns rows in the wrong order on a table
   whose sort key column was dropped on a build older than #2135, once another
   column is renamed to the dropped name (#2175). The ordering mark from that
@@ -3001,6 +3611,8 @@ true until the next version shipped.
   `lock_timeout`, which ends with PostgreSQL's own lock-timeout error. They
   also check that the limit counts from the call, not from the statement or
   transaction start.
+
+  **Later in this release:** Since #2185, both verbs also finish under a steady stream of deletes.
 - `read_parquet`, `import_parquet` and the Parquet foreign table now read a
   REQUIRED list, a REQUIRED struct, and a list inside a nullable struct as
   pyarrow does (#2079, #1916). They returned wrong values with no error: an
@@ -3365,6 +3977,8 @@ true until the next version shipped.
   retention, as most do: renaming its retention column moves `ttl_column`
   even though no `sort_by` update writes the row. Each went red under a
   mutant from @OffgridwithJD's reviews of #2136.
+
+  **Later in this release:** `DROP COLUMN` now clears the declaration too; see its own entry.
 - A remote read no longer fails when the server or a proxy sends an interim
   1xx answer, such as `100 Continue` or `103 Early Hints`, before the real one
   (#2090). `read_parquet` and the Parquet foreign table failed with
@@ -3572,6 +4186,8 @@ true until the next version shipped.
   bounded too. A single row whose values sum past about 1 GiB still fails
   (#2178). docs/limitations.md ("Write size limits"). `test/large_values.sh` and
   `test_large_values.py`, which also check the row-group shape of an 8 KB load.
+
+  **Later in this release:** #2178 now refuses such a row before anything is written.
 - `ORDER BY ... LIMIT` no longer returns rows in the wrong order after the
   sort column is dropped and another column takes its name (#2069). The
   ordering mark that `vacuum_sorted` and `recluster` record names its key
@@ -3637,6 +4253,8 @@ true until the next version shipped.
   and across three row groups, for both steps. Inside the writing statement
   itself, an AFTER trigger can still see the bit set until the statement ends
   (#2169). `test/index_only.sh` and `test_index_only.py`.
+
+  **Later in this release:** #2169 fixed the AFTER trigger case.
 - `avg()` over a `float8` or `real` column no longer fails with `value out of
   range: overflow` where heap returns `Infinity`. It failed when one group's
   values were split into partial results and one of them held a single
@@ -3786,7 +4404,6 @@ true until the next version shipped.
   the backend held them all. The pages of one list now share the one-response
   cap: a list larger than 64 MiB across its pages is refused with
   `the REST catalog ... is larger than 64 MiB across its pages` (54000).
-
 - A read of a columnar table inside a plpgsql EXCEPTION block that rolls back no
   longer loses the enclosing statement's rows (#1360). To see the rows the
   enclosing `INSERT` has buffered, as on heap, the read writes them out.
@@ -3890,7 +4507,6 @@ true until the next version shipped.
   repeated the tail of a heredoc, so the shell ran the list of changelog
   versions as a command, then ran `CLEOF`. No check failed because of it,
   but every log carried the two errors. The two lines are removed.
-
 - Self-test part 540 now reads a `[[ ]]` test whose unquoted regex after `=~`
   holds a bracket class, as in `[[ "$a" -le "$b" && "$a" =~ ^[0-9]+$ ]]`
   (#2027). The test ended at the `]` of the class, so the part never examined
@@ -4152,7 +4768,6 @@ true until the next version shipped.
   twin check this: while a second session holds a snapshot, a wait that cannot
   reach its count must print a report that names that session.
   docs/testing.md describes the helper.
-
 - `tier_partition` now refuses a local path that a foreign table reads under
   another spelling of the same file (#1965, #1959). It compares each local
   path as written and again in a folded form: a run of `/` as one, without a
@@ -4194,7 +4809,6 @@ true until the next version shipped.
   from `compact` and stops waiting, as the pytest twin raises it. The product
   does not change. docs/sql-reference.md now says that `compact` can return 0
   while such a transaction is open.
-
 - `iceberg_rest_vended` now waits up to 30 seconds for its S3 fixture, and
   says why when the fixture does not start (#1961). It waited 5 seconds. On a
   busy CI runner that was too short, and 12 of 18 checks failed. The wait now
@@ -4308,7 +4922,6 @@ true until the next version shipped.
   a table on a path in full, glob or not, such a caller is still refused as
   before. docs/sql-reference.md and docs/how-to.md.
   `test/tier_partition.sh` and its pytest twin.
-
 - `tier_partition` now refuses a path under the location of a
   `pgcolumnar_iceberg` foreign table (#1949). Before, it read only `path`
   options, and an Iceberg foreign table has none, so a move could overwrite a
@@ -4332,7 +4945,6 @@ true until the next version shipped.
   unknown, not fresh, and the message prints both times. `harness_selftest`
   part 340 now drives this against the live cluster: a library stamped a few
   hundred nanoseconds after the real postmaster start is refused.
-
 - `harness_selftest` part 580 now sees every write to the installed library
   and fails when the library is missing (#1950). The check "the installed
   library of the running major was never touched" compared whole-second
@@ -4343,7 +4955,6 @@ true until the next version shipped.
   the check as `missing`, with both readings printed. A new check confirms
   that both live readings carry the inode, the size and the nanosecond time.
   docs/testing.md.
-
 - `harness_selftest` part 580 no longer blames `test/rebuild.sh` when another
   session installs into the same prefix during the run (#1942). The check
   "the installed library of the running major was never touched" now reads the
@@ -4352,7 +4963,6 @@ true until the next version shipped.
   Actions the same change still fails the check. The check reads
   `GITHUB_ACTIONS` itself, so no caller can drop it. A failure now prints both
   modification times, both inodes, the owner and the target. docs/testing.md.
-
 - The pytest harness no longer needs `/usr/local/pg18a` when `PGC_PG_CONFIG` is
   unset (#1933). That fixed default does not exist in the dev container, so
   every cluster fixture failed at setup, and
@@ -4489,7 +5099,6 @@ true until the next version shipped.
   digests. The pytest session's teardown does the same. docs/testing.md.
   `test/harness_isolation.sh` and `test_harness_isolation.py`.
   Reported by @OffgridwithJD.
-
 - `iceberg_rest_table_location` and `iceberg_rest_scan` now refuse an empty
   table name, `''`, with SQLSTATE 22023 (#1931). Before, they sent
   `GET /v1/namespaces/db/tables/`, a path that ends in an empty segment. A
@@ -4522,7 +5131,6 @@ true until the next version shipped.
   check. The code was already correct. The `emptylevel` fixture in
   `test/iceberg_rest_scan.sh` and `test_iceberg_rest_scan.py` now serves
   `{db,"",x,y}`. docs/sql-reference.md.
-
 - The Iceberg REST functions now refuse a namespace whose only level is empty,
   `''` or `ARRAY['']`, with SQLSTATE 22023 (#1922). Its request path held an
   empty segment, as in `/v1/namespaces//tables`. The Apache Iceberg REST
@@ -4537,7 +5145,6 @@ true until the next version shipped.
   an empty level among other levels, such as `{db,""}`, still works (#1891).
   docs/sql-reference.md. `test/iceberg_rest_scan.sh` and
   `test_iceberg_rest_scan.py`.
-
 - The Parquet reader now refuses a Snappy page whose decompressed size differs
   from the size in its page header (#1910). It raises SQLSTATE XX001, as it
   already did for GZIP, ZSTD and LZ4_RAW. Before, it trusted the size inside the
@@ -4575,17 +5182,16 @@ true until the next version shipped.
   docs/sql-reference.md. `test/native_parquet_schema.sh` and
   `test_native_parquet_schema.py`.
 
+  **Later in this release:** Since #2109, a query that leaves the column out can read the file.
 - The pytest layer no longer calls `expected_unrunnable.txt` stale for a listed
   test that failed or was lost to a crashed xdist worker (#1914). The check read
   "did not decline" as "ran", and its message told the reader to delete a
   correct row. Now only a listed test that passed makes its row stale. The run
   still exits 1 for the failure or the lost test. `test_layer.py`.
-
 - Two provenance comments in `test/pytest/expected_tests.txt` now give counts
   that add up (#1919). A merge renumbered their `cluster_tests` values but kept
   the counts collected on the branch. The comments now say where each count
   was taken. No count changes.
-
 - The five functions that read local files only now also refuse an `s3a://` or
   `s3n://` URL with SQLSTATE 0A000 (#1918): `import_arrow`,
   `file_split_offsets`, `parallel_copy`, `read_avro_manifest` and
@@ -4637,7 +5243,6 @@ true until the next version shipped.
   docs/limitations.md and docs/sql-reference.md.
   `test/objstore_http_read.sh` and `test_objstore_http_read.py`.
   Reported by @OffgridwithJD.
-
 - `parquet_schema` now reports a nested column under its top-level name (#1893).
   It used to report the column's leaves instead: a list as `element`, a struct as
   its field names. Those names do not match the file's columns. A list of a
@@ -4656,7 +5261,6 @@ true until the next version shipped.
   files from `test/craft_parquet_nested.py`.
   `test/native_parquet_fieldid.sh` and its twin now read the leaf ids of their
   nested file with pyarrow, and check the nested columns' own ids.
-
 - The REST functions now say when a namespace level is empty (#1891). The
   text form `'db..x'`, `'db.'`, `'.db'` or `''`, and a `text[]` element `''`,
   name a namespace with an empty level. The catalog accepts such a namespace,
@@ -4674,7 +5278,6 @@ true until the next version shipped.
   Three new arms in `test/pytest/test_layer.py` hold this. A fourth checks that
   the new xdist hook is optional, so it adds no error to a run without xdist.
   Reported by @OffgridwithJD.
-
 - `import_arrow`, `file_split_offsets` and `parallel_copy` now refuse an
   object-storage URL with SQLSTATE 0A000 (#1886). They read local files only,
   and before this an `s3://` or `http://` URL failed with
@@ -4725,6 +5328,8 @@ true until the next version shipped.
   docs/how-to.md, docs/limitations.md, docs/sql-reference.md and
   docs/user-guide.md. A clear refusal of a remote URL by those three functions
   is tracked in #1886.
+
+  **Later in this release:** Since #2121, `import_arrow` reads remote URLs.
 - A remote read of a versioned object now finishes on the version it opened
   (#1867). When the HEAD sends `x-amz-version-id`, every ranged GET asks for that
   version with `versionId=`, signed for `s3://` URLs. Before, an overwrite during
@@ -4740,7 +5345,6 @@ true until the next version shipped.
   grants only `s3:GetObject` reads as before. docs/sql-reference.md,
   docs/configuration.md and docs/limitations.md. `test/objstore_http_read.sh`, `test/objstore_s3_read.sh`
   and their pytest twins.
-
 - An `http://` or `https://` URL with a query string now gets well-formed
   requests when the reader or the writer adds a parameter of its own (#1904).
   Since #1785 the URL keeps its query string. The version pin (#1867) then sent
@@ -4753,7 +5357,6 @@ true until the next version shipped.
   request's own query with `?`, because the request path encodes that `?` as
   `%3F`. docs/sql-reference.md. `test/objstore_http_read.sh`,
   `test/objstore_sink_write.sh` and their pytest twins.
-
 - The REST functions can now name a namespace level that contains a dot (#1865).
   Before, `iceberg_rest_table_location`, `iceberg_rest_scan` and
   `iceberg_rest_tables` split their namespace argument on every dot, so the
@@ -4882,7 +5485,6 @@ true until the next version shipped.
   `iceberg_scan` was not affected. `test/iceberg_data_files.sh` and its twin, with
   a new pyiceberg fixture (`test/fixtures/iceberg/gen_iceberg_partvals.py`).
   Reported by @OffgridwithJD.
-
 - `iceberg_data_files` no longer refuses a table whose delete manifest holds only
   removed entries (#1829). A rewrite or compaction that removes every old delete
   file leaves such a manifest, with status 2 (DELETED) on every entry. The lister
@@ -5049,6 +5651,8 @@ true until the next version shipped.
   docs/sql-reference.md lists `az://`, which pgcolumnar treats as remote and
   refuses, since no module reads it yet. `zstandard`
   and `snappy` manifests are still refused.
+
+  **Later in this release:** #2124 now reads both.
 - The object-storage module now refuses the IPv6 instance-metadata addresses of
   AWS and Google Compute Engine, and `169.254.169.254` behind the standard NAT64
   prefixes, even when the host is listed in
@@ -5088,7 +5692,6 @@ true until the next version shipped.
   between 512 MiB and 1 GiB in `postgresql.conf`, it is now out of range:
   PostgreSQL logs a warning and uses `0`, the 8 MiB module default. Set 512 MiB
   or less.
-
 - The Parquet reader now refuses a footer it cannot parse exactly (#1822). A
   Thrift field header with type 13, 14 or 15 was skipped as zero bytes, so the
   parser lost its place and read the value bytes as more headers. One bad
@@ -5114,7 +5717,6 @@ true until the next version shipped.
   than 1, 2 or 3, which it used to read as version 2. It refuses a
   `current-snapshot-id` that is present but not an integer, which it used to
   read as an empty table. Absent, `null` and `-1` still mean no snapshot.
-
 - `export_parquet` and `export_arrow` to an allow-listed `http://` or `https://`
   URL now write the object instead of crashing the backend (#1779). Every write
   request was signed, and a plain-HTTP target has no region or credentials, so the
@@ -5128,7 +5730,6 @@ true until the next version shipped.
   carries. `test/objstore_sink_write.sh` and
   `test_objstore_sink_write.py` export to an unsigned fixture server both ways and
   read each object back.
-
 - `parallel_export_parquet` to an `s3://` prefix that ends in `/` now writes
   `prefix/part-NNNN.parquet` and `prefix/_SUCCESS` (#1782). It used to write
   `prefix//part-NNNN.parquet`, which S3 stores as a different key, so the
@@ -5207,7 +5808,6 @@ true until the next version shipped.
   for example to `?parent=`, the whole call fails, where it listed the top level
   before. `test/iceberg_rest_scan.sh` and `test_iceberg_rest_scan.py`. Reported
   by @OffgridwithJD.
-
 - A remote prefix or pattern that names a directory beginning with `_` or `.`,
   such as `s3://bucket/_landing/` or `s3://bucket/.staging/*.parquet`, now reads
   the objects under it (#1784). Before, it raised `no objects under ... match`,
@@ -5305,7 +5905,6 @@ true until the next version shipped.
   re-filters its rows, where comparing the raw bytes had dropped rows the qual
   keeps. `test/native_parquet_hardening.sh` and
   `test_native_parquet_hardening.py`.
-
 - `read_parquet`, `import_parquet` and the `pgcolumnar_parquet` foreign table now
   read an unsigned Parquet integer as the value it stores (#1814). pyarrow writes
   `uint32` and `uint64` columns as INT32 and INT64 marked `UINT_32` and `UINT_64`.
@@ -5356,7 +5955,6 @@ true until the next version shipped.
   with 10 rows after deleting 5: an error before, and the one live 5-row file
   after. `test/iceberg_data_files.sh` and `test_iceberg_data_files.py`, with a new
   pyiceberg fixture, `test/fixtures/iceberg/warehouse_cow`.
-
 - A user mapping for an Iceberg REST catalog server that sets a static `token`
   and only one of `oauth_client_id` and `oauth_client_secret` is now refused
   (#1794), as the docs say. Before, the static token was used and the stray half
@@ -5374,7 +5972,6 @@ true until the next version shipped.
   reply is refused with SQLSTATE 54000 and the message `response from "..."
   exceeded ... bytes`, which used to say `object listing from`.
   `test/iceberg_rest.sh` and `test_iceberg_rest.py`.
-
 - `parallel_export_parquet` to a remote prefix now obeys the calling session's
   `pgcolumnar.objstore_allowed_endpoints`, `objstore_s3_addressing` and
   `objstore_part_size` (#1780). Its background workers started from
@@ -5386,7 +5983,6 @@ true until the next version shipped.
   entry `check_endpoint` (module ABI 7), so the module and the extension must
   come from the same build. `test/objstore_sink_write.sh` and
   `test_objstore_sink_write.py`.
-
 - Prefix and pattern reads of `s3://` paths now work under
   `pgcolumnar.objstore_s3_addressing = 'virtual'` (#1783). The listing request put
   the bucket in the path although the bucket was already in the host name, so S3
@@ -5418,7 +6014,6 @@ true until the next version shipped.
   table set to `compression => 'none'`, and no distinct-count sketch for any
   rewritten row group. The rewrite now reads the options of the relation it is
   rewriting.
-
 - `min` and `max` with a `COLLATE` override answer under that collation (#1771).
   The grouped and the ungrouped vectorized aggregate compared values under the
   column's collation, so on an ICU column `min(t COLLATE "C")` returned the ICU
@@ -5527,8 +6122,6 @@ true until the next version shipped.
   throughout, and after the update every one of these succeeds on the same rows
   (#1341 item 66). `test/native_upgrade_converge.sh` and
   `test_native_upgrade_converge.py`.
-
-
 - **A join whose runtime-filter build is empty no longer reads the fact table.** When
   a large dimension filtered to no row was joined to a columnar table, the hash join
   fetched its first fact row before building, and the runtime filter then rejected
@@ -5536,7 +6129,6 @@ true until the next version shipped.
   The coordinator now ends the join as soon as it finds the build empty, since an
   inner join with an empty build has no rows (#1447). `test/native_join_runtime_filter.sh`
   and `test_join_runtime_filter.py`.
-
 - **A vectorized aggregate no longer shows a non-leakproof function rows that row-level
   security hides.** Under a policy, a query such as `SELECT grp, count(*) FROM t WHERE
   f(secret) GROUP BY grp` ran `f` on every row, the other owners' included, through the
@@ -5546,7 +6138,6 @@ true until the next version shipped.
   the custom scan, which orders its quals as PostgreSQL does. A WHERE with only leakproof
   clauses, or a table with no policy, vectorizes as before. Found by OffgridwithJD in
   review. `test/rls_query_paths.sh` and `test_rls_query_paths.py`.
-
 - **`pgcolumnar.column_extent` refuses a table whose row-level security policies
   apply to the caller.** It returned the column's stored smallest and largest value
   over every row, so a caller limited by a policy could read values from rows it
@@ -5574,7 +6165,6 @@ true until the next version shipped.
   and hash, which the writer used to build the zone maps and bloom filters. Found
   by OffgridwithJD reviewing #1426 (#1433). `test/native_skip.sh` and
   `test_native_skip.py`.
-
 - **A concurrent `UPDATE` of the same row now fails with 40001 on a table with a
   unique index, as documented, not 23505 (#1421).** Two sessions updating one row of
   a table with a PRIMARY KEY or UNIQUE index: the second used to wait on the first's
@@ -5591,7 +6181,6 @@ true until the next version shipped.
   unchanged. `test/update_conc.sh` and the new
   `test/partition_rows.sh`, with `test_partition_rows.py`, which also holds such an
   `UPDATE` to bounded memory.
-
 - **The Iceberg wrapper no longer reads server files while planning for a role the scan
   would refuse.** `EXPLAIN` on an Iceberg foreign table read its `metadata_path` for any
   role holding SELECT on it. That showed a role without `pg_read_server_files` the
@@ -5625,6 +6214,8 @@ true until the next version shipped.
   takes a row lock; with no conflict it inserts. Tested in `am_contracts`, in both
   twins, including eight sessions racing on the same keys: 0 duplicate keys, against
   407 to 507 with the withdrawal disabled.
+
+  **Later in this release:** Since #2095, `ON CONFLICT DO UPDATE` works too.
 - Changing a text column's collation without a rewrite no longer gives wrong
   answers (#1327). `ALTER COLUMN ... TYPE text COLLATE <other>` keeps the
   table's files, so the zone maps kept minima and maxima ordered under the old
@@ -5647,7 +6238,6 @@ true until the next version shipped.
   lists. They are now let go of at PREPARE. Committing from another session,
   which is what `parallel_copy` does, was never affected. `test/prepared_writes.sh`
   and an independent `test_prepared_writes.py`. Reported by @OffgridwithJD.
-
 - An `ALTER TABLE` on a partitioned columnar table that does not recurse no
   longer opens the other partitions without a lock. `DETACH PARTITION`,
   `DETACH PARTITION ... CONCURRENTLY`, `ATTACH PARTITION` and `ALTER TABLE ONLY`
@@ -5676,7 +6266,6 @@ true until the next version shipped.
   build), and the fix reads nothing. A rewrite through the parent still repoints
   both partitions' storage rows: a mutation that skips every relation reddens
   that arm and the existing repair arms.
-
 - Twelve metadata lookups no longer read their whole catalog to answer a
   question about one table (#1207). Each passed `InvalidOid` to
   `systable_beginscan` on a key an existing index starts with, and the
@@ -5719,7 +6308,6 @@ true until the next version shipped.
 
   The `server_dir` pytest fixture moved to `conftest.py`, because a second file
   now needs a directory the server can write.
-
 - `CREATE MATERIALIZED VIEW ... USING pgcolumnar ... WITH DATA` no longer
   orphans `pgcolumnar.storage.relation_oid` (#1275). The statement builds a
   transient relation, fills it and swaps, exactly as a rewriting `ALTER` does,
@@ -5745,7 +6333,6 @@ true until the next version shipped.
 
   `pgcolumnar.analyze()` stopped reading this column in #1276; the column itself
   was still wrong for every other reader until this.
-
 - Planning a query over a columnar relation no longer sequentially scans
   `pgcolumnar.storage` (#1210). `pgcolumnar_written_stripe_row_limit` looked its
   row up by `relation_oid`, which has no index, so the scan walked the catalog
@@ -5849,7 +6436,6 @@ true until the next version shipped.
   must not change, so an alpha4 install carries that body until an upgrade
   script replaces it. `native_upgrade_converge.sh` refused the base-script-only
   change on all four upgrade paths.
-
 - `run_all_versions.sh` now reports `PASS PG19` on a clean tree (#1270). Three
   `projection_scan_io` rows claimed `15;16;17;18` while their checks run on 19,
   so the ledger gate refused a check it had never seen and reddened the major
@@ -5880,7 +6466,6 @@ true until the next version shipped.
     rows whose (date, mutation) changed: 0
     rows=1787  never=1610  budget=1610   unchanged
   ```
-
 - The ledger orphan scan no longer counts one row in two buckets (#1270). Its
   own integrity assertion was refusing a scan that had found nothing wrong, and
   that refusal reddened PG19 in `run_all_versions.sh`.
@@ -5921,501 +6506,6 @@ true until the next version shipped.
   `merge` command that fixes it, and it needs one log per gated major. It is
   present on pristine `main` before this change, so it is a separate piece of
   maintenance rather than part of this fix.
-
-### Changed
-
-- A columnar `MATERIALIZED VIEW` may now hold per-table options, and `DROP`
-  clears them (#1265). `pgcolumnar.set_options` and `pgcolumnar.reset_options`
-  accept one; the drop hook deletes its options row.
-
-  **The three sites move together, and that is the whole point.** Before this
-  change `set_options` refused a matview, `reset_options` refused it, and the
-  drop hook returned early for anything that was not an ordinary table. Widening
-  only the two SQL guards would have let a row be recorded that nothing could
-  ever clear. Measured on all five majors before the fix, with an options row
-  planted directly on a columnar matview:
-
-  ```
-    PG15 PG16 PG17 PG18 PG19    matview rows after DROP   1  (orphan)
-    PG15 PG16 PG17 PG18 PG19    control: table after DROP 0  (cleaned)
-  ```
-
-  The control is what identifies the hook rather than the guard: an ordinary
-  columnar table in the same run cleaned up correctly.
-
-  **The hook tests two relkinds, not `RELKIND_HAS_STORAGE`.** That macro also
-  admits indexes, sequences and toast relations, none of which can carry
-  pgcolumnar options. A partitioned table stays refused by all three sites: it
-  holds no rows of its own, so an option set on it could never be read.
-
-  **`CREATE MATERIALIZED VIEW ... USING pgcolumnar` needs no version floor.** It
-  was measured working on 15.18, 16.14, 17.6, 18.4 and 19beta2, with `relkind`
-  `m` on the `pgcolumnar` access method in every case. This is unlike a
-  partitioned table, which cannot carry an access method before PG17.
-
-  **The upgrade path needed its own fix, and a test caught it rather than a
-  reviewer.** `pgcolumnar--1.0-alpha4--1.0-alpha6.sql` did not redefine
-  `set_options`, correctly, because the function had not changed since
-  `alpha2--alpha3`. Widening only `pgcolumnar--1.0-alpha6.sql` left a fresh
-  install accepting a matview while every upgraded install still refused one.
-  `native_upgrade_converge` failed on all four upgrade paths with one diverging
-  line:
-
-  ```
-    116c116
-    < FN|pgcolumnar.set_options(...)|2113853fea4ad7a654560b4e1784045e|...
-    > FN|pgcolumnar.set_options(...)|44abe8992bafb0acd1e809cdb1b0c3d9|...
-  ```
-
-  The upgrade script now carries the function, byte-identical below the `CREATE`
-  line, and the four paths converge again.
-
-  **`pgcolumnar.vacuum_full` was deliberately left alone.** It sweeps
-  `relkind = 'r'`, so it still skips columnar matviews. Whether it should sweep
-  them is a separate question about maintenance, not about options, and
-  answering it inside this change would have widened a second behaviour without
-  measuring it.
-
-- Eighteen arms across `validity_elision`, selftest part 190 and
-  `native_join_vector_agg` now carry a mutation that reddens them (#1236). No
-  test changed and no code changed: the arms were attacked and the ledger
-  records what happened.
-
-  Six mutations over three parts, each prediction written before it ran:
-
-  ```
-    veC    the elision predicate forced true              5 arms
-    b190A  pgc_build_needs_clean never asks for a clean    5 arms
-    b190B  the stamp writes an escaped literal (#898)      2 arms
-    b190C  pgc_build_needs_clean always demands a clean    2 arms
-    b190D  unknown provenance reported as a major, PG?     2 arms
-    jvaB   the dim-side uniqueness refusal disabled        2 arms
-  ```
-
-  **b190A and b190C are opposites and redden disjoint pairs.** A guard that
-  never cleans loses the five arms about when a clean is required; a guard that
-  always cleans loses exactly two -- "building the same major again needs no
-  clean" and "but a tree with no objects at all needs nothing, stamp or not".
-  Only those two can tell a correct guard from one that is merely fail-closed,
-  and a guard that cleans unconditionally would pass every other arm in the part.
-
-  **Fifteen of the eighteen are newly dated.** The other three are
-  `validity_elision` arms already dated under the inverse mutation -- the
-  predicate forced *false* rather than *true* -- so they now carry both strings.
-  An arm reddened by a predicate in either direction is stronger evidence than
-  one reddened in a single direction, and the ledger keeps both rather than
-  overwriting.
-
-  Re-derived on the merged tree rather than carried forward. All six had been
-  run once before #1240 and #1241 landed, and all six were re-run against
-  `ac80762a`, reproducing their earlier results exactly -- same names, not merely
-  the same counts, with a control showing the comparison can separate unrelated
-  sets. "The check names still exist" and "the mutation still reddens them" are
-  different claims, and only re-running tests the second.
-
-  The two C mutations ran with a forced `make clean`: PGXS here has no
-  `--enable-depend`, so a stale object after a header edit would leave `veC`
-  reddening nothing and reading exactly like a fixture fact.
-
-- Nine `index_am_support` arms now carry a mutation that reddens them (#1236).
-  No test changed and no code changed.
-
-  Its only dated rows were two premises about `docs/features.md`, reddened by a
-  **docs** mutation, which cannot reach one arm about what an index does. Eight
-  behaviour arms sat `never` beside them -- unattacked rather than vacuous, the
-  same shape as the first batch.
-
-  Two mutations with disjoint predicted sets, both confirmed exactly:
-
-  ```
-    M-1  the build drops two rows in three, so the index misses entries
-         predicted the four "answers its operator" arms, NOT the build arms
-         observed  exactly those four; CREATE INDEX still succeeds
-
-    M-2  the build errors, so CREATE INDEX fails
-         predicted the four "builds an index" arms
-         observed  those four, plus the GiST overlap premise
-  ```
-
-  **M-2 also shows a weakness in the four answer arms.** With no index in
-  existence they all stayed green: the arm compares a count taken with
-  `enable_seqscan = off` against one taken with the custom scan off, and
-  `enable_seqscan` is a preference rather than a prohibition -- so with no index
-  both sides fall back to the same scan and agree. An arm named *answers its
-  operator with the same rows the scan returns* can be satisfied without an index
-  scan happening. Reported on #1236 rather than repaired here, because this
-  change records evidence and alters no test.
-- Three suite comments now say what they counted and why they deviate (#1215).
-
-  `arrow_import.sh` explained why it does not use `pgc_skip` and said "THE OTHER
-  29 pyarrow SUITES USE" it. **29 was honestly counted and attached to the wrong
-  noun.** At `f738dd4d`, the commit that wrote the sentence, 29 suites other than
-  that one ran `import pyarrow` -- but the sentence is about the suites that USE
-  `pgc_skip`, and 25 did. Measured in a worktree at that commit, excluding
-  `arrow_import.sh`, `lib.sh` and the three drivers:
-
-  ```
-                                       at f738dd4d   today
-      names pyarrow anywhere                34          35
-      names pyarrow in CODE                 29          30
-      runs `import pyarrow` in code         29          30
-      imports it AND calls pgc_skip         25          25
-  ```
-
-  **The predicate separating 34 from 29 is comment stripping**, and the five in
-  the gap name pyarrow only to say they do not use it -- two hand-craft their
-  fixtures, three gate on other capabilities. Same house-style trap as searching
-  `arrow_import.sh` for `pgc_skip` and matching the sentence that says why not to
-  use it.
-
-  So 29 was honestly counted, of the suites whose *code* names pyarrow. 25 has not
-  moved. The count that drifted is the one the sentence did not mean --
-  `capability_sweep.sh` joined the population when #1235 landed. All four rows go
-  in the comment, with the predicate named on each, because three rows invite the
-  reader to guess which "names pyarrow" means -- and guessing differently is how
-  two reviewers got different totals for the same tree before reconciling them.
-
-  The recount is also a worked example of the defect it fixes: the first attempt
-  returned 26, because searching `arrow_import.sh` for `pgc_skip` matches the
-  sentence explaining why it does not call `pgc_skip`. With comments stripped
-  that file scores 0.
-
-  `native_parquet_schema.sh` and `parquet_nested_import.sh` decline arm by arm
-  instead of being terminal, like `arrow_import.sh`, but unlike it said nothing
-  about why -- leaving a reader unable to tell a deliberate deviation from an
-  oversight. Both now carry the measurement that justifies it:
-
-  ```
-    native_parquet_schema    with pyarrow  35 passed +  0 skipped = 35
-                             without       29 passed +  6 skipped = 35
-    parquet_nested_import    with pyarrow   7 passed +  0 skipped =  7
-                             without        5 passed +  2 skipped =  7
-  ```
-
-  Identical name sets either way -- 35 and 7 records in both runs -- and both
-  still exit 0. Terminal is right for a suite with nothing else to do, and
-  neither is that suite.
-
-  Comments only. No test changed, no check added, no behaviour changed.
-
-- Fifteen `native_join_runtime_filter` arms now carry a mutation that reddens
-  them (#1236). No test changed and no code changed: the arms were attacked and
-  the ledger records what happened.
-
-  #1236's reading list is the checks that are `never`, non-premise, and sit in a
-  part where a sibling IS dated -- arms that survived an attack aimed at their
-  neighbours. **Forty-four of the eighty-seven were in this one part**, and the
-  reason was visible as soon as it was asked: the only mutation ever aimed there
-  flipped the GUC's boot value, which can redden "defaults on" and "has a
-  coordinator" and cannot touch a single arm about what the filter does.
-
-  Three mutations, each with its prediction written before it was run:
-
-  ```
-    M-A  the bloom match forced true, so the filter never rejects
-         predicted the pruning arms and not the answer arms
-         observed exactly the three "bloom rejects most non-matches" arms
-
-    M-B  the bloom probe's verdict inverted, so it rejects what matches
-         predicted the answer arms
-         observed nine answer arms, plus the same three pruning arms
-
-    M-C  the join-type gate widened past JOIN_INNER
-         predicted the refusal arms
-         observed ANTI, LEFT and SEMI -- and not CROSS, correctly, since the
-         gate was not widened to it and a cross join carries no clause to use
-  ```
-
-  M-A leaving every answer arm green is the half worth keeping: it says the
-  suite can tell "stopped pruning" from "started lying", which is the property
-  a filter's tests exist to have.
-
-  **The rows come from `pgc_ledger.py merge` rather than from a script.** The
-  first version of them applied a minimal-attribution policy -- each arm recorded
-  against the smallest mutation that kills it -- with a script that edited
-  `check_ledger.tsv` directly. There is no `minimal` in the tool, because there
-  was no `minimal` anywhere except in one head and a note in another file, and a
-  policy applied by hand is a human judgement written into the one file whose
-  value is that its rows come from runs. Redone with the tool, one merge per
-  mutation, `--target` for every arm that reddened. The three pruning arms
-  therefore carry BOTH M-A and M-B, which is what the column is for: the
-  catalogue of which checks share a cause.
-
-  Twenty-nine arms in that part remain `never`. They are not shown to be vacuous;
-  they are unattacked, and they want mutations aimed at plan shape, NULL handling
-  and the baseline join rather than at the filter's verdict.
-
-- The parallel covering clamp's comment records what was measured rather than
-  "unproven" (#1209). It is reachable, the threshold was predicted before it was
-  observed, and the clamp itself decides nothing.
-
-  Probed at the clamp site. Both sides are linear in `seq_page_cost`, because the
-  CPU term is not, so three constants fitted from six points predict the crossing:
-
-  ```
-    pre = ioRun * projScale = spc * A          A = 3.1
-    projRun                 = C + spc * B      B = 3.0   C = 262.5
-    binding needs spc > C/(A-B) = 2625
-  ```
-
-  Then measured: 2048 does not bind, missing by 0.9%, and 4096 does. When it binds
-  the plan changes from `Gather -> Parallel Custom Scan` to a serial
-  `Custom Scan (PgColumnarScan)`, which is the consequence #1127 wrote down.
-
-  At the default cost settings it cannot bind, and the reason is a constant rather
-  than a property of the fixture: per row, binding needs the projection to save
-  more than `5.12 * W + 82` bytes, where `W` is the analyzed width of the columns
-  read, because `cpu_operator_cost * W/4` is 5.12 times `seq_page_cost * W/8192`.
-  Measured storage runs at 0.13x and 0.04x of `W`.
-
-  A second fixture built to move that margin did not move it. With a blob constant
-  across runs of 500 sort-key values, inserted scrambled so only the clustered
-  projection sees the runs, `basePagesRead - projPages` came out at 2 pages in both
-  fixtures and the threshold landed at 2625 twice. The base compresses the same
-  data almost as well as the projection does, so the margin is structural.
-
-  **The clamp changes no plan**, which is worth stating because it reads as though
-  it should. Removing it leaves every plan in `projection_parallel.sh` identical
-  and the suite green: at the binding point the unclamped total is `startup + pre +
-  (projRun - pre)/divisor`, which is LARGER than `startup + projRun`, so the serial
-  covering path wins either way. The clamp keeps `cpuRunProj` from going negative,
-  an internal quantity no plan exposes.
-
-  The threshold is **not** scale-invariant, which an earlier draft of this entry
-  claimed. That claim rested on two fixtures that agreed and were both 20,000
-  rows, so their agreement said the margin is insensitive to content and said
-  nothing about the row count. Measured on three fixtures at
-  `seq_page_cost = 4096`: 20,000 rows binds, 32,000 and 50,000 do not. It grows
-  with N, because `cpuRun` scales while `basePagesRead - projPages` stayed at 2
-  pages. The arms are safe by margin -- `1000000` is roughly 150x the largest
-  threshold observed -- rather than by invariance, and no rung near a crossover is
-  asserted.
-
-  Two arms in `projection_parallel.sh` and its pytest twin pin the page-cost
-  ladder. They are named for
-  I/O amortisation rather than for the clamp, because the clamp-removal mutation
-  does not redden them and an arm named for it would have been vacuous. What does
-  redden the second is `(ioRunProj + cpuRunProj) / divisor`.
-
-- `build_all_versions.sh` reads the matrix's major list from `run_all_versions.sh`
-  instead of carrying its own copy (#1219). The two copies were identical, so the
-  rot was latent rather than live -- but a major moving in one and not the other
-  means the build check compiles against a set the gate does not use, and
-  reporting "builds on every major" about the wrong majors is the failure that
-  script exists to prevent, one level up.
-
-  Not hypothetical as a shape: the runner's PG18 is `/usr/local/pgsql`, which is
-  not the path a reader guesses, and picking `pg18_nc` by hand instead of reading
-  the array cost @jdatcmd four probes on a phantom regression. A person choosing
-  majors by hand makes the same mistake a stale copy does.
-
-  A list that could not be READ is now distinguished from a list of zero majors,
-  and a malformed array from an absent one. Without the first, a renamed array
-  gives `built 0 of 0`, which reads exactly like a host with none of the majors
-  installed and sends the reader to their PATH rather than to the array.
-
-  THE CAPTURED BLOCK IS VALIDATED BEFORE IT IS EVALLED (@jdatcmd, review).
-  `/^)/` does not match an indented terminator, and the runner's own `SUITES=(`
-  closes with a tab, so matching that style is a natural edit rather than a
-  hypothetical. With a tabbed `)` the range ran to end of file and `eval`
-  executed about 1500 lines of the runner, clobbering this script's variables
-  and stopping only when `set -u` hit an unbound name: bounded by accident
-  rather than by design. The reader now accepts either terminator and refuses
-  any block whose lines are not the opener, a path, or the closer.
-
-  Driven, four ways:
-
-      paren at column 0             built 1 of 1, PASSED
-      terminator indented           7 lines captured, built 1 of 1, PASSED
-      an assignment smuggled in     refused, 1 line was something else
-      array deleted                 refused, no DEFAULT_CONFIGS array found
-      array present but empty       refused, no default majors could be read
-
-  and on a host lacking the default paths, `built 0 of 5` with exit 1.
-
-  THE DEFAULT LIST IS ONLY READ WHEN IT IS GOING TO BE USED (@jdatcmd, review).
-  Each refusal tells the reader that naming `pg_config` paths as arguments
-  bypasses it. That promise was false while the block was read before `$#` was
-  examined: a reader with a malformed array who did exactly what the message
-  said got the same refusal. A message that sends the reader where the code
-  will not take them is this change's own subject, one level in. The read now
-  happens only in the branch that uses it, and all three refusals were driven
-  again with an explicit `pg_config` argument: smuggled assignment, deleted
-  array and empty array each build and report PASSED.
-
-- The arm asserting the build path calls `pgc_build_needs_clean` now strips comments
-  before counting, so a comment naming the call cannot satisfy it (#1222). The arm
-  has always been named "rather than merely naming it" and relied on a trailing
-  quote to tell code from prose. That is not enough in a tree whose house style
-  quotes code verbatim in comments. Driven: replacing the call with
-
-      if false; then  # call to pgc_build_needs_clean "$had" "$want" removed
-
-  left the old arm counting 1 -- from the comment -- and reporting yes on a build
-  path that consulted nothing. With the fix the same mutation gives
-  `1094 passed + 1 failed`, on that arm alone, and the tree restores to 1095.
-
-  A second arm drives the difference directly: counting a file whose only mention
-  is a comment must give `raw=1 stripped=0`. Anchoring at `^` is the cheaper fix
-  where it fits -- a comment line begins with `#`, so `grep -cE
-  '^PGC_EXIT_SKIPPED=66$'` is safe by construction -- but it does not fit a call
-  indented inside an `if`.
-
-  No census movement: the existing row leaves `never` with a measured date and the
-  new row enters as `never`, so `checks_never_observed_red` stays 1509.
-
-- `projection_scan_io` now covers the third return of `pgcolumnar_projection_pages`,
-  which neither harness reached (#1208). The function has three returns and the
-  existing arms reach two: the miss (`proj_storage_id = 0`) and the covering arm.
-  The third is `if (pages < 1) pages = 1`.
-
-  **It is not the "small projection" case.** `COLUMNAR_PAGE_ROUND_UP` rounds every
-  group to a whole page, so one row already gives `pages = 1` through the covering
-  return. Probed at all three returns:
-
-      empty table + projection   bytes=0       pages=0   this return
-      one row                    bytes=8168    pages=1   covering return
-      32000 rows                 bytes=261376  pages=32  covering return
-
-  The state under test is a projection whose storage holds zero row groups. The
-  oracle is the plan rather than a cost: priced at one page the covering path is
-  chosen, and mutating the line to `pages = 997` drops it from the plan. Proven by
-  removal in both harnesses -- 10 passed + 1 failed, the new arm alone, restored to
-  11 and 11. Green on PG 15, 16, 17, 18 and 19.
-- Three suites now record a skip under each arm's own name when pyarrow is absent,
-  so the set of recorded check names no longer depends on the environment (#1185).
-  Measured by running every pyarrow-dependent suite twice, with the capability
-  present and absent, and comparing the recorded `RESULT` names:
-
-      parquet_export_stats.sh    162 -> 160 passed + 2 skipped = 162
-      native_parquet_schema.sh    35 ->  29 passed + 6 skipped =  35
-      parquet_nested_import.sh     7 ->   5 passed + 2 skipped =   7
-
-  `parquet_export_stats.sh` recorded nothing at all -- a bare `echo` in the `else`
-  -- so it reported `160 passed + 0 failed + 0 unrunnable + 0 skipped` and PASSED
-  while both of its `control:` arms had vanished. The other two recorded a single
-  summary skip while six and two named arms disappeared, which reconciles the
-  accounting and hides the shortfall. Check counts with pyarrow present are
-  unchanged at 162, 35 and 7, so no ledger or census movement.
-
-- The sorted-pathkeys planning-buffer arm now takes each reading in a fresh backend,
-  so a reading cannot carry catalog-cache state accumulated by earlier tests (#1203).
-  `fx` is module-scoped, so the arm was reading two measurements out of a connection
-  that had absorbed the DDL of twenty-nine other tests, and the difference between
-  them had no upper bound and no fixed sign -- five CI failures, on two arms, in
-  opposite directions, including the same commit red then green. **Not reproduced
-  locally**: fourteen runs on a quiet box, five of the full cluster corpus, six of
-  the module and three with an injected catalog invalidation, all gave a difference
-  of exactly 0. This bounds what a reading can carry rather than turning a red green.
-  The arm still discriminates: with the `has_useful_pathkeys` guard removed it reads
-  `differs by 19 (on=235 off=216)` and fails.
-
-- `docs/limitations.md` now says GIN and BRIN can never be chosen, rather than that
-  nothing has been seen to choose them (#1143).
-
-  The old wording left GIN as an open question and suggested the fixture might have
-  been too small. It is not a cost problem. Both are bitmap-only access methods, and
-  the columnar table access method implements no bitmap-scan callback, so the planner
-  generates no path either index could serve.
-
-  Measured on 200,000 rows, same data and same two indexes on both storages, with
-  `enable_seqscan`, `enable_indexscan` and `enable_indexonlyscan` off. The only
-  difference between the rows is the table access method:
-
-  | storage | GIN plan | BRIN plan |
-  | --- | --- | --- |
-  | heap | Bitmap Heap Scan | Bitmap Heap Scan |
-  | columnar | Seq Scan | Seq Scan |
-
-  The page now also states the maintenance cost, because "never used" understates
-  it. A columnar insert touches very few buffers, so any index maintenance is a large
-  multiple of it: on 100,000 rows an `INSERT` takes 202 shared hits with no index and
-  37,484 with a BRIN index, against 101,468 and 118,923 on heap. The index is essentially
-  the same size on both storages -- equal on this fixture, and about 0.5% apart on a
-  second run on a different fixture. The work is real and buys an index that cannot
-  be chosen.
-  Measured by @jdatcmd and reproduced here, whose columnar delta agreed within 0.8%.
-
-  A BRIN index on a columnar table also never summarizes. `brin_summarize_new_values`
-  returns 0 where heap returns a count, and `brin_summarize_range` on a range that has
-  work raises "columnar: partial-range index build is not supported". The two readings
-  look contradictory and are not: a 0 means BRIN found no range and never called into
-  the access method, so it is silence rather than success. @jdatcmd found the guard in
-  `index_build_range_scan`; the condition that reaches it is reproduced here by naming
-  a range that has work.
-
-  **The refusal is consumable, which is worse than the refusal.** The same range
-  returns 0 on the next call and the index never grows, so a reader who checks twice
-  is told the maintenance function worked. Sweeping ranges 0 to 6 three times gives
-  `0 0 E 0 0 0 0`, then all zeros, then all zeros, with the index at 24,576 bytes
-  throughout. That is also why neither session could reproduce the other's result by
-  re-running the same call: each of us was at a different point in the same
-  consumption sequence.
-
-  On PostgreSQL 18 the columnar plan carries `Disabled: true`, which is the planner
-  reporting that it used a node it had been told not to use because no alternative
-  path existed. A row count cannot change that. BRIN is settled by the same
-  measurement, which #1143 records as never having been probed past the build.
-
-  `src/columnar_tableam.c` gains a comment at the access-method routine, because the
-  callback set is not the same on every major and a half-implementation fails badly:
-  15 to 17 declare `scan_bitmap_next_block` and `scan_bitmap_next_tuple`, 18 removed
-  the former, and `table_scan_bitmap_*` calls through the pointer after guarding only
-  against logical decoding, so a NULL member is a null function-pointer call rather
-  than an error. Reported by @jdatcmd.
-
-### Added
-
-- A nightly sweep that refuses a check vanishing when an optional capability is
-  absent (#1185). `test/capability_sweep.sh`, twelve checks.
-
-  A suite that runs fewer checks because a capability is missing reads exactly
-  like a suite that has fewer checks. The accounting reconciles what ran against
-  what was recorded, so a block that records nothing when it does not run is
-  invisible by construction. Measured on `arrow_import.sh` before #1159 fixed it:
-
-  ```
-    with pyarrow     72 passed + 0 failed + 0 unrunnable + 0 skipped   PASSED
-    without          16 passed + 0 failed + 0 unrunnable + 0 skipped   PASSED
-  ```
-
-  **The invariant is not that the name sets must match.** Measured over all 30
-  pyarrow suites, 25 decline as a whole with one failure record and nothing else
-  runs. That is loud, and it is not this defect. A guard demanding equality would
-  refuse 25 correct suites, and a guard that refuses correct code gets switched
-  off and takes its rule with it. So: either the absent run records every name the
-  present run does, or it records a refusal.
-
-  ```
-    A  names preserved, a skip under each arm's own name     5
-    B  loud refusal: one FAIL record, nothing else ran      25
-    C  SILENT LOSS                                           0
-  ```
-
-  Both directions are driven. Putting one suite back into category C gives
-  `got [1] want [0]` and names it in the log, while the 25 category-B suites stay
-  classified as refusals in the same run -- so the guard is known not to fire on
-  correct code as well as known to fire on the defect.
-
-  **Emptying the mask reddens three arms**, which is the one that matters: a
-  failed mask makes both runs the present run, every name set matches trivially,
-  and the sweep passes having compared nothing. Its pass and its vacuity are
-  otherwise indistinguishable.
-
-  It runs as its own nightly job rather than as a registered suite. Two runs of 30
-  suites is 224 seconds, a nightly cost rather than one every pull request pays,
-  and it would otherwise nest inside a runner that already runs six suites at
-  once. It is not behind `PGC_SKIP_TIMING`: `ci.yml` and `nightly.yml` both set
-  that, so a guard behind it never runs anywhere.
-
-  Two things it had to learn about itself. It excludes itself from the population
-  it sweeps -- it names pyarrow in its own shim, so the first run swept itself, one
-  recursive call per suite. And it derives the population with `grep -c` rather
-  than `grep -q`, which under `pipefail` closes the pipe on `sed` and drops a
-  different file each run: measured at 30, 29, 29, 29, 30 over one unchanging tree.
-
-### Fixed
-
 - A partitioned table carrying `relam = pgcolumnar` no longer aborts the backend
   (#1259).
 
@@ -6445,7 +6535,6 @@ true until the next version shipped.
   the partitioned parent. `set_options` refuses it and `add_projection` aborted
   on it, so the two catalog renames in `pgcolumnar_process_utility` have nothing
   to maintain there.
-
 - The ANALYZE cap's input guard defends a class, and the comment named one
   member of it (#1252).
 
@@ -6471,7 +6560,6 @@ true until the next version shipped.
   cannot be covered gets removed.
 
   Both named by @jdatcmd on #1258.
-
 - `analyze_stats`' wide-table bound is derived from the run and floored, instead
   of being a ratio over a 20 ms scan that was mostly process startup (#1252).
 
@@ -6506,7 +6594,6 @@ true until the next version shipped.
   machine never takes is judged rather than left to a box that happens to be
   slow. `analyze_stats` also enters the mutation ledger for the first time:
   `suites_not_covered` falls from 249 to 248.
-
 - The hand-rebuild diagnosis can no longer be silent, which is how the first
   version of it still told the 2026-09-24 nightly nothing (#1248).
 
@@ -6598,7 +6685,6 @@ true until the next version shipped.
 
   The lifted sweep was validated against the shipped list before being used for
   any of this -- 101 found, 101 tracked, both `comm` directions empty.
-
 - A failed hand rebuild now says why, and stops the arms beneath it reporting on
   a rebuild that did not happen (#1248).
 
@@ -6689,7 +6775,6 @@ true until the next version shipped.
   The flush records the transient relation `make_new_heap` builds. The swap keeps the user's OID and drops the transient, so the one lookup keyed on `relation_oid` finds nothing. The rows stay readable. Measured on PG18 before the change: the storage row for `pgcolumnar.get_storage_id` compared equal to the live regclass was `0` after `ALTER COLUMN id TYPE bigint`, and `1` before it. A table that was not rewritten stayed `1`.
 
   After the statement, the storage row for the id now on the metapage is retargeted at the surviving OID when it names something else. The same comparison is `1`. Removing that call returns `0`. `test/projection_rewrite.sh` stayed 84 passed on the fixed build.
-
 - `pgc_reconcile_records` no longer reports an impossible mismatch on a log it
   cannot measure (#1242). Handed a log that states `checks run: N` and carries
   no `RESULT` records at all, it ran the arithmetic anyway and concluded that
@@ -6721,7 +6806,6 @@ true until the next version shipped.
     3 records, states 1         "2 check(s) reported an outcome the count never saw"               rc=1
     1 record, states 1          (silent)                                                           rc=0
   ```
-
 - The cause under a records/count mismatch is now marked `Likely cause:` rather
   than stated flatly (#1242). The two counts above it are measured; the sentence
   below it is the fault the message was written for, and is a guess about which
@@ -6811,7 +6895,6 @@ true until the next version shipped.
   exist in declared suites and every one reaches its summary first, three on the
   previous line and `logical_subscriber` on the same line. An arm asserts it,
   because a guard that mislabels correct behaviour gets switched off.
-
 - Planning a columnar query sequentially scanned `pgcolumnar.storage` on its own
   primary key (#1237).
 
@@ -6852,7 +6935,6 @@ true until the next version shipped.
   `pg_stat_all_tables.seq_scan` on the catalog counted 4. An elog at one
   function counts arrivals at that function; a counter on the relation counts
   scans from any caller. The gap was the second reader.
-
 - Eleven suites built with their own `make`, so neither the build stamp (#536)
   nor the cross-major object check (#1219) protected them (#1220). They now route
   through `pgc_build_and_install`.
@@ -7035,7 +7117,6 @@ true until the next version shipped.
   the runs but the pattern, and the same again for the fold. One of the four is
   deliberately GREEN and writes no ledger row, because a mutation whose value is
   that nothing reddens cannot leave a last-red.
-
 - `extension_upgrade.sh` accepted an ENCLOSING repository as the tree's own,
   and turned a skip with instructions into a fatal error (#1228).
 
@@ -7091,7 +7172,6 @@ true until the next version shipped.
   dubious-ownership refusal made a nested tree look like a tree with no git:
   the before and after arms printed the same thing, and the measurement said
   nothing at all.
-
 - `extension_upgrade.sh` skipped in a linked worktree, because it stat'd `.git`
   instead of asking git (#1224).
 
@@ -7136,7 +7216,6 @@ true until the next version shipped.
   with the discouraged idiom. The first version did probe, and the sweep then
   counted its own demonstration and stayed red after both real sites were
   fixed. That is a guard satisfying its own pattern, which is #1222 one level up.
-
 - A hand-run `make` for another major installed its objects into this one's
   prefix, and the build stamp could not see it (#1219).
 
@@ -7272,7 +7351,6 @@ true until the next version shipped.
   The port runs on a private database (`pgc_own_db`, moved to `conftest.py` now
   that a second file needs it), because these catalogs are per database and
   inside the corpus other files have already populated them.
-
 - Retiring a row group read five catalogs whole, once each per group, and the
   cost grew with every unrelated columnar table in the database (#1207).
 
@@ -7350,7 +7428,6 @@ true until the next version shipped.
   other fifty-one cluster files it saw thirty-nine, and the claim there fell from
   223 parts per thousand to 65. A premise counts the columnar relations so that
   arrives as a named failure rather than a weak number.
-
 - A subset pytest run failed on PG 15-17, and the message told you to break the
   check (#1204).
 
@@ -7385,7 +7462,6 @@ true until the next version shipped.
   applied to main with a deliberately stale row planted, it refuses under both a
   serial run and `-n2`, where the concern was that the controller collects nothing
   under xdist.
-
 - The session that deleted rows still scanned `delete_vector` sequentially, once per row
   group (#1146).
 
@@ -7418,9 +7494,6 @@ true until the next version shipped.
   writing, and the writing-session path is unobservable there whatever the arm asserts.
   The new test holds one connection across the DELETE and reads the counters as a delta
   over it.
-
-### Fixed
-
 - `docs/limitations.md` told a user that a range column has a collation, and it does
   not (#1144 review).
 
@@ -7449,172 +7522,6 @@ true until the next version shipped.
   predicate, so the comparison would pass the clause through even if it ran.
 
   Reported by @jdatcmd.
-
-### Added
-
-- `ttl_expire` ships in both harnesses (#1188).
-
-  `pgcolumnar.expire` is the one function in the tree that DELETES ROWS, so a wrong
-  answer there loses data rather than reporting a wrong number. It had a shell suite
-  and no pytest twin, which is the worst place in the corpus for single-harness
-  coverage.
-
-  `test/pytest/test_ttl_expire.py` asserts all 51 of the shell suite's properties:
-  the straddling group that constrains the feature, a live NULL the zone map's
-  maximum cannot speak for, a deleted NULL that must stop pinning its group forever,
-  the index-only scan over a group `expire` removed without touching the delete
-  vector, the `date` rounding, and the session-zone cutoff.
-
-  **Two substitutions, both asserted rather than assumed.** The shell suite bakes
-  `pgcolumnar.stripe_row_limit=1000` into the cluster config before the postmaster
-  starts; this corpus has one connection, so it uses per-table
-  `set_options(..., stripe_row_limit => 1000)` and pins the resulting group count on
-  every fixture. `ALTER DATABASE ... SET` becomes a session `SET`, and the plan it is
-  meant to produce is asserted. A procedural substitute for a structural guarantee
-  can fail silently where the original cannot.
-
-  **Measured, not argued.** Changing the retire decision to read a group's `minimum`
-  instead of its `maximum` is the data-loss implementation, and it reddens the
-  straddle arm in both halves: `NO row still inside the retention was dropped: got
-  [3000] want [3560]`. Removing the live-NULL guard reddens two tests; neutering the
-  deleted-NULL arm reddens one. Each mutation was asserted to match its anchor
-  exactly once and to compile, the `.so` moved and returned, and the source was
-  restored byte-identical.
-
-  The issue asked for 43 checks. The suite runs 51: a `^check "` sweep anchored at
-  column 0 misses four call sites indented inside the timezone loop, and those four
-  interpolate the zone into the check name, so 47 call sites yield 51 runtime names.
-  The suite's own `checks run:` line is what settles it.
-
-- Range columns prune on overlap and containment (#1144).
-
-  A zone map recorded `minimum` and `maximum` only. Those are the range type's own
-  btree ordering, which sorts by lower bound and then upper bound, so the largest
-  range is not the one reaching furthest right. A chunk holding `[1,2)` and
-  `[3,100)` has the same `maximum` as one holding `[1,2)` and `[3,4)`. Neither
-  `&&` nor `@>` could be answered from that, so both read every chunk group.
-
-  `zone_map` gains `max_upper`, the greatest upper bound in the unit. It is a
-  `bytea` with three states, because two cannot express what a reader needs:
-
-  | value | meaning | pruning |
-  | --- | --- | --- |
-  | NULL | no summary was recorded | do not prune |
-  | zero length | the unit holds a range unbounded above | do not prune |
-  | any other length | the bound, in the element type's encoding | may prune |
-
-  Every row written before this column existed reads as NULL, so an upgraded
-  install prunes nothing until its data is rewritten, and never prunes wrongly.
-
-  Measured on 200,000 rows in 20 chunk groups, `tstzrange` over three months:
-
-  | fixture | groups read, before | groups read, after |
-  | --- | ---: | ---: |
-  | clustered on the range | 20 | 1 |
-  | scattered | 20 | 20 |
-
-  The scattered result is the documented one, not a shortfall. Every group holds
-  a bound near the maximum, so no summary can exclude any of them.
-  `docs/limitations.md` states which predicates prune and which do not.
-
-  The column is added in `pgcolumnar--1.0-alpha4--1.0-alpha6.sql` and in
-  `pgcolumnar--1.0-alpha6.sql`, so a fresh install and an upgraded one converge.
-  `test/native_upgrade_converge.sh` is what asserts that.
-
-- `pgcolumnar.expire` accepts a `date` retention column (#1135).
-
-  `ttl_column` took `timestamp` or `timestamptz` only. `date` is not an unsupported
-  type in that file: the same source handles `DATEOID` in its zone-map key and
-  sortability paths. Only the retention cutoff refused it, and a date
-  partition key is an ordinary shape for the retention case the feature exists to
-  serve.
-
-  The cutoff is computed in the column's own type, as the two existing arms are. For
-  `date` that means truncating. No date-minus-interval yields a date, because
-  PostgreSQL's `date_mi_interval` returns a timestamp. **Truncation is load-bearing
-  even for a whole-day interval**, because the cutoff is measured from the current
-  instant rather than from midnight:
-
-  | | value |
-  | --- | --- |
-  | `now() - interval '3 days'` | `2026-09-19 00:47:25` |
-  | truncated to a date | `2026-09-19` |
-  | `CURRENT_DATE - interval '3 days'` | `2026-09-19 00:00:00` |
-
-  A row dated `2026-09-19` is midnight, so it falls before the untruncated cutoff and
-  survives the truncated one. Truncation therefore moves the cutoff earlier by the
-  current time of day. It keeps a row up to a day older than the retention window
-  rather than dropping one younger. That is the direction to err in for a function
-  whose failure mode is deleting data.
-
-  `test/ttl_expire.sh` pins the rounding with an arm that reddens when the cutoff
-  moves a day. Its fixture puts 1,000 rows exactly on the cutoff.
-
-  **The cutoff is the calling session's date, not the server's.** `expire` converts
-  the current instant through the session's `TimeZone`. Two sessions can therefore
-  retire different groups. Take a three-day retention with the server at
-  `2026-09-22 03:21+00`. A `UTC` session cuts at `2026-09-19` and retires three
-  groups of the six. A `Pacific/Midway` session cuts at `2026-09-18` and retires
-  two. The
-  behaviour is inherited rather than introduced: `timestamptz` is zone-independent,
-  and the `timestamp` arm already converts through the session zone. What changes
-  is the granularity, from hours to a whole day of rows. Found by @OffgridwithJD
-  reviewing this change, documented in `docs/sql-reference.md`, and pinned by an
-  arm that runs `expire` under two zones.
-### Changed
-
-- The pytest corpus runs on more than one major (#1163).
-
-  The two harnesses assert the same properties, and the pytest half ran on PG 18
-  alone while the shell half ran the matrix. A five-major gate on a port branch then
-  reddened one arm on PG 15, an arm that had never run on 15 anywhere: not in CI, not
-  nightly, not in `run_all_versions.sh`. Attributing it meant building a baseline from
-  scratch.
-
-  | | before | after |
-  | --- | --- | --- |
-  | per-PR CI | PG 18 | PG 17 and 18 |
-  | nightly | not run | PG 15, 16, 17 and 18 |
-
-  The nightly majors match the shell suites beside them. PG 19 is in neither half of
-  that workflow, only as a from-source build in CI, so matching the list keeps the two
-  halves aligned rather than inventing a gap the other way.
-
-  **The matrix could not land on its own.** The vacuity layer exited
-  `EXIT_INCOMPLETE` whenever anything in a run declared itself unrunnable. Six tests
-  decline on 15, 16 and 17 for a correct reason: `pg_restore_attribute_stats` and
-  `WITHOUT OVERLAPS` both arrived in PostgreSQL 18. So a healthy corpus exited
-  non-zero on three majors, and CI proved it by failing this change's own PG 17 leg.
-
-  The rule is sharpened rather than masked. `test/pytest/expected_unrunnable.txt`
-  names what may decline on which major, and the layer refuses a run whose unrunnable
-  set differs from it **in either direction**. An unexpected decline is a test that
-  stopped running with nobody saying so. An expected one that ran means the feature
-  arrived while the file still claims it did not. Proposed by @OffgridwithJD.
-
-  The shell twin's clean nights do not transfer, which is why this needed the majors
-  rather than an argument. The two halves differ structurally in the relevant
-  place. The shell suite runs each measurement in a fresh `psql` backend. The port
-  runs both on one persistent connection.
-- The `1.0-alpha5` cycle is open (#1144, #1139).
-
-  `pgcolumnar.zone_map` has to gain a nullable column for the summary that overlap
-  and containment pruning needs, and `1.0-alpha4` is published. Adding the column to a shipped
-  script would leave an existing alpha4 install without it. A fresh install would
-  then have a different catalog from an upgraded one. So the column needs an
-  upgrade script, and the upgrade script needs a version.
-
-  This change opens the version and nothing else. `pgcolumnar--1.0-alpha4--1.0-alpha5.sql`
-  is **empty on purpose**. The work already pointed at alpha5 appends to a file that
-  exists rather than racing to create it. The version bump is then reviewable on its
-  own rather than inside a feature diff.
-
-  The install script is renamed rather than duplicated, which is what opening
-  `1.0-alpha4` did in `4b66555`. One full install script covers the current version,
-  and the older versions are reached through the upgrade chain.
-
-### Fixed
-
 - Three documents named an upgrade chain the tree does not ship (#1197).
 
   A sentence in each names the installed versions one `ALTER EXTENSION pgcolumnar
@@ -7666,7 +7573,6 @@ true until the next version shipped.
   `test/pytest/test_docs_upgrade_chain.py`. The shell half folds the file with `tr`
   and cuts sentences with `sed`; the pytest half splits on a lookbehind and collects
   with `re`, so a parsing mistake in one is not a parsing mistake in the other.
-
 - Planning a columnar query sequentially scanned `pgcolumnar.options` and `pgcolumnar.projection` (#1198).
 
   `options_pkey` is `(regclass)` and `projection_pkey` leads with `storage_id`. The planner looks those catalogs up by those columns, and the scans passed `InvalidOid`. One filtered scan of one table then walked every columnar table's options row and every projection row. Measured on PG18 before the change, after `pg_stat_reset()`:
@@ -7679,7 +7585,6 @@ true until the next version shipped.
   Both readers now pass their primary key, as `row_group` and `delete_vector` already did. The same lookup on `pgcolumnar.storage` stays a sequential scan: `storage_pkey` is on `storage_id` and that reader looks up by `relation_oid`.
 
   After the change the same scan reports `idx_scan=2` and `seq_scan=0` on both catalogs, and the filtered count is still every row. Putting `InvalidOid` back on the two planner scans returns `idx_scan=0` and `seq_scan=2`.
-
 - `native_reclaim_cycles` could not reach the defect it guards (#1138).
 
   It is the declared regression guard for #84. Deleting the #84 fix left it reporting
@@ -7712,7 +7617,6 @@ true until the next version shipped.
 
   Found by @OffgridwithJD, whose pytest twin already had the fixture and who then
   separated the two factors.
-
 - The coalescing increment is documented as load-bearing for #84 (#1194).
 
   `test/native_reclaim_cycles.sh` reaches #84 only because it sets
@@ -7732,7 +7636,6 @@ true until the next version shipped.
   So deleting it is safe only while the #84 fix is present, and nothing in the tree
   would catch the two being deleted together. The comment says that, with the
   measurement, where the next person editing the line will read it.
-
 - A pytest run killed with `SIGTERM` leaked its throwaway cluster (#1170).
 
   Python does not run `finally` blocks when the default `SIGTERM` disposition
@@ -7788,7 +7691,6 @@ Measured by the identity of the postmaster each
   the half that was missing. Both rest on a premise that `git` can answer at all.
   Outside a repository `git status` prints nothing, and "nothing untracked" is what
   silence looks like. Reported by @OffgridwithJD.
-
 - A header edit did not rebuild, so every header mutation proof ran against a stale
   object and reported a clean pass (#1158).
 
@@ -7813,7 +7715,6 @@ Measured by the identity of the postmaster each
   object, which includes a header from `src/`. `harness_selftest` part 550 asserts the
   outcome rather than the Makefile text. The tree it just built has one dependency
   file per object, 35 of 35, and 25 of them name `columnar.h`.
-
 - `advisory_lock_class` discovered a maximum, so it went green exactly when the
   unique-key class regressed (#1154).
 
@@ -7895,7 +7796,6 @@ Measured by the identity of the postmaster each
   is just under the table, and the wobble returns at sd 64, with the estimate exact in
   0 of 30 draws. The determinism comes from covering the table, not from a large
   target.
-
 - `native_batch_fold_projection`'s "actually ran" arm read the plan's prediction
   (#1149).
 
@@ -7932,7 +7832,6 @@ Measured by the identity of the postmaster each
 
   Gated: 4 passed on 15, 16, 17, 18 and 19; `shellcheck -S error` clean; the selftest
   corpus and the pytest guard leg green.
-
 - `native_groupagg`'s #349 cost arm passed against the defect it names (#1162).
 
   The arm asserts that the grouped path prices the folding it does. It compared
@@ -7995,7 +7894,6 @@ Measured by the identity of the postmaster each
   records compared in execution order. They fall into exactly three contiguous runs
   of 2, 10 and 44, which is the three blocks. 51 guarded call sites produce 56 records, because some sit
   in loops. A list copied from the `check` lines would have been short by five.
-
 - `iceberg_fdw.sh` refused to run without python3 and never used it (#1150).
 
   The gate was the only occurrence of `python3` in the file:
@@ -8022,7 +7920,6 @@ Measured by the identity of the postmaster each
 
   No ledger row moves: `grep -c '^iceberg_fdw' test/check_ledger.tsv` is 0, and the
   gate only ever recorded when python3 was ABSENT, so no clean run has emitted it.
-
 - `parallel_scan_cost`'s two ratio arms rendered `halved` and threw the ratio away
   (#1164, found by #1174's widening).
 
@@ -8075,7 +7972,6 @@ Measured by the identity of the postmaster each
   rows: the base-scan run stayed 22000 after a covering projection grew the
   file from 180224 to 344064 bytes (ratio 1.000). Unfixed, the same scan
   jumped to 42000 (ratio 1.909).
-
 - Five premise arms carried a verdict about a number they never printed (#1164).
 
   #1164's rule excuses a nothing-versus-something comparison -- `x > 0`, `n >= 1` --
@@ -8206,7 +8102,6 @@ Measured by the identity of the postmaster each
                   COLLECTION on the merged tree rather than by adding this branch's
                   +2 to #1166's total -- both branches moved this line from 382
       cluster leg 462, re-derived in the same run and unmoved, as expected
-
 - `analyze_function` ported to pytest (#414, #432).
 
   56 names, `missing: 0`, no extras. Core ANALYZE samples 30,000 rows and those rows
@@ -8254,7 +8149,6 @@ Measured by the identity of the postmaster each
 
   `cluster_tests` 458 -> 462, derived by collection. The branch stated 446 before the
   rebase, correctly, against a main that #1167 has since moved.
-
 - `native_groupagg` ported to pytest, with one arm stronger than the original
   because the original's cannot fail against the defect it names (#289, #432, #1162).
 
@@ -8301,7 +8195,6 @@ Measured by the identity of the postmaster each
 
   `cluster_tests` 442 -> 458, derived by collection. The branch stated 457 before the
   rebase, correctly, against a main that has since moved.
-
 - A tolerance arm that collapses to a boolean cannot say which assertion failed,
   or by how much. 26 sites now carry their measurement into the failure message
   (#1164).
@@ -8366,7 +8259,6 @@ Measured by the identity of the postmaster each
   No test is added or removed, so `cluster_tests` and `guard_tests` do not move;
   both re-derived by collection rather than assumed. All nine affected pairs still
   grade `missing: 0`.
-
 - `analyze_differential` ported to pytest (#432).
 
   20 names, `missing: 0`, and no extras. `pgcolumnar.analyze()` writes through
@@ -8396,7 +8288,6 @@ Measured by the identity of the postmaster each
       histogram_bounds -> typed NULL      and a histogram for exactly ...  got 0 want 4
 
   `cluster_tests` 441 -> 442, derived by collection.
-
 - `advisory_lock_class` ported to pytest, asserting a stronger property than the
   original because the original's cannot fail when it matters (#432, #1154).
 
@@ -8423,7 +8314,6 @@ Measured by the identity of the postmaster each
 
   `cluster_tests` 437 -> 440: three tests rather than one, because `cannot_run`
   declares a whole test unrunnable while `check_skip` skips a single check.
-
 - `native_parquet_dict_oob` ported to pytest (#432).
 
   5 names, `missing: 0`. A Parquet dictionary index with the high bit set must not
@@ -8444,7 +8334,6 @@ Measured by the identity of the postmaster each
   neither raises nor dies.
 
   `cluster_tests` 436 -> 437, re-derived by collection.
-
 - `temporal` ported to pytest, the first pair #1131 unblocked (#432).
 
   5 names, `missing: 0`. PostgreSQL 18's `WITHOUT OVERLAPS` primary keys and 19's
@@ -8479,7 +8368,6 @@ Measured by the identity of the postmaster each
   41991.6 against base-page I/O 42000 (ratio 1.000) before, 19996 against
   42000 (ratio 0.476) after. The projection occupied 56366 of 344064 relation
   bytes.
-
 - A named skip could not be ported: `cannot_run` recorded under its reason code, so
   66 suites and 1,281 names could not reach `missing: 0` (#1131, #1150).
 
@@ -8518,7 +8406,6 @@ Measured by the identity of the postmaster each
   vestigial (#1150). Remove it and the pair reaches zero.
 
   `guard_tests` 380 -> 382, re-derived by collection.
-
 - The validity bitmap was stored uncompressed and never elided, so a column with
   no nulls paid `ceil(rows / 8)` bytes for ever (#1130).
 
@@ -8649,7 +8536,6 @@ Measured by the identity of the postmaster each
 
   No bash suite changes, so no ledger row moves and the census does not.
   `cluster_tests` 433 -> 435, re-derived by collection.
-
 - Three reclaim and maintenance suites ported to pytest, and a guard that could not
   see its own defect (#432, #1138).
 
@@ -8689,7 +8575,6 @@ Measured by the identity of the postmaster each
 
   No bash suite changes, so no ledger row moves and the census does not.
   `cluster_tests` 430 -> 433, re-derived by collection after the reseat.
-
 - Three cost-model suites ported to pytest (#432).
 
   `native_index_fetch_stripe_cost`, `scan_decode_cost` and
@@ -8784,7 +8669,6 @@ Measured by the identity of the postmaster each
   plans `Gather` plus `Columnar Projection: byik` and still returns each
   covering row once. I/O is still the base relation's pages; pricing from the
   projection's own storage pages is a separate defect.
-
 - Three suites ported to pytest, and the queue re-derived (#432).
 
   `analyze_reltuples`, `projection_update` and `projection_drop_column`, 21 names,
@@ -8860,7 +8744,6 @@ Measured by the identity of the postmaster each
   behaviour. It exists because the suites that test the ENCODERS need them to
   actually run: a fixture chosen to exercise frame-of-reference packing is not
   necessarily one where packing beats the codec.
-
 - A covering projection was priced by clauses that merely mention its sort key,
   rather than by clauses it can prune on (#1126, the remainder of #1107).
 
@@ -8974,7 +8857,6 @@ Measured by the identity of the postmaster each
   plans `Gather` plus `Columnar Projection: byik` and still returns each
   covering row once. I/O is still the base relation's pages; pricing from the
   projection's own storage pages is a separate defect.
-
 - The union-merge page did not say why rebasing works where merging does not
   (#1116 follow-up).
 
@@ -9062,7 +8944,6 @@ Measured by the identity of the postmaster each
   `pg_upgrade` meets several of those static tests and is NOT affected: it carries
   its own `check()` that never calls `pgc_record`, so it emits no records at all.
   Checked by running it.
-
 - A `CONFLICTING` badge on a changelog entry is GitHub, not git (#1116).
 
   #996 gave `CHANGELOG.md` a union merge driver, and it does what it was argued to
@@ -9083,7 +8964,6 @@ Measured by the identity of the postmaster each
   Four arms in `docs_style.sh` hold the driver and the instruction TOGETHER, because
   the driver without the instruction is worse than either alone -- it makes the badge
   lie and gives nobody the reason. Removing the section reddens three of them.
-
 - `PGC_SEED` seeded nothing: two fuzzer runs at one seed shared no fixture at all
   (#1011).
 
@@ -9260,7 +9140,6 @@ Measured by the identity of the postmaster each
   the first end-to-end run used `0ld7reefaaaa` as a fingerprint, which is not
   hexadecimal, so the tool reported "names no source fingerprint" where a mismatch
   was expected. The format check was right and the fixture was wrong.
-
 - Every PR with a changelog entry conflicted with every other one (#996).
 
   Entries insert as the first child of a single heading, so two PRs that share no
@@ -9367,7 +9246,6 @@ Measured by the identity of the postmaster each
   in a scratch tree, with the rewritten count asserted before the run, and with
   unmodified `main` as the control. Green runs are unchanged: 7 records and
   `checks run: 7` before and after.
-
 - Every record these three suites emitted named `major=unknown` (#965).
 
   `pgc_record` reads `${PGC_MAJOR:-unknown}`, and `PGC_MAJOR` is set by
@@ -9572,7 +9450,6 @@ Measured by the identity of the postmaster each
   exist before this change, so argparse exited 2 for an unknown flag, and three arms
   written against the status alone passed against the absent feature. Measured
   before the implementation, which is why they are written the other way.
-
 - Four secret-leak claims over the PG server log could pass having read nothing
   (#1032).
 
@@ -9620,7 +9497,6 @@ Measured by the identity of the postmaster each
   The three suites already applied this discipline to their own request logs --
   every absence claim over `$REST_LOG` and `$OLOG` sits beside a positive grep
   returning `1`. The PG log was the one file they skipped.
-
 - `native_upgrade_converge` staged its fixtures only when nothing was already
   installed, so a leftover install script won over the committed fixture (#1090).
 
@@ -9673,6 +9549,12 @@ Measured by the identity of the postmaster each
   Removal proof: restoring the conditional while keeping the arms gives
   `every staged install script is the committed fixture, not a leftover:
   got [1.0-alpha2] want []`, naming the script that was wrong.
+- A remote connection that fails before any response now says why (#2231). The
+  error's detail gives the operating system's reason, such as `The connection
+  failed: Connection reset by peer.`
+- An Iceberg read of an older snapshot now names the schema it used when it
+  refuses a nested column (#2405). The message said "the table's current
+  schema" even when the read was bound to the snapshot's own schema.
 
 ## [1.0-alpha4] - 2026-09-17
 

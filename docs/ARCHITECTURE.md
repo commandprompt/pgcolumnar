@@ -266,9 +266,8 @@ snapshot. The flush writes the catalog row first and removes the entries after.
 Subtransaction abort and transaction end remove what is left, and a full table
 sweeps out entries whose xid is no longer running. The size is
 `pgcolumnar.row_lock_marks`, fixed at server start. A writer that finds the
-table full flushes its own marks of that storage instead. Without
-`shared_preload_libraries` there is no table, and row locking refuses with
-SQLSTATE 0A000.
+table full flushes its own marks of that storage instead. The library loads only through
+`shared_preload_libraries`, so the table always exists.
 
 The same file keeps the holder count (#2095 step 4d), under the same LWLock.
 For each table it counts the transactions that hold or may take a row tag on
@@ -283,9 +282,10 @@ overflow count sends every writer to the slow path.
 
 ### columnar_row_lock.c
 Serializes concurrent writers of the same row (issue #5). A columnar update is a
-delete plus an insert, and the table AM takes no row lock, so core never runs
-EvalPlanQual. Without this module, two transactions updating one row would each
-keep a new version. At delete-vector flush, the flush first takes the
+delete plus an insert. A writer that meets another transaction's open change of the
+row waits for it. The table AM then returns `TM_Updated` or `TM_Deleted`, and at
+`READ COMMITTED` core runs EvalPlanQual on the row's new version (#2425). This module
+is the last check, at flush. At delete-vector flush, the flush first takes the
 chunk-group lock of every group it marks, held to commit, so any other writer of
 those rows has finished. It then rereads the latest committed state. A row that
 a concurrent transaction already deleted raises a retryable
@@ -301,8 +301,8 @@ checks (#2371).
 
 ### columnar_customscan.c
 Planner and executor integration. A `set_rel_pathlist_hook` replaces a columnar
-base relation's sequential-scan path with a custom scan path (and removes the
-parallel paths, so plans are stable). The custom scan computes the referenced
+base relation's sequential-scan path with a custom scan path (and replaces
+core's parallel paths with its own). The custom scan computes the referenced
 column set from the target list and restriction clauses and pushes it into the
 reader (projection pushdown), and translates simple `column op const` clauses
 into scan keys so the reader's zone maps remove row groups and vectors that
@@ -465,8 +465,8 @@ batch messages.
 ### columnar_parquet.c
 Parquet export (`pgcolumnar.export_parquet`, gap 27). A self-contained Thrift
 compact-protocol writer emits the file metadata (row groups, column chunks, page
-headers) and PLAIN-encoded, UNCOMPRESSED data pages with RLE/bit-packed
-levels. Columns shred into leaf column chunks with repetition and definition
+headers) and data pages with RLE/bit-packed levels. Pages are Snappy-compressed by
+default, and dictionary-encoded where that is smaller (#2116). Columns shred into leaf column chunks with repetition and definition
 levels (Dremel): scalars (one leaf), 1-D arrays (a 3-level LIST), and composites
 (a group with one leaf per field). One row group per 65536 rows, or fewer: a new
 group starts before a row that would take the buffered bytes past
@@ -520,8 +520,9 @@ feeds three surfaces over the same file parse and type inference:
   undecoded. `EXPLAIN ANALYZE` reports `Row Groups Decoded`, the number of groups
   the scan actually decoded, which a `LIMIT` reduces. It pushes
   predicates down: it skips a row group when the minimum and maximum statistics
-  prove that the group is empty. This applies to fixed-width ordered types only,
-  and it guards against NaN and against an inverted interval. It also projects:
+  prove that the group is empty. This covers ordered fixed-width types and text
+  under byte order, and it guards against NaN and against an inverted interval. Bloom
+  filters and the page index skip more (#2120). It also projects:
   it decodes only the columns that the plan refers to. It computes that set from
   the reltarget and the quals of the base rel. `read_parquet`, a set-returning
   function, still materializes its whole result.
@@ -586,8 +587,8 @@ every loader's prepared transaction, or rolls all of them back. A failure in any
 range therefore leaves no partial load. For a single columnar table, the loaders
 write one shared storage. The coordinator creates and commits its storage row
 first, so the loaders skip the creation lock. With `dedup`, a load records its
-file's SHA-256 in `load_fingerprint` after the data commits, and a repeat of the
-same bytes is refused.
+file's SHA-256 in `load_fingerprint` after the data commits, and a repeat of
+the same bytes loads nothing and returns 0.
 
 ### columnar_parallel_export.c
 `pgcolumnar.parallel_export_parquet`. Read-only background workers each write a
@@ -659,7 +660,8 @@ versions.
 
 ### columnar_iceberg.c, columnar_avro.c and columnar_puffin.c
 The Apache Iceberg read path (#388). `columnar_avro.c` reads the Avro manifest and
-manifest-list files. `columnar_iceberg.c` walks a table's current snapshot, reads
+manifest-list files. `columnar_iceberg.c` walks a table's snapshot (the current one,
+or one chosen by id, time, branch or tag), reads
 each Parquet data file through the same reader as the Parquet FDW, and applies the
 three delete kinds: position deletes, equality deletes (including partition-scoped),
 and format-version 3 deletion vectors, whose Puffin roaring bitmap is decoded in

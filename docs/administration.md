@@ -126,7 +126,8 @@ There are two distinct operations, and the difference matters:
 
 - **Standard `VACUUM`** (manual or autovacuum) runs the columnar table's vacuum,
   which sets visibility-map bits used by index-only scans and maintains
-  statistics. It does not rewrite data or reclaim space from deleted rows.
+  statistics. It frees a row group once every row in it is deleted, so new rows can use
+  the space. It does not rewrite a group that still holds live rows.
 - **`pgcolumnar.vacuum`** (a function) rewrites the table, combining row groups and
   reclaiming space held by deleted and updated rows.
 
@@ -193,18 +194,20 @@ rewrites the relation:
 | --- | --- | --- |
 | `pgcolumnar.vacuum` | `AccessExclusiveLock` | no |
 | `pgcolumnar.vacuum_sorted` | `AccessExclusiveLock` | no |
-| `pgcolumnar.cluster` | `AccessExclusiveLock` | no |
+| `pgcolumnar.cluster`, `cluster_hilbert` | `AccessExclusiveLock` | no |
+| `VACUUM FULL`, `CLUSTER` | `AccessExclusiveLock` | no |
 | `pgcolumnar.compact` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.compact_rewrite` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.merge_small_groups` | `ShareUpdateExclusiveLock` | yes |
-| `pgcolumnar.recluster` | `ShareUpdateExclusiveLock` | yes |
+| `pgcolumnar.recluster`, `recluster_hilbert` | `ShareUpdateExclusiveLock` | yes |
+| `pgcolumnar.expire` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.truncate` | `ShareUpdateExclusiveLock`, plus a conditional `AccessExclusiveLock` | yes |
 | standard `VACUUM` and autovacuum | `ShareUpdateExclusiveLock` | yes |
 
-The three that rewrite need the exclusive lock because they replace the file. The
+The first ones need the exclusive lock because they replace the file. The
 others work in place and run beside your queries.
 
-Schedule the exclusive three in a maintenance window. Anything that runs
+Schedule those in a maintenance window. Anything that runs
 unattended, such as a cron entry, should call the online ones.
 
 ### The maintenance daemon (pgcolumnar.autovacuum)
@@ -265,7 +268,9 @@ writes continue during them:
   full ones. Each statement that writes a few rows ends its own row group, so a
   table filled by single-row INSERTs holds one row group per row. The function
   merges adjacent groups that each hold fewer rows than `min_fill` (default 0.5)
-  times `stripe_row_limit`, and returns how many groups it retired. Each merged
+  times `stripe_row_limit`, and returns how many groups it retired. It merges a run only
+  when the run holds at least that many rows in all: 75,000 rows at the defaults. On a
+  smaller table it returns 0. Lower `min_fill` to merge there. Each merged
   run keeps its rows in order. It moves to the end of the table: its rows get
   new row numbers after every other row. Inside a `REPEATABLE READ` or
   `SERIALIZABLE` transaction it refuses in two cases. It raises SQLSTATE 40001
@@ -454,7 +459,7 @@ is not tested.
 The Parquet functions, `export_arrow`, the Iceberg reader, and the
 `pgcolumnar_parquet` and `pgcolumnar_iceberg` foreign-data wrappers reach object
 storage. They accept an `s3://`, `http://`, or `https://` URL where they accept a
-local path. `import_arrow`, `file_split_offsets` and
+local path. So do `import_arrow` and `read_arrow`. `file_split_offsets` and
 `parallel_copy` read local files only. The support lives in a separate module,
 `pgcolumnar_objstore`, loaded on the first remote use.
 
@@ -524,6 +529,9 @@ and `COPY ... TO 'file'`.
 | `pgcolumnar.parquet_schema(path)` | reads a server file | `pg_read_server_files` |
 | a scan of a `pgcolumnar_parquet` foreign table | reads a server file | `pg_read_server_files` |
 | `pgcolumnar.import_arrow(rel, path)` | reads a server file | `pg_read_server_files` |
+| `pgcolumnar.read_arrow(path)` | reads a server file | `pg_read_server_files` |
+| the `iceberg_*` functions, `read_avro_manifest`, `read_manifest_list`, and a scan of a `pgcolumnar_iceberg` foreign table | reads a server file | `pg_read_server_files` |
+| `pgcolumnar.tier_partition(...)` | writes and reads a server file | both roles |
 | `pgcolumnar.file_split_offsets(path, workers)` | reads a server file | `pg_read_server_files` |
 | `pgcolumnar.parallel_copy(target, path, workers)` | reads a server file | `pg_read_server_files` |
 | `pgcolumnar.export_parquet(rel, path)` | writes a server file | `pg_write_server_files` |
@@ -537,8 +545,8 @@ point of use.
 
 Most of these functions also reach an object-storage URL. They are
 `import_parquet`, `read_parquet`, `parquet_schema`, a `pgcolumnar_parquet` scan,
-`export_parquet`, `export_arrow` and `parallel_export_parquet`. `import_arrow`,
-`file_split_offsets` and `parallel_copy` read local files only. A remote path is
+`export_parquet`, `export_arrow`, `parallel_export_parquet`, `import_arrow`, `read_arrow`
+and the Iceberg functions. `file_split_offsets` and `parallel_copy` read local files only. A remote path is
 gated by a second control, the endpoint allow-list, in addition to the
 server-file role. See [Object storage](#object-storage) below.
 
@@ -552,7 +560,9 @@ without the role is refused, and that a role with the role reaches the file. It
 also fails if a function that takes a file path is missing from the list. A new
 server-file function therefore cannot slip past the boundary.
 
-Every other `pgcolumnar.*` function runs with ordinary table privileges.
+Every other `pgcolumnar.*` function runs with ordinary table privileges, with two
+exceptions. `pgcolumnar.analyze` and `pgcolumnar.rebuild_projections` need a superuser
+at present (#2561).
 
 This matches core, where `pg_read_server_files` and `pg_write_server_files` let a
 DBA delegate server-file access without a superuser. It is a deliberate change from
@@ -572,8 +582,6 @@ with that grant which reads a file a different person made. This is the usual
 data-lake condition and not an unusual one. The role has trust, but the file is
 external.
 
-The mitigation for that residual risk is fuzzing the parsers, tracked in #214,
-which covers the Parquet path at this time. The fuzzing does not cover the Arrow
-path yet. Until it does, give the same care to an Arrow file from a source
-without trust. Import only the files that you made, or that you got from a source
+The mitigation for that residual risk is fuzzing. The nightly runs fuzz both the
+Parquet and the Arrow parser. Fuzzing lowers the risk but does not remove it. Import only the files that you made, or that you got from a source
 that you trust.

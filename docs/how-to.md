@@ -25,9 +25,7 @@ SELECT pgcolumnar.alter_table_set_access_method('events', 'pgcolumnar');
 ```
 
 On PostgreSQL 15 and later the conversion runs `ALTER TABLE ... SET ACCESS
-METHOD` in place and keeps the table identity and dependents. On 13 and 14 it
-copies through a new table and swaps the names, so the original OID and its
-dependent objects are not preserved.
+METHOD` in place and keeps the table identity and dependents.
 
 **Tuning.** Columnar storage rewards wide scans over a few columns. Keep small,
 highly selective point-lookup tables as heap. Put analytic and append-heavy
@@ -402,8 +400,8 @@ use. For a
 cutoff in your session's time zone, run `pgcolumnar.expire` by hand from that
 session.
 
-`pgcolumnar.reset_options` has no argument for the retention. To stop expiring,
-set `ttl_interval` to a span no row will reach.
+To stop expiring, run `ALTER TABLE ... RESET (ttl_column, ttl_interval)`.
+`pgcolumnar.reset_options` has no argument for the retention.
 
 ## Fill gaps in a time series
 
@@ -1141,7 +1139,7 @@ buckets require.
 
 ## Query an Apache Iceberg table
 
-Read an Iceberg table at its current snapshot from a metadata path.
+Read an Iceberg table from a metadata path. The default is its current snapshot.
 
 <!-- doc-run: needs: an Iceberg table -->
 ```sql
@@ -1159,8 +1157,8 @@ before a column rename still reads. It applies position deletes, equality
 deletes, and format-version 3 deletion vectors. The metadata path may be a local
 path or an `s3://`, `http://`, or `https://` URL. The reader treats `s3a://` and
 `s3n://` as `s3://`. The metadata file may be gzip-compressed, as a writer makes it
-when `write.metadata.compression-codec` is `gzip`. Manifests must use the Avro
-codec `null` or `deflate`; [Limitations](limitations.md#reading-apache-iceberg)
+when `write.metadata.compression-codec` is `gzip`. Manifests may use the Avro
+codec `null`, `deflate`, `snappy` or `zstandard`; [Limitations](limitations.md#reading-apache-iceberg)
 lists the rest.
 
 **Tuning.** Select only the columns you need. Read from object storage under the
@@ -1249,10 +1247,11 @@ type still returns correct rows, only without the pruning.
 
 ## Tune concurrent writes
 
-pgColumnar serializes two conflicting writes so neither is lost. A concurrent
-insert of the same unique key, and a concurrent `UPDATE` or `DELETE` of the same
-row, each take a transaction-scoped advisory lock. The losing writer gets a
-retryable error, which the application repeats.
+pgColumnar serializes two conflicting writes so neither is lost. The second
+one waits for the first to end, as on heap. A second insert of the same unique key
+then fails with `23505`. A second `UPDATE` or `DELETE` of the same row acts on the new
+version at `READ COMMITTED`. At `REPEATABLE READ` and `SERIALIZABLE` it fails with
+`40001`, which the application retries.
 
 ```conf
 # postgresql.conf (both bucket counts are read at server start only)
@@ -1293,8 +1292,7 @@ decodes no column data.
 EXPLAIN (ANALYZE) SELECT count(*) FROM events;
 ```
 
-**Tuning.** A filter, or a table with deleted rows, forces a fold over the
-surviving rows and decodes the filtered columns. Keep the filter on a sorted or
+**Tuning.** A filter makes the query decode the filtered columns. Keep the filter on a sorted or
 bloomed column so chunk-group skipping removes most groups first.
 
 ## Fold an aggregate over a unique-key join

@@ -2,8 +2,7 @@
 
 pgColumnar builds with PGXS against an installed PostgreSQL server. The supported
 versions are 15 through 18. The project validates version 19 against 19beta4. Validation
-against the final 19 release is not done yet. PostgreSQL 13 and 14 build, but
-they are not in the tested matrix.
+against the final 19 release is not done yet. PostgreSQL 14 and earlier are not supported, and the extension does not build there.
 
 ## Requirements
 
