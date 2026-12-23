@@ -45,6 +45,7 @@ CREATE TABLE pgcolumnar.delete_vector (
 
 CREATE UNIQUE INDEX delete_vector_pkey
 	ON pgcolumnar.delete_vector USING btree (storage_id, group_number);
+ALTER TABLE pgcolumnar.delete_vector REPLICA IDENTITY USING INDEX delete_vector_pkey;
 
 -- The carried record (#2095, section 6): the KeyShare holders of an old row
 -- that a non-key UPDATE carried to the new version, row_number. A DELETE or key
@@ -57,6 +58,7 @@ CREATE TABLE pgcolumnar.row_lock_record (
 );
 CREATE UNIQUE INDEX row_lock_record_pkey
 	ON pgcolumnar.row_lock_record USING btree (storage_id, row_number);
+ALTER TABLE pgcolumnar.row_lock_record REPLICA IDENTITY USING INDEX row_lock_record_pkey;
 
 -- The forward pointer (#2095, section 6): for each row an UPDATE deleted, its
 -- offset in the group and the new version's row number. One row per group per
@@ -126,6 +128,21 @@ CREATE TABLE pgcolumnar.options (
 
 CREATE UNIQUE INDEX options_pkey
 	ON pgcolumnar.options USING btree (regclass);
+/*
+ * A replica identity on every catalog with a unique index (#2563). A FOR ALL
+ * TABLES publication covers these tables too, and core refuses an UPDATE or
+ * DELETE statement on a published table that has none. set_options,
+ * reset_options, ALTER TABLE ... SET and RESET, CREATE TABLE ... WITH and a
+ * partition of a parent with options all write this table with an SQL UPDATE
+ * or INSERT ... ON CONFLICT DO UPDATE, and failed once such a publication
+ * existed. The other catalogs are written by the C code, which core does not
+ * check, but they take their unique index too, so no later SQL write can fail
+ * this way. row_forward, column_extent and load_fingerprint have no unique
+ * index and keep the default: REPLICA IDENTITY FULL would make every delete from
+ * them write the whole old row to the WAL under wal_level = logical, and no SQL
+ * statement updates or deletes from them. publication_all_tables.sh holds both.
+ */
+ALTER TABLE pgcolumnar.options REPLICA IDENTITY USING INDEX options_pkey;
 
 /*
  * Carry the per-table options through pg_dump (#248).
@@ -176,6 +193,7 @@ CREATE TABLE pgcolumnar.projection_declaration (
 
 CREATE UNIQUE INDEX projection_declaration_pkey
 	ON pgcolumnar.projection_declaration USING btree (rel, name);
+ALTER TABLE pgcolumnar.projection_declaration REPLICA IDENTITY USING INDEX projection_declaration_pkey;
 
 SELECT pg_catalog.pg_extension_config_dump('pgcolumnar.projection_declaration', '');
 
@@ -201,6 +219,7 @@ CREATE TABLE pgcolumnar.projection (
 
 CREATE UNIQUE INDEX projection_pkey
 	ON pgcolumnar.projection USING btree (storage_id, projection_id);
+ALTER TABLE pgcolumnar.projection REPLICA IDENTITY USING INDEX projection_pkey;
 
 CREATE UNIQUE INDEX projection_name_idx
 	ON pgcolumnar.projection USING btree (storage_id, name);
@@ -259,6 +278,7 @@ CREATE TABLE pgcolumnar.storage (
 );
 CREATE UNIQUE INDEX storage_pkey
 	ON pgcolumnar.storage USING btree (storage_id);
+ALTER TABLE pgcolumnar.storage REPLICA IDENTITY USING INDEX storage_pkey;
 
 CREATE TABLE pgcolumnar.row_group (
 	storage_id bigint NOT NULL,
@@ -284,6 +304,7 @@ CREATE TABLE pgcolumnar.row_group (
 );
 CREATE UNIQUE INDEX row_group_pkey
 	ON pgcolumnar.row_group USING btree (storage_id, group_number);
+ALTER TABLE pgcolumnar.row_group REPLICA IDENTITY USING INDEX row_group_pkey;
 
 CREATE TABLE pgcolumnar.column_chunk (
 	storage_id bigint NOT NULL,
@@ -297,6 +318,7 @@ CREATE TABLE pgcolumnar.column_chunk (
 );
 CREATE UNIQUE INDEX column_chunk_pkey
 	ON pgcolumnar.column_chunk USING btree (storage_id, group_number, column_index);
+ALTER TABLE pgcolumnar.column_chunk REPLICA IDENTITY USING INDEX column_chunk_pkey;
 
 CREATE TABLE pgcolumnar.zone_map (
 	storage_id bigint NOT NULL,
@@ -312,6 +334,7 @@ CREATE TABLE pgcolumnar.zone_map (
 );
 CREATE UNIQUE INDEX zone_map_pkey
 	ON pgcolumnar.zone_map USING btree (storage_id, group_number, column_index, vector_index);
+ALTER TABLE pgcolumnar.zone_map REPLICA IDENTITY USING INDEX zone_map_pkey;
 
 -- Per-column-chunk bloom filter for equality skipping on hashable columns
 -- (native spec 7.2). One row per (storage_id, group_number, column_index).
@@ -323,6 +346,7 @@ CREATE TABLE pgcolumnar.bloom (
 );
 CREATE UNIQUE INDEX bloom_pkey
 	ON pgcolumnar.bloom USING btree (storage_id, group_number, column_index);
+ALTER TABLE pgcolumnar.bloom REPLICA IDENTITY USING INDEX bloom_pkey;
 
 /* ---------------------------------------------------------------------------
  * pgcolumnar.sketch (#1309)
@@ -340,6 +364,7 @@ CREATE TABLE pgcolumnar.sketch (
 );
 CREATE UNIQUE INDEX sketch_pkey
 	ON pgcolumnar.sketch USING btree (storage_id, group_number, column_index);
+ALTER TABLE pgcolumnar.sketch REPLICA IDENTITY USING INDEX sketch_pkey;
 
 -- Loads pgcolumnar.parallel_copy has already performed, for its opt-in dedup
 -- (#403 item 7). One row per (table, file fingerprint) that committed.
@@ -388,6 +413,7 @@ CREATE TABLE pgcolumnar.free_space (
 );
 CREATE UNIQUE INDEX free_space_pkey
 	ON pgcolumnar.free_space USING btree (storage_id, file_offset);
+ALTER TABLE pgcolumnar.free_space REPLICA IDENTITY USING INDEX free_space_pkey;
 CREATE INDEX free_space_fit
 	ON pgcolumnar.free_space USING btree (storage_id, byte_length);
 
@@ -414,6 +440,7 @@ CREATE TABLE pgcolumnar.retired_group (
 );
 CREATE UNIQUE INDEX retired_group_pkey
 	ON pgcolumnar.retired_group USING btree (storage_id, group_number);
+ALTER TABLE pgcolumnar.retired_group REPLICA IDENTITY USING INDEX retired_group_pkey;
 
 /* ---------------------------------------------------------------------------
  * pgcolumnar.column_extent (#1304 option 5)
@@ -3440,6 +3467,10 @@ BEGIN
 	partials := rollup || '__partials';
 	EXECUTE format('CREATE TABLE %I.%I (bucket timestamptz%s%s) USING %I',
 				   nsp, partials, gcols, cols, access_method);
+	-- FULL, so a FOR ALL TABLES publication, which covers this table, does not
+	-- refuse refresh_rollup's UPDATE and DELETE of it (#2563). No key can be
+	-- the identity: the bucket and the group_by columns may be NULL.
+	EXECUTE format('ALTER TABLE %I.%I REPLICA IDENTITY FULL', nsp, partials);
 	EXECUTE format('CREATE VIEW %I.%I AS SELECT bucket%s%s FROM %I.%I',
 				   nsp, rollup,
 				   (SELECT coalesce(string_agg(format(', %I', g), ''), '') FROM unnest(group_by) g),

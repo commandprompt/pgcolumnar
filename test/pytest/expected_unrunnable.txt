@@ -922,3 +922,9 @@
 17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[rls_su]
 17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[kid_analyze]
 17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[kid_sentinel]
+
+# A FOR ALL TABLES publication and pgcolumnar's options (#2563): the arm for a
+# partition of a pgcolumnar parent needs a pgcolumnar partitioned parent, which
+# PostgreSQL 15 and 16 cannot hold.
+15 test_publication_all_tables.py::test_a_partition_of_a_pgcolumnar_parent
+16 test_publication_all_tables.py::test_a_partition_of_a_pgcolumnar_parent

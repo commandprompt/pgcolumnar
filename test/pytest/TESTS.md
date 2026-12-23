@@ -515,6 +515,7 @@ behaviour, the source of that number is named.
 - [467. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results](#467-test_rr_key_sharepy-for-key-share-and-a-foreign-key-check-at-repeatable-read-after-a-concurrent-non-key-update-give-heaps-results)
 - [468. test_writer_group_pin.py: a writer holds its row group's pin to commit, so a rewrite cannot retire the group between its mark and its flush](#468-test_writer_group_pinpy-a-writer-holds-its-row-groups-pin-to-commit-so-a-rewrite-cannot-retire-the-group-between-its-mark-and-its-flush)
 - [469. test_owner_analyze.py: a table's owner may analyze it and rebuild its projections](#469-test_owner_analyzepy-a-tables-owner-may-analyze-it-and-rebuild-its-projections)
+- [470. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works](#470-test_publication_all_tablespy-under-a-for-all-tables-publication-every-option-write-maintenance-verb-and-catalog-write-still-works)
 
 ## 1. How to read a test in here
 
@@ -8440,6 +8441,7 @@ Between installing a new library and running the update, a database runs the new
 | `test_two_stagings_at_once_keep_the_original` | a second staging that starts inside the first, as another `pytest -n` worker's would, waits for it under the staging lock, and the prefix's own file survives both |
 | `test_the_staged_fixtures_are_the_committed_ones` | the control's `default_version`; no backup was already staged; every fixture was staged, and each staged script is the committed fixture |
 | `test_each_release_upgrades_to_a_fresh_catalog` | parametrized by the four fixtures: a fresh install of the target has more than 100 objects to compare and records a comment on all three foreign-data wrappers, the upgrade applies, the extension is at the target, and its catalog equals the fresh install's |
+| `test_each_release_upgrades_under_a_for_all_tables_publication` | parametrized by the four fixtures (#2563): with a columnar table, its options and a `FOR ALL TABLES` publication in place, the upgrade applies, the extension is at the target, and the table reads, takes a row and takes new options. On `740da6e3` all four failed with 55000 on `free_space`, whose `UPDATE` ran before the script gave the table its identity. Mutants `IDATEND` (every identity statement back at the end of the upgrade script) and `FREESPACEATEND` (only `free_space`'s) fail all four in both harnesses |
 | `test_the_upgrade_window` | at the previous catalog: rows written, deleted and read; the three operations refused with the hint and nothing changed; two DELETEs and an UPDATE in one row group work, with no crash (#2095 review, finding 2); a non-key UPDATE of a row held FOR KEY SHARE waits as a key UPDATE, where heap's commits, and a later DELETE waits for the FOR KEY SHARE (documented); FOR KEY SHARE on a row an open DELETE marked gets 55P03 with no crash (#2095 step 4 review, findings 3 and 6); after the update the rows are intact and all three succeed |
 | `test_the_alpha4_upgrade_widens_freed_xid_in_epoch_1` | a private cluster in epoch 1 (`pg_resetwal -e 1`) at 1.0-alpha4, with six 32-bit `free_space.freed_xid` rows; after the update each normal one is its full xid, one from just before the epoch boundary included, and 0, 1 and 2 are unchanged (#2445). Without the update's widening it stays 32 bits |
 | `test_the_fixture_sweep_found_fixtures` | the fixtures on disk, less the synthetic `1.0-alpha`, are not an empty list: an empty sweep would compare nothing and report clean |
@@ -21058,3 +21060,67 @@ Ledger: 46 rows, all on 15;16;17;18;19, 22 dated 2026-12-23 and 24 `never`. The 
 | --- | --- |
 | `test_an_owner_may_read_their_own_catalog_rows` | one test per check, by the shell's name: the premises; `analyze_catalog` for the owner, a non-owner and a superuser; the foreign child's premises; `rebuild_projections` with and without an argument for the owner, a non-owner and a superuser, the non-owner's messages, `unbuilt_projections` called directly, and the owner's rebuild under a forced row-level security policy; the #304 cleanup by a non-owner; the planted operators; PUBLIC's lack of EXECUTE on `caller_owns_table`; and the ownership race on `analyze_catalog` and `rebuild_projections`, with core's `ANALYZE` as the heap control |
 | `test_an_owner_may_analyze_their_own_table` | the `analyze` arms: the owner, named columns, a non-owner, a superuser, the heap control, a table whose only written column was dropped, the foreign child on a server file, and a table under a row-level security policy, forced and not; declines below PostgreSQL 18 |
+
+## 470. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works
+
+The twin of `test/publication_all_tables.sh`, with the same 43 check names (#2563). A `FOR ALL TABLES` publication covers the extension's own catalog tables, and core refuses an UPDATE or DELETE statement on a published table that has no replica identity (55000). `pgcolumnar.options` had none, so `set_options`, `reset_options`, `ALTER TABLE ... SET` and `RESET`, `CREATE TABLE ... WITH` and a partition of a parent with options all failed once the publication existed, and `rebuild_projections` failed on `pgcolumnar.projection_declaration`. `refresh_rollup` failed on the rollup's partials table, which `create_rollup` makes in the source's schema; that table now gets replica identity `FULL`. The rollup arms check the rollup's rows after each refresh, for a rollup made before the publication and one made under it. The C code's catalog writes are not checked by core and kept working; their arms hold that the fix leaves them working. Every catalog with a unique index on NOT NULL columns now uses it as its replica identity. The publication lives in a private database, and is dropped with it.
+
+Red on the base (`1132b754`, PG 18 debug), the same checks in both harnesses: 23 of 43 pass and 20 fail. They are the eight option writes and `rebuild_projections` (each 55000), the partition of a pgcolumnar parent (its parent fails with 55000), the five refreshes (55000 on the partials table), the partials identity, `rebase_rollup` (whose want follows the refreshes), and the three catalog arms. The C-write arms, the renames, the maintenance verbs, `create_rollup` and the heap controls pass on the base.
+
+Mutants of the fix, PG 18 debug, each in its own tree with the new tests. The same checks are red in both harnesses:
+
+| mutant | change | red (each harness) |
+| --- | --- | --- |
+| `NOOPTIONSINSTALL` | the `options` identity dropped from the install script only | 12 here (the eight option writes, the partition of a pgcolumnar parent, the three catalog arms), and 4 in `native_upgrade_converge`, one per upgrade path |
+| `NOOPTIONS` | the `options` identity dropped from both scripts | the same 12 here; `native_upgrade_converge` passes |
+| `NOPROJDECL` | the `projection_declaration` identity dropped from both scripts | 4: `rebuild_projections` and the three catalog arms |
+| `NODELVEC` | the `delete_vector` identity dropped from both scripts | 2: the two catalog arms over every catalog with a unique index |
+| `NOROLLUPID` | `create_rollup` without `REPLICA IDENTITY FULL` on the partials table | 7: the five refreshes, the partials identity and `rebase_rollup` |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_under_a_for_all_tables_publication[fixtures]` | premise: the tables for the C writes got their options, and `sk` is ordered on `a` and `b`, before the publication |
+| `test_under_a_for_all_tables_publication[rollup_before]` | premise: the rollup made before the publication holds its first rows |
+| `test_under_a_for_all_tables_publication[publication]` | premise: the publication covers `pgcolumnar.options` and publishes updates and deletes |
+| `test_under_a_for_all_tables_publication[set_new]` | `set_options` on a table with no options row succeeds and records the option |
+| `test_under_a_for_all_tables_publication[set_again]` | `set_options` on a table with an options row succeeds and records the option |
+| `test_under_a_for_all_tables_publication[reset]` | `reset_options` succeeds and clears the option |
+| `test_under_a_for_all_tables_publication[alter_set]` | `ALTER TABLE ... SET (compression)` succeeds and records the option |
+| `test_under_a_for_all_tables_publication[alter_reset]` | `ALTER TABLE ... RESET (compression)` succeeds and clears the option |
+| `test_under_a_for_all_tables_publication[with]` | `CREATE TABLE ... USING pgcolumnar WITH (...)` succeeds and records the options |
+| `test_under_a_for_all_tables_publication[heap_parent]` | a columnar partition of a heap parent created `WITH (...)` succeeds and records the option |
+| `test_under_a_for_all_tables_publication[drop_sort_column]` | `DROP COLUMN` of a column the table is ordered on clears the ordering mark (a C write) |
+| `test_under_a_for_all_tables_publication[drop_ttl_column]` | `DROP COLUMN` of the retention column clears the retention (a C write) |
+| `test_under_a_for_all_tables_publication[projection]` | `add_projection` and `drop_projection` succeed, and the declaration goes |
+| `test_under_a_for_all_tables_publication[rebuild]` | `rebuild_projections()` with nothing to rebuild succeeds and builds nothing |
+| `test_under_a_for_all_tables_publication[dml]` | INSERT, UPDATE and DELETE on a columnar table with a primary key succeed, with the right rows |
+| `test_under_a_for_all_tables_publication[compact]` | `compact_rewrite` rewrites the partly deleted groups |
+| `test_under_a_for_all_tables_publication[merge]` | `merge_small_groups` succeeds |
+| `test_under_a_for_all_tables_publication[recluster]` | `recluster` succeeds |
+| `test_under_a_for_all_tables_publication[vacuum]` | `VACUUM` succeeds |
+| `test_under_a_for_all_tables_publication[pgc_vacuum]` | `pgcolumnar.vacuum` succeeds |
+| `test_under_a_for_all_tables_publication[intact]` | the rows are intact after every maintenance verb |
+| `test_under_a_for_all_tables_publication[rename]` | `ALTER TABLE ... RENAME COLUMN` succeeds |
+| `test_under_a_for_all_tables_publication[columns]` | `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` succeed |
+| `test_under_a_for_all_tables_publication[truncate]` | `TRUNCATE` succeeds and empties the table |
+| `test_under_a_for_all_tables_publication[expire]` | `expire` retires the expired rows of a table with a declared retention |
+| `test_under_a_for_all_tables_publication[set_ttl]` | `set_options` of the retention succeeds and records it |
+| `test_under_a_for_all_tables_publication[drop_table]` | `DROP TABLE` of a table with options succeeds and removes its options row |
+| `test_under_a_for_all_tables_publication[rename_ttl]` | `RENAME COLUMN` of the retention column succeeds, and the retention follows it (a C write) |
+| `test_under_a_for_all_tables_publication[create_rollup]` | `create_rollup` succeeds under the publication |
+| `test_under_a_for_all_tables_publication[refresh_first]` | the first `refresh_rollup` of a rollup made under the publication succeeds and fills it |
+| `test_under_a_for_all_tables_publication[refresh_append_rb]` | `refresh_rollup` after an append, for a rollup made before the publication, folds the new row |
+| `test_under_a_for_all_tables_publication[refresh_delete_rb]` | `refresh_rollup` after a delete, for a rollup made before the publication, recomputes the bucket |
+| `test_under_a_for_all_tables_publication[refresh_append_ra]` | `refresh_rollup` after an append, for a rollup made under the publication, folds the new row |
+| `test_under_a_for_all_tables_publication[refresh_delete_ra]` | `refresh_rollup` after a delete, for a rollup made under the publication, recomputes the bucket |
+| `test_under_a_for_all_tables_publication[partials_identity]` | each rollup's partials table has replica identity `FULL` |
+| `test_under_a_for_all_tables_publication[rebase]` | `rebase_rollup` succeeds and keeps the rollup's rows |
+| `test_under_a_for_all_tables_publication[heap_pk]` | heap control: a heap table with a primary key takes UPDATE and DELETE under the same publication |
+| `test_under_a_for_all_tables_publication[heap_none]` | heap control: an UPDATE of a heap table without a replica identity is refused with 55000 |
+| `test_under_a_for_all_tables_publication[sql_written]` | premise: the catalogs that the extension's SQL updates or deletes from are found in its function bodies |
+| `test_under_a_for_all_tables_publication[sql_written_no_id]` | every one of those has a replica identity core accepts |
+| `test_under_a_for_all_tables_publication[suitable_no_id]` | every catalog with a unique index on NOT NULL columns has a replica identity |
+| `test_under_a_for_all_tables_publication[no_id]` | the catalogs without one are exactly `column_extent`, `load_fingerprint` and `row_forward` |
+| `test_a_partition_of_a_pgcolumnar_parent` | a partition of a pgcolumnar parent with options takes them (PG 17+; declines on 15 and 16) |

@@ -117,6 +117,8 @@ Check whether your application relies on the old behaviour.
 - **`CREATE PUBLICATION ... FOR TABLE` refuses a columnar table** (#2106), with
   `0A000`. Logical decoding sends no change for such a table, so a subscriber
   silently missed every change. `FOR ALL TABLES` still works, with a warning.
+  A columnar table's options can be set under one too, and a rollup refreshed.
+  A database with such a publication can also upgrade to 1.0-alpha6 (#2563).
 - **A row larger than 1,056,964,608 bytes is refused with `54000`** before
   anything is written (#2178).
 - **The next `expire` can drop groups it kept before** (#2538). This happens when
@@ -1082,13 +1084,6 @@ These change no product behaviour.
   machine is busy.
 
 ## Known issues
-
-One defect is open:
-
-- **A `FOR ALL TABLES` publication blocks changes to storage options** (#2563).
-  `set_options`, `reset_options`, `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET
-  (...)` fail with `cannot update table "options"`. Until this is fixed, name the
-  published tables instead.
 
 These behaviours can surprise you:
 

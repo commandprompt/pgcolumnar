@@ -17,6 +17,33 @@
  * byte-identical to a fresh install of the new version.
  */
 
+-- A replica identity on every catalog with a unique index (#2563). A FOR ALL
+-- TABLES publication covers these tables, and core refuses an UPDATE or DELETE
+-- statement on a published table that has none, even one that matches no row:
+-- set_options, reset_options and the WITH and SET options failed on
+-- pgcolumnar.options, and rebuild_projections on pgcolumnar.projection_declaration.
+--
+-- FIRST, BEFORE ANY STATEMENT THAT WRITES A CATALOG. This script's own UPDATE
+-- of free_space (#2445) is refused the same way, so with the block at the end
+-- an install with such a publication could not upgrade at all (#2566 review).
+-- The catalogs that 1.0-alpha4 already has take their identity here; the three
+-- this script creates (retired_group, sketch, row_lock_record) take theirs
+-- beside their index below. The same statements are in pgcolumnar--1.0-alpha6.sql
+-- beside each table, so a fresh install and an upgraded one converge.
+-- row_forward, column_extent and load_fingerprint have no unique index and keep
+-- the default; see the install script. This script updates or deletes none of
+-- them.
+ALTER TABLE pgcolumnar.delete_vector REPLICA IDENTITY USING INDEX delete_vector_pkey;
+ALTER TABLE pgcolumnar.options REPLICA IDENTITY USING INDEX options_pkey;
+ALTER TABLE pgcolumnar.projection_declaration REPLICA IDENTITY USING INDEX projection_declaration_pkey;
+ALTER TABLE pgcolumnar.projection REPLICA IDENTITY USING INDEX projection_pkey;
+ALTER TABLE pgcolumnar.storage REPLICA IDENTITY USING INDEX storage_pkey;
+ALTER TABLE pgcolumnar.row_group REPLICA IDENTITY USING INDEX row_group_pkey;
+ALTER TABLE pgcolumnar.column_chunk REPLICA IDENTITY USING INDEX column_chunk_pkey;
+ALTER TABLE pgcolumnar.zone_map REPLICA IDENTITY USING INDEX zone_map_pkey;
+ALTER TABLE pgcolumnar.bloom REPLICA IDENTITY USING INDEX bloom_pkey;
+ALTER TABLE pgcolumnar.free_space REPLICA IDENTITY USING INDEX free_space_pkey;
+
 -- The greatest upper bound of a RANGE column's values in a zone map unit
 -- (#1144). Overlap and containment cannot use minimum/maximum: those are
 -- recorded under the range type's btree ordering, which sorts by lower bound
@@ -1293,6 +1320,7 @@ CREATE TABLE pgcolumnar.retired_group (
 );
 CREATE UNIQUE INDEX retired_group_pkey
 	ON pgcolumnar.retired_group USING btree (storage_id, group_number);
+ALTER TABLE pgcolumnar.retired_group REPLICA IDENTITY USING INDEX retired_group_pkey;
 
 /* ---------------------------------------------------------------------------
  * pgcolumnar.column_extent (#1304 option 5)
@@ -1704,6 +1732,10 @@ BEGIN
 	partials := rollup || '__partials';
 	EXECUTE format('CREATE TABLE %I.%I (bucket timestamptz%s%s) USING %I',
 				   nsp, partials, gcols, cols, access_method);
+	-- FULL, so a FOR ALL TABLES publication, which covers this table, does not
+	-- refuse refresh_rollup's UPDATE and DELETE of it (#2563). No key can be
+	-- the identity: the bucket and the group_by columns may be NULL.
+	EXECUTE format('ALTER TABLE %I.%I REPLICA IDENTITY FULL', nsp, partials);
 	EXECUTE format('CREATE VIEW %I.%I AS SELECT bucket%s%s FROM %I.%I',
 				   nsp, rollup,
 				   (SELECT coalesce(string_agg(format(', %I', g), ''), '') FROM unnest(group_by) g),
@@ -2839,6 +2871,7 @@ CREATE TABLE pgcolumnar.sketch (
 );
 CREATE UNIQUE INDEX sketch_pkey
 	ON pgcolumnar.sketch USING btree (storage_id, group_number, column_index);
+ALTER TABLE pgcolumnar.sketch REPLICA IDENTITY USING INDEX sketch_pkey;
 
 CREATE FUNCTION pgcolumnar.check_sketch_column(table_name regclass, col name)
 	RETURNS void
@@ -3233,6 +3266,7 @@ CREATE TABLE pgcolumnar.row_lock_record (
 );
 CREATE UNIQUE INDEX row_lock_record_pkey
 	ON pgcolumnar.row_lock_record USING btree (storage_id, row_number);
+ALTER TABLE pgcolumnar.row_lock_record REPLICA IDENTITY USING INDEX row_lock_record_pkey;
 
 -- The forward pointer (#2095, section 6), as pgcolumnar--1.0-alpha6.sql has it.
 CREATE TABLE pgcolumnar.row_forward (

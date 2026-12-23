@@ -43,7 +43,7 @@ BACKUP = ".pytest-bak"
 VERSIONS = ["1.0-alpha", "1.0-alpha2", "1.0-alpha3", "1.0-alpha4"]
 
 # One line per object in the pgcolumnar schema: every function's definition, ACL and
-# comment; every relation's kind, ACL and comment; every column's type, NOT NULL and
+# comment; every relation's kind, ACL, comment and replica identity (#2563); every column's type, NOT NULL and
 # comment; every non-base type; every foreign-data wrapper's handler, validator, owner,
 # ACL and comment; and every column default, index definition, constraint, row-level-security flag and policy. The
 # comments are here because pg_get_functiondef does not emit COMMENT.
@@ -52,6 +52,8 @@ SNAPSHOT = """
     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='pgcolumnar'
   UNION ALL SELECT 'REL|'||c.relkind::text||'|'||c.relname||'|'||coalesce(c.relacl::text,'(def)')||'|'||md5(coalesce(obj_description(c.oid,'pg_class'),''))
     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='pgcolumnar'
+  UNION ALL SELECT 'RID|'||c.relname||'|'||c.relreplident::text||'|'||coalesce((SELECT ic.relname FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid AND i.indisreplident),'-')
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='pgcolumnar' AND c.relkind IN ('r','p')
   UNION ALL SELECT 'COL|'||c.relname||'.'||a.attname||'|'||format_type(a.atttypid,a.atttypmod)||'|'||a.attnotnull::text||'|'||md5(coalesce(col_description(c.oid,a.attnum),''))
     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
     WHERE n.nspname='pgcolumnar' AND c.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped
@@ -496,6 +498,50 @@ def test_each_release_upgrades_to_a_fresh_catalog(pgc_cluster, staging, referenc
         diverged = list(difflib.unified_diff(ref, got, "fresh", from_, n=0, lineterm=""))[:40]
         expect.text("\n".join(diverged) or "CONVERGED", "CONVERGED",
                     f"{from_} -> {target} converges to a fresh {target} catalog")
+    finally:
+        _admin(pgc_cluster, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+
+
+@pytest.mark.parametrize("from_", VERSIONS)
+def test_each_release_upgrades_under_a_for_all_tables_publication(pgc_cluster, staging, from_, expect):
+    """The publication covers the catalog tables, and core refuses an UPDATE or DELETE
+    statement on a published table without a replica identity, even one that matches no
+    row (#2563). The upgrade script's own UPDATE of free_space (#2445) ran before the
+    script gave the table its identity, so ALTER EXTENSION failed and the database stayed
+    at the old version. Each starting point gets a columnar table with rows and options,
+    then the publication, then the upgrade; the table must then read, take a row, and
+    take new options."""
+    target, _ = _target_and_previous()
+    db = "pgc_conv_pub_" + re.sub(r"[.-]", "_", from_)
+    _admin(pgc_cluster, f"DROP DATABASE IF EXISTS {db}")
+    _admin(pgc_cluster, f"CREATE DATABASE {db}")
+
+    def attempt(dsn, sql):
+        try:
+            with psycopg.connect(dsn, autocommit=True) as c:
+                c.execute(sql)
+            return "OK"
+        except psycopg.Error as exc:
+            return query_error(f"{exc.sqlstate}: {str(exc).splitlines()[0]}")
+
+    try:
+        dsn = pgc_cluster.dsn(dbname=db)
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(f"CREATE EXTENSION pgcolumnar VERSION '{from_}'")
+            c.execute("CREATE TABLE pt (a int) USING pgcolumnar")
+            c.execute("INSERT INTO pt SELECT g FROM generate_series(1, 1000) g")
+            c.execute("SELECT pgcolumnar.set_options('pt', compression => 'zstd')")
+            c.execute("SET client_min_messages = error")
+            c.execute("CREATE PUBLICATION conv_pub FOR ALL TABLES")
+        upg = attempt(dsn, f"ALTER EXTENSION pgcolumnar UPDATE TO '{target}'")
+        ver = _one(dsn, "SELECT extversion FROM pg_extension WHERE extname = 'pgcolumnar'")
+        attempt(dsn, "INSERT INTO pt VALUES (1001)")
+        rows = _one(dsn, "SELECT count(*) || '|' || sum(a) FROM pt")
+        setopt = attempt(dsn, "SELECT pgcolumnar.set_options('pt', compression => 'lz4')")
+        opt = _one(dsn, "SELECT compression FROM pgcolumnar.options WHERE regclass = 'pt'::regclass")
+        expect.text(f"{upg}|{ver}|{rows}|{setopt}|{opt}", f"OK|{target}|1001|501501|OK|lz4",
+                    f"{from_} -> {target} upgrades under a FOR ALL TABLES publication, "
+                    "and the table reads, writes and takes options")
     finally:
         _admin(pgc_cluster, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
 

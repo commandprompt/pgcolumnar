@@ -1889,6 +1889,28 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- A `FOR ALL TABLES` publication no longer stops a table's options being set
+  (#2563). The publication covers the pgcolumnar catalog tables, and core
+  refuses an `UPDATE` or `DELETE` statement on a published table that has no
+  replica identity. `pgcolumnar.options` had none, so `set_options`,
+  `reset_options`, `ALTER TABLE ... SET` and `RESET`, `CREATE TABLE ... WITH`
+  and a partition of a parent with options all failed with `55000`, and so did
+  `rebuild_projections` on `pgcolumnar.projection_declaration`. Every catalog
+  with a unique index now uses it as its replica identity, in the install script
+  and the upgrade script. `refresh_rollup` failed the same way on the rollup's
+  partials table, which `create_rollup` makes in the source's schema. It now
+  gives that table replica identity `FULL`, since its bucket and group columns
+  may be NULL. `row_forward`, `column_extent` and `load_fingerprint`
+  have no unique index and keep the default: no SQL statement updates or
+  deletes from them, and `REPLICA IDENTITY FULL` would log each deleted row whole
+  under `wal_level = logical`. `test/publication_all_tables.sh` and its pytest
+  twin, 43 checks: 20 fail on the base. `native_upgrade_converge` and
+  `extension_upgrade` now compare each catalog's replica identity. The upgrade
+  also works under such a publication: the upgrade script's own `UPDATE` of
+  `free_space` (#2445) was refused the same way, so `ALTER EXTENSION` failed and
+  the database stayed at its old version. The script now gives each catalog its
+  replica identity before any statement that writes one, and
+  `native_upgrade_converge` upgrades from each release under a publication.
 - A table's owner who is not a superuser could not run `pgcolumnar.analyze` or
   `pgcolumnar.rebuild_projections` on their own table (#2561). Both read the
   extension's catalogs, which carry no grant, so the owner got `42501`. Both still

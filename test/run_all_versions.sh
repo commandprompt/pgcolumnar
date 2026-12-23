@@ -357,6 +357,7 @@ SUITES=(
 	projection_update
 	projection_virtual_generated
 	projections
+	publication_all_tables
 	publication_guard
 	pushdown_report
 	qual_order_selectivity
