@@ -1674,13 +1674,13 @@ row_tag_holder_xids(const LOCKTAG *tag, LOCKMODE lockmode, TransactionId **xids)
  *		only the lockers that do not conflict with it. Carried, a DELETE of the
  *		new version waited for it while holding the tag its follow waited for:
  *		40P01, where heap has none. So while any holder conflicts with the
- *		UPDATE, wait for it to go, sleeping as row_esc_take does: it is a
- *		locker or a writer between two of its own steps, which ends without
- *		waiting for this transaction (#2461). Then a transaction is carried
- *		only if it holds the tag at a read before and at a read after a check
- *		that found no such holder, so in KeyShare at the check, the stronger
- *		mode, if it had one, given back. A KeyShare holder that also took a
- *		stronger mode is still carried.
+ *		UPDATE, wait for it to go: it is a locker or a writer between two of
+ *		its own steps. Poll first, as row_esc_take does (#2461), then wait on
+ *		the tag in the lock manager (#2552 review). Then a transaction is
+ *		carried only if it holds the tag at a read before and at a read after a
+ *		check that found no such holder, so in KeyShare at the check, the
+ *		stronger mode, if it had one, given back. A KeyShare holder that also
+ *		took a stronger mode is still carried.
  */
 int
 PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
@@ -1688,6 +1688,7 @@ PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
 	uint64		storageId = PgColumnarStorageId(rel);
 	LOCKTAG		rowTag;
 	LockAcquireResult r;
+	int			polls = 0;
 
 	*xids = NULL;
 	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
@@ -1725,7 +1726,25 @@ PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
 		{
 			pfree(before);
 			CHECK_FOR_INTERRUPTS();
-			pg_usleep(1000L);
+
+			/*
+			 * A holder can block, holding the tag, on a lock queued behind a
+			 * session that waits for this transaction: a VACUUM FULL of
+			 * pgcolumnar.row_group waits for this statement's AccessShareLock,
+			 * and the locker's open of row_group queues behind it. A sleep is
+			 * a wait no one sees, and only the lock manager's detector can see
+			 * that cycle and move the locker ahead. So after a short poll, wait
+			 * on the tag itself in the mode the check tests (#2552 review).
+			 */
+			if (++polls < 100)
+				pg_usleep(1000L);
+			else
+			{
+				LOCKMODE	lm = row_tag_mode(LockTupleNoKeyExclusive);
+
+				(void) LockAcquire(&rowTag, lm, false, false);
+				LockRelease(&rowTag, lm, false);
+			}
 			continue;
 		}
 		nafter = row_tag_holder_xids(&rowTag, AccessExclusiveLock, &after);

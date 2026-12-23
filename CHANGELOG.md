@@ -1266,7 +1266,11 @@ true until the next version shipped.
   of the new version then waited for it, while it waited for the `DELETE`'s lock
   on that version. Heap keeps only the `FOR KEY SHARE` lockers in an updated
   row's `xmax`, and now so does pgColumnar. The `UPDATE` waits for such a lock
-  to give the tag back, which it does once it reads the `UPDATE`'s mark. Then it
+  to give the tag back, which it does once it reads the `UPDATE`'s mark. It polls
+  briefly, then waits on the tag in the lock manager, so the deadlock detector
+  sees the wait: a lock that queues for `pgcolumnar.row_group` behind a
+  `VACUUM FULL` of it, which waits for the `UPDATE`, no longer hangs the
+  `UPDATE` until its `statement_timeout` (#2552 review). Then it
   carries only the transactions that still hold the tag. A `FOR KEY SHARE`
   holder that also asked for a stronger lock is still carried. The test setting
   `pgcolumnar.row_lock_count_hold` gains `capture`.
