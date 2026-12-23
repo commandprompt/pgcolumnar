@@ -372,6 +372,46 @@ check "the full table's UPDATE and DELETE each paused at the publish, and only A
 	"update:$(cat "$W/fd_usage_update" 2>/dev/null || echo 'not measured') delete:$(cat "$W/fd_usage_delete" 2>/dev/null || echo 'not measured')" \
 	"update:held=yes overflows=2 delete:held=yes overflows=2"
 
+# fullcarry AM OP (#2557): A holds FOR KEY SHARE on row 1, and a committed non-key UPDATE
+# carries it to the row's new version. Writer Y's 16 marks then fill the table, so the
+# mark of D's DELETE (OP delete) or key UPDATE (OP key) goes to the catalog. It cannot
+# be taken back, so D waits for A with the mark up. It must still wait (FULLDEL,
+# FULLUPD). -> "d:<waits|none> <D's outcome>|<rows with key 1>"
+fullcarry() {
+	local am="$1" op="$2" t i dsql dw=none do_ ov0 ov1
+	t="fc${N}_${am:0:1}"
+	fresh "${t}x" "$am"; fresh "${t}y" "$am"
+	send b "BEGIN; SELECT v FROM ${t}x WHERE id = 1 FOR KEY SHARE;"
+	sess_sync b "fca$N" >/dev/null
+	psql_run "UPDATE ${t}x SET v = 5 WHERE id = 1;" >/dev/null
+	bgw "y$N" "BEGIN; $(printf "$SLEEPUP" "${t}y" 1 16 30) ROLLBACK;"
+	[ "$(asleep "y$N")" = yes ] || { wait "${BGW[y$N]}"; send b "ROLLBACK;"; echo "writer Y never slept: $(head -1 "$W/bg_y$N.out")"; return; }
+	ov0="$(q "$OVQ")"
+	if [ "$op" = delete ]; then dsql="DELETE FROM ${t}x WHERE id = 1;"; else dsql="UPDATE ${t}x SET id = 9001 WHERE id = 1;"; fi
+	bgw "d$N" "$dsql"
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rl_d$N' AND NOT l.granted")" -gt 0 ] 2>/dev/null && { dw=waits; break; }
+		kill -0 "${BGW[d$N]}" 2>/dev/null || break
+		sleep 0.05
+	done
+	ov1="$(q "$OVQ")"
+	send b "COMMIT;"
+	sess_sync b "fcb$N" >/dev/null
+	wait "${BGW[d$N]}"
+	do_="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' "$W/bg_d$N.out" | head -1)"
+	q "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_y$N'" >/dev/null
+	wait "${BGW[y$N]}"
+	[ "$am" = pgcolumnar ] && echo "overflows=$(( ${ov1:-0} - ${ov0:-0} ))" > "$W/fc_usage_$op"
+	echo "d:$dw ${do_:-ok}|$(q "SELECT count(*) FROM ${t}x WHERE id = 1")"
+}
+both1 "with the table full, a DELETE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and goes on when it ends" \
+	"d:waits ok|0" fullcarry delete
+both1 "with the table full, a key UPDATE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and goes on when it ends" \
+	"d:waits ok|0" fullcarry key
+check "the full table's DELETE and key UPDATE of a carried row each found it full, and flushed a mark to the catalog" \
+	"delete:$(cat "$W/fc_usage_delete" 2>/dev/null || echo 'not measured') key:$(cat "$W/fc_usage_key" 2>/dev/null || echo 'not measured')" \
+	"delete:overflows=1 key:overflows=1"
+
 # reclaim: W1 updates 10 rows in a sleeping statement and is terminated; then W2
 # updates 10 rows in one. W1's entries must be gone, not overflowed. A terminated
 # backend runs its abort, so this pins the abort's cleanup, not a sweep: a backend
