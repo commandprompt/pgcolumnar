@@ -21029,6 +21029,15 @@ The twin of `test/publication_all_tables.sh`, with the same 32 check names (#256
 
 Red on the base (`1132b754`, PG 18 debug), the same checks in both harnesses: 19 of 32 pass and 13 fail. They are the eight option writes and `rebuild_projections` (each 55000), the partition of a pgcolumnar parent (its parent fails with 55000), and the three catalog arms. The C-write arms, the maintenance verbs and the heap controls pass on the base.
 
+Mutants of the fix, PG 18 debug, each in its own tree with the new tests. The same checks are red in both harnesses:
+
+| mutant | change | red (each harness) |
+| --- | --- | --- |
+| `NOOPTIONSINSTALL` | the `options` identity dropped from the install script only | 12 here (the eight option writes, the partition of a pgcolumnar parent, the three catalog arms), and 4 in `native_upgrade_converge`, one per upgrade path |
+| `NOOPTIONS` | the `options` identity dropped from both scripts | the same 12 here; `native_upgrade_converge` passes |
+| `NOPROJDECL` | the `projection_declaration` identity dropped from both scripts | 4: `rebuild_projections` and the three catalog arms |
+| `NODELVEC` | the `delete_vector` identity dropped from both scripts | 2: the two catalog arms over every catalog with a unique index |
+
 ### Every test
 
 | test | what it holds |
