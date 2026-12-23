@@ -126,8 +126,9 @@ There are two distinct operations, and the difference matters:
 
 - **Standard `VACUUM`** (manual or autovacuum) runs the columnar table's vacuum,
   which sets visibility-map bits used by index-only scans and maintains
-  statistics. It frees a row group once every row in it is deleted, so new rows can use
-  the space. It does not rewrite a group that still holds live rows.
+  statistics. It frees a row group once every row in it is deleted. A later
+  `compact_rewrite`, `recluster` or `merge_small_groups` can then use the space. An
+  `INSERT` always appends, so it does not. It does not rewrite a group that still holds live rows.
 - **`pgcolumnar.vacuum`** (a function) rewrites the table, combining row groups and
   reclaiming space held by deleted and updated rows.
 

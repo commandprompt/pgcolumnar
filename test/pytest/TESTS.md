@@ -6553,7 +6553,7 @@ assumed: `542af67fbc25` unmutated, `1cd8f666717b` mutated, `542af67fbc25` restor
 
 A COVERING PROJECTION MUST NOT DECIDE WHICH COLUMNS GET STATISTICS (#1276). `analyze()` resolved its storage id with `WHERE s.relation_oid = rel`. `relation_oid` is **not unique** in `pgcolumnar.storage` -- `storage_pkey`, on `storage_id`, is the only unique index -- because a covering projection gets its OWN row carrying the BASE table's `relation_oid`. `SELECT ... INTO` then took whichever row heap order handed back first without complaining about the second. Same root cause as #1210, which fixed the C lookup and does not touch this one.
 
-THE HARM IS MISSING STATISTICS, NOT WRONG ONES. The values come from reading the column; `sid` is only a gate at `alpha6:1532`. A projection NARROWER than its base fails that gate for every column index it does not carry, and `CONTINUE` skips those columns in silence with a successful return. Measured: five columns with statistics became two.
+THE HARM IS MISSING STATISTICS, NOT WRONG ONES. The values come from reading the column; `sid` is only a gate, at the `zone_map` lookup in `analyze`. A projection NARROWER than its base fails that gate for every column index it does not carry, and `CONTINUE` skips those columns in silence with a successful return. Measured: five columns with statistics became two.
 
 A TWO-COLUMN BASE CANNOT SEE IT. The projection carries zone maps for both indexes, the gate passes either way, and the statistics come out identical to the control -- a fixture returning a stable, plausible, meaningless number. Five columns covered by one is the shape that separates them, and the indexes each storage actually carries are read from the catalog and asserted before the arm runs, because a skip and an absence look identical downstream.
 
@@ -15882,7 +15882,7 @@ Before the fixes in the same change, the arm over the real documentation failed 
 
 ## 361. test_architecture_map.py: the module map names every source file and every catalog
 
-`docs/ARCHITECTURE.md` is how a new developer finds the code, and nothing held it to the tree. By 1.0-alpha6 its module map named none of eleven source files in `src/`, nor the object-store module's own source, and seven catalogs in the install script were absent, rollups among them. Found by the documentation audit after 1.0-alpha4.
+`docs/ARCHITECTURE.md` is how a new developer finds the code, and nothing held it to the tree. During the 1.0-alpha5 development cycle its module map named none of eleven source files in `src/`, nor the object-store module's own source, and seven catalogs in the install script were absent, rollups among them. Found by the documentation audit after 1.0-alpha4.
 
 The map is checked against the tree, not against a list. Every `.c` file in `src/` and `objstore/` must be named in a heading under `## Module map`. Every file a map heading names must exist. Every `CREATE TABLE pgcolumnar.<name>` in the default version's install script must be named in backticks somewhere in the document.
 
@@ -19410,7 +19410,7 @@ A private cluster frees one range of `n` (a recluster) and one tail range of `t`
 
 A third table, `g`, gets a tail range before the jumps and a second one above it after them. Truncating both must log the newer free as the standby conflict horizon (#2440); `pg_waldump` reads it from the `XLOG_BTREE_REUSE_PAGE` record. In 32-bit circular order the old xid "follows" the new one.
 
-Then `pg_resetwal -e 1` moves the cluster into epoch 1, where a full xid and its low 32 bits differ. A range freed there must record at least 2^32. A build from before the 1.0-alpha6 tag stored 32 bits and shares the tag's version string, so no upgrade script runs between them. Such a value, read raw in epoch 1, is an epoch-0 xid about 2^32 old, so it must be widened when read. The suite writes one with an `UPDATE`. With no older snapshot open, a recluster reuses that range (control). With a snapshot older than the free open, a recluster must not reuse it.
+Then `pg_resetwal -e 1` moves the cluster into epoch 1, where a full xid and its low 32 bits differ. A range freed there must record at least 2^32. A development build marked 1.0-alpha5, which was never released, stored 32 bits, and no upgrade script starts at that version. Such a value, read raw in epoch 1, is an epoch-0 xid about 2^32 old, so it must be widened when read. The suite writes one with an `UPDATE`. With no older snapshot open, a recluster reuses that range (control). With a snapshot older than the free open, a recluster must not reuse it.
 
 Red before the fix on PG 15, 16, 17, 18, 19 and 18 cassert, in both harnesses: of the first 12 checks, the two arms failed (the file grew from 311296 to 458752 bytes while the old range stayed free, and truncate returned 0), and the other ten passed. Mutants of the fix, each red in both harnesses on PG 18 and 18 cassert: storing the 32-bit xid (the epoch arm), no widening on read (the belt arm), the 32-bit comparison in the reuse gate or the truncation gate (the matching arm), and the 32-bit circular maximum for the truncation horizon (the horizon arm).
 

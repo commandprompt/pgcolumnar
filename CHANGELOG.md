@@ -2239,7 +2239,7 @@ true until the next version shipped.
   `GlobalVisCheckRemovableFullXid`, as btree does for its deleted pages. The
   standby conflict horizon (#2440) uses it unchanged. The upgrade from
   1.0-alpha4 widens each stored ID against the current one, and a 32-bit value
-  that a build from before the 1.0-alpha6 tag wrote is widened the same way when
+  that a development build marked 1.0-alpha5 wrote is widened the same way when
   it is read, so its range is never reused early. The catalog does not change.
 - A hostile Iceberg table or REST catalog can no longer make one backend hold
   many GB from KB of metadata (#2434). Each manifest's decoded entries are

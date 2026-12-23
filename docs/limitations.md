@@ -219,8 +219,9 @@ check that could refuse such a move. See
 ## Workload and access patterns
 
 - Columnar storage is for data that you mostly append. Updates and deletes
-  operate, but they mark the rows and do not rewrite the data. `VACUUM` frees a row group for reuse once every
-  row in it is deleted. `pgcolumnar.vacuum`, `VACUUM FULL` and `CLUSTER` also reclaim the
+  operate, but they mark the rows and do not rewrite the data. `VACUUM` frees a
+  row group once every row in it is deleted. A later online rewrite can use that space,
+  but an `INSERT` always appends. `pgcolumnar.vacuum`, `VACUUM FULL` and `CLUSTER` also reclaim the
   space in partly deleted groups and make the file smaller.
 - Point lookups are slower than heap, but much less slow than before. A fetch by
   item pointer finds the group of the row, and it keeps the decoded group for the

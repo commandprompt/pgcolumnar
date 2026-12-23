@@ -22,8 +22,8 @@ the standby conflict horizon, which a 32-bit circular maximum gets wrong. The co
 ranges after the jumps, in the same cluster.
 
 Then pg_resetwal -e 1 moves the cluster into epoch 1. A range freed there must record a value
-of at least 2^32, and a 32-bit value written there by a build from before the 1.0-alpha6 tag
-must be widened when read, or its range is reused while a snapshot older than its free is open.
+of at least 2^32, and a 32-bit value written there by a development build marked
+1.0-alpha5 must be widened when read, or its range is reused while a snapshot older than its free is open.
 """
 import pathlib
 import re

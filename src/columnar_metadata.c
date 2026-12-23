@@ -971,9 +971,9 @@ bool		pgcolumnar_reclaim_coalesce = true;
  * never wraps. 0, 1 and 2 (the special xids) are kept as they are: as 64-bit values
  * they precede every real full xid, so every gate reads them as frozen.
  *
- * THE BELT. A build of 1.0-alpha6 from before the tag stored the 32-bit xid, and
- * shares its version string with the tagged one, so ALTER EXTENSION UPDATE runs no
- * script between them. Read raw, such a value written in epoch 1 or later is an
+ * THE BELT. A development build marked 1.0-alpha5, which was never released, stored
+ * the 32-bit xid. No upgrade script starts at that version, but this library still
+ * reads such a database. Read raw, such a value written in epoch 1 or later is an
  * epoch-0 full xid, about 2^32 old, and its range would be reused at once while a
  * snapshot that can see the retired group may still be open. So a normal value
  * below 2^32 read while the epoch is above 0 is widened to the newest full xid at

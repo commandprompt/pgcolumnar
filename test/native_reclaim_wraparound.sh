@@ -35,9 +35,8 @@
 #
 # THEN THE EPOCH. pg_resetwal -e 1 moves the cluster into epoch 1, where a full xid
 # and its low 32 bits are different numbers, so a range freed there must record a
-# value of at least 2^32. A 32-bit freed_xid written there by a build from before
-# the 1.0-alpha6 tag (which shares its version string, so no upgrade script runs)
-# must be widened when read: raw, it is an epoch-0 xid about 2^32 old, and its
+# value of at least 2^32. A 32-bit freed_xid written there by a development build marked
+# 1.0-alpha5 (never released, and no upgrade script starts there) must be widened when read: raw, it is an epoch-0 xid about 2^32 old, and its
 # range would be reused while a snapshot older than its free is still open.
 #
 # Usage:  test/native_reclaim_wraparound.sh [PG_CONFIG]
@@ -248,7 +247,7 @@ check "in epoch 1, a newly freed range records its full xid, at least 2^32" \
 	"$(WQ "SELECT count(*) || '|' || coalesce(bool_and(freed_xid >= 4294967296)::text, 'none')
 	         FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('e')")" "1|true"
 
-# narrow TABLE: what a build from before the 1.0-alpha6 tag stored, the low 32 bits
+# narrow TABLE: what a development build marked 1.0-alpha5 stored, the low 32 bits
 wnarrow() { WQ "UPDATE pgcolumnar.free_space SET freed_xid = freed_xid % 4294967296
                  WHERE storage_id = pgcolumnar.get_storage_id('$1')" >/dev/null; }
 
