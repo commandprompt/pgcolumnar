@@ -1889,6 +1889,20 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- A `FOR ALL TABLES` publication no longer stops a table's options being set
+  (#2563). The publication covers the pgcolumnar catalog tables, and core
+  refuses an `UPDATE` or `DELETE` statement on a published table that has no
+  replica identity. `pgcolumnar.options` had none, so `set_options`,
+  `reset_options`, `ALTER TABLE ... SET` and `RESET`, `CREATE TABLE ... WITH`
+  and a partition of a parent with options all failed with `55000`, and so did
+  `rebuild_projections` on `pgcolumnar.projection_declaration`. Every catalog
+  with a unique index now uses it as its replica identity, in the install script
+  and the upgrade script. `row_forward`, `column_extent` and `load_fingerprint`
+  have no unique index and keep the default: no SQL statement updates or
+  deletes from them, and `REPLICA IDENTITY FULL` would log each deleted row whole
+  under `wal_level = logical`. `test/publication_all_tables.sh` and its pytest
+  twin, 32 checks: 13 fail on the base. `native_upgrade_converge` and
+  `extension_upgrade` now compare each catalog's replica identity.
 - Test only: `fsst_verdict_cache` failed a nightly run on a busy machine (#2559).
   It compared the elapsed time of one uncached and one cached load. Both
   harnesses now compare the CPU time that each load's backend used.

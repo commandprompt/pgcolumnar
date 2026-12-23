@@ -3448,3 +3448,25 @@ $alter_table_set_access_method$;
 
 COMMENT ON FUNCTION pgcolumnar.alter_table_set_access_method(regclass, text)
 	IS 'convert a table between heap and columnar storage';
+
+-- A replica identity on every catalog with a unique index (#2563). A FOR ALL
+-- TABLES publication covers these tables, and core refuses an UPDATE or DELETE
+-- statement on a published table that has none: set_options, reset_options and
+-- the WITH and SET options failed on pgcolumnar.options, and rebuild_projections
+-- on pgcolumnar.projection_declaration. The same statements are in
+-- pgcolumnar--1.0-alpha6.sql beside each table, so a fresh install and an
+-- upgraded one converge. row_forward, column_extent and load_fingerprint have
+-- no unique index and keep the default; see the install script.
+ALTER TABLE pgcolumnar.delete_vector REPLICA IDENTITY USING INDEX delete_vector_pkey;
+ALTER TABLE pgcolumnar.row_lock_record REPLICA IDENTITY USING INDEX row_lock_record_pkey;
+ALTER TABLE pgcolumnar.options REPLICA IDENTITY USING INDEX options_pkey;
+ALTER TABLE pgcolumnar.projection_declaration REPLICA IDENTITY USING INDEX projection_declaration_pkey;
+ALTER TABLE pgcolumnar.projection REPLICA IDENTITY USING INDEX projection_pkey;
+ALTER TABLE pgcolumnar.storage REPLICA IDENTITY USING INDEX storage_pkey;
+ALTER TABLE pgcolumnar.row_group REPLICA IDENTITY USING INDEX row_group_pkey;
+ALTER TABLE pgcolumnar.column_chunk REPLICA IDENTITY USING INDEX column_chunk_pkey;
+ALTER TABLE pgcolumnar.zone_map REPLICA IDENTITY USING INDEX zone_map_pkey;
+ALTER TABLE pgcolumnar.bloom REPLICA IDENTITY USING INDEX bloom_pkey;
+ALTER TABLE pgcolumnar.sketch REPLICA IDENTITY USING INDEX sketch_pkey;
+ALTER TABLE pgcolumnar.free_space REPLICA IDENTITY USING INDEX free_space_pkey;
+ALTER TABLE pgcolumnar.retired_group REPLICA IDENTITY USING INDEX retired_group_pkey;

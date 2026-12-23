@@ -117,6 +117,7 @@ Check whether your application relies on the old behaviour.
 - **`CREATE PUBLICATION ... FOR TABLE` refuses a columnar table** (#2106), with
   `0A000`. Logical decoding sends no change for such a table, so a subscriber
   silently missed every change. `FOR ALL TABLES` still works, with a warning.
+  A columnar table's options can be set under one too (#2563).
 - **A row larger than 1,056,964,608 bytes is refused with `54000`** before
   anything is written (#2178).
 - **The next `expire` can drop groups it kept before** (#2538). This happens when
