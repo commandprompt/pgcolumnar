@@ -287,6 +287,49 @@ def _fulldead(dsn, t, am, op):
     return f"a:{ao} b:{bo}|{row}"
 
 
+def _fullcarry(dsn, t, am, op):
+    """#2557, as the shell's fullcarry. A's FOR KEY SHARE on row 1 is carried to the row's new
+    version by a committed non-key UPDATE. Y's 16 marks then fill the table, so the mark of
+    D's DELETE (op delete) or key UPDATE (op key) goes to the catalog, and cannot be taken
+    back. D must still wait for A. -> "d:<waits|none> <D's outcome>|<rows with key 1>" """
+    rl1._fresh(dsn, f"{t}x", am)
+    rl1._fresh(dsn, f"{t}y", am)
+    a = psycopg.connect(dsn, autocommit=True)
+    errs = {}
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        a.execute("BEGIN")
+        a.execute(f"SELECT v FROM {t}x WHERE id = 1 FOR KEY SHARE")
+        rl1._one(dsn, f"UPDATE {t}x SET v = 5 WHERE id = 1")
+        y = _bg(dsn, f"{t}y", [SLEEPUP.format(t=f"{t}y", lo=1, hi=16, s=30), "ROLLBACK"], errs)
+        if not _asleep(dsn, f"{t}y"):
+            y.join(60)
+            return f"writer Y never slept: {errs.get(f'{t}y', '')}"
+        ov0 = rl1._read(dsn, OVQ)
+        d = _bg(dsn, f"{t}d", [f"DELETE FROM {t}x WHERE id = 1" if op == "delete"
+                               else f"UPDATE {t}x SET id = 9001 WHERE id = 1", "COMMIT"], errs)
+        dw = "none"
+        for _ in range(200):
+            if rl1._read(dsn, "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) "
+                              f"WHERE s.application_name = 'rl_{t}d' AND NOT l.granted") != "0":
+                dw = "waits"
+                break
+            if not d.is_alive():
+                break
+            time.sleep(0.05)
+        ov1 = rl1._read(dsn, OVQ)
+        a.execute("COMMIT")
+        d.join(60)
+        rl1._read(dsn, f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_{t}y'")
+        y.join(60)
+    finally:
+        a.close()
+    if am == "pgcolumnar":
+        USAGE[f"fc_{op}"] = f"overflows={int(ov1 or 0) - int(ov0 or 0)}"
+    row = rl1._read(dsn, f"SELECT count(*) FROM {t}x WHERE id = 1")
+    return f"d:{dw} {errs.get(f'{t}d', 'ok')}|{row}"
+
+
 def _keyshare(dsn, t, am):
     """W updates rows 1..100, not the key, in a sleeping statement; a inserts a child of
     row 1 meanwhile -> "<a's wait>|<a's outcome>|<orphans> orphans" """
@@ -1077,6 +1120,10 @@ def rlc(pgc_cluster):
             for am in ("heap", "pgcolumnar"):
                 r[("fulldead_" + op, am)] = _fulldead(dsn, f"fd{op[0]}_{am[0]}", am, op)
         r["fd_usage"] = " ".join(f"{op}:{USAGE.get('fd_' + op, 'not measured')}" for op in ("update", "delete"))
+        for op in ("delete", "key"):
+            for am in ("heap", "pgcolumnar"):
+                r[("fullcarry_" + op, am)] = _fullcarry(dsn, f"fc{op[0]}_{am[0]}", am, op)
+        r["fc_usage"] = " ".join(f"{op}:{USAGE.get('fc_' + op, 'not measured')}" for op in ("delete", "key"))
         r["reclaim"] = _reclaim(dsn)
         r["reclaim_gone"] = USAGE.get("r1", "") or "none"
         r["stmtflush"] = _stmtflush(dsn)
@@ -1288,6 +1335,31 @@ def test_full_dead_delete(rlc, expect):
 def test_full_dead_usage(rlc, expect):
     expect.text(rlc["fd_usage"], "update:held=yes overflows=2 delete:held=yes overflows=2",
                 "the full table's UPDATE and DELETE each paused at the publish, and only A's flush and B's write of the new version overflowed it")
+
+
+def test_full_carry_delete_heap_control(rlc, expect):
+    expect.text(rlc[("fullcarry_delete", "heap")], "d:waits ok|0",
+                "heap control: with the table full, a DELETE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and goes on when it ends")
+
+
+def test_full_carry_delete(rlc, expect):
+    expect.text(rlc[("fullcarry_delete", "pgcolumnar")], "d:waits ok|0",
+                "with the table full, a DELETE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and goes on when it ends")
+
+
+def test_full_carry_key_heap_control(rlc, expect):
+    expect.text(rlc[("fullcarry_key", "heap")], "d:waits ok|0",
+                "heap control: with the table full, a key UPDATE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and goes on when it ends")
+
+
+def test_full_carry_key(rlc, expect):
+    expect.text(rlc[("fullcarry_key", "pgcolumnar")], "d:waits ok|0",
+                "with the table full, a key UPDATE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and goes on when it ends")
+
+
+def test_full_carry_usage(rlc, expect):
+    expect.text(rlc["fc_usage"], "delete:overflows=1 key:overflows=1",
+                "the full table's DELETE and key UPDATE of a carried row each found it full, and flushed a mark to the catalog")
 
 
 def test_esc_rewrite_heap_control(rlc, expect):

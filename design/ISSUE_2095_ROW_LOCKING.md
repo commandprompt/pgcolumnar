@@ -380,6 +380,15 @@ xmax.
 - **The tester.** A DELETE or a key update of #2 tests #2's tag. Then it waits
   with `XactLockTableWait` on each xid of #2's record that is still in progress.
   There is no walk, so a hot row costs the same as a cold one.
+- **The tester takes its mark back before that wait (#2557).** Section 5 has the
+  same rule for a tag (#2471 review, B3). Until #2557 the mark stayed up during
+  this wait. L's transaction could then lock the row
+  again, or still be on its way to #2. It met the tester's mark and waited for
+  it, while the tester waited for L: 40P01, where heap has none. Heap waits
+  before it sets `xmax`. So now the tester reads the record after its first
+  test of the tag. If a holder there still runs, it takes the mark back, waits
+  for that holder and starts the row again. A mark that went to the catalog,
+  because the shared table was full, stays up during the wait, as for a tag.
 - **Row-tag lockers take an xid,** as heap's `FOR KEY SHARE` does, so the record
   holds xids and a prepared locker is covered.
 
