@@ -111,6 +111,10 @@ class Db:
         return self.q("SELECT count(*) FROM pgcolumnar.projection p "
                       f"WHERE p.storage_id = pgcolumnar.get_storage_id('{rel}') AND p.projection_id > 0")
 
+    def nd(self, rel, col):
+        return self.q("SELECT coalesce((SELECT n_distinct::text FROM pg_stats WHERE schemaname = 'public' "
+                      f"AND tablename = '{rel}' AND attname = '{col}'), 'none')")
+
     def stats(self, rel):
         return self.q(f"SELECT count(*) FROM pg_stats WHERE schemaname = 'public' AND tablename = '{rel}'")
 
@@ -234,6 +238,27 @@ def _measure(d, workdir):
         s = d.st(f"SET ROLE {OWN}; SELECT pgcolumnar.analyze('td')")
         r["analyze dropped"] = f"{s}|{d.stats('td')}"
         d.run("DROP TABLE IF EXISTS td")
+        # row-level security (#2565 review B1)
+        d.run("DROP TABLE IF EXISTS tr; "
+              "CREATE TABLE tr (id int, v int) USING pgcolumnar; "
+              "INSERT INTO tr SELECT g, CASE WHEN g <= 10 THEN 0 ELSE 1 END FROM generate_series(1, 1000) g; "
+              f"ALTER TABLE tr OWNER TO {OWN}; "
+              "ALTER TABLE tr ENABLE ROW LEVEL SECURITY; ALTER TABLE tr FORCE ROW LEVEL SECURITY; "
+              "CREATE POLICY tr_first_ten ON tr USING (id <= 10)")
+        r["rls premise"] = d.q(f"SET ROLE {OWN}; SELECT count(*) || '|' || count(DISTINCT v) FROM tr")
+        s = d.st(f"SET ROLE {OWN}; SELECT pgcolumnar.analyze('tr')")
+        r["rls forced"] = f"{s}|{d.stats('tr')}"
+        d.run("ALTER TABLE tr NO FORCE ROW LEVEL SECURITY")
+        s = d.st(f"SET ROLE {OWN}; SELECT pgcolumnar.analyze('tr')")
+        ours = f"{s}|{d.nd('tr', 'v')}"
+        d.run("SELECT pg_clear_attribute_stats('public', 'tr', 'v', false)")
+        s = d.st(f"SET ROLE {OWN}; ANALYZE tr")
+        core = f"{s}|{d.nd('tr', 'v')}"
+        r["rls not forced"] = f"{ours}|{core}"
+        d.run("ALTER TABLE tr FORCE ROW LEVEL SECURITY; SELECT pg_clear_attribute_stats('public', 'tr', 'v', false)")
+        s = d.st("SELECT pgcolumnar.analyze('tr')")
+        r["rls su"] = f"{s}|{d.nd('tr', 'v')}"
+        d.run("DROP TABLE IF EXISTS tr")
 
     # ---- analyze never reads what the owner may not read
     path = os.path.join(workdir, "secret.parquet")
@@ -273,6 +298,13 @@ def _measure(d, workdir):
     r["unbuilt other rel"] = d.st(f"SET ROLE {OTHER}; SELECT * FROM pgcolumnar.unbuilt_projections('{SECRET}')")
     r["rebuild su all"] = (d.q("SELECT pgcolumnar.rebuild_projections()")
                            + f"|{d.built('t')}|{d.built(SECRET)}")
+
+    # a forced policy does not narrow a projection the owner builds
+    d.fresh()
+    d.run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t FORCE ROW LEVEL SECURITY; "
+          "CREATE POLICY t_first_ten ON t USING (id <= 10)")
+    r["rebuild rls"] = (d.q(f"SET ROLE {OWN}; SELECT pgcolumnar.rebuild_projections('t')") + "|"
+                        + d.q("SELECT count(*) FROM pgcolumnar.read_projection('t', 'p')"))
 
     # a declaration whose relation is gone (#304)
     d.fresh()
@@ -370,6 +402,8 @@ CHECKS = [
     ("a non-owner's unbuilt_projections() returns no row", 'unbuilt other all', '0'),
     ("a non-owner's unbuilt_projections(rel) is refused with 42501", 'unbuilt other rel', '42501'),
     ("a superuser's rebuild_projections() builds every table's projection", 'rebuild su all', '2|1|1'),
+    ("the owner's rebuild_projections(t) under a forced policy builds a projection of every row",
+     'rebuild rls', '1|1000'),
     ('premise: a declaration names a relation that no longer exists', 'gone premise', '1'),
     ("a non-owner's rebuild_projections() still removes a declaration whose relation is gone",
      'gone removed', 'ok|0'),
@@ -403,6 +437,13 @@ ANALYZE_CHECKS = [
     ("a superuser's analyze of the owner's table succeeds", 'analyze su', 'ok'),
     ("the owner's analyze of a table whose only written column was dropped collects nothing and raises P0001",
      'analyze dropped', 'P0001|0'),
+    ("premise: under the forced policy the owner sees 10 of tr's 1000 rows, all with one value of v",
+     'rls premise', '10|1'),
+    ("the owner's analyze of a table under a forced row-level security policy is refused with 42501 and writes no statistics",
+     'rls forced', '42501|0'),
+    ("the owner's analyze under a policy that is not forced reads every row: its n_distinct is core ANALYZE's",
+     'rls not forced', 'ok|2|ok|2'),
+    ("a superuser's analyze of a table under a forced policy reads every row", 'rls su', 'ok|2'),
     ("the owner's analyze of a table with a foreign child on a server file is refused with 42501 and writes no statistics",
      'kid analyze', '42501|0'),
     ("no statistics anywhere hold the server file's sentinel value", 'kid sentinel', '0'),

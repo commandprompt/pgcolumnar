@@ -82,6 +82,11 @@ built() {
 	   WHERE p.storage_id = pgcolumnar.get_storage_id('$1') AND p.projection_id > 0;"
 }
 
+# nd REL COL -> COL's n_distinct in pg_stats, or "none"
+nd() {
+	q "SELECT coalesce((SELECT n_distinct::text FROM pg_stats WHERE schemaname = 'public' AND tablename = '$1' AND attname = '$2'), 'none');"
+}
+
 # stats REL -> the number of pg_stats rows REL has
 stats() {
 	q "SELECT count(*) FROM pg_stats WHERE schemaname = 'public' AND tablename = '$1';"
@@ -157,13 +162,43 @@ if [ "$MAJOR" -ge 18 ]; then
 	check "the owner's analyze of a table whose only written column was dropped collects nothing and raises P0001" \
 		"$(st "SET ROLE $OWN; SELECT pgcolumnar.analyze('td')")|$(stats td)" "P0001|0"
 	psql_run "DROP TABLE IF EXISTS td;" >/dev/null
+
+	# Row-level security (#2565 review B1). tr holds 1000 rows, and v has two values,
+	# but its policy shows the owner only the first ten rows, all v = 0. analyze reads
+	# the table as the caller, so under FORCE ROW LEVEL SECURITY the owner's read went
+	# through the policy and stored statistics of the ten rows. It runs with
+	# row_security off, so core refuses that read with 42501 instead of filtering it.
+	psql_run "DROP TABLE IF EXISTS tr;
+	          CREATE TABLE tr (id int, v int) USING pgcolumnar;
+	          INSERT INTO tr SELECT g, CASE WHEN g <= 10 THEN 0 ELSE 1 END FROM generate_series(1, 1000) g;
+	          ALTER TABLE tr OWNER TO $OWN;
+	          ALTER TABLE tr ENABLE ROW LEVEL SECURITY; ALTER TABLE tr FORCE ROW LEVEL SECURITY;
+	          CREATE POLICY tr_first_ten ON tr USING (id <= 10);" >/dev/null
+	check "premise: under the forced policy the owner sees 10 of tr's 1000 rows, all with one value of v" \
+		"$(qr "SET ROLE $OWN; SELECT count(*) || '|' || count(DISTINCT v) FROM tr;")" "10|1"
+	check "the owner's analyze of a table under a forced row-level security policy is refused with 42501 and writes no statistics" \
+		"$(st "SET ROLE $OWN; SELECT pgcolumnar.analyze('tr')")|$(stats tr)" "42501|0"
+	psql_run "ALTER TABLE tr NO FORCE ROW LEVEL SECURITY;" >/dev/null
+	ours="$(st "SET ROLE $OWN; SELECT pgcolumnar.analyze('tr')")|$(nd tr v)"
+	psql_run "SELECT pg_clear_attribute_stats('public', 'tr', 'v', false);" >/dev/null
+	core="$(st "SET ROLE $OWN; ANALYZE tr")|$(nd tr v)"
+	check "the owner's analyze under a policy that is not forced reads every row: its n_distinct is core ANALYZE's" \
+		"$ours|$core" "ok|2|ok|2"
+	psql_run "ALTER TABLE tr FORCE ROW LEVEL SECURITY; SELECT pg_clear_attribute_stats('public', 'tr', 'v', false);" >/dev/null
+	check "a superuser's analyze of a table under a forced policy reads every row" \
+		"$(st "SELECT pgcolumnar.analyze('tr')")|$(nd tr v)" "ok|2"
+	psql_run "DROP TABLE IF EXISTS tr;" >/dev/null
 else
 	for arm in "heap control: the owner's ANALYZE of their heap table succeeds and writes statistics" \
 		"the owner's analyze succeeds and writes statistics" \
 		"the owner's analyze of named columns succeeds" \
 		"a non-owner's analyze is refused with 42501 and writes no statistics" \
 		"a superuser's analyze of the owner's table succeeds" \
-		"the owner's analyze of a table whose only written column was dropped collects nothing and raises P0001"; do
+		"the owner's analyze of a table whose only written column was dropped collects nothing and raises P0001" \
+		"premise: under the forced policy the owner sees 10 of tr's 1000 rows, all with one value of v" \
+		"the owner's analyze of a table under a forced row-level security policy is refused with 42501 and writes no statistics" \
+		"the owner's analyze under a policy that is not forced reads every row: its n_distinct is core ANALYZE's" \
+		"a superuser's analyze of a table under a forced policy reads every row"; do
 		check_skip "$arm" "SKIP  $arm (pgcolumnar.analyze() needs pg_restore_attribute_stats, PG18+; this server is $MAJOR)" \
 			"needs pg_restore_attribute_stats, PG18+"
 	done
@@ -223,6 +258,15 @@ check "a non-owner's unbuilt_projections(rel) is refused with 42501" \
 	"$(st "SET ROLE $OTHER; SELECT * FROM pgcolumnar.unbuilt_projections('$SECRET')")" "42501"
 check "a superuser's rebuild_projections() builds every table's projection" \
 	"$(q "SELECT pgcolumnar.rebuild_projections();")|$(built t)|$(built $SECRET)" "2|1|1"
+
+# A forced policy does not narrow a projection the owner builds: add_projection reads
+# the table's storage, not through a query, so the projection holds every row.
+fresh
+psql_run "ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t FORCE ROW LEVEL SECURITY;
+          CREATE POLICY t_first_ten ON t USING (id <= 10);" >/dev/null
+check "the owner's rebuild_projections(t) under a forced policy builds a projection of every row" \
+	"$(qr "SET ROLE $OWN; SELECT pgcolumnar.rebuild_projections('t');")|$(q "SELECT count(*) FROM pgcolumnar.read_projection('t', 'p');")" \
+	"1|1000"
 
 # A declaration whose relation is gone (#304) is removed by any caller's run.
 fresh
