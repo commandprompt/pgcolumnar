@@ -2109,9 +2109,10 @@ BEGIN
 	/*
 	 * column_index is the 0-based attribute position. attnum is stable across a
 	 * dropped column, so attnum - 1 keeps pointing at the same column after a
-	 * DROP COLUMN.
+	 * DROP COLUMN. An empty array, never NULL, when no live column has a zone
+	 * map: a table whose only written column was dropped has none.
 	 */
-	SELECT pg_catalog.array_agg(a.attnum ORDER BY a.attnum) INTO analyze_catalog.written_columns
+	SELECT coalesce(pg_catalog.array_agg(a.attnum ORDER BY a.attnum), '{}') INTO analyze_catalog.written_columns
 	  FROM pg_catalog.pg_attribute a
 	 WHERE a.attrelid = analyze_catalog.rel AND a.attnum > 0 AND NOT a.attisdropped
 	   AND EXISTS (SELECT 1
@@ -2314,7 +2315,7 @@ BEGIN
 		 * across a dropped column, so attnum - 1 keeps pointing at the same
 		 * column after a DROP COLUMN.
 		 */
-		CONTINUE WHEN NOT (att.attnum = ANY (written));	/* no zone map rows: nothing exact to say */
+		CONTINUE WHEN NOT coalesce(att.attnum = ANY (written), false);	/* no zone map rows: nothing exact to say */
 
 		/*
 		 * n_distinct, the row count and the null count, by reading this column

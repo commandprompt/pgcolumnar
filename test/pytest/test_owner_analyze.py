@@ -227,6 +227,13 @@ def _measure(d, workdir):
         s = d.st(f"SET ROLE {OTHER}; SELECT pgcolumnar.analyze('{SECRET}')")
         r["analyze other"] = f"{s}|{d.stats(SECRET)}"
         r["analyze su"] = d.st("SELECT pgcolumnar.analyze('t')")
+        d.run("DROP TABLE IF EXISTS td; "
+              "CREATE TABLE td (a int) USING pgcolumnar; INSERT INTO td VALUES (1), (1), (2); "
+              "ALTER TABLE td DROP COLUMN a; ALTER TABLE td ADD COLUMN b int; "
+              f"ALTER TABLE td OWNER TO {OWN}")
+        s = d.st(f"SET ROLE {OWN}; SELECT pgcolumnar.analyze('td')")
+        r["analyze dropped"] = f"{s}|{d.stats('td')}"
+        d.run("DROP TABLE IF EXISTS td")
 
     # ---- analyze never reads what the owner may not read
     path = os.path.join(workdir, "secret.parquet")
@@ -394,6 +401,8 @@ ANALYZE_CHECKS = [
     ("the owner's analyze of named columns succeeds", 'analyze cols', 'ok'),
     ("a non-owner's analyze is refused with 42501 and writes no statistics", 'analyze other', '42501|0'),
     ("a superuser's analyze of the owner's table succeeds", 'analyze su', 'ok'),
+    ("the owner's analyze of a table whose only written column was dropped collects nothing and raises P0001",
+     'analyze dropped', 'P0001|0'),
     ("the owner's analyze of a table with a foreign child on a server file is refused with 42501 and writes no statistics",
      'kid analyze', '42501|0'),
     ("no statistics anywhere hold the server file's sentinel value", 'kid sentinel', '0'),

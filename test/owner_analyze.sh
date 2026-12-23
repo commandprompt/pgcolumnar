@@ -150,12 +150,20 @@ if [ "$MAJOR" -ge 18 ]; then
 		"$(st "SET ROLE $OTHER; SELECT pgcolumnar.analyze('$SECRET')")|$(stats $SECRET)" "42501|0"
 	check "a superuser's analyze of the owner's table succeeds" \
 		"$(st "SELECT pgcolumnar.analyze('t')")" "ok"
+	psql_run "DROP TABLE IF EXISTS td;
+	          CREATE TABLE td (a int) USING pgcolumnar; INSERT INTO td VALUES (1), (1), (2);
+	          ALTER TABLE td DROP COLUMN a; ALTER TABLE td ADD COLUMN b int;
+	          ALTER TABLE td OWNER TO $OWN;" >/dev/null
+	check "the owner's analyze of a table whose only written column was dropped collects nothing and raises P0001" \
+		"$(st "SET ROLE $OWN; SELECT pgcolumnar.analyze('td')")|$(stats td)" "P0001|0"
+	psql_run "DROP TABLE IF EXISTS td;" >/dev/null
 else
 	for arm in "heap control: the owner's ANALYZE of their heap table succeeds and writes statistics" \
 		"the owner's analyze succeeds and writes statistics" \
 		"the owner's analyze of named columns succeeds" \
 		"a non-owner's analyze is refused with 42501 and writes no statistics" \
-		"a superuser's analyze of the owner's table succeeds"; do
+		"a superuser's analyze of the owner's table succeeds" \
+		"the owner's analyze of a table whose only written column was dropped collects nothing and raises P0001"; do
 		check_skip "$arm" "SKIP  $arm (pgcolumnar.analyze() needs pg_restore_attribute_stats, PG18+; this server is $MAJOR)" \
 			"needs pg_restore_attribute_stats, PG18+"
 	done
