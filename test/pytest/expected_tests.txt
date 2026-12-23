@@ -3347,4 +3347,6 @@ guard_tests 973
 # its own lock was carried to (SELFCARRIED), a DELETE and a key UPDATE with their heap controls.
 # cluster_tests 11719 -> 11760 for #2561: 41 in test_owner_analyze.py, 33 checks by name and the eight
 # analyze arms, which decline below PostgreSQL 18.
-cluster_tests 11760
+# cluster_tests 11760 -> 11765 for the #2565 review (B1): 5 in test_owner_analyze.py, the four
+# row-level security arms of analyze (PostgreSQL 18 and later) and the rebuild under a forced policy.
+cluster_tests 11765
