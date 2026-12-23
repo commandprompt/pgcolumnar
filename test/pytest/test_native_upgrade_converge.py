@@ -522,7 +522,7 @@ def test_each_release_upgrades_under_a_for_all_tables_publication(pgc_cluster, s
                 c.execute(sql)
             return "OK"
         except psycopg.Error as exc:
-            return f"ERROR:  {str(exc).splitlines()[0]}"
+            return query_error(f"{exc.sqlstate}: {str(exc).splitlines()[0]}")
 
     try:
         dsn = pgc_cluster.dsn(dbname=db)
