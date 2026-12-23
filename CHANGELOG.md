@@ -1905,7 +1905,12 @@ true until the next version shipped.
   deletes from them, and `REPLICA IDENTITY FULL` would log each deleted row whole
   under `wal_level = logical`. `test/publication_all_tables.sh` and its pytest
   twin, 43 checks: 20 fail on the base. `native_upgrade_converge` and
-  `extension_upgrade` now compare each catalog's replica identity.
+  `extension_upgrade` now compare each catalog's replica identity. The upgrade
+  also works under such a publication: the upgrade script's own `UPDATE` of
+  `free_space` (#2445) was refused the same way, so `ALTER EXTENSION` failed and
+  the database stayed at its old version. The script now gives each catalog its
+  replica identity before any statement that writes one, and
+  `native_upgrade_converge` upgrades from each release under a publication.
 - Test only: `fsst_verdict_cache` failed a nightly run on a busy machine (#2559).
   It compared the elapsed time of one uncached and one cached load. Both
   harnesses now compare the CPU time that each load's backend used.
