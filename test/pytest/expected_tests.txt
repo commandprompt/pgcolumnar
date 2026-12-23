@@ -3342,4 +3342,7 @@ guard_tests 973
 # a child INSERT and FOR KEY SHARE at each level, each with heap's control) = 11490.
 # Merged origin/main 430a06c7 into #2523: 11538 (main) + 74 (#2523: 68 test_rr_key_share.py, 6 test_row_locking.py) = 11612.
 # Collected: 12585 - 973 guard tests.
-cluster_tests 11612
+# #2523 (#2550 review): 11612 + 5 (test_row_lock_pin.py: the follow-check arm at REPEATABLE READ, FOR KEY SHARE after
+# compact_rewrite and recluster and a child INSERT after compact_rewrite, with two heap controls) = 11617.
+# Collected: 12590 - 973 guard tests.
+cluster_tests 11617
