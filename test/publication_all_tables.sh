@@ -208,17 +208,26 @@ check "create_rollup succeeds under the publication" "$s1|$s2" "ok|ok"
 s=$(st "SELECT pgcolumnar.refresh_rollup('ra')")
 check "the first refresh_rollup of a rollup made under the publication succeeds and fills it" \
 	"$s|$(rollup ra)" "ok|00:00/1/2/30 01:00/2/1/5"
-for r in rb ra; do
-	when=$([ "$r" = rb ] && echo "made before the publication" || echo "made under the publication")
-	s1=$(st "INSERT INTO rs${r#r} VALUES ('2026-01-01 00:30+00', 1, 1)")
+# refresh_after R SRC: an append and a refresh, then a delete and a refresh
+refresh_after() {
+	local r="$1" src="$2" s1 s2
+	s1=$(st "INSERT INTO $src VALUES ('2026-01-01 00:30+00', 1, 1)")
 	s2=$(st "SELECT pgcolumnar.refresh_rollup('$r')")
-	check "refresh_rollup after an append, rollup $when, succeeds and folds the new row" \
-		"$s1|$s2|$(rollup "$r")" "ok|ok|00:00/1/3/31 01:00/2/1/5"
-	s1=$(st "DELETE FROM rs${r#r} WHERE v = 20")
+	APPEND="$s1|$s2|$(rollup "$r")"
+	s1=$(st "DELETE FROM $src WHERE v = 20")
 	s2=$(st "SELECT pgcolumnar.refresh_rollup('$r')")
-	check "refresh_rollup after a delete, rollup $when, succeeds and recomputes the bucket" \
-		"$s1|$s2|$(rollup "$r")" "ok|ok|00:00/1/2/11 01:00/2/1/5"
-done
+	DELETED="$s1|$s2|$(rollup "$r")"
+}
+refresh_after rb rsb
+check "refresh_rollup after an append, rollup made before the publication, succeeds and folds the new row" \
+	"$APPEND" "ok|ok|00:00/1/3/31 01:00/2/1/5"
+check "refresh_rollup after a delete, rollup made before the publication, succeeds and recomputes the bucket" \
+	"$DELETED" "ok|ok|00:00/1/2/11 01:00/2/1/5"
+refresh_after ra rsa
+check "refresh_rollup after an append, rollup made under the publication, succeeds and folds the new row" \
+	"$APPEND" "ok|ok|00:00/1/3/31 01:00/2/1/5"
+check "refresh_rollup after a delete, rollup made under the publication, succeeds and recomputes the bucket" \
+	"$DELETED" "ok|ok|00:00/1/2/11 01:00/2/1/5"
 check "each rollup's partials table has a replica identity, so its refresh can delete from it" \
 	"$(q "SELECT string_agg(c.relname || '=' || c.relreplident::text, ',' ORDER BY c.relname) FROM pg_class c WHERE c.relname IN ('ra__partials', 'rb__partials');")" \
 	"ra__partials=f,rb__partials=f"
