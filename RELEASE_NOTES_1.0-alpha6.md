@@ -753,6 +753,10 @@ of three runs on PostgreSQL 18, on one machine, with 1,000,000 rows of five colu
 | full scan with `sum` and `max` | 18 ms | 19 ms |
 | `GROUP BY` with 1,000 groups | 181 ms | 76 ms |
 
+The cost of a `DELETE` depends on which rows it deletes. A second machine ran the first
+two statements 12 times on each version. There, the `INSERT` took 14% longer. The `DELETE`
+took 40% longer for adjacent rows, and 17% longer for scattered rows.
+
 The table takes 3% less space. Measure your own load before you upgrade a system that
 writes heavily.
 
@@ -1078,6 +1082,13 @@ These change no product behaviour.
   machine is busy.
 
 ## Known issues
+
+One defect is open:
+
+- **A `FOR ALL TABLES` publication blocks changes to storage options** (#2563).
+  `set_options`, `reset_options`, `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET
+  (...)` fail with `cannot update table "options"`. Until this is fixed, name the
+  published tables instead.
 
 These behaviours can surprise you:
 
