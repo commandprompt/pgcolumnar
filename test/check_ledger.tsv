@@ -13370,6 +13370,8 @@ rc_follow	rc_follow	premise: b's steps left row 1 moved and deleted it (update)	
 rc_follow	rc_follow	premise: b's steps left row 1 stayed and deleted it (delete)	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise: heap control: a's INSERT waits for b's open DELETE of the conflicting row	15;16;17;18;19	never	-
 rc_follow	rc_follow	premise: the fixture holds 3000 rows in three row groups of 1000	15;16;17;18;19	never	-
+rc_follow	rc_follow	recluster of a table that keeps one row in eight writes a map for each of its 10 groups, offsets ascending from 0, holding the 1250 rows it moved	15;16;17;18;19	2026-12-22	NOSPARSESORT columnar_vacuum.c rewrite_map_sort drops its qsort, so a sparse map is written unsorted
+rc_follow	rc_follow	recluster's map of a table that keeps one row in eight sends each kept row's old row number to the row that now holds its id	15;16;17;18;19	2026-12-22	NOSPARSESORT columnar_vacuum.c rewrite_map_sort drops its qsort, so a sparse map is written unsorted
 read_stream	read_stream	[off] a fresh session reads enable_read_stream as off	15;16;17;18;19	2026-10-21	columnar_tableam.c: pgcolumnar.enable_read_stream registered as pgcolumnar.enable_read_streamz, so the product's setting is gone
 read_stream	read_stream	[off] aggregate	15;16;17;18;19	2026-10-20	the synchronous block-read path copies each page's bytes one byte late
 read_stream	read_stream	[off] filtered	15;16;17;18;19	2026-10-20	the synchronous block-read path copies each page's bytes one byte late

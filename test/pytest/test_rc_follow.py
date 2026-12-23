@@ -1682,6 +1682,40 @@ def _onconf(dsn, t, am):
                 conn.close()
 
 
+# 23. the map of a recluster whose rows are sparse (#2547 review). rewrite_map_sort places
+# each pair at its old row's slot when the old rows fill at least a quarter of their
+# range, and sorts them with qsort otherwise. Every group of 1000 keeps one row in eight,
+# so recluster's 1250 pairs span about 10000 old rows and take the qsort branch; k, a
+# permutation of id, makes recluster add them shuffled. Each group's map must still cover
+# the group in runs whose offsets ascend from 0, and send each kept row's old row number
+# to the row that now holds its id. {t}_old holds each id's row number before the
+# recluster (a ctid's block x 291 + offset - 1).
+RNUM = "((ctid::text::point)[0] * 291 + (ctid::text::point)[1] - 1)::bigint"
+SPRUNS = ("WITH r AS (SELECT f.first_row, u.o, u.r, u.i, lead(u.o, 1, f.map_row_count::int) "
+          "OVER (PARTITION BY f.first_row ORDER BY u.i) AS e "
+          "FROM pgcolumnar.row_forward f, unnest(f.offsets, f.rows) WITH ORDINALITY u(o, r, i) "
+          "WHERE f.map_row_count IS NOT NULL AND f.storage_id = pgcolumnar.get_storage_id('{t}'))")
+SPSHAPE = (SPRUNS + " SELECT count(DISTINCT first_row) || '|' || CASE WHEN bool_and(e > o AND (i > 1 OR o = 0)) "
+           "THEN 'ascend from 0' ELSE 'out of order' END || '|' || coalesce(sum(e - o) FILTER (WHERE r >= 0), 0) FROM r")
+SPRIGHT = (SPRUNS + f", n AS (SELECT id, {RNUM} AS rn FROM {{t}}) "
+           "SELECT count(*) FILTER (WHERE r.r >= 0 AND r.r + (o.rn - r.first_row - r.o) = n.rn) || '/' || count(*) "
+           "FROM {t}_old o JOIN n USING (id) LEFT JOIN r ON o.rn >= r.first_row + r.o AND o.rn < r.first_row + r.e")
+
+
+def _sparsemap(dsn, t):
+    """sparsemap -> ("<recluster>|<maps>|<offsets>|<moved rows>", "<rows mapped right>/<rows kept>")."""
+    _quiet(dsn, f"DROP TABLE IF EXISTS {t}, {t}_old CASCADE")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int, k int, v int) USING pgcolumnar")
+        conn.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
+        conn.execute(f"INSERT INTO {t} SELECT g, (g * 7919) % 10007, 0 FROM generate_series(1, 10000) g")
+        conn.execute(f"DELETE FROM {t} WHERE id % 8 <> 0")
+        conn.execute(f"CREATE TABLE {t}_old AS SELECT id, {RNUM} AS rn FROM {t}")
+    x = _read(dsn, f"SELECT pgcolumnar.recluster('{t}', 'k')")
+    return f"{x}|{_read(dsn, SPSHAPE.format(t=t))}", _read(dsn, SPRIGHT.format(t=t))
+
+
+
 @pytest.fixture(scope="module")
 def rf(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -1771,6 +1805,8 @@ def rf(pgc_cluster):
         for i, (name, shape) in enumerate(BB_ARMS):
             for am in ("heap", "pgcolumnar"):
                 r[(name, am)] = _bucketback(dsn, f"rf{n + i}_{am[0]}", am, shape)
+        n += len(BB_ARMS)
+        r["sparsemap"] = _sparsemap(dsn, f"rf{n}_p")
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -2007,6 +2043,16 @@ def test_rc_follow_bucket_back_heap_control(rf, expect, arm):
 @pytest.mark.parametrize("arm", BB_ARMS, ids=[a[1] for a in BB_ARMS])
 def test_rc_follow_bucket_back(rf, expect, arm):
     expect.text(rf[(arm[0], "pgcolumnar")], "a:yes,yes|ok:UPDATE 0|locks:0|0:-1", arm[0])
+
+
+def test_rc_follow_sparse_map_shape(rf, expect):
+    expect.text(rf["sparsemap"][0], "10|10|ascend from 0|1250",
+                "recluster of a table that keeps one row in eight writes a map for each of its 10 groups, offsets ascending from 0, holding the 1250 rows it moved")
+
+
+def test_rc_follow_sparse_map_rows(rf, expect):
+    expect.text(rf["sparsemap"][1], "1250/1250",
+                "recluster's map of a table that keeps one row in eight sends each kept row's old row number to the row that now holds its id")
 
 
 def test_rc_follow_no_crash(rf, expect):
