@@ -1,16 +1,16 @@
 /*
- * pgcolumnar--1.0-alpha4--1.0-alpha5.sql
+ * pgcolumnar--1.0-alpha4--1.0-alpha6.sql
  *
- * Upgrade from 1.0-alpha4 to 1.0-alpha5.
+ * Upgrade from 1.0-alpha4 to 1.0-alpha6.
  *
  * 1.0-alpha4 is a PUBLISHED pre-release (tag v1.0-alpha4), so
  * pgcolumnar--1.0-alpha3--1.0-alpha4.sql is a shipped artifact and must not
- * change. Anything alpha5 adds to the catalog belongs here, or an existing
+ * change. Anything alpha6 adds to the catalog belongs here, or an existing
  * alpha4 install would never run it and a fresh install would silently get a
  * different catalog from an upgraded one.
  *
  * IT WAS CREATED EMPTY to open the cycle, so that the work already pointed at
- * alpha5 appended to a script that existed rather than racing to create it. It
+ * alpha6 appended to a script that existed rather than racing to create it. It
  * is no longer empty. It now adds `pgcolumnar.zone_map.max_upper` for range
  * pruning (#1144), and replaces `reset_options`, `set_options` and `"analyze"`
  * (#1265, #1276). test/extension_upgrade.sh asserts that the upgraded catalog is
@@ -33,7 +33,7 @@
 -- bound, encoded with the range's ELEMENT type.
 --
 -- Only range columns populate it; every other column leaves it NULL. The column
--- is in pgcolumnar--1.0-alpha5.sql too, so a FRESH install and an UPGRADED one
+-- is in pgcolumnar--1.0-alpha6.sql too, so a FRESH install and an UPGRADED one
 -- converge; native_upgrade_converge.sh is what asserts that.
 ALTER TABLE pgcolumnar.zone_map ADD COLUMN IF NOT EXISTS max_upper bytea;
 
@@ -156,7 +156,7 @@ COMMENT ON FUNCTION pgcolumnar.reset_options(regclass, bool, bool, bool, bool, b
 --
 -- THIS BLOCK IS WHY THE FILE HEADER SAYS WHAT IT SAYS. set_options was not
 -- redefined here before, because it had not changed since alpha2--alpha3.
--- Widening only pgcolumnar--1.0-alpha5.sql left a fresh install accepting a
+-- Widening only pgcolumnar--1.0-alpha6.sql left a fresh install accepting a
 -- matview and every UPGRADED install still refusing one -- one diverging line,
 -- caught by native_upgrade_converge.sh on all four upgrade paths:
 --
@@ -164,7 +164,7 @@ COMMENT ON FUNCTION pgcolumnar.reset_options(regclass, bool, bool, bool, bool, b
 --   < FN|pgcolumnar.set_options(...)|2113853fea4ad7a654560b4e1784045e|...
 --   > FN|pgcolumnar.set_options(...)|44abe8992bafb0acd1e809cdb1b0c3d9|...
 --
--- The body below is copied verbatim from pgcolumnar--1.0-alpha5.sql. The two
+-- The body below is copied verbatim from pgcolumnar--1.0-alpha6.sql. The two
 -- must stay byte-identical from the argument list down; that suite is what
 -- enforces it. Since #1309 the old signature is dropped first, so the COMMENT ON
 -- is re-issued after it, as reset_options' above is.
@@ -433,7 +433,7 @@ COMMENT ON FUNCTION pgcolumnar.set_options(regclass, int, int, name, int, name, 
  * THE WHOLE BODY, NOT A PATCH, BECAUSE AN UPGRADE SCRIPT CANNOT PATCH ONE.
  * `pgcolumnar."analyze"` was last defined in pgcolumnar--1.0-alpha--1.0-alpha2.sql,
  * a SHIPPED artifact that must not change, so an alpha4 install carries that
- * body until something here replaces it. Editing only the alpha5 base script
+ * body until something here replaces it. Editing only the alpha6 base script
  * leaves a fresh install and an upgraded one with DIFFERENT function bodies --
  * measured, and native_upgrade_converge.sh refused it:
  *
@@ -2660,7 +2660,7 @@ COMMENT ON FUNCTION pgcolumnar.tier_partition(regclass, name, text, interval)
 -- filtered a shared catalog with `storage_id = pgcolumnar.get_storage_id(rel)`.
 -- In the filter of a sequential scan that call runs once per catalog row, and
 -- each call reads the table's first page, so the cost grew with every other
--- columnar table in the database. Copied from pgcolumnar--1.0-alpha5.sql, so a
+-- columnar table in the database. Copied from pgcolumnar--1.0-alpha6.sql, so a
 -- fresh install and an upgraded one converge.
 CREATE OR REPLACE FUNCTION pgcolumnar.stats(
 	rel regclass,
@@ -2782,7 +2782,7 @@ END;
 $sort_status$;
 
 -- Per-row-group distinct-count sketches (#1309): the option column, the catalog and
--- the check set_options calls. All three are in pgcolumnar--1.0-alpha5.sql too, so
+-- the check set_options calls. All three are in pgcolumnar--1.0-alpha6.sql too, so
 -- a fresh install and an upgraded one converge.
 ALTER TABLE pgcolumnar.options ADD COLUMN IF NOT EXISTS sketch_columns name[];
 
@@ -2901,7 +2901,7 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_rest_tables(text, text[])
 	IS 'list the table names in a namespace of an Iceberg REST catalog, one per row; the namespace is a text[] of levels, so a level may hold a dot (#1865)';
 
 -- parquet_schema reports a nested column under its top-level name, not as its
--- leaves (#1893). The comment in pgcolumnar--1.0-alpha5.sql says so too, so a
+-- leaves (#1893). The comment in pgcolumnar--1.0-alpha6.sql says so too, so a
 -- fresh install and an upgraded one converge.
 COMMENT ON FUNCTION pgcolumnar.parquet_schema(text)
 	IS 'report the columns of a Parquet file, one row per column read_parquet declares, and the PostgreSQL type each maps to: a list or struct under its own name, other nesting one row per leaf (#1893); for a directory or glob, of its first file; field_id is the SchemaElement field id Iceberg projects by, NULL when the writer emitted none (Phase G scan core, #388)';
@@ -2939,7 +2939,7 @@ ALTER TABLE pgcolumnar.row_group ADD COLUMN IF NOT EXISTS source_xmin xid8;
 
 -- read_parquet binds the column definition list by name (#2109), and
 -- read_parquet(path, match_by) chooses the binding. The comments in
--- pgcolumnar--1.0-alpha5.sql say so too, so a fresh install and an upgraded one
+-- pgcolumnar--1.0-alpha6.sql say so too, so a fresh install and an upgraded one
 -- converge.
 COMMENT ON FUNCTION pgcolumnar.read_parquet(text)
 	IS 'read a Parquet file, directory, or glob in place as a set of rows; each column of the column definition list binds the file column of the same name, so any subset in any order, e.g. SELECT * FROM pgcolumnar.read_parquet(path) AS t(name text, id int) (Phase G, #2109)';
@@ -2980,7 +2980,7 @@ COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean, text,
 
 -- read_parquet(path, hive_partitioning) reads Hive partition columns from the
 -- path (#2107), and read_parquet(path, match_by, hive_partitioning) combines it
--- with a binding (#2109). pgcolumnar--1.0-alpha5.sql defines both too, so a
+-- with a binding (#2109). pgcolumnar--1.0-alpha6.sql defines both too, so a
 -- fresh install and an upgraded one converge.
 CREATE FUNCTION pgcolumnar.read_parquet(path text, hive_partitioning boolean)
 	RETURNS SETOF record
@@ -3004,7 +3004,7 @@ COMMENT ON FUNCTION pgcolumnar.read_parquet(text, text, boolean)
 -- Arrow IPC file format. A new argument, so the old signature is dropped
 -- rather than replaced; the two-argument call resolves to the default. import_arrow
 -- reads an object-store URL, and read_arrow reads an Arrow file in place. The
--- definitions and comments match pgcolumnar--1.0-alpha5.sql, so a fresh install
+-- definitions and comments match pgcolumnar--1.0-alpha6.sql, so a fresh install
 -- and an upgraded one converge.
 DROP FUNCTION IF EXISTS pgcolumnar.export_arrow(regclass, text);
 
@@ -3037,7 +3037,7 @@ COMMENT ON FUNCTION pgcolumnar.read_arrow(text)
 -- forms are untouched and no call to them becomes ambiguous. Not STRICT: a NULL
 -- path returns zero rows, as the STRICT forms do, and a NULL selector is
 -- refused with 22004. iceberg_snapshots and iceberg_refs list what a selector
--- can name. The definitions and comments match pgcolumnar--1.0-alpha5.sql, so a
+-- can name. The definitions and comments match pgcolumnar--1.0-alpha6.sql, so a
 -- fresh install and an upgraded one converge.
 CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, snapshot_id bigint)
 	RETURNS SETOF record
@@ -3180,7 +3180,7 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_refs(text)
 -- in updated, a move to another partition's in moved, a DELETE's in neither. A
 -- row locker that reaches a row after its writer committed reads it here. An
 -- existing row reads as all DELETEs, which no locker can still be waiting on.
--- Appended, as pgcolumnar--1.0-alpha5.sql lists them, so a fresh install and
+-- Appended, as pgcolumnar--1.0-alpha6.sql lists them, so a fresh install and
 -- an upgraded one converge.
 ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS updated bytea;
 ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS moved bytea;
@@ -3188,7 +3188,7 @@ ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS moved bytea;
 -- those and not for the others. An existing row has none.
 ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS key_updated bytea;
 
--- The carried record (#2095, section 6), as pgcolumnar--1.0-alpha5.sql has it.
+-- The carried record (#2095, section 6), as pgcolumnar--1.0-alpha6.sql has it.
 CREATE TABLE pgcolumnar.row_lock_record (
 	storage_id bigint NOT NULL,
 	row_number bigint NOT NULL,
@@ -3197,7 +3197,7 @@ CREATE TABLE pgcolumnar.row_lock_record (
 CREATE UNIQUE INDEX row_lock_record_pkey
 	ON pgcolumnar.row_lock_record USING btree (storage_id, row_number);
 
--- The forward pointer (#2095, section 6), as pgcolumnar--1.0-alpha5.sql has it.
+-- The forward pointer (#2095, section 6), as pgcolumnar--1.0-alpha6.sql has it.
 CREATE TABLE pgcolumnar.row_forward (
 	storage_id bigint NOT NULL,
 	group_number bigint NOT NULL,

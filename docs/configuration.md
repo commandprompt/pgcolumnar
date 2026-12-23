@@ -309,7 +309,7 @@ reset, and the ordinary `Agg` resets far more contexts than the vectorized fold
 does. Your own factor depends on the build, the group count, the key width and
 the aggregate.
 
-Until 1.0-alpha5 it was off by default, because of how it fails, not how it
+Until 1.0-alpha6 it was off by default, because of how it fails, not how it
 performs. The grouped path builds a hash table that does not spill, so
 `pgcolumnar.groupagg_max_groups` bounds it at 1,000,000 groups. The cap is
 checked during execution, against the real group count. By then the plan is
@@ -336,7 +336,7 @@ groups for 2,000,001.
 
 The cap is reached only when something changes after planning: the cap is
 lowered, or the table grows past it. A prepared statement can see this. Since
-1.0-alpha5 most such queries no longer error (#1300). The grouped node runs under
+1.0-alpha6 most such queries no longer error (#1300). The grouped node runs under
 a core `Finalize HashAggregate` when every aggregate has a partial state. These
 are `count`, `min`, `max`, and `sum` and `avg` over integer and float columns.
 At the cap the node hands its groups to the `Finalize` and empties its table.

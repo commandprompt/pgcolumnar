@@ -140,7 +140,7 @@ def _section(text, heading):
 # ---- versions -------------------------------------------------------------------------
 
 def _pgxn(ver):
-    """VERSION's 1.0-alpha5 -> PGXN's 1.0.0-alpha.5."""
+    """VERSION's 1.0-alpha6 -> PGXN's 1.0.0-alpha.6."""
     num, _, suffix = ver.partition("-")
     parts = num.split(".")
     while len(parts) < 3:
@@ -365,7 +365,7 @@ def ds():
     meta_file = prov.get("file", "")
     r["meta file"] = "yes" if meta_file else "no"
     # Shipped is not enough: it must be the BASE script (#1339). Every upgrade script
-    # ships too, so naming pgcolumnar--1.0-alpha4--1.0-alpha5.sql passed the arm below.
+    # ships too, so naming pgcolumnar--1.0-alpha4--1.0-alpha6.sql passed the arm below.
     r["meta base"] = (meta_file or "no file in META.json", f"pgcolumnar--{ver}.sql")
     rc, tar = _git("archive", "HEAD")
     if rc != 0:

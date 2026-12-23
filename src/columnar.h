@@ -52,7 +52,7 @@
  * every decode entry point before a byte is read.
  *
  *   1   through 1.0-alpha4
- *   2   1.0-alpha5: a chunk with no nulls stores no validity bitmap (#1130).
+ *   2   1.0-alpha6: a chunk with no nulls stores no validity bitmap (#1130).
  *       A version-1 reader would take the chunk's first bytes for a bitmap and
  *       return NULL for some rows that hold a value; stamped 2, it refuses.
  */

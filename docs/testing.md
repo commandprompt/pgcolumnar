@@ -589,7 +589,7 @@ PGC_RUN_UPGRADE=1 PGC_UPGRADE_OLD_SRC=/root/pgcolumnar-1.0-alpha \
 major in the list. It checks the other direction: what an older build does with a
 table that this build has written to.
 
-From 1.0-alpha5, a table that this build writes carries format version 2, and
+From 1.0-alpha6, a table that this build writes carries format version 2, and
 1.0-alpha4 refuses any version except 1. A table that this build only reads keeps
 version 1. The suite tests that promise with both real libraries. It installs
 `v1.0-alpha4` and writes two tables with it. It upgrades to the tree under test,

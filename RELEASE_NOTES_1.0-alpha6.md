@@ -1,4 +1,4 @@
-# pgColumnar 1.0-alpha5 release notes
+# pgColumnar 1.0-alpha6 release notes
 
 Release date: TODO(release)
 Previous release: 1.0-alpha4 (2026-09-17)
@@ -381,7 +381,7 @@ test suites; only a superuser can set them. See
 ### Before you start
 
 - You need:
-  - the alpha5 build
+  - the alpha6 build
   - the same `PG_CONFIG` you installed alpha4 with
   - permission to restart the server
   - the right to run `ALTER EXTENSION` in each database that has the extension
@@ -395,10 +395,10 @@ test suites; only a superuser can set them. See
 
 1. Run `make install` with the same `PG_CONFIG`.
 
-   **WARNING:** Plan any rollback before you write with alpha5. Once alpha5
+   **WARNING:** Plan any rollback before you write with alpha6. Once alpha6
    writes to a table, that table carries format version 2, and alpha4 refuses to
-   read it. A table alpha5 has only read stays readable by alpha4. To roll back
-   after alpha5 has written, restore from a backup taken before the upgrade.
+   read it. A table alpha6 has only read stays readable by alpha4. To roll back
+   after alpha6 has written, restore from a backup taken before the upgrade.
 
 2. Restart the server, so that it loads the new library.
 3. Connect to one database from the list.
@@ -418,7 +418,7 @@ test suites; only a superuser can set them. See
 
 6. Run the query from step 4 again.
 
-   Expected result: `1.0-alpha5`.
+   Expected result: `1.0-alpha6`.
 
 7. Repeat steps 3 to 6 for every other database in the list.
 
@@ -444,7 +444,7 @@ test suites; only a superuser can set them. See
 - It replaces `pgcolumnar."analyze"`. The new version finds a table's storage
   through the table's metapage.
 - No table data is converted, and no table's format version changes. A table
-  moves from version 1 to 2 the first time alpha5 writes to it.
+  moves from version 1 to 2 the first time alpha6 writes to it.
 - It does not repair a catalog entry that alpha4 left wrong. See "After the
   upgrade: repair entries alpha4 left wrong".
 
@@ -501,8 +501,8 @@ See [docs/installation.md](docs/installation.md) for the full upgrade procedure.
 - A GIN or BRIN index builds on a columnar table, but the planner can never use
   it. Both need a bitmap scan, which the columnar access method does not
   provide. See [docs/limitations.md](docs/limitations.md).
-- On PGXN this release is `1.0.0-alpha.5`, while `CREATE EXTENSION` reports
-  `1.0-alpha5`. PGXN requires a semantic version, which needs three integer
+- On PGXN this release is `1.0.0-alpha.6`, while `CREATE EXTENSION` reports
+  `1.0-alpha6`. PGXN requires a semantic version, which needs three integer
   components. The two names refer to the same release.
 
 The complete, itemized list of changes is in `CHANGELOG.md`.

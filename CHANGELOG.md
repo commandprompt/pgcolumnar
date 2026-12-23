@@ -2,15 +2,15 @@
 
 All notable changes to pgColumnar are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). pgColumnar is
-pre-release; the version marker is `1.0-alpha5`, recorded in `VERSION`. New tables
+pre-release; the version marker is `1.0-alpha6`, recorded in `VERSION`. New tables
 are written in the native on-disk format, PGCN v1. For the forward-looking plan see
 [design/ROADMAP.md](design/ROADMAP.md); for full history see the git log.
 
-The extension's `default_version` is `1.0-alpha5`.
+The extension's `default_version` is `1.0-alpha6`.
 `v1.0-alpha4` is the latest published pre-release. Upgrade scripts from
 every previously shipped version ship with it (`1.0-dev`, which the v1.0-alpha tag
 installed, `1.0-alpha`, `1.0-alpha2`, `1.0-alpha3`, and `1.0-alpha4`), so a single
-`ALTER EXTENSION pgcolumnar UPDATE` reaches `1.0-alpha5` from any of them. Older
+`ALTER EXTENSION pgcolumnar UPDATE` reaches `1.0-alpha6` from any of them. Older
 notes in this file describe `default_version` as pinned at an earlier version, each
 true until the next version shipped.
 
@@ -314,7 +314,7 @@ true until the next version shipped.
   Every export, and every `tier_partition` move, now writes Snappy pages with
   dictionaries where smaller, which pyarrow, DuckDB and this reader read on every
   build. Pass `compression => 'none', dictionary => false` for the old layout.
-  The SQL signatures change in the 1.0-alpha5 script and the 1.0-alpha4 upgrade.
+  The SQL signatures change in the 1.0-alpha6 script and the 1.0-alpha4 upgrade.
   `export_parquet` is now one function whose `server` defaults to `''`, so a
   positional third argument still names a server and a null server is still
   refused. docs/sql-reference.md. `test/parquet_export_codecs.sh` and
@@ -570,8 +570,8 @@ true until the next version shipped.
   their raw rows, by the owner's decision on #1294, so its refresh must tell a group
   retired by retention from one a delete or a rewrite removed; this record is how.
   Nothing else writes there: a compaction's retired groups are a change to the data.
-  The rows go with the table's other metadata. Added to the alpha5 install script
-  and the alpha4 to alpha5 upgrade; `native_upgrade_converge` 21/21. ttl_expire and
+  The rows go with the table's other metadata. Added to the alpha6 install script
+  and the alpha4 to alpha6 upgrade; `native_upgrade_converge` 21/21. ttl_expire and
   its pytest twin hold it: exactly the retired groups are recorded, a rolled-back
   expire and a `compact_rewrite` record nothing, and a drop clears the rows.
 - The maintenance daemon can apply retention (#1290). With
@@ -747,6 +747,14 @@ true until the next version shipped.
   (`test/parquet_skip_cross_type.sh`). Each has a pytest twin.
 
 ### Changed
+- The next release is `1.0-alpha6`, and there is no `1.0-alpha5` release.
+  `1.0-alpha5` was only the version marker of the development tree and was never
+  tagged. The install script and the `1.0-alpha4` upgrade script are renamed, and
+  their SQL does not change.
+
+  A database whose extension was built from the development tree reports
+  `1.0-alpha5`. No upgrade script starts there, so `ALTER EXTENSION pgcolumnar
+  UPDATE` fails in it. Published versions are not affected.
 
 - **At READ COMMITTED, an `UPDATE`, `DELETE` or `SELECT ... FOR <mode>` that
   waited for another transaction's `UPDATE` of the row acts on its new version,
@@ -913,7 +921,7 @@ true until the next version shipped.
   after an audit of every `[Unreleased]` entry against the docs and the code.
   Stale statements corrected: the release and PGXN versions and the native format
   version in limitations.md; going over `groupagg_max_groups` no longer errors;
-  a downgrade to 1.0-alpha4 after 1.0-alpha5 wrote is refused, not misread; the
+  a downgrade to 1.0-alpha4 after 1.0-alpha6 wrote is refused, not misread; the
   post-codec choice covers every encoding, not only FSST; PostgreSQL 19 is
   validated against 19beta4; `alter_table_set_access_method` no longer describes
   PostgreSQL 13 and 14; the cluster and recluster examples name their columns.
@@ -1247,7 +1255,7 @@ true until the next version shipped.
   `array_position` rather than `<> ALL`. A message that names a table from
   inside one of these functions, and the publication warning's list of covered
   pgcolumnar tables, now name it with its schema, as a `regclass` prints under
-  `pg_catalog, pg_temp`. The 1.0-alpha4 to 1.0-alpha5 upgrade
+  `pg_catalog, pg_temp`. The 1.0-alpha4 to 1.0-alpha6 upgrade
   script sets the pin on the functions earlier scripts created and re-creates
   `alter_table_set_access_method`, so an upgraded catalog stays identical to a
   fresh one. `test/extension_function_search_path.sh` and
@@ -1471,9 +1479,9 @@ true until the next version shipped.
   the next backend given that temp namespace, which could create no temp
   table. Such a drop now finds the storage ids in `pgcolumnar.storage` by
   relation oid and deletes their catalog rows as before.
-- A database upgraded to `1.0-alpha5` from `1.0-dev` or `1.0-alpha` now has the
+- A database upgraded to `1.0-alpha6` from `1.0-dev` or `1.0-alpha` now has the
   comments on the `pgcolumnar_iceberg` and `pgcolumnar_iceberg_catalog`
-  foreign-data wrappers that a fresh install has (#2492). The alpha4 to alpha5
+  foreign-data wrappers that a fresh install has (#2492). The alpha4 to alpha6
   upgrade script sets both. The upgrade-convergence snapshots in
   `native_upgrade_converge` and `extension_upgrade`, and their pytest twins, now
   compare each foreign-data wrapper's comment, owner and ACL as well as its
@@ -1614,7 +1622,7 @@ true until the next version shipped.
   `GlobalVisCheckRemovableFullXid`, as btree does for its deleted pages. The
   standby conflict horizon (#2440) uses it unchanged. The upgrade from
   1.0-alpha4 widens each stored ID against the current one, and a 32-bit value
-  that a build from before the 1.0-alpha5 tag wrote is widened the same way when
+  that a build from before the 1.0-alpha6 tag wrote is widened the same way when
   it is read, so its range is never reused early. The catalog does not change.
 - A hostile Iceberg table or REST catalog can no longer make one backend hold
   many GB from KB of metadata (#2434). Each manifest's decoded entries are
@@ -4169,7 +4177,7 @@ true until the next version shipped.
   reported as `54000` instead of `58P02`. A glob too large only as written,
   and not once folded, is now matched in its folded form.
 
-  All three change the install script and the alpha4 to alpha5 upgrade
+  All three change the install script and the alpha4 to alpha6 upgrade
   script. docs/sql-reference.md, docs/how-to.md. `test/tier_partition.sh` and
   `test_tier_partition.py`.
 - `native_reclaim_frag` and its pytest twin no longer fail when another session
@@ -4311,7 +4319,7 @@ true until the next version shipped.
   The function also reads the `path` option only of foreign tables whose
   wrapper uses pgcolumnar's Parquet handler. Before, a `path` of `/` on any
   other wrapper's foreign table blocked every local move. Both the install script and the
-  alpha4 to alpha5 upgrade script change. docs/how-to.md,
+  alpha4 to alpha6 upgrade script change. docs/how-to.md,
   docs/sql-reference.md. Reported by @OffgridwithJD.
 - The shell harness now refuses a server that started earlier in the same
   second as the library install (#1956). `pgc_check_running_binary` in
@@ -5511,7 +5519,7 @@ true until the next version shipped.
 - **In the upgrade window, a refusal for a missing catalog table names `ALTER
   EXTENSION UPDATE`.** After the new library is installed and the server restarted,
   but before `ALTER EXTENSION pgcolumnar UPDATE`, `DROP TABLE`, `TRUNCATE` and
-  `pgcolumnar.vacuum()` on a columnar table fail, because the 1.0-alpha5 library
+  `pgcolumnar.vacuum()` on a columnar table fail, because the 1.0-alpha6 library
   needs `pgcolumnar.retired_group` and a 1.0-alpha4 catalog lacks it. They change
   nothing. The error used to name only the missing table, and it now carries a hint:
   `The pgcolumnar catalog in this database may be older than the installed library.
@@ -5836,7 +5844,7 @@ true until the next version shipped.
   one.
 
   The whole corrected body also goes into
-  `pgcolumnar--1.0-alpha4--1.0-alpha5.sql`. `pgcolumnar."analyze"` was last
+  `pgcolumnar--1.0-alpha4--1.0-alpha6.sql`. `pgcolumnar."analyze"` was last
   defined in `pgcolumnar--1.0-alpha--1.0-alpha2.sql`, a shipped artifact that
   must not change, so an alpha4 install carries that body until an upgrade
   script replaces it. `native_upgrade_converge.sh` refused the base-script-only
@@ -5946,9 +5954,9 @@ true until the next version shipped.
   partitioned table, which cannot carry an access method before PG17.
 
   **The upgrade path needed its own fix, and a test caught it rather than a
-  reviewer.** `pgcolumnar--1.0-alpha4--1.0-alpha5.sql` did not redefine
+  reviewer.** `pgcolumnar--1.0-alpha4--1.0-alpha6.sql` did not redefine
   `set_options`, correctly, because the function had not changed since
-  `alpha2--alpha3`. Widening only `pgcolumnar--1.0-alpha5.sql` left a fresh
+  `alpha2--alpha3`. Widening only `pgcolumnar--1.0-alpha6.sql` left a fresh
   install accepting a matview while every upgraded install still refused one.
   `native_upgrade_converge` failed on all four upgrade paths with one diverging
   line:
@@ -7116,7 +7124,7 @@ true until the next version shipped.
     before, gitfile tree   SKIP  "not a git checkout"
     after,  gitfile tree   == extension_upgrade: PASS
                            (upgraded catalog byte-identical to a fresh
-                            1.0-alpha5 install, 162 objects)
+                            1.0-alpha6 install, 162 objects)
   ```
 
   `test/selftest/570-a-checkout-test-must-ask-git.sh`, five checks. It is a class
@@ -7509,8 +7517,8 @@ true until the next version shipped.
   a bound near the maximum, so no summary can exclude any of them.
   `docs/limitations.md` states which predicates prune and which do not.
 
-  The column is added in `pgcolumnar--1.0-alpha4--1.0-alpha5.sql` and in
-  `pgcolumnar--1.0-alpha5.sql`, so a fresh install and an upgraded one converge.
+  The column is added in `pgcolumnar--1.0-alpha4--1.0-alpha6.sql` and in
+  `pgcolumnar--1.0-alpha6.sql`, so a fresh install and an upgraded one converge.
   `test/native_upgrade_converge.sh` is what asserts that.
 
 - `pgcolumnar.expire` accepts a `date` retention column (#1135).

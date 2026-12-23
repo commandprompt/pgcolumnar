@@ -2,7 +2,7 @@
 #
 # pgColumnar format-downgrade gate (#1137).
 #
-# 1.0-alpha5 stops writing a validity bitmap for a chunk with no nulls (#1130). An
+# 1.0-alpha6 stops writing a validity bitmap for a chunk with no nulls (#1130). An
 # alpha4 binary misreads such a chunk without refusing it: measured with the real
 # v1.0-alpha4 library, 9 of 40 single-row fetches returned NULL for a row that holds
 # a value. #1137 answered that with the stamp: a table this build WRITES carries

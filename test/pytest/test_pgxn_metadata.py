@@ -132,7 +132,7 @@ def test_the_script_meta_json_names_is_in_the_published_distribution(expect):
 
     # SHIPPED IS NOT ENOUGH: IT MUST BE THE BASE SCRIPT (#1339). `provides.file` is
     # the script a fresh install runs, and every upgrade script ships too, so
-    # naming `pgcolumnar--1.0-alpha4--1.0-alpha5.sql` passed the arm above.
+    # naming `pgcolumnar--1.0-alpha4--1.0-alpha6.sql` passed the arm above.
     version_text = VERSION.read_text(encoding="utf-8").strip()
     expect.text(
         named, f"pgcolumnar--{version_text}.sql",

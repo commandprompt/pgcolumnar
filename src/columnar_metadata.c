@@ -60,7 +60,7 @@
 #define Anum_options_ttl_column 8
 #define Anum_options_ttl_interval 9
 /*
- * #1309. A NULLABLE column added by the alpha5 upgrade, so an options catalog
+ * #1309. A NULLABLE column added by the alpha6 upgrade, so an options catalog
  * that has not been upgraded has nine attributes; every read is guarded by
  * tupdesc->natts, as zone_map.max_upper's is.
  */
@@ -129,7 +129,7 @@
 #define Anum_zone_map_value_count 8
 #define Anum_zone_map_null_count 9
 /*
- * #1144. A NULLABLE column added by the alpha5 upgrade, so a catalog that has
+ * #1144. A NULLABLE column added by the alpha6 upgrade, so a catalog that has
  * not been upgraded has NINE attributes and this attnum does not exist in it.
  * Every read of it is guarded by tupdesc->natts, because heap_getattr past natts
  * CRASHES rather than returning NULL -- this repository has paid for that once.
@@ -291,7 +291,7 @@ open_columnar_table(const char *name, LOCKMODE lockmode)
 	 * the new library is installed and the server restarted (docs/installation.md
 	 * steps 1 and 2), but this database's catalog is still the previous release's
 	 * until ALTER EXTENSION UPDATE (step 3). A catalog table this library added,
-	 * such as retired_group in 1.0-alpha5, is then missing, and DROP TABLE,
+	 * such as retired_group in 1.0-alpha6, is then missing, and DROP TABLE,
 	 * TRUNCATE and pgcolumnar.vacuum() stop here. The error alone named only the
 	 * table, which says neither why nor what to do.
 	 */
@@ -971,7 +971,7 @@ bool		pgcolumnar_reclaim_coalesce = true;
  * never wraps. 0, 1 and 2 (the special xids) are kept as they are: as 64-bit values
  * they precede every real full xid, so every gate reads them as frozen.
  *
- * THE BELT. A build of 1.0-alpha5 from before the tag stored the 32-bit xid, and
+ * THE BELT. A build of 1.0-alpha6 from before the tag stored the 32-bit xid, and
  * shares its version string with the tagged one, so ALTER EXTENSION UPDATE runs no
  * script between them. Read raw, such a value written in epoch 1 or later is an
  * epoch-0 full xid, about 2^32 old, and its range would be reused at once while a
@@ -2326,7 +2326,7 @@ dv_merge_kind(HeapTuple existing, AttrNumber attno, TupleDesc tupdesc,
 	uint32		i;
 
 	/*
-	 * A 1.0-alpha5 column, absent from a catalog the upgrade has not reached
+	 * A 1.0-alpha6 column, absent from a catalog the upgrade has not reached
 	 * yet: heap_getattr past natts crashes (see the note at the top), and a
 	 * missing column means no kind, which reads as a DELETE (#2095 review).
 	 */
@@ -3106,7 +3106,7 @@ PgColumnarRowForwardFind(uint64 storageId, uint64 row, Snapshot snapshot,
 #define Anum_row_lock_record_row_number 2
 #define Anum_row_lock_record_holders 3
 
-/* the table exists only once the SQL is at 1.0-alpha5 with #2095 */
+/* the table exists only once the SQL is at 1.0-alpha6 with #2095 */
 bool
 PgColumnarRowLockRecordPresent(void)
 {
@@ -3380,7 +3380,7 @@ PgColumnarDeleteMetadata(uint64 storageId)
 	delete_rows_by_storage_id("column_chunk", Anum_column_chunk_storage_id, storageId);
 	delete_rows_by_storage_id("zone_map", Anum_zone_map_storage_id, storageId);
 	delete_rows_by_storage_id("bloom", Anum_bloom_storage_id, storageId);
-	/* #1309, present only once the SQL is at 1.0-alpha5, as column_extent below */
+	/* #1309, present only once the SQL is at 1.0-alpha6, as column_extent below */
 	if (PgColumnarSketchCatalogPresent())
 		delete_rows_by_storage_id("sketch", Anum_sketch_storage_id, storageId);
 	delete_rows_by_storage_id("free_space", Anum_free_space_storage_id, storageId);
@@ -3391,7 +3391,7 @@ PgColumnarDeleteMetadata(uint64 storageId)
 	if (PgColumnarRowForwardPresent())
 		delete_rows_by_storage_id("row_forward", Anum_row_forward_storage_id, storageId);
 	/*
-	 * #1304 option 5. Present only once the extension's SQL is at 1.0-alpha5; a
+	 * #1304 option 5. Present only once the extension's SQL is at 1.0-alpha6; a
 	 * library ahead of its SQL must still be able to drop and truncate.
 	 */
 	if (PgColumnarExtentCatalogPresent())
@@ -4955,7 +4955,7 @@ PgColumnarInsertZoneMapRow(const NativeZoneMapMetadata *z)
 	 * understated in the unbounded case, which is exactly what a two-state
 	 * design cannot express.
 	 *
-	 * Guarded by natts: on a catalog that predates the alpha5 upgrade this
+	 * Guarded by natts: on a catalog that predates the alpha6 upgrade this
 	 * attribute does not exist, and writing past the descriptor is a corruption
 	 * rather than an error.
 	 */
@@ -5627,7 +5627,7 @@ zonemap_from_tuple(HeapTuple tuple, TupleDesc tupdesc,
 
 	/*
 	 * The range upper-bound summary (#1144), read ONLY when the catalog has the
-	 * column. A pgcolumnar installed before the alpha5 upgrade has nine
+	 * column. A pgcolumnar installed before the alpha6 upgrade has nine
 	 * attributes here, and heap_getattr past natts CRASHES rather than returning
 	 * NULL, so the guard is the difference between "this table predates the
 	 * feature" and a backend that dies reading an old table.

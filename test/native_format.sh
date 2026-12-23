@@ -136,7 +136,7 @@ check "the native-format error names the offending version" \
 check "backend survives the native-format rejection" "$(q 'SELECT 1;')" "1"
 
 # --- 5: the stamp is a RANGE, and an append raises it (#1137) ---------------
-# 1.0-alpha5 writes chunks with no validity bitmap (#1130), which an alpha4
+# 1.0-alpha6 writes chunks with no validity bitmap (#1130), which an alpha4
 # binary misreads: some rows that hold a value come back NULL. So this build
 # stamps 2, and alpha4 -- which refuses any stamp but 1 -- refuses the table at
 # every decode entry point. This build still reads 1 (MIN_READABLE). Each arm

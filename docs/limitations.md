@@ -2,10 +2,10 @@
 
 ## Release status
 
-pgColumnar is pre-release. The version marker is `1.0-alpha5`, recorded in `VERSION`.
+pgColumnar is pre-release. The version marker is `1.0-alpha6`, recorded in `VERSION`.
 The latest published pre-release is `v1.0-alpha4`.
 
-On PGXN the same release is `1.0.0-alpha.5`. The two differ because PGXN requires a
+On PGXN the same release is `1.0.0-alpha.6`. The two differ because PGXN requires a
 semantic version. A semantic version has three integer components, and `1.0-alpha3`
 has two. The pre-release identifier is dot-separated so that a tenth alpha sorts
 after a third. `CREATE EXTENSION` reports the control file's version.
@@ -55,18 +55,18 @@ work.
 ## On-disk format stability
 
 The on-disk format is versioned. Each columnar relation records two versions. The first is a native data format
-version, which is 2 from 1.0-alpha5. The second is a physical metapage
+version, which is 2 from 1.0-alpha6. The second is a physical metapage
 version. The build checks both on read.
 
 The metapage version guards the physical block layout. The native format version
 guards the data encoding. Thus the build also catches a future version that
 changes the encoding but keeps the metapage layout.
 
-The native format version is 2 from 1.0-alpha5. Version 2 does not store a
+The native format version is 2 from 1.0-alpha6. Version 2 does not store a
 validity bitmap for a column chunk that holds no null
 ([issue #1130](https://github.com/commandprompt/pgcolumnar/issues/1130)). A build
-reads every version from 1 to the version that it writes. So 1.0-alpha5 reads the
-tables that 1.0-alpha4 wrote. When 1.0-alpha5 first writes to such a table, it
+reads every version from 1 to the version that it writes. So 1.0-alpha6 reads the
+tables that 1.0-alpha4 wrote. When 1.0-alpha6 first writes to such a table, it
 raises the table's version to 2. The table then holds chunks that an older build
 cannot read
 ([issue #1137](https://github.com/commandprompt/pgcolumnar/issues/1137)). A query
@@ -75,7 +75,7 @@ that only reads the table does not change its version.
 Do not go back to an older build after a newer build has written to a table. The
 older build refuses the table, and it reports an error rather than a wrong answer.
 1.0-alpha4 refuses any version except 1. Before this change, 1.0-alpha4 could
-return NULL for a row that holds a value when it read a table that 1.0-alpha5 had
+return NULL for a row that holds a value when it read a table that 1.0-alpha6 had
 written.
 
 The build refuses a version that it does not know. It reports `unsupported
@@ -97,7 +97,7 @@ produce a NULL where a value exists, unless the native format version also
 changes with it.
 
 **Do not downgrade the extension below the version that wrote a table.** After
-1.0-alpha5 writes to a table, 1.0-alpha4 refuses that table on every path. A
+1.0-alpha6 writes to a table, 1.0-alpha4 refuses that table on every path. A
 write includes a `DELETE` alone (#2184): a delete raises the stamp too. It
 reports an error rather than a wrong answer. Upgrading is safe and needs no
 conversion. A newer build reads every descriptor version it has ever written.
@@ -117,7 +117,7 @@ across a PostgreSQL major upgrade. It runs as an opt-in gate
 majors, in the copy transfer mode and in the link transfer mode.
 
 There is no in-place upgrade across an incompatible format version. The format has
-changed once during the pre-release, to version 2 in 1.0-alpha5. That change is
+changed once during the pre-release, to version 2 in 1.0-alpha6. That change is
 compatible in one direction. A newer build reads the older tables, so no
 migration has been needed. The project has not
 committed to an upgrade path or to a compatibility guarantee. Until it does, a
@@ -131,7 +131,7 @@ A physical copy does not replace the source across a version change.
 The same posture covers the extension's own catalog, not only the on-disk data
 format. The install script of a build defines the `pgcolumnar` catalog tables for a fresh
 `CREATE EXTENSION`. An `ALTER EXTENSION UPDATE` script ships when a build needs one.
-One `ALTER EXTENSION pgcolumnar UPDATE` reaches `1.0-alpha5` from every
+One `ALTER EXTENSION pgcolumnar UPDATE` reaches `1.0-alpha6` from every
 previously shipped version: `1.0-dev`, `1.0-alpha`, `1.0-alpha2`, `1.0-alpha3`
 and `1.0-alpha4`. PostgreSQL applies the shipped scripts in sequence.
 

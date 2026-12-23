@@ -164,6 +164,9 @@ Nothing further should be added. It is 11 days into a 14-day cycle.
 
 ### 1.0-alpha5, target 2026-09-29. Theme: encoding, as measured
 
+**Never tagged.** The owner decided on 2026-12-09 that the next release is
+1.0-alpha6. Everything planned here ships in it.
+
 **BOTH OF THIS ALPHA'S PLANNED ITEMS SHIPPED EARLY, IN ALPHA4**, so the encoding
 item has been moved up from alpha6 to fill it. Recorded 2026-09-17 while auditing
 the documentation for the alpha4 tag. Verified rather than assumed: each commit

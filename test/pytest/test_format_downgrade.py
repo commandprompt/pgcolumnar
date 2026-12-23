@@ -1,6 +1,6 @@
 """An alpha4 binary refuses a table this build wrote, and still reads one it only read (#1137).
 
-1.0-alpha5 stops writing a validity bitmap for a chunk with no nulls (#1130), and an
+1.0-alpha6 stops writing a validity bitmap for a chunk with no nulls (#1130), and an
 alpha4 binary misreads such a chunk without refusing it: with the real v1.0-alpha4
 library, 9 of 40 single-row fetches returned NULL for a row that holds a value. The
 fix is the stamp. A table this build WRITES carries format_version 2, alpha4 refuses
