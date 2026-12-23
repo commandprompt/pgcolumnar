@@ -1438,6 +1438,7 @@ extern void PgColumnarRowLockHold(void);
 #define PGCOLUMNAR_COUNT_HOLD_REWRITTEN	7	/* a follow, once it read that a rewrite moved its row */
 #define PGCOLUMNAR_COUNT_HOLD_RETAKE	8	/* a follow, after its wait, before it takes the tag again */
 #define PGCOLUMNAR_COUNT_HOLD_REFUSED	9	/* a writer, after a refused publish, before its lookup */
+#define PGCOLUMNAR_COUNT_HOLD_PREMARK	10	/* a writer, after its check, before its mark's pin (#2543) */
 #define PGCOLUMNAR_COUNT_HOLD_PRETAG	12	/* a locker, before it takes the row's tag (#2520) */
 extern int	pgcolumnar_row_lock_count_hold;
 extern void PgColumnarRowCountHold(int point);
@@ -1480,6 +1481,7 @@ extern TM_Result PgColumnarRowGroupPinTaken(Relation rel, uint64 rowNumber,
 											PgColumnarPinTaken *taken);
 extern void PgColumnarRowGroupPinGiveBack(PgColumnarPinTaken *taken);
 extern void PgColumnarRowGroupPinPass(uint64 storageId, uint64 groupNumber);
+extern void PgColumnarRowGroupPinHold(uint64 storageId, uint64 groupNumber);
 extern bool PgColumnarRewriteTryStoragePin(uint64 storageId);
 extern bool PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber);

@@ -443,6 +443,7 @@ SUITES=(
 	wide_table_projection
 	write_fsst_compressed
 	write_minmax_fastpath
+	writer_group_pin
 	zlib_optional
 	zonemap_boundaries
 	zonemap_cost

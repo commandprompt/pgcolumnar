@@ -1263,6 +1263,14 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- A columnar `UPDATE` or `DELETE` no longer fails with `40001` (`row group was
+  compacted concurrently`) when `pgcolumnar.recluster` or `compact_rewrite` starts
+  after the statement reached its row and commits before the statement ends
+  (#2543). One writer was enough: with `recluster` in a loop, 3 percent of
+  single-row updates failed at READ COMMITTED. The writer now keeps its row
+  group's pin until it commits, and the rewrite skips that group until then, as
+  it skips a group a row lock holds. Past `pgcolumnar.row_lock_buckets` groups in
+  one transaction, the writer pins the whole table instead.
 - At READ COMMITTED, a `FOR KEY SHARE` lock that follows another transaction's
   non-key `UPDATE` to the row's new version now follows an online rewrite's
   record of where that version went, when `compact_rewrite` or `recluster`

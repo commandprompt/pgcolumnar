@@ -3334,4 +3334,5 @@ guard_tests 973
 # restated by jdatcmd onto ecfb4af7: 11516 + 16 (this branch's tests) = 11532.
 # restated by jdatcmd onto 21f1460c: 11532 + 4 (this branch's tests) = 11536.
 # restated by jdatcmd onto 5875a0de: 11536 + 2 (this branch's tests) = 11538.
-cluster_tests 11538
+# restated by jdatcmd onto 7da3512a: 11538 + 35 (this branch's tests) = 11573.
+cluster_tests 11573
