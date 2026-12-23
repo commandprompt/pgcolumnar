@@ -20558,8 +20558,7 @@ The wait with the mark table full has its arms in section 456.
 | `test_esc_skip_queue_no_leak` | an escalated FOR KEY SHARE SKIP LOCKED refused by the gate queue alone releases its escalators gate so a later escalated FOR UPDATE NOWAIT succeeds |
 | `test_relock_weaker_vs_esc_heap` | heap control: a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while another session locks 1500 other rows FOR UPDATE |
 | `test_relock_weaker_vs_esc` | a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table |
-| `test_carry_wait_heap` | heap control: thirteen cases where a transaction locks, or follows to, a row whose DELETE or key UPDATE waits for its carried lock |
-| `test_carry_wait` | the same cases on pgcolumnar give heap's results, with no deadlock (#2557) |
+| `test_carry_wait` | thirteen cases where a transaction locks, or follows to, a row whose DELETE or key UPDATE waits for its carried lock: heap's results on heap and on pgcolumnar, with no deadlock (#2557) |
 | `test_pin_no_crash` | no backend was terminated by a signal |
 
 ## 460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results

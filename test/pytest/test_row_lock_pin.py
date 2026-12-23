@@ -1444,48 +1444,77 @@ def _relock_weaker_vs_esc(dsn, am):
     return ao
 
 
-# #2557: (kind, iso, FIRST, d's statement, SECOND, name, heap's value, pgcolumnar's value); @ is the table
+# #2557: id -> (kind, iso, FIRST, d's statement, SECOND); @ is the table
 CARRY = {
-    "cicirc": ("twice", "rc", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "INSERT INTO @_c VALUES (1)",
-        "at READ COMMITTED, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE",
-        "d:waits a:ok D:23503", "d:waits a:ok D:23503"),
-    "ksksrc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE",
-        "at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE",
-        "d:waits a:ok:6 D:ok", "d:waits a:ok:6 D:ok"),
-    "kuksrc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "UPDATE @ SET id = 9001 WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE",
-        "at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE",
-        "d:waits a:ok:6 D:ok", "d:waits a:ok:6 D:ok"),
-    "cicirr": ("twice", "rr", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "INSERT INTO @_c VALUES (1)",
-        "at REPEATABLE READ, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE",
-        "d:waits a:ok D:23503", "d:waits a:ok D:23503"),
-    "ksksrr": ("twice", "rr", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE",
-        "at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE",
-        "d:waits a:ok:0 D:ok", "d:waits a:ok:0 D:ok"),
-    "kuksrr": ("twice", "rr", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "UPDATE @ SET id = 9001 WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE",
-        "at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE",
-        "d:waits a:ok:0 D:ok", "d:waits a:ok:0 D:ok"),
-    "furc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR UPDATE",
-        "at READ COMMITTED, a FOR UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE",
-        "d:waits a:ok:6 D:ok", "d:waits a:ok:6 D:ok"),
-    "uprc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "UPDATE @ SET v = 8 WHERE id = 1 RETURNING v",
-        "at READ COMMITTED, an UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE",
-        "d:waits a:ok:8 D:ok", "d:waits a:ok:8 D:ok"),
-    "fksrc": ("follow", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "",
-        "at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it",
-        "hold:- d:waits paused:- a:ok:0 D:ok", "hold:yes d:waits paused:yes a:ok:0 D:ok"),
-    "fcirc": ("follow", "rc", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "",
-        "at READ COMMITTED, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it",
-        "hold:- d:waits paused:- a:ok D:23503", "hold:yes d:waits paused:yes a:ok D:23503"),
-    "fksrr": ("follow", "rr", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "",
-        "at REPEATABLE READ, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it",
-        "hold:- d:waits paused:- a:ok:0 D:ok", "hold:yes d:waits paused:yes a:ok:0 D:ok"),
-    "fcirr": ("follow", "rr", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "",
-        "at REPEATABLE READ, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it",
-        "hold:- d:waits paused:- a:ok D:23503", "hold:yes d:waits paused:yes a:ok D:23503"),
-    "fkurc": ("follow", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "UPDATE @ SET id = 9001 WHERE id = 1", "",
-        "at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a key UPDATE of the newest one that waits for it",
-        "hold:- d:waits paused:- a:ok:0 D:ok", "hold:yes d:waits paused:yes a:ok:0 D:ok"),
+    "cicirc": ("twice", "rc", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "INSERT INTO @_c VALUES (1)"),
+    "ksksrc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE"),
+    "kuksrc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "UPDATE @ SET id = 9001 WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE"),
+    "cicirr": ("twice", "rr", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "INSERT INTO @_c VALUES (1)"),
+    "ksksrr": ("twice", "rr", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE"),
+    "kuksrr": ("twice", "rr", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "UPDATE @ SET id = 9001 WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE"),
+    "furc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR UPDATE"),
+    "uprc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "UPDATE @ SET v = 8 WHERE id = 1 RETURNING v"),
+    "fksrc": ("follow", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", ""),
+    "fcirc": ("follow", "rc", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", ""),
+    "fksrr": ("follow", "rr", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", ""),
+    "fcirr": ("follow", "rr", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", ""),
+    "fkurc": ("follow", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "UPDATE @ SET id = 9001 WHERE id = 1", ""),
 }
+# id, table AM, check name, value. A literal, so compare_to_bash.py can read the names.
+CARRY_CHECKS = [
+    ("cicirc", "heap", "heap control: at READ COMMITTED, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE",
+     "d:waits a:ok D:23503"),
+    ("cicirc", "pgcolumnar", "at READ COMMITTED, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE",
+     "d:waits a:ok D:23503"),
+    ("ksksrc", "heap", "heap control: at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE",
+     "d:waits a:ok:6 D:ok"),
+    ("ksksrc", "pgcolumnar", "at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE",
+     "d:waits a:ok:6 D:ok"),
+    ("kuksrc", "heap", "heap control: at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE",
+     "d:waits a:ok:6 D:ok"),
+    ("kuksrc", "pgcolumnar", "at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE",
+     "d:waits a:ok:6 D:ok"),
+    ("cicirr", "heap", "heap control: at REPEATABLE READ, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE",
+     "d:waits a:ok D:23503"),
+    ("cicirr", "pgcolumnar", "at REPEATABLE READ, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE",
+     "d:waits a:ok D:23503"),
+    ("ksksrr", "heap", "heap control: at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE",
+     "d:waits a:ok:0 D:ok"),
+    ("ksksrr", "pgcolumnar", "at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE",
+     "d:waits a:ok:0 D:ok"),
+    ("kuksrr", "heap", "heap control: at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE",
+     "d:waits a:ok:0 D:ok"),
+    ("kuksrr", "pgcolumnar", "at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE",
+     "d:waits a:ok:0 D:ok"),
+    ("furc", "heap", "heap control: at READ COMMITTED, a FOR UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE",
+     "d:waits a:ok:6 D:ok"),
+    ("furc", "pgcolumnar", "at READ COMMITTED, a FOR UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE",
+     "d:waits a:ok:6 D:ok"),
+    ("uprc", "heap", "heap control: at READ COMMITTED, an UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE",
+     "d:waits a:ok:8 D:ok"),
+    ("uprc", "pgcolumnar", "at READ COMMITTED, an UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE",
+     "d:waits a:ok:8 D:ok"),
+    ("fksrc", "heap", "heap control: at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it",
+     "hold:- d:waits paused:- a:ok:0 D:ok"),
+    ("fksrc", "pgcolumnar", "at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it",
+     "hold:yes d:waits paused:yes a:ok:0 D:ok"),
+    ("fcirc", "heap", "heap control: at READ COMMITTED, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it",
+     "hold:- d:waits paused:- a:ok D:23503"),
+    ("fcirc", "pgcolumnar", "at READ COMMITTED, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it",
+     "hold:yes d:waits paused:yes a:ok D:23503"),
+    ("fksrr", "heap", "heap control: at REPEATABLE READ, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it",
+     "hold:- d:waits paused:- a:ok:0 D:ok"),
+    ("fksrr", "pgcolumnar", "at REPEATABLE READ, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it",
+     "hold:yes d:waits paused:yes a:ok:0 D:ok"),
+    ("fcirr", "heap", "heap control: at REPEATABLE READ, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it",
+     "hold:- d:waits paused:- a:ok D:23503"),
+    ("fcirr", "pgcolumnar", "at REPEATABLE READ, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it",
+     "hold:yes d:waits paused:yes a:ok D:23503"),
+    ("fkurc", "heap", "heap control: at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a key UPDATE of the newest one that waits for it",
+     "hold:- d:waits paused:- a:ok:0 D:ok"),
+    ("fkurc", "pgcolumnar", "at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a key UPDATE of the newest one that waits for it",
+     "hold:yes d:waits paused:yes a:ok:0 D:ok"),
+]
 
 
 def _carry_wait(dsn, t, am, kind, iso, first, dsql, second):
@@ -1640,9 +1669,9 @@ def rp(pgc_cluster):
         r["escskipqueue"] = _esc_skip_queue_no_leak(dsn, "pgcolumnar")
         r["relockheap"] = _relock_weaker_vs_esc(dsn, "heap")
         r["relock"] = _relock_weaker_vs_esc(dsn, "pgcolumnar")
-        for i, (kind, iso, first, dsql, second, *_) in CARRY.items():
-            r[f"carry{i}heap"] = _carry_wait(dsn, f"cwh_{i}", "heap", kind, iso, first, dsql, second)
-            r[f"carry{i}"] = _carry_wait(dsn, f"cwc_{i}", "pgcolumnar", kind, iso, first, dsql, second)
+        for i, arm in CARRY.items():
+            for am in ("heap", "pgcolumnar"):
+                r[("carry", i, am)] = _carry_wait(dsn, f"cw{am[0]}_{i}", am, *arm)
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
     finally:
@@ -2095,14 +2124,9 @@ def test_relock_weaker_vs_esc(rp, expect):
                 "a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table")
 
 
-@pytest.mark.parametrize("arm", CARRY)
-def test_carry_wait_heap(rp, expect, arm):
-    expect.text(rp[f"carry{arm}heap"], CARRY[arm][6], f"heap control: {CARRY[arm][5]}")
-
-
-@pytest.mark.parametrize("arm", CARRY)
-def test_carry_wait(rp, expect, arm):
-    expect.text(rp[f"carry{arm}"], CARRY[arm][7], CARRY[arm][5])
+@pytest.mark.parametrize("arm,am,name,want", CARRY_CHECKS, ids=[f"{c[0]}-{c[1]}" for c in CARRY_CHECKS])
+def test_carry_wait(rp, expect, arm, am, name, want):
+    expect.text(rp[("carry", arm, am)], want, name)
 
 
 def test_pin_no_crash(rp, expect):
