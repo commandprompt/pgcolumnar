@@ -1667,6 +1667,10 @@ BEGIN
 	partials := rollup || '__partials';
 	EXECUTE format('CREATE TABLE %I.%I (bucket timestamptz%s%s) USING %I',
 				   nsp, partials, gcols, cols, access_method);
+	-- FULL, so a FOR ALL TABLES publication, which covers this table, does not
+	-- refuse refresh_rollup's UPDATE and DELETE of it (#2563). No key can be
+	-- the identity: the bucket and the group_by columns may be NULL.
+	EXECUTE format('ALTER TABLE %I.%I REPLICA IDENTITY FULL', nsp, partials);
 	EXECUTE format('CREATE VIEW %I.%I AS SELECT bucket%s%s FROM %I.%I',
 				   nsp, rollup,
 				   (SELECT coalesce(string_agg(format(', %I', g), ''), '') FROM unnest(group_by) g),

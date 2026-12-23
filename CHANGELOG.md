@@ -1897,11 +1897,14 @@ true until the next version shipped.
   and a partition of a parent with options all failed with `55000`, and so did
   `rebuild_projections` on `pgcolumnar.projection_declaration`. Every catalog
   with a unique index now uses it as its replica identity, in the install script
-  and the upgrade script. `row_forward`, `column_extent` and `load_fingerprint`
+  and the upgrade script. `refresh_rollup` failed the same way on the rollup's
+  partials table, which `create_rollup` makes in the source's schema. It now
+  gives that table replica identity `FULL`, since its bucket and group columns
+  may be NULL. `row_forward`, `column_extent` and `load_fingerprint`
   have no unique index and keep the default: no SQL statement updates or
   deletes from them, and `REPLICA IDENTITY FULL` would log each deleted row whole
   under `wal_level = logical`. `test/publication_all_tables.sh` and its pytest
-  twin, 32 checks: 13 fail on the base. `native_upgrade_converge` and
+  twin, 43 checks: 20 fail on the base. `native_upgrade_converge` and
   `extension_upgrade` now compare each catalog's replica identity.
 - Test only: `fsst_verdict_cache` failed a nightly run on a busy machine (#2559).
   It compared the elapsed time of one uncached and one cached load. Both
