@@ -10323,7 +10323,7 @@ Every test reads one value from a module fixture that builds a private database 
 
 ## 225. test_fsst_verdict_cache.py: the FSST keep/drop verdict is cached with an age bound
 
-The twin of `test/fsst_verdict_cache.sh` (#472). Cached HELPS and HURTS verdicts store byte-identical chunks, a bound of one row group re-decides every time, a bounded cache tracks a column that changes character more closely than an unbounded one, values match a heap loaded from the same generator, and caching makes an md5 load at least 10% faster.
+The twin of `test/fsst_verdict_cache.sh` (#472). Cached HELPS and HURTS verdicts store byte-identical chunks, a bound of one row group re-decides every time, a bounded cache tracks a column that changes character more closely than an unbounded one, values match a heap loaded from the same generator, and caching makes an md5 load use at least 10% less CPU time. The load's cost is the CPU time of its own backend, not elapsed time, because a busy machine made one pair of loads look equal by the clock (#2559).
 
 ### Every test
 

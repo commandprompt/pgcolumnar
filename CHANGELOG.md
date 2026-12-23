@@ -1263,6 +1263,9 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- Test only: `fsst_verdict_cache` failed a nightly run on a busy machine (#2559).
+  It compared the elapsed time of one uncached and one cached load. Both
+  harnesses now compare the CPU time that each load's backend used.
 - A transaction that locked the same row twice could deadlock with a waiting
   `DELETE` or key `UPDATE`, where heap does not (#2557). The first lock was
   `FOR KEY SHARE`, as the foreign-key check of a child `INSERT` takes. Another
