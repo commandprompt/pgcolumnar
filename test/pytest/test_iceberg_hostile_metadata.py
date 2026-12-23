@@ -12,7 +12,7 @@ The tables are generated at test time by `test/fixtures/iceberg/gen_hostile_meta
 fixture data both harnesses run; its header is the oracle. Each memory reading is VmHWM
 from /proc for the backend of a connection opened for that one statement, before and
 after it, at work_mem 64kB, judged against a control that reads the same data file; an
-arm whose peak is below its control's is not a measurement (#2199), and its claim is
+arm whose peak is well below its control's is not a measurement (#2199), and its claim is
 then unrunnable. The DEBUG1 lines the scan prints count what it read. ON A PRIVATE
 DATABASE, with the tables in `server_dir`. Without pyarrow every test declines by the
 shell's skip name.
@@ -418,14 +418,32 @@ def test_premise_memory_readings(request, expect):
     expect.text("1" if ok else f"0 (readings {p})", "1", "premise: the eight memory arms each produced a reading")
 
 
+# An arm that costs what its control costs lands on either side of it: one CI run read
+# 4 kB, one page, below (#2564). The margin is over the noise and under the control
+# itself, 1992 kB at the least, so an arm that read nothing is still refused.
+NOISE_KB = 1024
+
+
+def _below_control(ctl, arm):
+    return arm + NOISE_KB < ctl
+
+
+def test_measurement_rule_allows_noise(expect):
+    got = " ".join("refused" if _below_control(c, a) else "measured"
+                   for c, a in ((2412, 2408), (2412, 0), (1992, 0)))
+    expect.text(got, "measured refused refused",
+                "the measurement rule takes an arm one page below its control, and refuses one that read nothing "
+                "(#2564)")
+
+
 def _unmeasured(hm, ctl, arm):
     """-> why the arm is not a measurement, or None. ctl is the data file's own control,
-    base: an arm below it is not a measurement (#2199). The verdict compares the arm with
+    base: an arm well below it is not a measurement (#2199). The verdict compares the arm with
     its nearer control, which a fixed reader matches to within noise in either direction,
     so that pair is not held to an order."""
     p = hm["peaks"]
-    if not all(isinstance(v, int) for v in p.values()) or p[arm] < p[ctl]:
-        return (f"an arm's peak below its control's is not a measurement, from readings "
+    if not all(isinstance(v, int) for v in p.values()) or _below_control(p[ctl], p[arm]):
+        return (f"an arm's peak over {NOISE_KB} kB below its control's is not a measurement, from readings "
                 f"[{p.get(ctl)}] [{p.get(arm)}]")
     return None
 
