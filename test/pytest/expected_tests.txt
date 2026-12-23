@@ -3330,4 +3330,5 @@ guard_tests 973
 # arms and two bucket give-back arms, each with heap's control) = 11461. Collected: 12434 - 973 guard tests.
 # #2524 (MBOUND): 11461 + 1 (test_rc_follow.py: the map's arrays as SQL builds them) = 11462.
 # #2545 (OffgridwithJD): 11462 + 6 (test_row_locking_conc.py: the transient, transient2 and mixedcap arms, each with heap's control) = 11468. Collected: 12441 - 973 guard tests.
-cluster_tests 11468
+# #2552 review (OffgridwithJD): 11468 + 2 (test_row_locking_conc.py: the vfull arm and heap's control) = 11470. Collected: 12443 - 973 guard tests.
+cluster_tests 11470
