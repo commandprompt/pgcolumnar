@@ -485,8 +485,9 @@ SELECT pgcolumnar.vacuum_full('public');
 Collects planner statistics for named columns of a columnar table. It reads each
 column once instead of sampling whole rows. **PostgreSQL 18 or later.** On 17 and
 below it raises an error. It writes through `pg_restore_attribute_stats`, which does
-not exist before 18. It needs a superuser at present: the table's owner gets `42501`
-(#2561).
+not exist before 18. The table's owner may run it. It reads the table with the
+caller's rights. A read the caller may not make is refused with `42501`, such as a
+foreign child table that names a server file.
 
 <!-- doc-run: needs: PostgreSQL 18 or later -->
 ```sql
@@ -779,9 +780,9 @@ each table in the database.
 
 `pg_dump` carries the projection declarations, in
 `pgcolumnar.projection_declaration`, but it cannot carry the projection storage.
-Run this after a logical restore. It needs a superuser at present: the table's owner
-gets `42501` (#2561). A second run builds nothing, so it is safe to
-run at any time.
+Run this after a logical restore. The table's owner may run it. With no argument it
+covers the tables the caller owns, and every table for a superuser. A second run
+builds nothing, so it is safe to run at any time.
 
 You no longer need it after a rewrite. `TRUNCATE`, a rewriting `ALTER TABLE`,
 `REFRESH MATERIALIZED VIEW` and the maintenance rewrites re-record their

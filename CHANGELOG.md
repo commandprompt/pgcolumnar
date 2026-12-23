@@ -1889,6 +1889,19 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- A table's owner who is not a superuser could not run `pgcolumnar.analyze` or
+  `pgcolumnar.rebuild_projections` on their own table (#2561). Both read the
+  extension's catalogs, which carry no grant, so the owner got `42501`. Both still
+  run with the caller's rights. Their catalog reads moved into two `SECURITY
+  DEFINER` helpers, `analyze_catalog` and `unbuilt_projections`. Each returns only
+  the rows of a table the caller owns, judged again after the table's lock. With no
+  argument, `rebuild_projections` covers the caller's own tables, and every table for
+  a superuser. It skips another role's table without naming it. `analyze` itself
+  stays at the caller's rights on purpose. It reads the table with a `SELECT` that
+  includes inheritance children, and the owner may attach a foreign child that names
+  a server file. With `SECURITY DEFINER`, that read reached the file and put its
+  values in `pg_stats`. Now it is refused with `42501`, as the owner's own `SELECT`
+  is. `test/owner_analyze.sh` and its pytest twin hold this.
 - Test only: `fsst_verdict_cache` failed a nightly run on a busy machine (#2559).
   It compared the elapsed time of one uncached and one cached load. Both
   harnesses now compare the CPU time that each load's backend used.

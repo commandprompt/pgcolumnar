@@ -983,6 +983,92 @@ COMMENT ON FUNCTION pgcolumnar.drop_projection(regclass, text)
 	IS 'drop a declared projection and free its storage (gap 26)';
 
 /*
+ * The catalog reads of analyze and rebuild_projections, for a table's owner (#2561).
+ *
+ * Both functions run with the caller's rights, and the catalogs they read carry no
+ * GRANT, so a table's owner who was not a superuser got 42501 on their own table.
+ * The two functions stay at the caller's rights: what they do to the table itself,
+ * analyze's read of each column and add_projection's build, is checked by core and
+ * by add_projection against the caller. Only the catalog reads move into the two
+ * SECURITY DEFINER helpers below. Each returns the rows of tables the calling role
+ * owns, and nothing of any other table.
+ *
+ * SECURITY DEFINER on analyze itself would be a hole, not a fix. analyze reads each
+ * column with a SELECT on the table, and that SELECT includes the table's
+ * inheritance children. An owner may attach a foreign table as a child, on a
+ * pgcolumnar_parquet server, naming a server file they may not read. Run as the
+ * function's owner, that read reached the file, and its values landed in pg_stats.
+ */
+
+-- Whether the calling role owns the relation, judged before and, with take_lock,
+-- again after ShareUpdateExclusiveLock. For the two helpers only.
+CREATE FUNCTION pgcolumnar.caller_owns_table(rel regclass, take_lock boolean) RETURNS boolean
+	LANGUAGE C STRICT
+	SET search_path = pg_catalog, pg_temp
+	AS 'MODULE_PATHNAME', 'pgcolumnar_caller_owns_table';
+
+REVOKE ALL ON FUNCTION pgcolumnar.caller_owns_table(regclass, boolean) FROM PUBLIC;
+
+COMMENT ON FUNCTION pgcolumnar.caller_owns_table(regclass, boolean)
+	IS 'whether the calling role owns the relation, judged before and, with take_lock, after its ShareUpdateExclusiveLock; for analyze_catalog and unbuilt_projections (#2561)';
+
+/*
+ * The declarations rebuild_projections builds: those with no projection behind
+ * them, of the given table, or with no argument of every table the calling role
+ * owns (#2561). Another role's table is left out without a message, so the caller
+ * learns nothing of it, as core's database-wide ANALYZE leaves out a table the
+ * caller may not analyze. A named table the caller does not own is refused.
+ */
+CREATE FUNCTION pgcolumnar.unbuilt_projections(rel regclass DEFAULT NULL)
+	RETURNS TABLE (relation regclass, projection name, columns text[], sort_key text[])
+	LANGUAGE plpgsql SECURITY DEFINER
+	SET search_path = pg_catalog, pg_temp
+	AS $$
+BEGIN
+	IF unbuilt_projections.rel IS NOT NULL
+	   AND NOT pgcolumnar.caller_owns_table(unbuilt_projections.rel, false) THEN
+		RAISE EXCEPTION USING
+			ERRCODE = 'insufficient_privilege',
+			MESSAGE = pg_catalog.format('must be owner of table %s', unbuilt_projections.rel);
+	END IF;
+
+	/*
+	 * Forget a declaration whose relation is gone (#304). The drop hook removes
+	 * these, so a current build does not make them. A database created by a
+	 * build that did not clean up on drop still holds them, and one such row
+	 * used to abort rebuild_projections for every other table in the database:
+	 * the guard below resolves pd.rel, and resolving a dropped relation raises.
+	 * Deleting them here makes an affected database repair itself, whoever calls.
+	 */
+	DELETE FROM pgcolumnar.projection_declaration pd
+	 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pd.rel);
+
+	/*
+	 * The caller's own declarations first, MATERIALIZED, so get_storage_id, which
+	 * takes a lock, never runs for a table the caller does not own (#568).
+	 */
+	RETURN QUERY
+	WITH mine AS MATERIALIZED (
+		SELECT pd.rel, pd.name, pd.columns, pd.sort_key
+		  FROM pgcolumnar.projection_declaration pd
+		 WHERE (unbuilt_projections.rel IS NULL OR pd.rel = unbuilt_projections.rel)
+		   AND pgcolumnar.caller_owns_table(pd.rel, false))
+	SELECT m.rel, m.name, m.columns, m.sort_key
+	  FROM mine m
+	 WHERE NOT EXISTS (
+		   SELECT 1
+			 FROM pgcolumnar.projection p
+			WHERE p.storage_id = pgcolumnar.get_storage_id(m.rel)
+			  AND p.name = m.name
+			  AND p.projection_id > 0)
+	 ORDER BY m.rel::text, m.name;
+END;
+$$;
+
+COMMENT ON FUNCTION pgcolumnar.unbuilt_projections(regclass)
+	IS 'the declared projections with no storage, of the given table or of every table the calling role owns; for rebuild_projections (#2561)';
+
+/*
  * Materialize every declaration that has no projection behind it (#266).
  *
  * The case this exists for is a logical restore. pg_dump carries
@@ -1004,27 +1090,17 @@ DECLARE
 	virt       name;
 BEGIN
 	/*
-	 * Forget a declaration whose relation is gone (#304). The drop hook removes
-	 * these, so a current build does not make them. A database created by a
-	 * build that did not clean up on drop still holds them, and one such row
-	 * used to abort this function for every other table in the database: the
-	 * guard below resolves pd.rel, and resolving a dropped relation raises.
-	 * Deleting them here makes an affected database repair itself.
+	 * AT THE CALLER'S RIGHTS (#2561). unbuilt_projections reads the catalog as
+	 * its owner and returns only the declarations of tables the caller owns: of
+	 * rel, refusing a caller who does not own it, or with no argument of every
+	 * such table. It also forgets a declaration whose relation is gone (#304).
+	 * add_projection then judges the caller again, before and after its lock.
+	 * Never make this SECURITY DEFINER: add_projection would judge the
+	 * function's owner, a superuser, instead of the caller.
 	 */
-	DELETE FROM pgcolumnar.projection_declaration pd
-	 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pd.rel);
-
 	FOR d IN
-		SELECT pd.rel, pd.name, pd.columns, pd.sort_key
-		  FROM pgcolumnar.projection_declaration pd
-		 WHERE (rebuild_projections.rel IS NULL OR pd.rel = rebuild_projections.rel)
-		   AND NOT EXISTS (
-			   SELECT 1
-				 FROM pgcolumnar.projection p
-				WHERE p.storage_id = pgcolumnar.get_storage_id(pd.rel)
-				  AND p.name = pd.name
-				  AND p.projection_id > 0)
-		 ORDER BY pd.rel::text, pd.name
+		SELECT u.relation AS rel, u.projection AS name, u.columns, u.sort_key
+		  FROM pgcolumnar.unbuilt_projections(rebuild_projections.rel) u
 	LOOP
 		/*
 		 * Skip a declaration naming a virtual generated column (#2494), with a
@@ -1995,6 +2071,61 @@ COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean, text,
 	IS 'atomic parallel bulk load of a COPY text or CSV file, with COPY''s options (#2110), into a columnar table using background workers: a single columnar table (any row order), or a RANGE-partitioned columnar table sorted by the partition key with one distinct partition set per worker (#300). With dedup, a file already loaded into this table is refused rather than loaded twice (#403)';
 
 /*
+ * analyze's catalog reads, for the table's owner (#2561): the table's storage id,
+ * NULL when it has none, and the columns that have zone maps, that is, that have
+ * been written. SECURITY DEFINER so that the owner may read pgcolumnar.storage and
+ * pgcolumnar.zone_map, which carry no GRANT; analyze itself stays at the caller's
+ * rights (see unbuilt_projections). The caller is judged before and after the
+ * table's ShareUpdateExclusiveLock, the lock ANALYZE takes.
+ */
+CREATE FUNCTION pgcolumnar.analyze_catalog(rel regclass, OUT storage_id bigint, OUT written_columns smallint[])
+	LANGUAGE plpgsql SECURITY DEFINER
+	SET search_path = pg_catalog, pg_temp
+	AS $$
+BEGIN
+	IF NOT pgcolumnar.caller_owns_table(analyze_catalog.rel, true) THEN
+		RAISE EXCEPTION USING
+			ERRCODE = 'insufficient_privilege',
+			MESSAGE = pg_catalog.format('must be owner of table %s', analyze_catalog.rel);
+	END IF;
+
+	/*
+	 * THROUGH THE METAPAGE, NOT relation_oid (#1276). relation_oid is not unique
+	 * in pgcolumnar.storage: a covering projection gets its own row carrying the
+	 * base table's relation_oid, and a projection narrower than its base then
+	 * failed the zone-map test below for the columns it does not carry.
+	 * get_storage_id also refuses a partitioned table and one that is not
+	 * columnar, and its SELECT check judges this function's owner: the owner
+	 * test above is what judges the caller.
+	 */
+	SELECT s.storage_id INTO analyze_catalog.storage_id
+	  FROM pgcolumnar.storage s
+	 WHERE s.storage_id = pgcolumnar.get_storage_id(analyze_catalog.rel);
+
+	IF analyze_catalog.storage_id IS NULL THEN
+		RETURN;
+	END IF;
+
+	/*
+	 * column_index is the 0-based attribute position. attnum is stable across a
+	 * dropped column, so attnum - 1 keeps pointing at the same column after a
+	 * DROP COLUMN.
+	 */
+	SELECT pg_catalog.array_agg(a.attnum ORDER BY a.attnum) INTO analyze_catalog.written_columns
+	  FROM pg_catalog.pg_attribute a
+	 WHERE a.attrelid = analyze_catalog.rel AND a.attnum > 0 AND NOT a.attisdropped
+	   AND EXISTS (SELECT 1
+					 FROM pgcolumnar.zone_map z
+					WHERE z.storage_id = analyze_catalog.storage_id
+					  AND z.column_index = a.attnum - 1
+					  AND z.vector_index = -1);
+END;
+$$;
+
+COMMENT ON FUNCTION pgcolumnar.analyze_catalog(regclass)
+	IS 'the table''s storage id and the columns that have zone maps, for the table''s owner; for analyze (#2561)';
+
+/*
  * Per-column statistics without reading the whole table (#414).
  *
  * Core ANALYZE decodes essentially the entire table. It samples a fixed 30,000
@@ -2040,6 +2171,7 @@ CREATE FUNCTION pgcolumnar.analyze(rel regclass, columns text[] DEFAULT NULL)
 	AS $$
 DECLARE
 	sid        bigint;
+	written    smallint[];	/* the columns with zone maps, from analyze_catalog */
 	att        record;
 	nullfrac   double precision;
 	ndistinct  bigint;
@@ -2094,41 +2226,18 @@ BEGIN
 		WHERE c.oid = rel;
 
 	/*
-	 * THROUGH THE METAPAGE, NOT relation_oid (#1276). relation_oid is not
-	 * unique in pgcolumnar.storage -- storage_pkey, on storage_id, is the only
-	 * unique index -- because a covering projection gets its OWN row carrying
-	 * the BASE table's relation_oid. SELECT ... INTO then took whichever row
-	 * heap order handed back first, without complaining about the second.
-	 *
-	 * The harm was missing statistics rather than wrong ones. sid is only a
-	 * GATE below; the values come from reading the column. A projection
-	 * NARROWER than its base fails that gate for every column index it does not
-	 * carry, and CONTINUE skips those columns in silence with a successful
-	 * return. Measured on a five-column table covered by a one-column
-	 * projection: five columns with statistics became two.
-	 *
-	 * This is the idiom three siblings in this file already hold, at the
-	 * sort_status, stats and maintenance_due readers. #1210 fixed the same root
-	 * cause in C and does not touch this caller.
-	 *
-	 * IT DOES NOT FIX #1275 AND MUST NOT BE READ AS DOING SO. A matview created
-	 * WITH DATA has an orphaned relation_oid until its first REFRESH, so this
-	 * caller stops hitting that orphan while the orphan itself remains for every
-	 * other reader.
-	 *
-	 * THIS ONLY HOLDS WHILE analyze() IS INVOKER-RIGHTS. get_storage_id carries
-	 * its own pg_class_aclcheck for ACL_SELECT against GetUserId(), which is the
-	 * CALLER here and would become the FUNCTION OWNER the day anyone adds
-	 * SECURITY DEFINER to this declaration. The check would then stop protecting
-	 * anybody and no test would fail, because every arm that exercises it runs
-	 * as a caller who is also the owner. Two of this file's closest siblings are
-	 * already SECURITY DEFINER and :769 carries a helper written for such
-	 * callers, so the conversion is a live possibility rather than a hypothetical.
-	 * Raised by @jdatcmd.
+	 * AT THE CALLER'S RIGHTS, AND IT MUST STAY SO (#2561). The catalog reads are
+	 * analyze_catalog's, a SECURITY DEFINER helper that refuses a caller who does
+	 * not own rel and returns only rel's storage id and written columns. The
+	 * reads of the table below are the caller's, and so is the statistics write.
+	 * Those reads include the table's inheritance children, and an owner may
+	 * attach a foreign table as a child, naming a server file on a
+	 * pgcolumnar_parquet server. As the caller, reading it needs what a direct
+	 * SELECT needs. As the function's owner, a superuser, it reached the file and
+	 * put its values in pg_stats: SECURITY DEFINER here would be that hole.
 	 */
-	SELECT s.storage_id INTO sid
-		FROM pgcolumnar.storage s
-		WHERE s.storage_id = pgcolumnar.get_storage_id(rel);
+	SELECT c.storage_id, c.written_columns INTO sid, written
+		FROM pgcolumnar.analyze_catalog(rel) c;
 
 	IF sid IS NULL THEN
 		RAISE EXCEPTION 'pgcolumnar.analyze(): % has no columnar storage', rel::text
@@ -2205,13 +2314,7 @@ BEGIN
 		 * across a dropped column, so attnum - 1 keeps pointing at the same
 		 * column after a DROP COLUMN.
 		 */
-		PERFORM 1
-			FROM pgcolumnar.zone_map z
-			WHERE z.storage_id = sid
-			  AND z.column_index = att.attnum - 1
-			  AND z.vector_index = -1;
-
-		CONTINUE WHEN NOT FOUND;	/* no zone map rows: nothing exact to say */
+		CONTINUE WHEN NOT (att.attnum = ANY (written));	/* no zone map rows: nothing exact to say */
 
 		/*
 		 * n_distinct, the row count and the null count, by reading this column
