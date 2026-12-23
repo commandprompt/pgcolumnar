@@ -20295,7 +20295,7 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 
 ## 459. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
-The twin of `test/row_lock_pin.sh`, with the same 70 check names (#2095 step 5, #2461, the #2095 gate review, and the #2474 review). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
+The twin of `test/row_lock_pin.sh`, with the same 75 check names (#2095 step 5, #2461, the #2095 gate review, the #2474 review, and #2522). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
 `compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. After each pin the follow checks its version, as the first row does (step 5 review, B2). Once the version's writer has committed, the latest snapshot must show it in a group. No group means a rewrite moved it before the pin, and the follow gets 40001. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
 
@@ -20346,6 +20346,16 @@ Step 5 review D1 and D2 (OffgridwithJD, on `01aa0680`): five arms, red on the he
 | LIVENOPROC | the liveness check reads a version whose writer is still in the procarray | 5, the two D1 arms and the three follow arms whose writer is open |
 
 DEF-2 (the same review): a committed non-key UPDATE replaces the followed version while the locker pauses at the follow's catalog read. Heap's chain walk moves on to the newest version and locks it. Before the fix, columnar gave 40001 for both FOR KEY SHARE and the child INSERT. Now the follow moves on through the catalog's forward pointer, and a DELETE of row 1 then waits for the locker. FOLLOWNOKEY40001, which drops the move, turns both arms red again.
+
+**The follow follows a rewrite's map (#2522).** The follow-check arm pauses a FOR KEY SHARE at the follow's pin on the new version of an open non-key UPDATE. The UPDATE commits, and `compact_rewrite` moves the version. Since B2 the follow found the version gone and raised 40001 at READ COMMITTED. Now it reads the version's fate from `row_forward` and goes on to the row the rewrite's map names, inside the chain walk. It gives back the tag and the storage pin it took on the retired row number, and it is granted without a traversal, as heap's chain walk locks the version in place. So `a:ok:0`, `spin:0`, `tags:2` (row 1's tag and the moved row's, counted as class 114 in `pg_locks`; heap's controls take no advisory locks, so 0), and a DELETE of the row waits (`del:55P03`). The tag count was added in the #2550 review: before it, a follow that kept the retired number's tag passed all 75 checks. The arm runs for `compact_rewrite` and `recluster`, and for a child INSERT's foreign-key check, each with heap's control, in which a non-key UPDATE moves the version instead. `merge_small_groups` cannot reach the window: it moves only a group committed before every running snapshot, and the locker's statement snapshot predates the UPDATE's commit. On main `44bd823d` the three columnar arms fail in both harnesses with `a:40001 del:ok`, and both heap controls pass.
+
+Mutants, on `0eff28ef`, the PG 18 cassert build, both harnesses with the same names and values. The head passes all 75:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| RESTORE40001 | the follow raises 40001 again for a version an online rewrite moved | 3, the three columnar follow-check arms (`a:40001 del:ok`) |
+| FOLLOWMAPKEEPSPIN | the follow keeps the storage pin it took on the retired row number | 3, the same arms (`spin:1`) |
+| FOLLOWMAPKEEPTAG | (#2550 review) the follow keeps the fresh row tag it took on the retired row number | 3, the same arms (`tags:3`) |
 
 **A locker gives its fresh tag back before it waits (#2461).** A writer tests a row's tag after it publishes its mark. A locker that waited while holding the tag it took fresh in this call made that writer wait on the tag, and then waited on the writer: 40P01, where heap has none. Under `LockWaitBlock` the locker now gives the tag back before the wait, takes it again after, and reads the row's marks again. Six arms cover the three waits:
 
@@ -20423,7 +20433,11 @@ Mutants, on the heads named, the PG 18 build, both harnesses with the same names
 | `test_rewrite_skips_a_live_record` | a moved row with a live record is not moved, a DELETE waits, and once the holder ends the row moves |
 | `test_follow_pins_the_new_version` | a FOR KEY SHARE that followed an open non-key UPDATE pins only the new version's group, so a rewrite takes another group and a DELETE waits |
 | `test_follow_pins_a_buffered_version` | a FOR KEY SHARE that followed a buffered new version takes the storage pin, so no rewrite runs and a DELETE waits |
-| `test_follow_checks_after_its_pin` | a follow paused before its pin while the writer commits and a rewrite moves the version gets 40001 |
+| `test_follow_check_heap_control` | heap control: a FOR KEY SHARE that followed an open non-key UPDATE is granted, and a DELETE waits after the UPDATE commits and another non-key UPDATE moves the new version |
+| `test_follow_checks_after_its_pin` | a follow paused before its pin while the writer commits and compact_rewrite moves the version follows the rewrite's map and is granted, and a DELETE waits (#2522) |
+| `test_follow_check_recluster` | the same when recluster moves the version (#2522) |
+| `test_follow_check_fk_heap_control` | heap control: a child INSERT whose foreign-key check followed an open non-key UPDATE succeeds, and a DELETE of the parent waits after another non-key UPDATE moves the new version |
+| `test_follow_check_fk` | a child INSERT whose foreign-key check paused there succeeds when compact_rewrite moves the version, and a DELETE of the parent waits (#2522) |
 | `test_follow_two_hops` | a follow through a committed writer to an open writer's buffered version is granted |
 | `test_follow_gone_delete` | a FOR KEY SHARE whose follow reaches a version a committed DELETE removed returns no row |
 | `test_follow_gone_fk_delete` | a child INSERT whose foreign-key check reaches a version a committed DELETE removed fails with 23503, and leaves no orphan |

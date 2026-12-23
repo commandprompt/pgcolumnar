@@ -1258,6 +1258,16 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- At READ COMMITTED, a `FOR KEY SHARE` lock that follows another transaction's
+  non-key `UPDATE` to the row's new version now follows an online rewrite's
+  record of where that version went, when `compact_rewrite` or `recluster`
+  moved it while the lock was part-way along the chain (#2522). It locks the
+  moved row and is granted, as heap locks the version in place. Before, it
+  raised `40001` ("columnar: could not serialize access due to concurrent
+  update or delete of the same row"). A child `INSERT`'s foreign-key check of
+  such a row raised it too, and now succeeds. The window was narrow. Five arms
+  in `test/row_lock_pin.sh` and `test/pytest/test_row_lock_pin.py`, two of
+  them heap controls.
 - A READ COMMITTED `SELECT ... FOR UPDATE` (or another lock mode) that found its
   row deleted returned no row, as heap does, but kept its row tag and its row
   group's pin on the deleted version until it committed (#2520). Heap holds no
