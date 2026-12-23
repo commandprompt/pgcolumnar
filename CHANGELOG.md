@@ -1273,8 +1273,8 @@ true until the next version shipped.
   A lock still on its way along the versions could meet it too. Now the writer
   takes its mark back before it waits for a carried lock. It already did so for
   any other row lock (#2471), and heap waits the same way. Twenty-six arms in
-  `test/row_lock_pin.sh` and `test/pytest/test_row_lock_pin.py`, thirteen of
-  them heap controls.
+  `row_lock_pin` and five in `row_locking_conc`, in both harnesses, compare it
+  with heap.
 - A `FOR KEY SHARE` lock that follows another transaction's non-key `UPDATE` to
   the row's new version raised `40001` in one more case (#2553). While the lock
   was part-way along the chain, a committed non-key `UPDATE` replaced that
