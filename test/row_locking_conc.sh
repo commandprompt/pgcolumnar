@@ -323,6 +323,51 @@ both1 "with another writer's 16 marks filling the table, FOR SHARE NOWAIT on a s
 check "writer Y's 16 marks fill the 16-entry table, and writer X's mark overflows it once" \
 	"$(cat "$W/tw_usage" 2>/dev/null || echo 'not measured')" "in use=16 overflows=1"
 
+# fulldead AM OP (#2471 review, FULLDEADNORET): writer Y's 16 marks fill the table.
+# B's UPDATE (OP update) or DELETE (OP delete) of row 1 of another table, with no
+# unique index, passes its precheck and pauses at the 'publish' hold. A's UPDATE of
+# row 1 commits meanwhile, its mark flushed to the full table's catalog. B's publish is
+# refused, the table being full, and the liveness read after it finds row 1 gone: B
+# takes its mark back unflushed and follows A's version under READ COMMITTED, as
+# heap's writer follows a committed update. A B that flushed its mark anyway met A's
+# committed one in its flush and raised 40001. On heap B runs at once and A follows
+# it: both add 1, so the row is the same either way.
+# -> "a:<A's outcome> b:<B's outcome>|<row 1>"
+fulldead() {
+	local am="$1" op="$2" t i bsql held=no ao bo ov0 ov1
+	t="fd${N}_${am:0:1}"
+	fresh "${t}x" "$am" nokey; fresh "${t}y" "$am"
+	bgw "y$N" "BEGIN; $(printf "$SLEEPUP" "${t}y" 1 16 30) ROLLBACK;"
+	[ "$(asleep "y$N")" = yes ] || { wait "${BGW[y$N]}"; echo "writer Y never slept: $(head -1 "$W/bg_y$N.out")"; return; }
+	ov0="$(q "$OVQ")"
+	if [ "$op" = delete ]; then bsql="DELETE FROM ${t}x WHERE id = 1;"; else bsql="UPDATE ${t}x SET v = v + 1 WHERE id = 1;"; fi
+	bgw "b$N" "SET pgcolumnar.row_lock_hold_ms = 2000; SET pgcolumnar.row_lock_count_hold = 'publish'; $bsql"
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rl_b$N' AND wait_event_type = 'Extension'")" = 1 ] && { held=yes; break; }
+		kill -0 "${BGW[b$N]}" 2>/dev/null || break
+		sleep 0.05
+	done
+	ao="$(q_state "UPDATE ${t}x SET v = v + 1 WHERE id = 1")"
+	wait "${BGW[b$N]}"
+	if grep -q '^ERROR' "$W/bg_b$N.out"; then
+		bo="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' "$W/bg_b$N.out" | head -1)"
+	else
+		bo=ok
+	fi
+	ov1="$(q "$OVQ")"
+	q "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_y$N'" >/dev/null
+	wait "${BGW[y$N]}"
+	[ "$am" = pgcolumnar ] && echo "held=$held overflows=$(( ${ov1:-0} - ${ov0:-0} ))$([ -z "$ov1" ] && echo ' (no usage function)')" > "$W/fd_usage_$op"
+	echo "a:$ao b:$bo|$(q "SELECT count(*) || ':' || coalesce(min(v), -1) FROM ${t}x WHERE id = 1")"
+}
+both1 "with the table full, an UPDATE that passed its precheck while another UPDATE of the row committed follows the new version" \
+	"a:ok b:ok|1:2" fulldead update
+both1 "with the table full, a DELETE that passed its precheck while an UPDATE of the row committed deletes the new version" \
+	"a:ok b:ok|0:-1" fulldead delete
+check "the full table's UPDATE and DELETE each paused at the publish, and only A's flush and B's write of the new version overflowed it" \
+	"update:$(cat "$W/fd_usage_update" 2>/dev/null || echo 'not measured') delete:$(cat "$W/fd_usage_delete" 2>/dev/null || echo 'not measured')" \
+	"update:held=yes overflows=2 delete:held=yes overflows=2"
+
 # reclaim: W1 updates 10 rows in a sleeping statement and is terminated; then W2
 # updates 10 rows in one. W1's entries must be gone, not overflowed. A terminated
 # backend runs its abort, so this pins the abort's cleanup, not a sweep: a backend
@@ -533,17 +578,24 @@ N=$((N + 1)); check "a DELETE that marked row 1 and paused waits at row 2 for an
 	"$(flushwait2 pgcolumnar)" "wait:transactionid|a:1|0"
 
 # #2095 review, finding 3: the writer publishes its mark before it tests the row's
-# lockers (section 5). While W waits for b's FOR SHARE, its mark is already in use.
+# lockers (section 5). W pauses at the 'test' hold, after its publish and before its
+# test of b's FOR SHARE, and its mark is in use there. Refused by b's lock, it takes
+# the mark back and waits holding none (#2471 review, B3), as heap's writer sets no
+# xmax before a locker ends. The hold also pauses W in its unique serialization, before
+# the publish. pubfirst HOLD -> entries in use once W has one in use (HOLD on) or waits
+# for b on a lock
 pubfirst() {
-	local t i used
+	local t i used hold="$1" pre=""
 	t="pf${N}"
 	fresh "$t" pgcolumnar
+	[ "$hold" = on ] && pre="SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'test'; "
 	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR SHARE;"
 	sess_sync b "pfb$N" >/dev/null
-	bgw "pw$N" "UPDATE $t SET v = 5 WHERE id = 1;"
+	bgw "pw$N" "${pre}UPDATE $t SET v = 5 WHERE id = 1;"
 	for i in $(seq 1 200); do
-		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
-		        WHERE s.application_name = 'rl_pw$N' AND NOT l.granted")" -gt 0 ] && break
+		[ "$(q "SELECT count(*) FROM pg_stat_activity s WHERE s.application_name = 'rl_pw$N'
+		        AND (('$hold' = 'on' AND (SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()) > 0)
+		             OR EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = s.pid AND NOT l.granted))")" -gt 0 ] && break
 		sleep 0.05
 	done
 	used="$(q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")"
@@ -552,7 +604,8 @@ pubfirst() {
 	wait "${BGW[pw$N]}"
 	echo "$used"
 }
-N=$((N + 1)); check "a writer waiting for a FOR SHARE holder has published its mark first: one entry is in use while it waits" "$(pubfirst)" "1"
+N=$((N + 1)); check "a writer about to test a FOR SHARE holder's lock has published its mark first: one entry is in use at its test" "$(pubfirst on)" "1"
+N=$((N + 1)); check "a writer waiting for a FOR SHARE holder has taken its mark back: no entry is in use while it waits" "$(pubfirst off)" "0"
 
 # #2095 review, finding 4: past the budget the gate alone guards the escalated rows,
 # so a DELETE tests it in AccessExclusive, which an escalated FOR KEY SHARE blocks.
@@ -704,13 +757,15 @@ N=$((N + 1)); check "heap control: documented: an escalated locker waits for B's
 N=$((N + 1)); check "documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here" \
 	"$(stepsdl pgcolumnar "${ESC[@]}")" "deadlock: one session"
 # #2095 review, finding 7: E escalates its FOR KEY SHARE (rows 1501..3000), so it holds
-# the gate. W's DELETE of row 1 publishes its mark, then waits at the gate. E then asks
-# for row 1 and waits on W's mark. Heap's W never waits, so its control lets E wait instead.
+# the gate. W's DELETE of row 1 publishes its mark and is refused at the gate. E then
+# asks for row 1 and waited on W's mark: 40P01. Refused, W now takes its mark back and
+# waits holding none (#2471 review, B3), so E locks row 1 and both commit, as on heap.
+# Heap's W never waits, so its control lets E wait instead.
 ESCK="SELECT count(*) FROM (SELECT 1 FROM %s WHERE id >= 1501 FOR KEY SHARE) s;"
-N=$((N + 1)); check "heap control: documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here" \
+N=$((N + 1)); check "heap control: a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock" \
 	"$(stepsdl heap "b:$ESCK" "c:DELETE FROM %s WHERE id = 1;" "b&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "a=ok b=ok c=ok"
-N=$((N + 1)); check "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here" \
-	"$(stepsdl pgcolumnar "b:$ESCK" "c&:DELETE FROM %s WHERE id = 1;" "b:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "deadlock: one session"
+N=$((N + 1)); check "a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock" \
+	"$(stepsdl pgcolumnar "b:$ESCK" "c&:DELETE FROM %s WHERE id = 1;" "b:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "a=ok b=ok c=ok"
 # #2095 review, finding 5: the carried-record cache. A's first DELETE caches "no records"
 # for the table. B takes FOR KEY SHARE on row 5, and C's non-key UPDATE of row 5 commits,
 # carrying B to the new version. A's next DELETE, in the same transaction but a new

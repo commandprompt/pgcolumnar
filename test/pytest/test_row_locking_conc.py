@@ -107,9 +107,10 @@ STEPS = [
      "a=ok b=ok c=ok", "a=ok b=ok c=ok", True,
      {"heap": [("a", R2A1), ("b", R2B), ("a", R2A2)],
       "pgcolumnar": [("a", R2A1), ("b", R2B), ("a&", R2A2)]}),
-    # #2095 review, finding 7: heap's writer never waits, so its control lets E wait instead
-    ("escw", "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here",
-     "a=ok b=ok c=ok", "deadlock: one session", True,
+    # #2095 review, finding 7: heap's writer never waits, so its control lets E wait instead.
+    # Refused at E's gate, W takes its mark back and waits holding none (#2471 review, B3).
+    ("escw", "a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock",
+     "a=ok b=ok c=ok", "a=ok b=ok c=ok", True,
      {"heap": [("b", ESCK), ("c", "DELETE FROM {t} WHERE id = 1;"), ("b&", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")],
       "pgcolumnar": [("b", ESCK), ("c&", "DELETE FROM {t} WHERE id = 1;"), ("b", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")]}),
     # #2095 review, finding 5: the carried-record cache must follow the snapshot
@@ -239,6 +240,49 @@ def _twowriters(dsn, t, am):
         tail = "" if used else " (no usage function)"
         USAGE["tw"] = f"in use={used or 'none'} overflows={int(ov1 or 0) - int(ov0 or 0)}{tail}"
     return r
+
+
+def _fulldead(dsn, t, am, op):
+    """#2471 review, FULLDEADNORET, as the shell's fulldead. Y's 16 marks fill the table.
+    B's UPDATE (op update) or DELETE (op delete) of row 1 of another table, with no unique
+    index, passes its precheck and pauses at the 'publish' hold, while A's UPDATE of row 1
+    commits. B's publish is refused, the table being full, and the liveness read after it
+    finds row 1 gone: B takes its mark back unflushed and follows A's version, as heap's
+    writer does. A B that flushed its mark anyway met A's committed one and raised 40001.
+    On heap B runs at once and A follows it: both add 1, so the row is the same either way.
+    -> "a:<A's outcome> b:<B's outcome>|<row 1>" """
+    rl1._fresh(dsn, f"{t}x", am, "nokey")
+    rl1._fresh(dsn, f"{t}y", am)
+    errs = {}
+    y = _bg(dsn, f"{t}y", [SLEEPUP.format(t=f"{t}y", lo=1, hi=16, s=30), "ROLLBACK"], errs)
+    if not _asleep(dsn, f"{t}y"):
+        y.join(60)
+        return f"writer Y never slept: {errs.get(f'{t}y', '')}"
+    ov0 = rl1._read(dsn, OVQ)
+    bsql = (f"DELETE FROM {t}x WHERE id = 1" if op == "delete"
+            else f"UPDATE {t}x SET v = v + 1 WHERE id = 1")
+    b = _bg(dsn, f"{t}b", ["SET pgcolumnar.row_lock_hold_ms = 2000",
+                           "SET pgcolumnar.row_lock_count_hold = 'publish'", bsql, "COMMIT"], errs)
+    held = "no"
+    for _ in range(200):
+        if rl1._read(dsn, f"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rl_{t}b' "
+                          "AND wait_event_type = 'Extension'") == "1":
+            held = "yes"
+            break
+        if not b.is_alive():
+            break
+        time.sleep(0.05)
+    ao = _state(dsn, f"UPDATE {t}x SET v = v + 1 WHERE id = 1")
+    b.join(60)
+    bo = errs.get(f"{t}b", "ok")
+    ov1 = rl1._read(dsn, OVQ)
+    rl1._read(dsn, f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_{t}y'")
+    y.join(60)
+    if am == "pgcolumnar":
+        tail = "" if ov1 else " (no usage function)"
+        USAGE[f"fd_{op}"] = f"held={held} overflows={int(ov1 or 0) - int(ov0 or 0)}{tail}"
+    row = rl1._read(dsn, f"SELECT count(*) || chr(58) || coalesce(min(v), -1) FROM {t}x WHERE id = 1")
+    return f"a:{ao} b:{bo}|{row}"
 
 
 def _keyshare(dsn, t, am):
@@ -418,17 +462,26 @@ def _flushwait2(dsn, t, am):
         gate.close()
 
 
-def _pubfirst(dsn, t):
-    """#2095 review, finding 3, as the shell's pubfirst -> entries in use while W waits"""
+def _pubfirst(dsn, t, hold):
+    """#2095 review, finding 3, as the shell's pubfirst -> entries in use once W, paused at the
+    'test' hold after its publish and before its test, has one in use (hold), or once W waits
+    for b's FOR SHARE on a lock: refused by b's lock, W takes its mark back and waits holding
+    none (#2471 review, B3). The hold also pauses W in its unique serialization, before the
+    publish, so the read waits for the entry rather than for the pause."""
     rl1._fresh(dsn, t, "pgcolumnar")
     b = psycopg.connect(dsn)
     try:
         b.execute(f"SELECT v FROM {t} WHERE id = 1 FOR SHARE")
         errs = {}
-        w = _bg(dsn, f"pw_{t}", [f"UPDATE {t} SET v = 5 WHERE id = 1", "COMMIT"], errs)
+        pre = (["SET pgcolumnar.row_lock_hold_ms = 3000", "SET pgcolumnar.row_lock_count_hold = 'test'"]
+               if hold else [])
+        w = _bg(dsn, f"pw_{t}", pre + [f"UPDATE {t} SET v = 5 WHERE id = 1", "COMMIT"], errs)
+        mark = "on" if hold else "off"
         for _ in range(200):
-            if rl1._read(dsn, "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) "
-                              f"WHERE s.application_name = 'rl_pw_{t}' AND NOT l.granted") not in ("", "0"):
+            if rl1._read(dsn, "SELECT count(*) FROM pg_stat_activity s "
+                              f"WHERE s.application_name = 'rl_pw_{t}' "
+                              f"AND (('{mark}' = 'on' AND (SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()) > 0) "
+                              "OR EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = s.pid AND NOT l.granted))") not in ("", "0"):
                 break
             time.sleep(0.05)
         used = rl1._read(dsn, "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")
@@ -802,6 +855,10 @@ def rlc(pgc_cluster):
         for am in ("heap", "pgcolumnar"):
             r[("two", am)] = _twowriters(dsn, f"tw_{am[0]}", am)
         r["tw_usage"] = USAGE.get("tw", "not measured")
+        for op in ("update", "delete"):
+            for am in ("heap", "pgcolumnar"):
+                r[("fulldead_" + op, am)] = _fulldead(dsn, f"fd{op[0]}_{am[0]}", am, op)
+        r["fd_usage"] = " ".join(f"{op}:{USAGE.get('fd_' + op, 'not measured')}" for op in ("update", "delete"))
         r["reclaim"] = _reclaim(dsn)
         r["reclaim_gone"] = USAGE.get("r1", "") or "none"
         r["stmtflush"] = _stmtflush(dsn)
@@ -816,7 +873,8 @@ def rlc(pgc_cluster):
         for am in ("heap", "pgcolumnar"):
             r[("flushwait", am)] = _flushwait(dsn, f"fw_{am[0]}", am)
             r[("flushwait2", am)] = _flushwait2(dsn, f"fx_{am[0]}", am)
-        r["pubfirst"] = _pubfirst(dsn, "pf")
+        r["pubfirst"] = _pubfirst(dsn, "pf", True)
+        r["pubwait"] = _pubfirst(dsn, "pfw", False)
         r["prune"] = _prune(dsn, "prn")
         r["vcoal"] = _vcoal(dsn, "vco")
         r["skipfol"] = _skipfol(dsn, "skf")
@@ -922,7 +980,12 @@ def test_pgcolumnar(rlc, expect, arm):
 
 def test_pubfirst(rlc, expect):
     expect.text(rlc["pubfirst"], "1",
-                "a writer waiting for a FOR SHARE holder has published its mark first: one entry is in use while it waits")
+                "a writer about to test a FOR SHARE holder's lock has published its mark first: one entry is in use at its test")
+
+
+def test_pubwait(rlc, expect):
+    expect.text(rlc["pubwait"], "0",
+                "a writer waiting for a FOR SHARE holder has taken its mark back: no entry is in use while it waits")
 
 
 def test_flushwait_heap_control(rlc, expect):
@@ -963,6 +1026,31 @@ def test_two_writers(rlc, expect):
 def test_two_writers_usage(rlc, expect):
     expect.text(rlc["tw_usage"], "in use=16 overflows=1",
                 "writer Y's 16 marks fill the 16-entry table, and writer X's mark overflows it once")
+
+
+def test_full_dead_update_heap_control(rlc, expect):
+    expect.text(rlc[("fulldead_update", "heap")], "a:ok b:ok|1:2",
+                "heap control: with the table full, an UPDATE that passed its precheck while another UPDATE of the row committed follows the new version")
+
+
+def test_full_dead_update(rlc, expect):
+    expect.text(rlc[("fulldead_update", "pgcolumnar")], "a:ok b:ok|1:2",
+                "with the table full, an UPDATE that passed its precheck while another UPDATE of the row committed follows the new version")
+
+
+def test_full_dead_delete_heap_control(rlc, expect):
+    expect.text(rlc[("fulldead_delete", "heap")], "a:ok b:ok|0:-1",
+                "heap control: with the table full, a DELETE that passed its precheck while an UPDATE of the row committed deletes the new version")
+
+
+def test_full_dead_delete(rlc, expect):
+    expect.text(rlc[("fulldead_delete", "pgcolumnar")], "a:ok b:ok|0:-1",
+                "with the table full, a DELETE that passed its precheck while an UPDATE of the row committed deletes the new version")
+
+
+def test_full_dead_usage(rlc, expect):
+    expect.text(rlc["fd_usage"], "update:held=yes overflows=2 delete:held=yes overflows=2",
+                "the full table's UPDATE and DELETE each paused at the publish, and only A's flush and B's write of the new version overflowed it")
 
 
 def test_esc_rewrite_heap_control(rlc, expect):
@@ -1193,7 +1281,7 @@ def test_ptrprune(rlc, expect):
 
 def test_escw_heap_control(rlc, expect):
     expect.text(rlc[("escw", "heap")], _want("escw", "heap"),
-                "heap control: documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here")
+                "heap control: a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock")
 
 
 def test_kc_heap_control(rlc, expect):
@@ -1208,7 +1296,7 @@ def test_kc(rlc, expect):
 
 def test_escw(rlc, expect):
     expect.text(rlc[("escw", "pgcolumnar")], _want("escw", "pgcolumnar"),
-                "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here")
+                "a writer refused at an escalated FOR KEY SHARE's gate takes its mark back, so the escalator then locks the writer's row without a deadlock")
 
 
 def test_dirty_heap_control(rlc, expect):

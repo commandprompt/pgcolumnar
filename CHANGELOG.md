@@ -768,6 +768,18 @@ true until the next version shipped.
   heap's message ("could not serialize access due to concurrent update"). A
   statement whose BEFORE ROW trigger, or a volatile function, changed the row in
   a later command now raises `27000` as on heap, where it raised `40001`.
+  Writing the map costs `recluster` about 3% and `compact_rewrite` about 2%
+  on a 1M-row table of four columns in 7 groups, down from 20% and 9%, and
+  about 6% and 8% on a 1M-row table of three narrow columns (#2524). The
+  rewrite now sorts the map by placing each row at its old row
+  number, not with `qsort`. It finds each group's part by binary search. It
+  stores the map's arrays out of line uncompressed, where pglz took most of the
+  time, and builds them in place. `row_forward` also holds the pointers a
+  user's `UPDATE` writes, so they are no longer compressed either: a
+  whole-table `UPDATE` of 1M rows is about 26% faster (median 4407 ms down to
+  3245 ms, 9 runs each, PG 18). The cost is disk space until lazy VACUUM
+  prunes the rows: the map of 1M reclustered rows takes 12.0 MB, up from
+  8.4 MB, and the pointers of a 1M-row `UPDATE` 12.0 MB, up from 7.3 MB.
 - **Each session caches a table's storage id (#2518).** So a bulk `DELETE` is
   about a fifth faster. Every write looked up the storage id by reading the
   table's metapage through the buffer manager, several times for each row.
@@ -1261,6 +1273,26 @@ true until the next version shipped.
   waits. So does a chain of a non-key `UPDATE` and a rewrite, in either order.
   A stronger lock mode, or a key `UPDATE` or `DELETE` of the moved row, still
   gives `40001`, as on heap.
+- At READ COMMITTED, a `FOR KEY SHARE` lock that follows another transaction's
+  non-key `UPDATE` to the row's new version now follows an online rewrite's
+  record of where that version went, when `compact_rewrite` or `recluster`
+  moved it while the lock was part-way along the chain (#2522). It locks the
+  moved row and is granted, as heap locks the version in place. Before, it
+  raised `40001` ("columnar: could not serialize access due to concurrent
+  update or delete of the same row"). A child `INSERT`'s foreign-key check of
+  such a row raised it too, and now succeeds. The window was narrow. Five arms
+  in `test/row_lock_pin.sh` and `test/pytest/test_row_lock_pin.py`, two of
+  them heap controls.
+- A READ COMMITTED `SELECT ... FOR UPDATE` (or another lock mode) that found its
+  row deleted returned no row, as heap does, but kept its row tag and its row
+  group's pin on the deleted version until it committed (#2520). Heap holds no
+  tuple lock there. The kept pin counted against the row-lock budget and kept
+  an online rewrite off that row group. This happened after a plain DELETE,
+  after an UPDATE or a `compact_rewrite` that the lock followed to a version
+  then deleted (#2425), after `FOR KEY SHARE` followed an open non-key UPDATE to
+  a version its writer deleted, and in `INSERT ... ON CONFLICT DO UPDATE`. Every
+  lock that finds its version deleted now gives back the tag and the pin it took
+  on it, as the follow already does for a dead version it passes.
 - At REPEATABLE READ and SERIALIZABLE, `SELECT ... FOR KEY SHARE` of a row
   another session changed after the snapshot with a committed non-key `UPDATE`
   failed with `40001`, and so did a child `INSERT`, whose foreign-key check takes
@@ -1268,6 +1300,35 @@ true until the next version shipped.
   Columnar now does the same, and carries the lock to the new version, so
   another session's `DELETE` or key `UPDATE` of it waits. A key `UPDATE`, a
   `DELETE` or a stronger lock mode still gives `40001`, as on heap.
+- `pgcolumnar.expire` now retires a row group written before `ALTER TABLE ...
+  ADD COLUMN` added the retention column, when the default given there is past the
+  retention (#2538). Such a group stores no value for the column, and `expire`
+  kept it forever. On a table where that applies, the next `expire` can drop
+  groups it kept before. The maintenance daemon's `expire` does the same. A
+  column added with `DEFAULT now()` is such a case: every older row holds the
+  time of the `ALTER TABLE`, and expires once the retention has passed since
+  then. `expire` still keeps a group whose value is inside the retention, or is
+  NULL because the column was added with no default.
+- `ALTER TABLE` and `ALTER MATERIALIZED VIEW` with multiple `SET (...)` /
+  `RESET (...)` subcommands on pgColumnar storage options now execute those
+  subcommands in statement order (#2536). Previously, `PgColumnarOptionsBefore`
+  merged all `SET` clauses into one list and `PgColumnarOptionsAfter` always
+  applied `SET`s before `RESET`s, so `ALTER TABLE t RESET (opt), SET (opt = v)`
+  silently cleared the option to `NULL` and sequential `SET (opt = v1), SET
+  (opt = v2)` clauses raised a spurious `22023` duplicate-parameter error,
+  diverging from heap. Duplicate parameters within a single `SET (...)` clause
+  remain refused with `22023`. Added 10 arms to `test/create_with_options.sh`
+  and `test/pytest/test_create_with_options.py`.
+- `pgcolumnar.set_options` (including `CREATE TABLE ... WITH`, `ALTER TABLE ...
+  SET`, and partitioned parents) and `pgcolumnar.expire` now refuse PostgreSQL
+  18+ `VIRTUAL` generated columns (`attgenerated = 'v'`) as `ttl_column` with
+  SQLSTATE 22023 (#2531). Because virtual generated columns store no column
+  chunks and no zone maps, accepting them caused `expire()` to silently retire 0
+  row groups forever. `expire()` checks for virtual generated columns before its
+  time-type check (42804). `STORED` generated columns and non-virtual timestamp
+  columns on the same table continue to expire normally. Updated
+  `docs/sql-reference.md`; added `test/ttl_virtual_generated.sh` and
+  `test/pytest/test_ttl_virtual_generated.py`.
 - A second `UPDATE ... WHERE CURRENT OF` at one cursor position, or a positioned
   `DELETE` after a positioned `UPDATE`, changed nothing on a columnar table and
   reported 0 rows, where heap changes the new version (#2513). The write was

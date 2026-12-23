@@ -1156,17 +1156,19 @@ lock fails with `0A000`.
   Another open transaction runs a non-key `UPDATE` on a row and then deletes it.
   `FOR KEY SHARE SKIP LOCKED` follows to the new version and skips the row.
   Heap waits in the update chain instead (#2425).
-- **A `FOR KEY SHARE` follow can get `40001` from a rewrite.** At READ
-  COMMITTED, `FOR KEY SHARE` follows another transaction's non-key `UPDATE` to
-  the row's new version. If an online rewrite moves that version while the lock
-  is part-way along the chain, the lock gets `40001`. It
-  does not follow the rewrite's record of where the row went, as the other READ
-  COMMITTED locks do. Heap has no such case. The window is narrow. Retry the
-  transaction (#2522).
 - **`xmax` of a locked row reads 0.** Heap shows the locking transaction's id.
   An `UPDATE` by the transaction that locked the row gives the new version that
   transaction's id, as on heap. So `RETURNING (xmax = 0)` after `ON CONFLICT DO
   UPDATE` tells an updated row from an inserted one, as on heap.
+- **A full table of row marks can deadlock.** A writer that meets a row lock
+  takes its mark back. It waits holding nothing on the row, as heap's writer
+  does (#2471). Then the holder can write
+  or lock the row without a deadlock. When the shared table of row marks
+  (`pgcolumnar.row_lock_marks`) is full, the writer writes its mark to the
+  catalog instead. A mark there cannot be taken back, so the writer waits with
+  it. A holder that then locks or writes the same row waits for that writer,
+  and one of them gets `deadlock_detected` (40P01). Retry on 40P01, or raise
+  `pgcolumnar.row_lock_marks`.
 - **Lock waits show as advisory locks.** A wait for a row lock shows as an
   `advisory` lock wait in `pg_locks` and `pg_stat_activity`. On heap it shows as
   a `tuple` or `transactionid` wait.

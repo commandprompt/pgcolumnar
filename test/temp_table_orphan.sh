@@ -44,9 +44,11 @@ tt_port() {
 }
 DB=postgres
 HOLDERS=""
+REUSE_PIDS=()
 tt_cleanup() {
 	local rc=$? p
-	for p in $HOLDERS; do kill "$p" 2>/dev/null; done
+	exec 9>&- 2>/dev/null || true
+	for p in $HOLDERS "${REUSE_PIDS[@]}"; do kill "$p" 2>/dev/null; done
 	pgc_pg "pg_ctl -D '$TT_DIR' -m immediate stop" >/dev/null 2>&1 || true
 	(exit "$rc")
 	pgc_on_exit
@@ -108,7 +110,7 @@ if [ "$TT_PORT" = 0 ]; then
 fi
 trap tt_cleanup EXIT
 pgc_pg "initdb -D '$TT_DIR' -U postgres -A trust" >/dev/null 2>&1
-printf "port=%s\nlisten_addresses='127.0.0.1'\nshared_preload_libraries='pgcolumnar'\nautovacuum=off\nautovacuum_naptime=1\nlc_messages='C'\n" "$TT_PORT" >> "$TT_DIR/postgresql.conf"
+printf "port=%s\nlisten_addresses='127.0.0.1'\nunix_socket_directories='%s'\nmax_connections=30\nshared_preload_libraries='pgcolumnar'\nautovacuum=off\nautovacuum_naptime=1\nlc_messages='C'\n" "$TT_PORT" "$TT_DIR" >> "$TT_DIR/postgresql.conf"
 tstart
 TQ "CREATE EXTENSION pgcolumnar" >/dev/null
 TQ "CREATE FUNCTION tto_meta_left(ids bigint[], rel oid) RETURNS text LANGUAGE plpgsql AS \$f\$
@@ -159,6 +161,7 @@ check "premise: a1 has six row groups, deleted rows and an options row" \
 check "premise: a1 has an index" "$( [ -n "$A1_IDX" ] && echo yes || echo no)" "yes"
 
 tcrash
+HOLDERS=""
 tstart
 check "premise: the crash left the columnar temp tables behind" \
 	"$(TQ "SELECT count(*) FROM pg_class WHERE oid IN (${A1:-0}, ${A2:-0}, ${B1:-0})")" "3"
@@ -178,24 +181,75 @@ check "the orphan dropped with its schema leaves no pgcolumnar catalog row" "$(l
 # --- 3. a later backend is given the namespace that still holds a2 -----------
 #
 # A backend empties its temp namespace before its first temp table, so it drops
-# a2. Short sessions each create a temp table, until one is given a2's
-# namespace. PG 15 and 16 give a new session the lowest free backend id, so the
-# first one gets it. From PG 17 a freed slot goes to the back of the free list,
-# so it takes up to max_connections sessions to come round to it.
+# a2. Keep each probe session open until one is given a2's namespace, then
+# release them all (#2533). On PG 15 and 16 a new session takes the lowest free
+# backend id, so short sessions repeat a free lower id forever; holding each
+# session open occupies the lower ids so the next session moves up to N1. On
+# PG 17+ a freed slot goes to the back of the max_connections (30) free list,
+# so two rounds holding up to 25 sessions visit every regular backend slot
+# while keeping 5 slots spare.
 
 REUSE="$PGC_WORKDIR/reuse"
 : > "$REUSE"
 reuse_err=0
 reuse_got=no
-for i in $(seq 1 250); do
-	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$TT_PORT" -U postgres -d "$DB" -XAtq \
-		-v ON_ERROR_STOP=1 -c "CREATE TEMP TABLE z (i int)" \
-		-c "SELECT 'schema ' || pg_my_temp_schema()::regnamespace" 2>&1)"
-	printf '%s\n' "$out" >> "$REUSE"
-	case "$out" in
-	*ERROR*) reuse_err=$((reuse_err + 1)) ;;
-	"schema $N1") reuse_got=yes; break ;;
-	esac
+REUSE_GATE="$PGC_WORKDIR/reuse_gate.fifo"
+for _round in 1 2; do
+	rm -f "$REUSE_GATE"
+	mkfifo "$REUSE_GATE"
+	exec 9<>"$REUSE_GATE"
+	REUSE_PIDS=()
+	for i in $(seq 1 25); do
+		outf="$PGC_WORKDIR/reuse_${_round}_${i}.out"
+		errf="$PGC_WORKDIR/reuse_${_round}_${i}.err"
+		donef="$PGC_WORKDIR/reuse_${_round}_${i}.done"
+		rm -f "$outf" "$errf" "$donef"
+		(
+			exec 9>&-
+			rf="$PGC_WORKDIR/reuse_in_${_round}_${i}.fifo"
+			rm -f "$rf"
+			mkfifo "$rf"
+			{
+				printf '%s\n' \
+					"CREATE TEMP TABLE z (i int);" \
+					"\o $outf" \
+					"SELECT 'schema ' || pg_my_temp_schema()::regnamespace;" \
+					"\o" \
+					"\! touch '$donef'"
+				exec cat < "$REUSE_GATE"
+			} > "$rf" &
+			wpid=$!
+			env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$TT_PORT" -U postgres -d "$DB" -XAtq \
+				-v ON_ERROR_STOP=1 < "$rf" >"$errf" 2>&1
+			touch "$donef"
+			kill "$wpid" 2>/dev/null || true
+			wait "$wpid" 2>/dev/null || true
+			rm -f "$rf"
+		) &
+		REUSE_PIDS+=("$!")
+		for _w in $(seq 1 200); do
+			[ -e "$donef" ] && break
+			sleep 0.05
+		done
+		if [ -s "$outf" ]; then
+			out="$(cat "$outf")"
+		elif [ -s "$errf" ]; then
+			out="$(cat "$errf")"
+		else
+			out="ERROR: probe session timed out"
+		fi
+		printf '%s\n' "$out" >> "$REUSE"
+		case "$out" in
+		*ERROR*|*FATAL*|*psql*) reuse_err=$((reuse_err + 1)) ;;
+		"schema $N1") reuse_got=yes; break ;;
+		esac
+		[ "$reuse_err" -ge 3 ] && break
+	done
+	exec 9>&-
+	for p in "${REUSE_PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
+	REUSE_PIDS=()
+	rm -f "$REUSE_GATE"
+	[ "$reuse_got" = yes ] && break
 	[ "$reuse_err" -ge 3 ] && break
 done
 check "every new session creates its temp table" "$reuse_err" "0"
@@ -226,6 +280,7 @@ check "premise: c1 has a projection with row groups, so pgcolumnar.storage holds
 		(SELECT count(*) > 1 FROM pgcolumnar.row_group WHERE storage_id IN
 			(SELECT proj_storage_id FROM pgcolumnar.projection WHERE storage_id = ANY('$C1_IDS') AND proj_storage_id <> storage_id))")" "2|true"
 tcrash
+HOLDERS=""
 tstart
 TQ "INSERT INTO bloat SELECT generate_series(1, 10000)" >/dev/null
 TQ "DELETE FROM bloat" >/dev/null

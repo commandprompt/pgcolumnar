@@ -415,6 +415,8 @@ SUITES=(
 	trigger_buffered_rows
 	truncate_cleanup
 	ttl_expire
+	ttl_fast_default
+	ttl_virtual_generated
 	type_matrix
 	ungrouped_vector_agg
 	unique_check_catalog_lock

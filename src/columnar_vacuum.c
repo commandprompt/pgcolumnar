@@ -376,6 +376,7 @@ restore_caller(OwnerSwitch *sw)
 
 /* Clustering helpers (defined later, used by the online recluster below) */
 static bool cluster_type_supported(Oid typid);
+static bool group_stores_column(uint64 storageId, uint64 groupNumber, int columnIndex);
 static bool group_has_live_null(Relation rel, NativeRowGroupMetadata *rg,
 								AttrNumber attno);
 
@@ -867,14 +868,27 @@ typedef struct RewriteMap
 	int64	   *pairs;
 	Size		n;
 	Size		max;
-	bool		sorted;
+	bool		sorted;			/* pairs ascend by old row */
+	uint64		minOld;			/* the least and greatest old row added */
+	uint64		maxOld;
 } RewriteMap;
 
+/*
+ * expected: how many pairs the rewrite will add at most, as far as the caller
+ * knows (0: unknown). Allocating them once spares the doublings' copies of a
+ * million-row map (#2524); rewrite_map_add still grows past it.
+ */
 static void
-rewrite_map_begin(RewriteMap *m)
+rewrite_map_begin(RewriteMap *m, Size expected)
 {
 	memset(m, 0, sizeof(*m));
 	m->on = PgColumnarRowForwardPresent();
+	if (m->on && expected > 0)
+	{
+		m->max = expected;
+		m->pairs = MemoryContextAllocHuge(CurrentMemoryContext,
+										  sizeof(int64) * 2 * m->max);
+	}
 }
 
 static void
@@ -889,10 +903,22 @@ rewrite_map_add(RewriteMap *m, uint64 oldRow, uint64 newRow)
 			? MemoryContextAllocHuge(CurrentMemoryContext, sizeof(int64) * 2 * m->max)
 			: repalloc_huge(m->pairs, sizeof(int64) * 2 * m->max);
 	}
+	/* a rewrite that reads one group in order adds its pairs sorted (#2524) */
+	if (m->n == 0)
+	{
+		m->sorted = true;
+		m->minOld = m->maxOld = oldRow;
+	}
+	else
+	{
+		if (oldRow <= (uint64) m->pairs[2 * (m->n - 1)])
+			m->sorted = false;
+		m->minOld = Min(m->minOld, oldRow);
+		m->maxOld = Max(m->maxOld, oldRow);
+	}
 	m->pairs[2 * m->n] = (int64) oldRow;
 	m->pairs[2 * m->n + 1] = (int64) newRow;
 	m->n++;
-	m->sorted = false;
 }
 
 static int
@@ -904,26 +930,91 @@ rewrite_pair_cmp(const void *a, const void *b)
 	return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0;
 }
 
+/*
+ * Sort the pairs by old row, once. recluster adds them in its sort's order, so
+ * they arrive shuffled, but their old rows are distinct and fill most of
+ * [minOld, maxOld] (the live rows of the groups it read). Placing each pair at
+ * its old row's slot sorts them in one pass, where qsort cost recluster about
+ * 170 ms per million rows (#2524). A sparse map falls back to qsort.
+ */
+static void
+rewrite_map_sort(RewriteMap *m)
+{
+	uint64		span;
+
+	if (m->sorted || m->n < 2)
+	{
+		m->sorted = true;
+		return;
+	}
+	span = m->maxOld - m->minOld + 1;
+	if (span <= (uint64) m->n * 4)
+	{
+		int64	   *slot = MemoryContextAllocHuge(CurrentMemoryContext,
+												  sizeof(int64) * span);
+		Size		i;
+		Size		k = 0;
+
+		/* row numbers are below 2^63, so -1 marks an empty slot */
+		memset(slot, 0xff, sizeof(int64) * span);
+		for (i = 0; i < m->n; i++)
+		{
+			uint64		o = (uint64) m->pairs[2 * i] - m->minOld;
+
+			Assert(slot[o] == -1);	/* each old row is added once */
+			slot[o] = m->pairs[2 * i + 1];
+		}
+		for (i = 0; i < span; i++)
+		{
+			if (slot[i] == -1)
+				continue;
+			m->pairs[2 * k] = (int64) (m->minOld + i);
+			m->pairs[2 * k + 1] = slot[i];
+			k++;
+		}
+		Assert(k == m->n);
+		pfree(slot);
+	}
+	else
+		qsort(m->pairs, m->n, sizeof(int64) * 2, rewrite_pair_cmp);
+	m->sorted = true;
+}
+
+/* the first pair whose old row is at least row (the pairs are sorted) */
+static Size
+rewrite_map_lower_bound(const RewriteMap *m, uint64 row)
+{
+	Size		lo = 0;
+	Size		hi = m->n;
+
+	while (lo < hi)
+	{
+		Size		mid = lo + (hi - lo) / 2;
+
+		if ((uint64) m->pairs[2 * mid] < row)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
 /* store the map of one group, before it is retired; snap is the rewrite's */
 static void
 rewrite_map_write(RewriteMap *m, uint64 storageId, uint64 groupNumber,
 				  uint64 firstRow, uint64 rowCount, Snapshot snap)
 {
-	Size		lo = 0;
+	Size		lo;
 	Size		hi;
 
 	if (!m->on)
 		return;
-	if (!m->sorted && m->n > 1)
-		qsort(m->pairs, m->n, sizeof(int64) * 2, rewrite_pair_cmp);
-	m->sorted = true;
+	rewrite_map_sort(m);
 
-	/* the group's pairs: old rows in [firstRow, firstRow + rowCount) */
-	while (lo < m->n && (uint64) m->pairs[2 * lo] < firstRow)
-		lo++;
-	hi = lo;
-	while (hi < m->n && (uint64) m->pairs[2 * hi] < firstRow + rowCount)
-		hi++;
+	/* the group's pairs: old rows in [firstRow, firstRow + rowCount), found by
+	 * binary search, as a scan from 0 per group costs groups x rows (#2524) */
+	lo = rewrite_map_lower_bound(m, firstRow);
+	hi = rewrite_map_lower_bound(m, firstRow + rowCount);
 	PgColumnarRowForwardWriteMap(storageId, groupNumber, firstRow, rowCount,
 								 m->pairs + 2 * lo, (int) (hi - lo),
 								 PgColumnarCatalogSnapshot(snap));
@@ -982,7 +1073,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, &groupNumber, 1));
 	ws = PgColumnarGetWriteState(rel);
-	rewrite_map_begin(&map);
+	rewrite_map_begin(&map, (Size) rowCount);
 
 	/*
 	 * Stream the group rather than fetching its rows one at a time.
@@ -1333,6 +1424,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	int			stripeMark;
 	AttrNumber	oldAtt = (AttrNumber) (natts + 2);	/* #2425 M1: the old row number */
 	RewriteMap	map;
+	uint64		nSorted = 0;	/* rows put into tsort, the map's pairs */
 
 	refuse_rewrite_with_pending_triggers(rel);
 
@@ -1506,6 +1598,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 		ExecStoreVirtualTuple(putSlot);
 		tuplesort_puttupleslot(tsort, putSlot);
 		ExecClearTuple(putSlot);
+		nSorted++;
 	}
 	PgColumnarEndRead(readState);
 	pfree(byRow);
@@ -1536,7 +1629,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	 * only the tail from here on belongs to us.
 	 */
 	stripeMark = PgColumnarWriteStateStripeCount(writeState);
-	rewrite_map_begin(&map);
+	rewrite_map_begin(&map, (Size) nSorted);
 	PG_TRY();
 	{
 		while (tuplesort_gettupleslot(tsort, true, false, augSlot, NULL))
@@ -1949,7 +2042,13 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 	snap = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snap);
 	refuse_rewrite_past_snapshot(rel, storageId, snap, groups, k);
-	rewrite_map_begin(&map);
+	{
+		Size		expected = 0;
+
+		for (i = 0; i < k; i++)
+			expected += (Size) rowCounts[i];
+		rewrite_map_begin(&map, expected);
+	}
 
 	/*
 	 * The groups written below record the newest source among the run's groups
@@ -3922,6 +4021,10 @@ pgcolumnar_cluster_hilbert(PG_FUNCTION_ARGS)
  *		timestamps are all past the cutoff can still hold rows whose retention
  *		is unknown. Dropping it would delete those rows.
  *
+ *		A group written before the retention column was added stores no chunk and
+ *		no zone map for it. Every one of its rows reads as the column's missing
+ *		value, so that one value is compared instead (#2538).
+ *
  *		Retiring a live group also clears the visibility-map bits covering its
  *		row numbers. VACUUM may already have marked the group all-visible, and
  *		an index-only scan would then return the expired keys from the index
@@ -3948,6 +4051,8 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	uint64		storageId;
 	List	   *groups;
 	bool		anyDeletes;
+	Datum		missingVal;
+	bool		missingNull;
 	ListCell   *lc;
 	int64		retired = 0;
 	bool		storagePinTried = false;
@@ -4012,6 +4117,23 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	}
 
 	att = TupleDescAttr(tupdesc, attno - 1);
+
+	/*
+	 * A virtual generated column ('v', PG18+) has no stored chunk and no zone
+	 * map, so expire() could never retire a group on it (#2531). Checked before
+	 * the type switch so a non-time virtual column reports 22023 (virtual)
+	 * rather than 42804 (datatype mismatch). The literal is inert on PG < 18,
+	 * where attgenerated is only '\0' or 's'. Stored generated columns are fine.
+	 */
+	if (att->attgenerated == 'v')
+	{
+		table_close(rel, ShareUpdateExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("retention column \"%s\" is a virtual generated column and cannot be used for expiration",
+						ttlColumn),
+				 errhint("Virtual generated columns are not stored and have no zone maps, so pgcolumnar.expire() cannot evaluate retention on them.")));
+	}
 
 	/*
 	 * The cutoff is computed in the column's own type, so the comparison below
@@ -4179,6 +4301,13 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	 */
 	anyDeletes = PgColumnarStorageHasDeleteVector(storageId, GetActiveSnapshot());
 
+	/*
+	 * What the reader supplies for a group older than the column (#2538). A later
+	 * SET DEFAULT or DROP DEFAULT does not change it. NULL when the column was
+	 * added with no default.
+	 */
+	missingVal = getmissingattr(tupdesc, attno, &missingNull);
+
 	foreach(lc, groups)
 	{
 		NativeRowGroupMetadata *rg = (NativeRowGroupMetadata *) lfirst(lc);
@@ -4191,11 +4320,13 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 										   attno - 1, GetActiveSnapshot(), NULL);
 
 		/*
-		 * No zone map, or one without min/max, means nothing is known about what
-		 * this group holds. Keeping it is the only safe reading: dropping on an
-		 * absent bound would drop groups whose contents were never examined.
+		 * A zone map without min/max means nothing is known about what this group
+		 * holds. Keeping it is the only safe reading: dropping on an absent bound
+		 * would drop groups whose contents were never examined. A group with no
+		 * zone map is kept too, unless it is older than the column and the
+		 * missing value is not NULL (#2538). A NULL has an unknown retention.
 		 */
-		if (z == NULL || !z->hasMinMax)
+		if (z == NULL ? missingNull : !z->hasMinMax)
 			continue;
 
 		/*
@@ -4214,18 +4345,33 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 		 * and expire still reads nothing. Only a group with recorded NULLs AND
 		 * deletes is ambiguous, and only that group is looked at.
 		 */
-		if (z->nullCount > 0)
+		if (z != NULL && z->nullCount > 0)
 		{
 			if (!anyDeletes || group_has_live_null(rel, rg, attno))
 				continue;
 		}
 
-		cur = (char *) z->maximum;
-		maxv = PgColumnarDecodeValue(att, &cur, z->maximum + z->maximumLen,
-									 CurrentMemoryContext);
+		if (z == NULL)
+			maxv = missingVal;
+		else
+		{
+			cur = (char *) z->maximum;
+			maxv = PgColumnarDecodeValue(att, &cur, z->maximum + z->maximumLen,
+										 CurrentMemoryContext);
+		}
 
 		c = DatumGetInt32(FunctionCall2Coll(&tce->cmp_proc_finfo,
 										   att->attcollation, maxv, cutoff));
+
+		/*
+		 * The missing value describes the group only when the group stores no
+		 * chunk for the column. A chunk with no zone map holds values that were
+		 * never examined. Asked last, so a group that stays costs no chunk scan.
+		 */
+		if (c < 0 && z == NULL &&
+			group_stores_column(storageId, rg->groupNumber, attno - 1))
+			continue;
+
 		if (c < 0)
 		{
 			/*
@@ -4297,6 +4443,26 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	table_close(rel, NoLock);
 
 	PG_RETURN_INT64(retired);
+}
+
+/*
+ * group_stores_column
+ *		Does this group hold a chunk for the column? It does not when the group
+ *		was written before ALTER TABLE ... ADD COLUMN added it.
+ */
+static bool
+group_stores_column(uint64 storageId, uint64 groupNumber, int columnIndex)
+{
+	List	   *chunks = PgColumnarReadColumnChunkList(storageId, groupNumber,
+													   GetActiveSnapshot());
+	ListCell   *lc;
+
+	foreach(lc, chunks)
+	{
+		if (((NativeColumnChunkMetadata *) lfirst(lc))->columnIndex == columnIndex)
+			return true;
+	}
+	return false;
 }
 
 /*

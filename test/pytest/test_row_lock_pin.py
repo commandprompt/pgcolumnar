@@ -273,29 +273,55 @@ def _in_hold_tags(dsn, pid, n):
     return "timeout"
 
 
-def _follow_check(dsn):
-    t = "fc"
-    _fresh(dsn, t)
+def _follow_check(dsn, t, am, verb, fk=False):
+    """B2, #2522: a pauses before the follow's pin on the new version while b commits and
+    an online rewrite moves it, or on heap a non-key UPDATE does; as the shell's
+    followcheck()."""
+    _fresh(dsn, t, am)
+    if fk:
+        rl1._one(dsn, f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id))")
     b = _held(dsn, f"UPDATE {t} SET v = 5 WHERE id BETWEEN 1 AND 10")
     a = psycopg.connect(dsn, autocommit=True)
     got = {}
+    h = "-"
     try:
         a.execute("SET statement_timeout = '30s'")
         a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
         a.execute("SET pgcolumnar.row_lock_count_hold = 'pin'")
         a.execute("BEGIN")
-        th = rl1._run_a(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got)
-        h = _in_hold_tags(dsn, a.info.backend_pid, 2)
+        if fk:
+            th = rl1._run_a(a, f"INSERT INTO {t}_c VALUES (1)", got)
+        else:
+            th = rl1._run_a(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got)
+        if am == "pgcolumnar":
+            h = _in_hold_tags(dsn, a.info.backend_pid, 2)
+        else:
+            th.join(60)
         b.commit()
         rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 10")
-        rw = _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        c0 = _ctid(dsn, t, 1)
+        if am == "heap":
+            rl1._one(dsn, f"UPDATE {t} SET v = v WHERE id = 1")
+        elif verb == "compact_rewrite":
+            _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        else:
+            _q(dsn, f"SELECT pgcolumnar.recluster('{t}', 'v', 'id')")
+        rw = "stayed" if _ctid(dsn, t, 1) == c0 else "moved"
         th.join(60)
+        sp = rl1._read(dsn, "SELECT count(*) FROM pg_locks WHERE pid = %d AND locktype = 'advisory' "
+                            "AND objsubid = 117" % a.info.backend_pid)
+        tg = rl1._read(dsn, "SELECT count(*) FROM pg_locks WHERE pid = %d AND locktype = 'advisory' "
+                            "AND objsubid = 114" % a.info.backend_pid)
         d = _state(dsn, f"DELETE FROM {t} WHERE id = 1")
         a.execute("ROLLBACK")
     finally:
         a.close()
         b.close()
-    return f"hold:{h} rw:{rw} a:{got.get('a', 'no outcome')} del:{d}"
+    o = ""
+    if fk:
+        o = " orphans:" + rl1._read(dsn, f"SELECT count(*) FROM {t}_c c WHERE NOT EXISTS "
+                                         f"(SELECT 1 FROM {t} p WHERE p.id = c.pid)")
+    return f"hold:{h} rw:{rw} a:{got.get('a', 'no outcome')} spin:{sp} tags:{tg} del:{d}{o}"
 
 
 def _follow_two(dsn):
@@ -616,8 +642,9 @@ def _follow_xid(dsn):
 
 
 def _follow_reread(dsn):
-    """a's follow waited on savepoint s, which aborts; a takes the new version's tag again
-    and must read its marks again (NOREREAD) -> as the shell's followreread()"""
+    """a's follow waited on savepoint s, which aborts; a takes the new version's tag again.
+    b's second delete is then refused by a's tag, takes its mark back and waits for a (#2471
+    review, B3), so a is granted ahead of it -> as the shell's followreread()"""
     t = "fr"
     _fresh(dsn, t)
     a = psycopg.connect(dsn, options="-c statement_timeout=30s")
@@ -659,6 +686,44 @@ def _follow_reread(dsn):
         b.close()
     return (f"l:{lw} hold:{h} w:{ww} L:{got.get('L', 'no outcome')} bwait:{bw} "
             f"W:{got.get('W', 'no outcome')}")
+
+
+def _follow_passed(dsn):
+    """a's follow waited on savepoint s, which aborts; a pauses at the 'retake' hold holding
+    no tag of the new version, and b deletes it again, passing its tag test. a then takes
+    the tag again, reads the marks again and waits for b (NOREREAD) -> as the shell's
+    followpassed()"""
+    t = "fq"
+    _fresh(dsn, t)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    got = {}
+    try:
+        names = {a.info.backend_pid: "L", b.info.backend_pid: "W"}
+        b.execute(f"UPDATE {t} SET v = 5 WHERE id = 1")
+        b.execute("SAVEPOINT s")
+        b.execute(f"DELETE FROM {t} WHERE id = 1")
+        a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+        a.execute("SET pgcolumnar.row_lock_count_hold = 'retake'")
+        at = _run_into(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got, "L")
+        lw = _blocked_by(dsn, a.info.backend_pid, names)
+        b.execute("ROLLBACK TO s")
+        h = _in_hold(dsn, a.info.backend_pid)
+        try:
+            wo = rl1._outcome(b.execute(f"DELETE FROM {t} WHERE id = 1"))
+        except psycopg.Error as exc:
+            wo = rl1._err(exc)
+        then = _blocked_by(dsn, a.info.backend_pid, names)
+        b.commit()
+        at.join(60)
+        a.rollback()
+        a.execute("RESET pgcolumnar.row_lock_hold_ms")
+        a.execute("RESET pgcolumnar.row_lock_count_hold")
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+    return f"l:{lw} hold:{h} W:{wo} then:{then} L:{got.get('L', 'no outcome')}"
 
 
 def _probe_pin(dsn, t, am, csql):
@@ -1370,7 +1435,11 @@ def rp(pgc_cluster):
         r["record"] = _record(dsn)
         r["followpin"] = _follow_pin(dsn)
         r["followbuf"] = _follow_buffered(dsn)
-        r["followcheck"] = _follow_check(dsn)
+        r["followcheckheap"] = _follow_check(dsn, "fch", "heap", "-")
+        r["followcheck"] = _follow_check(dsn, "fc", "pgcolumnar", "compact_rewrite")
+        r["followcheckrc"] = _follow_check(dsn, "fcr", "pgcolumnar", "recluster")
+        r["followcheckfkheap"] = _follow_check(dsn, "fchk", "heap", "-", True)
+        r["followcheckfk"] = _follow_check(dsn, "fck", "pgcolumnar", "compact_rewrite", True)
         r["followtwo"] = _follow_two(dsn)
         r["gonedel"] = _follow_gone(dsn, "fgd", False, "DELETE FROM {t} WHERE id = 1 RETURNING 'ok'")
         r["gonefk"] = _follow_gone(dsn, "fgf", True, "DELETE FROM {t} WHERE id = 1 RETURNING 'ok'")
@@ -1389,6 +1458,7 @@ def rp(pgc_cluster):
         r["xidwait"] = _xid_wait(dsn)
         r["followxid"] = _follow_xid(dsn)
         r["followreread"] = _follow_reread(dsn)
+        r["followpassed"] = _follow_passed(dsn)
         r["probepinheap"] = _probe_pin(dsn, "pph", "heap", "LOCK TABLE {t} IN EXCLUSIVE MODE")
         r["probepin"] = _probe_pin(dsn, "ppr", "pgcolumnar", "SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
         r["probexidheap"] = _probe_xid(dsn, "pxh", "heap")
@@ -1474,9 +1544,29 @@ def test_follow_pins_a_buffered_version(rp, expect):
                 "a FOR KEY SHARE that followed a non-key UPDATE's new version while it was still buffered keeps a rewrite off it, and a DELETE of it waits")
 
 
+def test_follow_check_heap_control(rp, expect):
+    expect.text(rp["followcheckheap"], "hold:- rw:moved a:ok:0 spin:0 tags:0 del:55P03",
+                "heap control: a FOR KEY SHARE that followed an open non-key UPDATE is granted, and a DELETE waits after the UPDATE commits and another non-key UPDATE moves the new version")
+
+
 def test_follow_checks_after_its_pin(rp, expect):
-    expect.text(rp["followcheck"], "hold:yes rw:1 a:40001 del:ok",
-                "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version gets 40001 at READ COMMITTED")
+    expect.text(rp["followcheck"], "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03",
+                "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version follows the rewrite's map and is granted at READ COMMITTED, and a DELETE waits")
+
+
+def test_follow_check_recluster(rp, expect):
+    expect.text(rp["followcheckrc"], "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03",
+                "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and recluster moves the new version follows the rewrite's map and is granted at READ COMMITTED, and a DELETE waits")
+
+
+def test_follow_check_fk_heap_control(rp, expect):
+    expect.text(rp["followcheckfkheap"], "hold:- rw:moved a:ok spin:0 tags:0 del:55P03 orphans:0",
+                "heap control: a child INSERT whose foreign-key check followed an open non-key UPDATE succeeds, and a DELETE of the parent waits after the UPDATE commits and another non-key UPDATE moves the new version")
+
+
+def test_follow_check_fk(rp, expect):
+    expect.text(rp["followcheckfk"], "hold:yes rw:moved a:ok spin:0 tags:2 del:55P03 orphans:0",
+                "a child INSERT whose foreign-key check paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version succeeds at READ COMMITTED, and a DELETE of the parent waits")
 
 
 def test_follow_two_hops(rp, expect):
@@ -1565,8 +1655,13 @@ def test_follow_xid_wait(rp, expect):
 
 
 def test_follow_rereads_after_abort(rp, expect):
-    expect.text(rp["followreread"], "l:W hold:yes w:L L:ok bwait:0 W:ok",
-                "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again: it then waits for the next writer instead of being granted ahead of it")
+    expect.text(rp["followreread"], "l:W hold:yes w:L L:ok:0 bwait:1 W:ok",
+                "a FOR KEY SHARE whose follow waited on a writer that aborted takes the new version's tag again ahead of the next writer, which takes its mark back and waits for it")
+
+
+def test_follow_rereads_for_a_writer_that_passed(rp, expect):
+    expect.text(rp["followpassed"], "l:W hold:yes W:ok then:W L:ok",
+                "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again, so it waits for a DELETE that passed its tag test before the retake")
 
 
 def test_probe_pin_heap(rp, expect):
