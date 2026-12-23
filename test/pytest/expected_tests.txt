@@ -3345,4 +3345,8 @@ guard_tests 973
 # #2523 (#2550 review): 11612 + 5 (test_row_lock_pin.py: the follow-check arm at REPEATABLE READ, FOR KEY SHARE after
 # compact_rewrite and recluster and a child INSERT after compact_rewrite, with two heap controls) = 11617.
 # Collected: 12590 - 973 guard tests.
-cluster_tests 11617
+# #2553 (OffgridwithJD): 11617 + 10 (test_row_lock_pin.py: the follow-check arm with a committed non-key UPDATE
+# before the rewrite, FOR KEY SHARE after compact_rewrite and recluster and a child INSERT after compact_rewrite,
+# at READ COMMITTED and REPEATABLE READ, with four heap controls) = 11627.
+# Collected: 12600 - 973 guard tests.
+cluster_tests 11627

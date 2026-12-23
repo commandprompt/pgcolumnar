@@ -20366,6 +20366,16 @@ Mutants, on the #2523 fix, the PG 18 cassert build, both harnesses with the same
 | FLAGCOND | the follow takes the rewrite's map only under `FIND_LAST_VERSION`, as before the fix | 3, the three REPEATABLE READ columnar arms (`a:40001 tags:0 del:ok`) |
 | FOLLOWMAPKEEPTAG | the follow keeps the fresh row tag it took on the retired row number | 6, the three columnar follow-check arms at each level (`tags:3`) |
 
+**A non-key UPDATE before the rewrite (#2553).** Ten arms run the follow-check arm with one more step. After the writer commits, rows 2..9 are deleted and a committed non-key UPDATE replaces row 1's new version, the one the follow reached. Row 10 stays live, so the group is partly dead and `compact_rewrite` or `recluster` retires it (`rw` is row 10's position). The retired version's fate is then the UPDATE's pointer, not the rewrite's map. Heap's chain walk goes on along it and locks the newest version, at READ COMMITTED and at REPEATABLE READ, where a KeyShare lock behind a committed non-key UPDATE is granted (#2526). Heap has no hold point and no rewrite, so its `hold` and `rw` are `-`. Its controls declare a cursor while the first UPDATE is open and fetch it after the second commits: `a:ok:0`, and a DELETE waits (`55P03`). The child INSERT's controls fetch the foreign-key check's own query that way, then insert. The arms cover FOR KEY SHARE after `compact_rewrite` and after `recluster`, and a child INSERT after `compact_rewrite`, at each level. On `162408fe`, the #2523 head, PG 18 cassert, the six columnar arms fail in both harnesses with the same names and values, `a:40001 tags:0 del:ok`, and the four heap controls pass. The fix follows a NOKEY fate's pointer in #2522's step, as DEF-2 does while the group is in place. It gives back the retired number's tag and storage pin, so `spin:0 tags:2`: row 1's tag and the newest version's.
+
+Mutants, on `c91feb3f`, the PG 18 cassert build, both harnesses with the same names and values. The head passes all 90:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| NOKEYFOLLOW40001 | the step follows only a REWRITTEN fate, as before the fix | 6, the six columnar non-key arms (`a:40001 tags:0 del:ok`) |
+| NOKEYKEEPTAG | the follow keeps the fresh row tag it took on the retired row number past a non-key UPDATE | 6, the same arms (`tags:3`) |
+| NOKEYKEEPSPIN | the follow keeps the storage pin it took on the retired row number past a non-key UPDATE | 6, the same arms (`spin:1`) |
+
 **A locker gives its fresh tag back before it waits (#2461).** A writer tests a row's tag after it publishes its mark. A locker that waited while holding the tag it took fresh in this call made that writer wait on the tag, and then waited on the writer: 40P01, where heap has none. Under `LockWaitBlock` the locker now gives the tag back before the wait, takes it again after, and reads the row's marks again. Six arms cover the three waits:
 
 - Three pin-wait arms. An open `compact_rewrite` holds row 950's group pin, a locker waits for it, and a writer of row 950 waits in the lock manager. Then the rewrite commits. FOR UPDATE and FOR KEY SHARE against a DELETE, and FOR UPDATE against an UPDATE. Each reads who waits for whom first (`l:R w:R`). Before #2425 phase M both sessions then got 40001. Now both follow the rewrite's map to the moved row: the locker locks it and the writer waits for the locker (`then:L`). Nothing ordered the two once the rewrite committed, and jdatcmd saw the writer reach the moved row first, write it and commit, so it never waited (`then:timeout`, #2516 review B1). So the writer pauses at the `rewritten` value of `pgcolumnar.row_lock_count_hold`, once it has read that the row moved and before it goes on, and each arm reads the writer in that hold with no row tag once the locker's lock has returned (`held:yes`). Measured on PG 18 debug, the server and two busy loops on one CPU: without the hold the writer went first in 30 of 40 runs of the UPDATE arm's steps (`then:timeout`). Unloaded it went first in none of 40.
@@ -20452,6 +20462,16 @@ Mutants, on the heads named, the PG 18 build, both harnesses with the same names
 | `test_follow_check_rr_recluster` | the same when recluster moves the version (#2523) |
 | `test_follow_check_rr_fk_heap_control` | heap control: a child INSERT at REPEATABLE READ whose foreign-key check followed an open non-key UPDATE succeeds, and a DELETE of the parent waits after another non-key UPDATE moves the new version |
 | `test_follow_check_rr_fk` | a child INSERT at REPEATABLE READ whose foreign-key check paused there succeeds when compact_rewrite moves the version, and a DELETE of the parent waits (#2523) |
+| `test_follow_nokey_heap_control` | heap control: a FOR KEY SHARE cursor declared while a non-key UPDATE is open and fetched after it commits and a second non-key UPDATE replaces the new version is granted, and a DELETE waits |
+| `test_follow_nokey_after_rewrite` | a follow paused before its pin while the writer commits, a non-key UPDATE replaces the version and compact_rewrite retires its group follows the UPDATE's pointer and is granted, and a DELETE waits (#2553) |
+| `test_follow_nokey_after_recluster` | the same when recluster retires the group (#2553) |
+| `test_follow_nokey_fk_heap_control` | heap control: the foreign-key check's query from such a cursor, then the child INSERT, succeeds, and a DELETE of the parent waits |
+| `test_follow_nokey_fk` | a child INSERT whose foreign-key check paused there succeeds after the non-key UPDATE and compact_rewrite, and a DELETE of the parent waits (#2553) |
+| `test_follow_nokey_rr_heap_control` | heap control: the FOR KEY SHARE cursor at REPEATABLE READ is granted, and a DELETE waits |
+| `test_follow_nokey_rr` | the non-key follow arm at REPEATABLE READ after compact_rewrite: granted, and a DELETE waits (#2553) |
+| `test_follow_nokey_rr_recluster` | the same after recluster (#2553) |
+| `test_follow_nokey_rr_fk_heap_control` | heap control: the foreign-key check's cursor at REPEATABLE READ, then the child INSERT, succeeds, and a DELETE of the parent waits |
+| `test_follow_nokey_rr_fk` | a child INSERT at REPEATABLE READ whose foreign-key check paused there succeeds after the non-key UPDATE and compact_rewrite, and a DELETE of the parent waits (#2553) |
 | `test_follow_two_hops` | a follow through a committed writer to an open writer's buffered version is granted |
 | `test_follow_gone_delete` | a FOR KEY SHARE whose follow reaches a version a committed DELETE removed returns no row |
 | `test_follow_gone_fk_delete` | a child INSERT whose foreign-key check reaches a version a committed DELETE removed fails with 23503, and leaves no orphan |
