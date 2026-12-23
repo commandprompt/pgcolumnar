@@ -514,7 +514,8 @@ behaviour, the source of that number is named.
 - [466. test_ttl_fast_default.py: expire judges a row group older than the retention column by the column's missing value](#466-test_ttl_fast_defaultpy-expire-judges-a-row-group-older-than-the-retention-column-by-the-columns-missing-value)
 - [467. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results](#467-test_rr_key_sharepy-for-key-share-and-a-foreign-key-check-at-repeatable-read-after-a-concurrent-non-key-update-give-heaps-results)
 - [468. test_writer_group_pin.py: a writer holds its row group's pin to commit, so a rewrite cannot retire the group between its mark and its flush](#468-test_writer_group_pinpy-a-writer-holds-its-row-groups-pin-to-commit-so-a-rewrite-cannot-retire-the-group-between-its-mark-and-its-flush)
-- [469. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works](#469-test_publication_all_tablespy-under-a-for-all-tables-publication-every-option-write-maintenance-verb-and-catalog-write-still-works)
+- [469. test_owner_analyze.py: a table's owner may analyze it and rebuild its projections](#469-test_owner_analyzepy-a-tables-owner-may-analyze-it-and-rebuild-its-projections)
+- [470. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works](#470-test_publication_all_tablespy-under-a-for-all-tables-publication-every-option-write-maintenance-verb-and-catalog-write-still-works)
 
 ## 1. How to read a test in here
 
@@ -21024,7 +21025,43 @@ Red on the base (`f1a67b3c`, PG 18 debug), the same in both harnesses: 14 of 24 
 | `test_update_after_a_retire_before_its_pin_follows` | that UPDATE reads the group again once it holds the pin, finds it retired, and updates the moved row |
 | `test_writer_group_pin_no_crash` | no backend was terminated by a signal |
 
-## 469. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works
+## 469. test_owner_analyze.py: a table's owner may analyze it and rebuild its projections
+
+The twin of `test/owner_analyze.sh`, with the same 46 check names (#2561). `pgcolumnar.analyze` and `pgcolumnar.rebuild_projections` read the extension's catalogs, which carry no GRANT, at the caller's rights. So a table's owner who is not a superuser got 42501 on their own table.
+
+Both functions stay at the caller's rights. Their catalog reads moved into two `SECURITY DEFINER` helpers with `search_path` pinned. `analyze_catalog(rel)` returns the table's storage id and its columns with zone maps. `unbuilt_projections(rel)` returns the declarations with no projection behind them, of `rel` or, with no argument, of every table the caller owns. It also removes a declaration whose relation is gone (#304). Both judge `GetOuterUserId()` through the C function `caller_owns_table`, revoked from PUBLIC. `analyze_catalog` judges it again after `ShareUpdateExclusiveLock`.
+
+`analyze` itself must not be `SECURITY DEFINER`. Its `SELECT` of each column includes the table's inheritance children. The owner attaches a foreign child on a `pgcolumnar_parquet` server, naming a file the suite wrote with the sentinel 424242 in every row. The owner may not read it, so their `SELECT` is refused with 42501. `analyze` must be refused the same way, and no row in `pg_stats` may hold the sentinel. The no-argument `rebuild_projections` of a role that owns nothing must build nothing, and nothing it prints may name another role's table. One arm keeps `analyze`'s old answer for a table whose only written column was dropped: it collects nothing and raises P0001. The helper's first version returned NULL there, not an empty array, and `analyze` then read the new column (red on 0b9a4da4).
+
+Row-level security (#2565 review B1). `analyze` runs with `row_security` off, so a policy never narrows its read. Under `FORCE ROW LEVEL SECURITY` the owner's `analyze` is refused with 42501 and writes no statistics. Before, it stored statistics of the 10 rows of 1000 the policy showed, `n_distinct` 1 where core `ANALYZE` gives 2. Under a policy that is not forced, the owner's `n_distinct` equals core `ANALYZE`'s, and a superuser reads every row under a forced one. Those three arms and their premise need PostgreSQL 18. One more arm runs on every major: the owner's `rebuild_projections` under a forced policy builds a projection of all 1000 rows, because `add_projection` reads storage and not through a query. It needed no change and is green before and after. The forced arm was red on acf98897, 1 of 46 in both harnesses on PG 18. NOROWSEC, the setting removed, turns red that arm alone in both harnesses.
+
+Red on #2562's head (1132b754), both harnesses, the same checks: 17 of 41 on PG 18.7, and 14 of 33 on PG 15 with the eight `analyze` arms skipped. The foreign-child arms pass there, since `analyze` ran at the caller's rights already. With the fix: all 46 on PG 18 and 19, and 34 with 12 skipped on PG 15, 16 and 17, in both harnesses.
+
+Removal proof, PG 18, one part of the fix removed in each mutant. Each turns red the same checks in both harnesses:
+
+| mutant | what it removes | red |
+| --- | --- | --- |
+| NODEFINER | `SECURITY DEFINER` on both helpers | 11: the owner's calls, the non-owner's no-argument rebuild, the #304 cleanup, the lock wait and the planted-operator arm |
+| NOOWNER | the helpers' owner checks and their filter | 9: the non-owner's calls and race, the owner's no-argument rebuild, which reaches the other table, and the planted-operator arm |
+| GETUSER | `caller_owns_table` judging `GetUserId()`, the helpers' owner | 9: the same as NOOWNER |
+| POSTLOCK | the check after the lock | 1: the `analyze_catalog` race |
+| NOPIN | the helpers' pinned `search_path` | 1: the planted-operator arm |
+| ANADEFINER | `analyze` made `SECURITY DEFINER` | 2: the foreign-child arm and the sentinel in `pg_stats` |
+| REBDEFINER | `rebuild_projections` made `SECURITY DEFINER` | 1: the `rebuild_projections` race |
+| NOROWSEC | `SET row_security = off` on `analyze` | 1: the forced-policy arm |
+
+The upgrade script carries the same definitions. UPGDEF drops `SECURITY DEFINER` from `analyze_catalog` in the upgrade script only. `native_upgrade_converge` then reddens all four upgrade paths in both harnesses, and `test_extension_upgrade.py` one test.
+
+Ledger: 46 rows, all on 15;16;17;18;19, 22 dated 2026-12-23 and 24 `never`. The `never` rows are the premises, the heap controls, and the checks that hold before the fix as well: a non-owner's `analyze` and named `rebuild_projections` are refused, a superuser is allowed, the foreign child is refused at the caller's rights, and the row-level security arms but the forced one.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_an_owner_may_read_their_own_catalog_rows` | one test per check, by the shell's name: the premises; `analyze_catalog` for the owner, a non-owner and a superuser; the foreign child's premises; `rebuild_projections` with and without an argument for the owner, a non-owner and a superuser, the non-owner's messages, `unbuilt_projections` called directly, and the owner's rebuild under a forced row-level security policy; the #304 cleanup by a non-owner; the planted operators; PUBLIC's lack of EXECUTE on `caller_owns_table`; and the ownership race on `analyze_catalog` and `rebuild_projections`, with core's `ANALYZE` as the heap control |
+| `test_an_owner_may_analyze_their_own_table` | the `analyze` arms: the owner, named columns, a non-owner, a superuser, the heap control, a table whose only written column was dropped, the foreign child on a server file, and a table under a row-level security policy, forced and not; declines below PostgreSQL 18 |
+
+## 470. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works
 
 The twin of `test/publication_all_tables.sh`, with the same 43 check names (#2563). A `FOR ALL TABLES` publication covers the extension's own catalog tables, and core refuses an UPDATE or DELETE statement on a published table that has no replica identity (55000). `pgcolumnar.options` had none, so `set_options`, `reset_options`, `ALTER TABLE ... SET` and `RESET`, `CREATE TABLE ... WITH` and a partition of a parent with options all failed once the publication existed, and `rebuild_projections` failed on `pgcolumnar.projection_declaration`. `refresh_rollup` failed on the rollup's partials table, which `create_rollup` makes in the source's schema; that table now gets replica identity `FULL`. The rollup arms check the rollup's rows after each refresh, for a rollup made before the publication and one made under it. The C code's catalog writes are not checked by core and kept working; their arms hold that the fix leaves them working. Every catalog with a unique index on NOT NULL columns now uses it as its replica identity. The publication lives in a private database, and is dropped with it.
 

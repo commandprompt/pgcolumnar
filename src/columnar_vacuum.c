@@ -62,6 +62,7 @@
 #include "utils/rls.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "commands/trigger.h"
 #include "utils/tuplesort.h"
 #include "utils/tuplestore.h"
@@ -318,6 +319,54 @@ PgColumnarRequireTableOwnerAfterLock(Relation rel, LOCKMODE lockmode)
 		table_close(rel, lockmode);
 		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, relname);
 	}
+}
+
+/*
+ * pgcolumnar.caller_owns_table(rel regclass, take_lock boolean) -> boolean
+ *		Whether the calling role owns rel; for the SECURITY DEFINER helpers that
+ *		read the extension's catalogs for analyze and rebuild_projections (#2561).
+ *
+ *		Those helpers run as the extension's owner, so that a table's owner may
+ *		read the catalog rows of their own table, which carry no GRANT. This is
+ *		then what keeps every other role's rows from the caller. GetOuterUserId,
+ *		as in require_options_owner (#2477): inside a SECURITY DEFINER function
+ *		GetUserId is the function's owner, a superuser, who owns everything.
+ *
+ *		With take_lock, the caller is judged before ShareUpdateExclusiveLock, the
+ *		lock ANALYZE takes, and again after it, as #2472 does for the maintenance
+ *		verbs. Before, so a role that owns nothing never queues for a lock on a
+ *		table it cannot analyze (#568). After, because an ALTER TABLE ... OWNER TO
+ *		can commit while the call waits, and the former owner must then get no
+ *		rows. Without take_lock it judges once and takes no lock: the no-argument
+ *		rebuild_projections asks it of every declared table, and must not queue
+ *		on the tables it skips.
+ *
+ *		A relation that does not exist is not owned. Returns false rather than
+ *		raising, so the caller decides whether a refusal names the table.
+ */
+PG_FUNCTION_INFO_V1(pgcolumnar_caller_owns_table);
+
+Datum
+pgcolumnar_caller_owns_table(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	bool		take_lock = PG_GETARG_BOOL(1);
+	Oid			caller = GetOuterUserId();
+
+	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)) ||
+		!COLUMNAR_TABLE_OWNERCHECK_ROLE(relid, caller))
+		PG_RETURN_BOOL(false);
+	if (!take_lock)
+		PG_RETURN_BOOL(true);
+
+	LockRelationOid(relid, ShareUpdateExclusiveLock);
+	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)) ||
+		!COLUMNAR_TABLE_OWNERCHECK_ROLE(relid, caller))
+	{
+		UnlockRelationOid(relid, ShareUpdateExclusiveLock);
+		PG_RETURN_BOOL(false);
+	}
+	PG_RETURN_BOOL(true);
 }
 
 /*

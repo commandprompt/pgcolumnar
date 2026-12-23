@@ -1085,12 +1085,6 @@ These change no product behaviour.
 
 ## Known issues
 
-One defect is open:
-
-- **`pgcolumnar.analyze` and `pgcolumnar.rebuild_projections` need a superuser** (#2561).
-  The table's owner gets `42501`. After a logical restore, run `rebuild_projections` as
-  a superuser.
-
 These behaviours can surprise you:
 
 - **Logical decoding sends no change for a columnar table** (#2106). Use physical
