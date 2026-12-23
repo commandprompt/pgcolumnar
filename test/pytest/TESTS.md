@@ -513,6 +513,7 @@ behaviour, the source of that number is named.
 - [465. test_ttl_virtual_generated.py: set_options and expire refuse PG 18+ VIRTUAL generated ttl_column](#465-test_ttl_virtual_generatedpy-set_options-and-expire-refuse-pg-18-virtual-generated-ttl_column)
 - [466. test_ttl_fast_default.py: expire judges a row group older than the retention column by the column's missing value](#466-test_ttl_fast_defaultpy-expire-judges-a-row-group-older-than-the-retention-column-by-the-columns-missing-value)
 - [467. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results](#467-test_rr_key_sharepy-for-key-share-and-a-foreign-key-check-at-repeatable-read-after-a-concurrent-non-key-update-give-heaps-results)
+- [468. test_writer_group_pin.py: a writer holds its row group's pin to commit, so a rewrite cannot retire the group between its mark and its flush](#468-test_writer_group_pinpy-a-writer-holds-its-row-groups-pin-to-commit-so-a-rewrite-cannot-retire-the-group-between-its-mark-and-its-flush)
 
 ## 1. How to read a test in here
 
@@ -20115,6 +20116,8 @@ Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The t
 
 The #2471 review, FULLDEADNORET, PG 18 with assertions, both harnesses with the same names. Another writer's 16 marks fill the table. B's UPDATE or DELETE of row 1, on a table with no unique index, passes its precheck and pauses at the `publish` hold. A's UPDATE of the row commits meanwhile. B's publish is refused, and the liveness read after it finds the row gone. B must take its mark back unflushed and follow A's version, as heap does. With the take-back's return removed, B flushes its mark, the flush meets A's committed mark, and B gets 40001. That mutant reddens the two pgcolumnar arms and the usage arm, which then counts 1 overflow flush, not 2.
 
+#2545, PG 18 with assertions, both harnesses with the same names. Three arms, each with heap's control, pin which holders a non-key UPDATE carries to the new version. In two, a FOR UPDATE holds the row's tag while the UPDATE reads the tag's holders. The `pointer` or `capture` value of `pgcolumnar.row_lock_count_hold` pauses the UPDATE, and `locker` pauses the FOR UPDATE. Then another transaction locks and deletes the new version. On `ccf69255`, before the fix, the FOR UPDATE gets 40P01 in both. Carrying every holder from one read (REVERT) reddens both arms. Not waiting for a holder in a stronger mode to go (NOSPIN) reddens the first, and dropping the second read (NOAFTER) the second. In the third arm, a FOR KEY SHARE holder asks for FOR UPDATE in the same window. It must still be carried. Carrying no holder instead of waiting (GIVEUP) reddens it. A fourth arm, `vfull`, from the #2552 review, pauses the UPDATE at `pointer` and the FOR UPDATE at `locker`, then starts a VACUUM FULL of `pgcolumnar.row_group`. It queues behind the UPDATE's statement, and the FOR UPDATE's open of that catalog queues behind it. On `d0ca483f`, whose wait for the FOR UPDATE was a sleep the deadlock detector cannot see, the UPDATE runs into its statement_timeout (57014). Polling without ever waiting on the tag in the lock manager (NOLOCKWAIT) reddens it. Heap's control is the same cycle with the UPDATE's wait in the lock manager, and all three finish. A fifth arm, `vfshare`, runs `vfull` with a FOR SHARE in place of the FOR UPDATE. A FOR SHARE holds the tag in a mode that a KeyShare request does not conflict with. So waiting on the tag in KeyShare's mode instead of NoKeyExclusive's (KEYSHAREWAIT) never pauses the UPDATE, and it runs into its statement_timeout (57014). KEYSHAREWAIT reddens only `vfshare`, as every other arm's locker asks for FOR UPDATE.
+
 ### Every test
 
 | test | what it holds |
@@ -20369,7 +20372,7 @@ Mutants, on the #2523 fix, the PG 18 cassert build, both harnesses with the same
 **A locker gives its fresh tag back before it waits (#2461).** A writer tests a row's tag after it publishes its mark. A locker that waited while holding the tag it took fresh in this call made that writer wait on the tag, and then waited on the writer: 40P01, where heap has none. Under `LockWaitBlock` the locker now gives the tag back before the wait, takes it again after, and reads the row's marks again. Six arms cover the three waits:
 
 - Three pin-wait arms. An open `compact_rewrite` holds row 950's group pin, a locker waits for it, and a writer of row 950 waits in the lock manager. Then the rewrite commits. FOR UPDATE and FOR KEY SHARE against a DELETE, and FOR UPDATE against an UPDATE. Each reads who waits for whom first (`l:R w:R`). Before #2425 phase M both sessions then got 40001. Now both follow the rewrite's map to the moved row: the locker locks it and the writer waits for the locker (`then:L`). Nothing ordered the two once the rewrite committed, and jdatcmd saw the writer reach the moved row first, write it and commit, so it never waited (`then:timeout`, #2516 review B1). So the writer pauses at the `rewritten` value of `pgcolumnar.row_lock_count_hold`, once it has read that the row moved and before it goes on, and each arm reads the writer in that hold with no row tag once the locker's lock has returned (`held:yes`). Measured on PG 18 debug, the server and two busy loops on one CPU: without the hold the writer went first in 30 of 40 runs of the UPDATE arm's steps (`then:timeout`). Unloaded it went first in none of 40.
-- One writer-first pin-wait arm, added after the merge with `15fe279d`. The writer pauses at the `test` hold (after its publish, before its tag test). Then a `compact_rewrite` rewrites the row's group and stays open, and a FOR UPDATE waits for its pin. The writer must wait for the rewrite, not for the locker (`w:R`). With the tag kept (KEEPTAGPIN) it waits for the locker (`w:L`). Since `15fe279d`, the three arms above no longer reach the tag: their writer waits on the rewrite's xid at its publish (jdatcmd's flushed-mark wait; measured: `transactionid`, both on the fix and under KEEPTAGPIN). So KEEPTAGPIN no longer reddens them. They still guard STALEKIND.
+- One writer-first pin-wait arm, added after the merge with `15fe279d`. The writer pauses at the `test` hold (after its publish, before its tag test). Then a `compact_rewrite` rewrites the row's group and stays open, and a FOR UPDATE waits for its pin. The writer must wait for the rewrite, not for the locker (`w:R`). With the tag kept (KEEPTAGPIN) it waits for the locker (`w:L`). Since `15fe279d`, the three arms above no longer reach the tag: their writer waits on the rewrite's xid at its publish (jdatcmd's flushed-mark wait; measured: `transactionid`, both on the fix and under KEEPTAGPIN). So KEEPTAGPIN no longer reddens them. They still guard STALEKIND. Since #2543 the writer pins the row's group before its mark and holds the pin to commit, so the rewrite skips that group and the state this arm built cannot arise. The arm now holds the new order: the rewrite rewrites nothing, and the FOR UPDATE waits for the writer (`l:W`) and finds the row deleted. KEEPTAGPIN no longer reddens it, and no arm reaches that tag now.
 - One xid-wait arm. The writer pauses at the `test` value of `pgcolumnar.row_lock_count_hold`, after its publish and before its tag test. The locker waits on its xid. The DELETE then commits, and the FOR UPDATE finds no row, as on heap.
 - One follow arm. The same, with a FOR KEY SHARE that follows an open non-key UPDATE to its new version, which the same writer then deletes. The follow finds the version deleted, so no row.
 - One re-read arm. The follow waits on a savepoint's delete of the new version. The savepoint rolls back and the writer deletes the version again. The locker pauses at the `locker` hold after it takes the tag again, so the second delete tests after it. Since #2471 review B3 that writer takes its mark back when the locker's tag refuses it, so the locker is granted and the writer waits for it. Before the second delete, the arm reads the locker paused at its retake holding three tags (`hold:yes`). That way the delete can't slip in between the locker's wake-up and its retake: CI hit that race once on `6829625d` (`w:timeout L:57014`).
@@ -20382,7 +20385,7 @@ Mutants, on `592396b0` and `5c31bccc` (PG 18 cassert, 21 checks), after the merg
 
 | mutant | what it breaks | checks red |
 | --- | --- | --- |
-| KEEPTAGPIN | the locker keeps its fresh tag across the pin wait | 1, the writer-first arm. Before `15fe279d`: 3, the pin-wait arms |
+| KEEPTAGPIN | the locker keeps its fresh tag across the pin wait | 1, the writer-first arm, until #2543. Before `15fe279d`: 3, the pin-wait arms |
 | STALEKIND | the mark loop keeps an aborted writer's kind | 3, the two DELETE pin-wait pairs and the writer-first arm (`L:ok`) |
 | KEEPTAGXID | the locker keeps its fresh tag across its xid wait | 1, the xid-wait arm |
 | KEEPTAGFOLLOW | the follow keeps the version's fresh tag across its xid wait | 2, the follow arm and the re-read arm |
@@ -20466,7 +20469,7 @@ Mutants, on the heads named, the PG 18 build, both harnesses with the same names
 | `test_pin_wait_for_update_delete` | a FOR UPDATE waiting for a rewrite's pin holds no tag a DELETE waits on: no 40P01; once the rewrite commits it locks the moved row while the DELETE pauses at the `rewritten` hold, and the DELETE then waits for it |
 | `test_pin_wait_key_share_delete` | the same with FOR KEY SHARE |
 | `test_pin_wait_for_update_update` | the same with an UPDATE |
-| `test_pin_wait_writer_first` | a writer paused between publish and tag test waits for the rewrite, not for a later FOR UPDATE waiting for the rewrite's pin |
+| `test_pin_wait_writer_first` | a writer paused between publish and tag test keeps its group's pin (#2543): the rewrite skips the group, and a later FOR UPDATE waits for the writer and finds the row deleted |
 | `test_xid_wait` | a FOR UPDATE waiting on a DELETE's xid holds no tag the DELETE waits on: the DELETE commits, the lock finds no row |
 | `test_follow_xid_wait` | the same in the follow, on the new version |
 | `test_follow_rereads_after_abort` | after the follow's writer aborts, the locker takes the tag again ahead of the next writer, which takes its mark back and waits for it |
@@ -20907,3 +20910,68 @@ Each test runs on heap and on columnar at `REPEATABLE READ` and at `SERIALIZABLE
 | `test_control_for_share_after_rewrite_raises` | control: `FOR SHARE` of a row a committed `compact_rewrite` moved raises `40001` |
 | `test_control_rewrite_then_key_update_raises` | control: `FOR KEY SHARE` after a `compact_rewrite` and then a key `UPDATE` of the moved row raises `40001` |
 | `test_control_rewrite_then_delete_raises` | control: `FOR KEY SHARE` after a `compact_rewrite` and then a `DELETE` of the moved row raises `40001` |
+
+## 468. test_writer_group_pin.py: a writer holds its row group's pin to commit, so a rewrite cannot retire the group between its mark and its flush
+
+The twin of `test/writer_group_pin.sh`, with the same 35 check names (#2543, and three from the #2546 review). A columnar UPDATE or DELETE marks its row in a buffer and takes the group's delete lock (class 101) only at the flush. Its check of the row passed through the group's pin (#2425, E2) and gave it back, so a `recluster` that started between the mark and the flush retired the group and committed, and the flush raised 40001 "row group was compacted concurrently", for one writer alone at READ COMMITTED. The writer now takes the pin again just before its mark and holds it to commit (`pgcolumnar_pin_mark_group`, `PgColumnarRowGroupPinHold`), and the rewrite skips the group. No read of the group follows the pin (#2546 review): a rewrite that retired the group after the check is met by the row's liveness read after the mark's publish (#2471, B6), as a writer that committed after the check is, so the writer follows the moved row. Each writer here waits at a gate in its `RETURNING` clause, after its mark, while the rewrite runs on another connection; heap's control runs `VACUUM` there. Two arms hold there is no deadlock: each rewrite returns while its writer is still at its gate, and a writer that holds a pin and a delete lock across two statements, beside a `recluster` that waits for that lock, commits, and the `recluster` then rewrites every group. One arm holds the bound: past `row_lock_buckets` groups the writer holds the storage pin, and the `recluster` beside it rewrites nothing. The last arm pauses a writer at the `premark` hold point (`pgcolumnar.row_lock_count_hold`), after its check and before its pin, while a `recluster` retires its group: the writer must update the moved row.
+
+**The last pin, remembered.** A bulk DELETE marks every row of a group in turn, and each mark asked the lock manager again for a pin the transaction already held: +4.7% on a 500k-row DELETE. `pgcolumnar_pin_mark_group` now remembers the last group it pinned and skips the call for a mark in the same group. The memory names the transaction (its local xid) and the subtransaction, because `ROLLBACK TO SAVEPOINT` releases every lock taken since the savepoint, this pin among them. Three arms pin group 1 (row 7), then mark row 8 of the same group and pause at the gate beside a `recluster`. In the first, a `ROLLBACK TO SAVEPOINT` released the pin (heap's control beside it). In the second, `RELEASE SAVEPOINT` kept it, and the `recluster` waits for the delete lock the savepoint's UPDATE took until `rewrite_lock_timeout` (55P03). In the third, the pin was a first transaction's on the same connection, which committed (heap's control beside it). Each writer must commit, and group 1 must still be there. The first transaction of the third arm left row 7's new version in a fourth group, so that `recluster` rewrites three groups. A fourth arm holds that the memory names the table (#2546 review): row group numbers repeat between tables, so the writer updates row 7 of one table, then row 7 of a second, in its group 1, beside a `recluster` of the second (heap's control beside it).
+
+Green with no memory at all (`aa107b8f`, PG 18 debug), 32 of 32 in both harnesses. Mutants of the memory, PG 18 debug, the same checks red in both harnesses:
+
+| mutant | change | red (each harness) |
+| --- | --- | --- |
+| CACHENOSUB | the memory leaves out the subtransaction | 2: the UPDATE after the `ROLLBACK TO SAVEPOINT` (40001) and its skip (the `recluster` rewrote group 1) |
+| CACHENOXACT | the memory leaves out the transaction | 2: the second transaction's UPDATE (40001) and its skip (the `recluster` rewrote group 1) |
+| NOSID | the memory leaves out the storage (#2546 review, on the head after the read was removed) | 2: the second table's UPDATE (40001) and its skip (the `recluster` rewrote all three groups) |
+
+Red on the base (`f1a67b3c`, PG 18 debug), the same in both harnesses: 14 of 24 pass and 10 fail (the four writer arms paused after their mark, the skip, the rewrite after commit, both bound arms, and the `premark` arm, whose hold point the base lacks, so its premise fails too). Mutants of the fix, PG 18 debug, the same checks red in both harnesses:
+
+| mutant | change | red (each harness) |
+| --- | --- | --- |
+| PASS | `PgColumnarRowGroupPinHold` gives the group pin back at once, as the pass does | 6: the four writer arms paused after their mark, the skip, and the rewrite after commit (and the `row_lock_pin` arm on the writer paused before its tag test) |
+| NOLIVE | (#2546 review, on the head after the read after a new pin was removed) `pgcolumnar_wait_flushed_mark` reads the row's liveness after the publish only once it waited for a writer that committed, as before #2471's B6 | 1: the `premark` arm |
+| NOUPD | `tuple_update` takes no pin before its mark | 8: the UPDATE arms, the skip, the rewrite after commit, both bound arms, the `premark` arm. On the head after the #2546 review, 13: those but the `premark` arm, which the liveness read after the publish now covers, and the savepoint, second-transaction and second-table arms with their skips |
+| NODEL | `tuple_delete` takes no pin before its mark | 1: the DELETE arm |
+| STORAGE | `PgColumnarRowGroupPinHold` always takes the storage pin | 1: the skip |
+| NOBOUND | `PgColumnarRowGroupPinHold` never falls back to the storage pin | 1: the storage pin past the bound |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_fixture_has_three_row_groups` | premise: a `recluster` of the untouched fixture rewrites its three row groups |
+| `test_heap_control_rc_update` | heap control: a READ COMMITTED UPDATE paused after its change commits beside `VACUUM` |
+| `test_rc_update_paused_after_its_mark_commits` | a READ COMMITTED UPDATE paused after its mark commits beside a `recluster` |
+| `test_recluster_skips_the_writers_group` | that `recluster` rewrites the two other groups and skips the writer's |
+| `test_skipped_group_is_rewritten_after_commit` | once the writer committed, a `recluster` rewrites the group it skipped |
+| `test_rc_update_without_an_index_commits` | the same UPDATE on a table without an index commits |
+| `test_heap_control_rc_delete` | heap control: a paused DELETE commits beside `VACUUM` |
+| `test_rc_delete_paused_after_its_mark_commits` | a DELETE paused after its mark commits beside a `recluster` |
+| `test_heap_control_rr_update` | heap control: a REPEATABLE READ UPDATE commits beside `VACUUM` |
+| `test_rr_update_paused_after_its_mark_commits` | a REPEATABLE READ UPDATE paused after its mark commits beside a `recluster` |
+| `test_bound_table_has_more_groups_than_buckets` | premise: the bound's table has 1200 row groups and `row_lock_buckets` is 1024 |
+| `test_update_past_the_bound_commits` | an UPDATE of 1100 rows in 1100 groups, paused after its marks, commits |
+| `test_storage_pin_past_the_bound` | past the bound the writer holds the storage pin, so the `recluster` beside it rewrites no group |
+| `test_heap_control_update_after_rollback_to_savepoint` | heap control: an UPDATE after a `ROLLBACK TO SAVEPOINT` commits beside `VACUUM` |
+| `test_update_after_rollback_to_savepoint_commits` | an UPDATE in the group whose pin a `ROLLBACK TO SAVEPOINT` released, paused after its mark, commits beside a `recluster` |
+| `test_recluster_skips_the_group_after_rollback_to_savepoint` | that `recluster` rewrites the two other groups and leaves the writer's in place |
+| `test_update_after_released_savepoint_commits` | an UPDATE in the group whose pin a released savepoint took, paused after its mark, commits beside a `recluster` |
+| `test_recluster_waits_for_the_released_savepoints_delete_lock` | that `recluster` waits for the delete lock the savepoint's UPDATE took, gives up with 55P03, and the group stays |
+| `test_heap_control_second_transaction_in_one_session` | heap control: a second transaction on the same connection commits beside `VACUUM` |
+| `test_second_transaction_in_one_session_commits` | a second transaction on the same connection, in the group the first one updated, paused after its mark, commits beside a `recluster` |
+| `test_recluster_skips_the_group_of_the_second_transaction` | that `recluster` rewrites the three other groups and leaves the writer's in place |
+| `test_heap_control_second_table` | heap control: an UPDATE of a second table after one of the first, paused after its change, commits beside `VACUUM` of the second |
+| `test_second_table_in_the_same_group_number_commits` | an UPDATE of a second table, in the group number the first table's UPDATE pinned, paused after its mark, commits beside a `recluster` of the second |
+| `test_recluster_skips_the_group_of_the_second_table` | that `recluster` rewrites the two other groups of the second table and skips the writer's |
+| `test_every_writer_waited_at_its_gate` | premise: every paused writer waited at its gate while the other connection ran |
+| `test_every_rewrite_returned_while_its_writer_was_paused` | every rewrite returned while its writer was still at its gate: it never waits for a pin |
+| `test_heap_control_writer_across_statements` | heap control: a writer across two statements commits beside `VACUUM` |
+| `test_recluster_waited_for_the_writers_delete_lock` | premise: the `recluster` waited for the writer's delete lock while the writer was at its gate |
+| `test_writer_holding_a_pin_across_statements_commits` | that writer, holding its group's pin, updates a row in another group and commits |
+| `test_waiting_recluster_rewrites_every_group` | the `recluster` that waited then rewrites all three groups, with no deadlock |
+| `test_heap_control_update_beside_vacuum` | heap control: a READ COMMITTED UPDATE with `VACUUM` beside it commits |
+| `test_writer_paused_before_its_pin` | premise: the writer was still paused at `premark` when the `recluster` beside it returned |
+| `test_recluster_before_the_pin_rewrites_the_writers_group` | a `recluster` between the writer's check and its pin rewrites the writer's group too |
+| `test_update_after_a_retire_before_its_pin_follows` | that UPDATE reads the group again once it holds the pin, finds it retired, and updates the moved row |
+| `test_writer_group_pin_no_crash` | no backend was terminated by a signal |

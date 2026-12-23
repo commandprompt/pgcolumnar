@@ -547,8 +547,9 @@ def _pin_wait(dsn, t, lmode, wsql):
 
 
 def _pin_wait_first(dsn):
-    """b's DELETE of row 950 pauses between publish and tag test, c rewrites the group,
-    a locks row 950 and waits for c's pin (#2461) -> as the shell's pinwaitfirst()"""
+    """b's DELETE of row 950 pauses between publish and tag test, c runs compact_rewrite,
+    a locks row 950 (#2461). Since #2543 b holds the group's pin from before its mark, so
+    c skips the group and a waits for b -> as the shell's pinwaitfirst()"""
     t = "pwf"
     _fresh(dsn, t)
     rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 100 AND 900")
@@ -566,7 +567,6 @@ def _pin_wait_first(dsn):
         rw = rl1._outcome(c.execute(f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)"))
         at = _run_into(a, f"SELECT id FROM {t} WHERE id = 950 FOR UPDATE", got, "L")
         lw = _blocked_by(dsn, a.info.backend_pid, names)
-        ww = _blocked_by(dsn, b.info.backend_pid, names)
         c.commit()
         bt.join(60)
         at.join(60)
@@ -575,7 +575,7 @@ def _pin_wait_first(dsn):
         a.close()
         b.close()
         c.close()
-    return (f"hold:{h} rw:{rw} l:{lw} w:{ww} L:{got.get('L', 'no outcome')} "
+    return (f"hold:{h} rw:{rw} l:{lw} L:{got.get('L', 'no outcome')} "
             f"W:{got.get('W', 'no outcome')}")
 
 
@@ -1677,8 +1677,8 @@ def test_pin_wait_for_update_update(rp, expect):
 
 
 def test_pin_wait_writer_first(rp, expect):
-    expect.text(rp["pinwaitfirst"], "hold:yes rw:ok:1 l:R w:R L:ok:950 W:40001",
-                "a writer paused between its publish and its tag test waits for the rewrite, not for a FOR UPDATE that came later and waits for the rewrite's pin")
+    expect.text(rp["pinwaitfirst"], "hold:yes rw:ok:0 l:W L:ok W:ok",
+                "a writer paused between its publish and its tag test keeps its row group's pin: the rewrite beside it skips the group, and a FOR UPDATE that came later waits for the writer and finds the row deleted, with no 40P01")
 
 
 def test_xid_wait(rp, expect):
