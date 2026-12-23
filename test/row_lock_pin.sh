@@ -1633,6 +1633,113 @@ check "heap control: a session holding FOR UPDATE on row 1 can re-lock row 1 FOR
 check "a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table" \
 	"$(relock_weaker_vs_esc pgcolumnar)" "ok:1"
 
+# ---- #2557: a writer waits for a carried holder with its mark taken back -----------------
+# A KeyShare lock that a's transaction holds is carried to the row's new version by a
+# committed non-key UPDATE, c's. d's DELETE or key UPDATE of that version waits for a. It
+# must wait as heap does, before its mark can be seen. With the mark up, a's next lock of
+# the row, or a's follow to that version, waits for d: 40P01 (MARKUPDEL, MARKUPUPD).
+# carrywait KIND T AM ISO FIRST DSQL [SECOND]
+#   twice: a runs FIRST, c commits, d waits, a runs SECOND. No hold point.
+#     -> "d:<waits|none> a:<a's SECOND> D:<d's outcome>"
+#   follow: a's FIRST pauses at the follow's pin on the version b wrote, holding two row
+#     tags; b and c commit, d waits, and a goes on. Heap has no hold point, so there a's
+#     FIRST ends before c starts, and "hold" and "paused" are "-".
+#     -> "hold:<a in the hold> d:<waits|none> paused:<a still in it then> a:<> D:<>"
+carrywait() {
+	local kind="$1" t="$2" am="$3" iso="$4" f="${5//@/$2}" dq="${6//@/$2}" s="${7:-}" beg="BEGIN;" i h="-" p="-" dw=none ao dp dd
+	s="${s//@/$t}"
+	[ "$iso" = rr ] && beg="BEGIN ISOLATION LEVEL REPEATABLE READ;"
+	fresh "$t" "$am"
+	psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null
+	if [ "$kind" = twice ]; then
+		send a "$beg $f;"
+		sess_sync a "${t}a0" >/dev/null
+	else
+		send b "BEGIN; UPDATE $t SET v = 5 WHERE id = 1;"
+		sess_sync b "${t}b" >/dev/null
+		send a "\\echo <<${t}a>>"
+		send a "SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'pin'; $beg $f;"
+		if [ "$am" = pgcolumnar ]; then h="$(in_hold_tags a 2)"; else sess_sync a "${t}a1" >/dev/null; fi
+		send b "COMMIT;"
+		sess_sync b "${t}b2" >/dev/null
+	fi
+	q "UPDATE $t SET v = 6 WHERE id = 1" >/dev/null
+	env PGAPPNAME=rp_d PGOPTIONS='-c statement_timeout=30s' PATH="$PGC_BINDIR:$PATH" \
+		psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX -v VERBOSITY=sqlstate \
+		-c "$dq" >"$W/cw_$t.out" 2>&1 &
+	dp=$!
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_d' AND NOT l.granted")" -gt 0 ] 2>/dev/null && { dw=waits; break; }
+		kill -0 $dp 2>/dev/null || break
+		sleep 0.05
+	done
+	if [ "$kind" = twice ]; then
+		send a "\\echo <<${t}a>>"
+		send a "$s;"
+	elif [ "$am" = pgcolumnar ]; then
+		p="$(q "SELECT CASE count(*) WHEN 1 THEN 'yes' ELSE 'no' END FROM pg_stat_activity WHERE application_name = 'rp_a' AND wait_event_type = 'Extension'")"
+	fi
+	sess_sync a "${t}a2" >/dev/null
+	ao="$(since a "${t}a")"
+	send a "COMMIT; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync a "${t}a3" >/dev/null
+	wait $dp
+	dd="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' "$W/cw_$t.out" | head -1)"
+	if [ "$kind" = twice ]; then echo "d:$dw a:$ao D:${dd:-ok}"; else echo "hold:$h d:$dw paused:$p a:$ao D:${dd:-ok}"; fi
+}
+check "heap control: at READ COMMITTED, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwh_cicirc heap rc "INSERT INTO @_c VALUES (1)" "DELETE FROM @ WHERE id = 1" "INSERT INTO @_c VALUES (1)")" "d:waits a:ok D:23503"
+check "at READ COMMITTED, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwc_cicirc pgcolumnar rc "INSERT INTO @_c VALUES (1)" "DELETE FROM @ WHERE id = 1" "INSERT INTO @_c VALUES (1)")" "d:waits a:ok D:23503"
+check "heap control: at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwh_ksksrc heap rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE")" "d:waits a:ok:6 D:ok"
+check "at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwc_ksksrc pgcolumnar rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE")" "d:waits a:ok:6 D:ok"
+check "heap control: at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwh_kuksrc heap rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "UPDATE @ SET id = 9001 WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE")" "d:waits a:ok:6 D:ok"
+check "at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwc_kuksrc pgcolumnar rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "UPDATE @ SET id = 9001 WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE")" "d:waits a:ok:6 D:ok"
+check "heap control: at REPEATABLE READ, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwh_cicirr heap rr "INSERT INTO @_c VALUES (1)" "DELETE FROM @ WHERE id = 1" "INSERT INTO @_c VALUES (1)")" "d:waits a:ok D:23503"
+check "at REPEATABLE READ, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwc_cicirr pgcolumnar rr "INSERT INTO @_c VALUES (1)" "DELETE FROM @ WHERE id = 1" "INSERT INTO @_c VALUES (1)")" "d:waits a:ok D:23503"
+check "heap control: at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwh_ksksrr heap rr "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE")" "d:waits a:ok:0 D:ok"
+check "at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwc_ksksrr pgcolumnar rr "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE")" "d:waits a:ok:0 D:ok"
+check "heap control: at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwh_kuksrr heap rr "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "UPDATE @ SET id = 9001 WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE")" "d:waits a:ok:0 D:ok"
+check "at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwc_kuksrr pgcolumnar rr "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "UPDATE @ SET id = 9001 WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE")" "d:waits a:ok:0 D:ok"
+check "heap control: at READ COMMITTED, a FOR UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwh_furc heap rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR UPDATE")" "d:waits a:ok:6 D:ok"
+check "at READ COMMITTED, a FOR UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwc_furc pgcolumnar rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1" "SELECT v FROM @ WHERE id = 1 FOR UPDATE")" "d:waits a:ok:6 D:ok"
+check "heap control: at READ COMMITTED, an UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwh_uprc heap rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1" "UPDATE @ SET v = 8 WHERE id = 1 RETURNING v")" "d:waits a:ok:8 D:ok"
+check "at READ COMMITTED, an UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE" \
+	"$(carrywait twice cwc_uprc pgcolumnar rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1" "UPDATE @ SET v = 8 WHERE id = 1 RETURNING v")" "d:waits a:ok:8 D:ok"
+check "heap control: at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it" \
+	"$(carrywait follow cwh_fksrc heap rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1")" "hold:- d:waits paused:- a:ok:0 D:ok"
+check "at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it" \
+	"$(carrywait follow cwc_fksrc pgcolumnar rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1")" "hold:yes d:waits paused:yes a:ok:0 D:ok"
+check "heap control: at READ COMMITTED, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it" \
+	"$(carrywait follow cwh_fcirc heap rc "INSERT INTO @_c VALUES (1)" "DELETE FROM @ WHERE id = 1")" "hold:- d:waits paused:- a:ok D:23503"
+check "at READ COMMITTED, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it" \
+	"$(carrywait follow cwc_fcirc pgcolumnar rc "INSERT INTO @_c VALUES (1)" "DELETE FROM @ WHERE id = 1")" "hold:yes d:waits paused:yes a:ok D:23503"
+check "heap control: at REPEATABLE READ, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it" \
+	"$(carrywait follow cwh_fksrr heap rr "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1")" "hold:- d:waits paused:- a:ok:0 D:ok"
+check "at REPEATABLE READ, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it" \
+	"$(carrywait follow cwc_fksrr pgcolumnar rr "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "DELETE FROM @ WHERE id = 1")" "hold:yes d:waits paused:yes a:ok:0 D:ok"
+check "heap control: at REPEATABLE READ, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it" \
+	"$(carrywait follow cwh_fcirr heap rr "INSERT INTO @_c VALUES (1)" "DELETE FROM @ WHERE id = 1")" "hold:- d:waits paused:- a:ok D:23503"
+check "at REPEATABLE READ, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it" \
+	"$(carrywait follow cwc_fcirr pgcolumnar rr "INSERT INTO @_c VALUES (1)" "DELETE FROM @ WHERE id = 1")" "hold:yes d:waits paused:yes a:ok D:23503"
+check "heap control: at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a key UPDATE of the newest one that waits for it" \
+	"$(carrywait follow cwh_fkurc heap rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "UPDATE @ SET id = 9001 WHERE id = 1")" "hold:- d:waits paused:- a:ok:0 D:ok"
+check "at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a key UPDATE of the newest one that waits for it" \
+	"$(carrywait follow cwc_fkurc pgcolumnar rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "UPDATE @ SET id = 9001 WHERE id = 1")" "hold:yes d:waits paused:yes a:ok:0 D:ok"
+
 check "no backend was terminated by a signal" "$(( $(crashes) - CRASHES_BEFORE ))" "0"
 
 pgc_summary

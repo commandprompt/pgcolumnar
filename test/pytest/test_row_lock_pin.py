@@ -1444,6 +1444,104 @@ def _relock_weaker_vs_esc(dsn, am):
     return ao
 
 
+# #2557: (kind, iso, FIRST, d's statement, SECOND, name, heap's value, pgcolumnar's value); @ is the table
+CARRY = {
+    "cicirc": ("twice", "rc", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "INSERT INTO @_c VALUES (1)",
+        "at READ COMMITTED, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE",
+        "d:waits a:ok D:23503", "d:waits a:ok D:23503"),
+    "ksksrc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE",
+        "at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE",
+        "d:waits a:ok:6 D:ok", "d:waits a:ok:6 D:ok"),
+    "kuksrc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "UPDATE @ SET id = 9001 WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE",
+        "at READ COMMITTED, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE",
+        "d:waits a:ok:6 D:ok", "d:waits a:ok:6 D:ok"),
+    "cicirr": ("twice", "rr", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "INSERT INTO @_c VALUES (1)",
+        "at REPEATABLE READ, a second child INSERT does not deadlock with a DELETE of the parent that waits for the first one's lock, carried by a committed non-key UPDATE",
+        "d:waits a:ok D:23503", "d:waits a:ok D:23503"),
+    "ksksrr": ("twice", "rr", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE",
+        "at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a DELETE that waits for the first one, carried by a committed non-key UPDATE",
+        "d:waits a:ok:0 D:ok", "d:waits a:ok:0 D:ok"),
+    "kuksrr": ("twice", "rr", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "UPDATE @ SET id = 9001 WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE",
+        "at REPEATABLE READ, a second FOR KEY SHARE does not deadlock with a key UPDATE that waits for the first one, carried by a committed non-key UPDATE",
+        "d:waits a:ok:0 D:ok", "d:waits a:ok:0 D:ok"),
+    "furc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "SELECT v FROM @ WHERE id = 1 FOR UPDATE",
+        "at READ COMMITTED, a FOR UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE",
+        "d:waits a:ok:6 D:ok", "d:waits a:ok:6 D:ok"),
+    "uprc": ("twice", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "UPDATE @ SET v = 8 WHERE id = 1 RETURNING v",
+        "at READ COMMITTED, an UPDATE does not deadlock with a DELETE that waits for the same transaction's FOR KEY SHARE, carried by a committed non-key UPDATE",
+        "d:waits a:ok:8 D:ok", "d:waits a:ok:8 D:ok"),
+    "fksrc": ("follow", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "",
+        "at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it",
+        "hold:- d:waits paused:- a:ok:0 D:ok", "hold:yes d:waits paused:yes a:ok:0 D:ok"),
+    "fcirc": ("follow", "rc", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "",
+        "at READ COMMITTED, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it",
+        "hold:- d:waits paused:- a:ok D:23503", "hold:yes d:waits paused:yes a:ok D:23503"),
+    "fksrr": ("follow", "rr", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "DELETE FROM @ WHERE id = 1", "",
+        "at REPEATABLE READ, a FOR KEY SHARE part-way along the versions does not deadlock with a DELETE of the newest one that waits for it",
+        "hold:- d:waits paused:- a:ok:0 D:ok", "hold:yes d:waits paused:yes a:ok:0 D:ok"),
+    "fcirr": ("follow", "rr", "INSERT INTO @_c VALUES (1)", "DELETE FROM @ WHERE id = 1", "",
+        "at REPEATABLE READ, a child INSERT whose check is part-way along the parent's versions does not deadlock with a DELETE of the newest one that waits for it",
+        "hold:- d:waits paused:- a:ok D:23503", "hold:yes d:waits paused:yes a:ok D:23503"),
+    "fkurc": ("follow", "rc", "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE", "UPDATE @ SET id = 9001 WHERE id = 1", "",
+        "at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a key UPDATE of the newest one that waits for it",
+        "hold:- d:waits paused:- a:ok:0 D:ok", "hold:yes d:waits paused:yes a:ok:0 D:ok"),
+}
+
+
+def _carry_wait(dsn, t, am, kind, iso, first, dsql, second):
+    """#2557: a's KeyShare lock is carried to the row's new version by a committed non-key
+    UPDATE, and d's DELETE or key UPDATE of that version waits for a; as the shell's
+    carrywait(). twice: a then runs second, with no hold point. follow: a's first is
+    paused at the follow's pin on the version b wrote, and goes on once d waits. Heap has
+    no hold point, so there first ends before the non-key UPDATE."""
+    first, dsql, second = (s.replace("@", t) for s in (first, dsql, second))
+    _fresh(dsn, t, am)
+    rl1._one(dsn, f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id))")
+    got = {}
+    h = p = "-"
+    b = None
+    a = psycopg.connect(dsn, autocommit=True)
+    d = psycopg.connect(dsn, autocommit=True)
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        d.execute("SET statement_timeout = '30s'")
+        begin = "BEGIN ISOLATION LEVEL REPEATABLE READ" if iso == "rr" else "BEGIN"
+        if kind == "twice":
+            a.execute(begin)
+            a.execute(first)
+        else:
+            b = _held(dsn, f"UPDATE {t} SET v = 5 WHERE id = 1")
+            a.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+            a.execute("SET pgcolumnar.row_lock_count_hold = 'pin'")
+            a.execute(begin)
+            th = _run_into(a, first, got, "a")
+            if am == "pgcolumnar":
+                h = _in_hold_tags(dsn, a.info.backend_pid, 2)
+            else:
+                th.join(60)
+            b.commit()
+        rl1._one(dsn, f"UPDATE {t} SET v = 6 WHERE id = 1")
+        dt = _run_into(d, dsql, got, "d")
+        dw = "waits" if _blocked_by(dsn, d.info.backend_pid, {}, 10) != "timeout" else "none"
+        if kind == "twice":
+            th = _run_into(a, second, got, "a")
+        elif am == "pgcolumnar":
+            p = rl1._read(dsn, "SELECT CASE count(*) WHEN 1 THEN 'yes' ELSE 'no' END FROM pg_stat_activity "
+                               f"WHERE pid = {a.info.backend_pid} AND wait_event_type = 'Extension'")
+        th.join(60)
+        a.execute("COMMIT")
+        dt.join(60)
+    finally:
+        a.close()
+        d.close()
+        if b is not None:
+            b.close()
+    ao, do = got.get("a", "no outcome"), got.get("d", "no outcome")
+    if kind == "twice":
+        return f"d:{dw} a:{ao} D:{do}"
+    return f"hold:{h} d:{dw} paused:{p} a:{ao} D:{do}"
+
+
 @pytest.fixture(scope="module")
 def rp(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -1542,6 +1640,9 @@ def rp(pgc_cluster):
         r["escskipqueue"] = _esc_skip_queue_no_leak(dsn, "pgcolumnar")
         r["relockheap"] = _relock_weaker_vs_esc(dsn, "heap")
         r["relock"] = _relock_weaker_vs_esc(dsn, "pgcolumnar")
+        for i, (kind, iso, first, dsql, second, *_) in CARRY.items():
+            r[f"carry{i}heap"] = _carry_wait(dsn, f"cwh_{i}", "heap", kind, iso, first, dsql, second)
+            r[f"carry{i}"] = _carry_wait(dsn, f"cwc_{i}", "pgcolumnar", kind, iso, first, dsql, second)
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
     finally:
@@ -1992,6 +2093,16 @@ def test_relock_weaker_vs_esc_heap(rp, expect):
 def test_relock_weaker_vs_esc(rp, expect):
     expect.text(rp["relock"], "ok:1",
                 "a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table")
+
+
+@pytest.mark.parametrize("arm", CARRY)
+def test_carry_wait_heap(rp, expect, arm):
+    expect.text(rp[f"carry{arm}heap"], CARRY[arm][6], f"heap control: {CARRY[arm][5]}")
+
+
+@pytest.mark.parametrize("arm", CARRY)
+def test_carry_wait(rp, expect, arm):
+    expect.text(rp[f"carry{arm}"], CARRY[arm][7], CARRY[arm][5])
 
 
 def test_pin_no_crash(rp, expect):
