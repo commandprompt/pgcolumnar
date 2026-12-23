@@ -3821,6 +3821,36 @@ pgcolumnar_wait_carried(Relation rel, uint64 storageId, uint64 rowNumber,
 }
 
 /*
+ * pgcolumnar_carried_holder
+ *		The first KeyShare holder carried to row rowNumber that is another
+ *		transaction still in progress, or InvalidTransactionId (#2557). A writer
+ *		takes its published mark back before it waits for one, as it does before
+ *		it waits for a tag (#2471 review, B3).
+ */
+static TransactionId
+pgcolumnar_carried_holder(uint64 storageId, uint64 rowNumber)
+{
+	TransactionId *xids = NULL;
+	TransactionId found = InvalidTransactionId;
+	int			n = 0;
+	int			i;
+
+	PushActiveSnapshot(GetLatestSnapshot());
+	if (pgcolumnar_records_may_exist(storageId, GetActiveSnapshot()))
+		n = PgColumnarRowLockRecordRead(storageId, rowNumber, GetActiveSnapshot(),
+										&xids);
+	PopActiveSnapshot();
+
+	for (i = 0; i < n && !TransactionIdIsValid(found); i++)
+		if (!TransactionIdIsCurrentTransactionId(xids[i]) &&
+			TransactionIdIsInProgress(xids[i]))
+			found = xids[i];
+	if (xids != NULL)
+		pfree(xids);
+	return found;
+}
+
+/*
  * pgcolumnar_capture_holders
  *		For a non-key UPDATE of oldRowNumber: the KeyShare holders of its tag,
  *		and the holders carried to it that are still in progress (section 6,
@@ -4454,6 +4484,7 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 	{
 		bool		bucket = false;
 		bool		passed;
+		TransactionId carried = InvalidTransactionId;
 		TransactionId gone;
 		bool		dead;
 		bool		published;
@@ -4525,10 +4556,15 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		{
 			/* the mark is in the catalog and cannot be taken back: wait with it */
 			PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
+			pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), rowNumber,
+									snapshot, tid, XLTW_Delete);
 			break;
 		}
 		passed = PgColumnarRowTagTestWriteTry(rel, rowNumber, LockTupleExclusive);
-		if (passed && PgColumnarRowMarkStillMine(PgColumnarStorageId(rel), rowNumber))
+		if (passed)
+			carried = pgcolumnar_carried_holder(PgColumnarStorageId(rel), rowNumber);
+		if (passed && !TransactionIdIsValid(carried) &&
+			PgColumnarRowMarkStillMine(PgColumnarStorageId(rel), rowNumber))
 			break;
 
 		/*
@@ -4536,6 +4572,11 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		 * and took this mark's entry over while this writer waited to test.
 		 * Take the mark and the bucket back, wait for the lock holding
 		 * neither, and decide again: the holder may have written the row.
+		 *
+		 * #2557: a KeyShare holder carried to this version is waited for the
+		 * same way. Heap waits before it sets xmax. A mark left up while this
+		 * waits makes the holder's own next lock of the row, or its follow to
+		 * this version, wait for this transaction: 40P01.
 		 */
 		PgColumnarUnmarkRowDeleted(rel, rowNumber);
 		PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), rowNumber);
@@ -4543,9 +4584,9 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 			PgColumnarSerializeRowGiveBack(rel, rowNumber);
 		if (!passed)
 			PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
+		else if (TransactionIdIsValid(carried))
+			XactLockTableWait(carried, rel, tid, XLTW_Delete);
 	}
-	pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), rowNumber, snapshot,
-							tid, XLTW_Delete);
 	return TM_Ok;
 }
 
@@ -4602,6 +4643,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	{
 		bool		bucket = false;
 		bool		passed;
+		TransactionId carried = InvalidTransactionId;
 
 		/* #2425 E: a row another transaction changed is reported, not marked */
 		if (pgcolumnar_write_precheck(rel, otid, XLTW_Update, tmfd, &conflict))
@@ -4676,10 +4718,22 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 		{
 			/* the mark is in the catalog and cannot be taken back: wait with it */
 			PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
+			if (keyUpdate)
+				pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), oldRowNumber,
+										snapshot, otid, XLTW_Update);
 			break;
 		}
 		passed = PgColumnarRowTagTestWriteTry(rel, oldRowNumber, *lockmode);
-		if (passed && PgColumnarRowMarkStillMine(PgColumnarStorageId(rel), oldRowNumber))
+
+		/*
+		 * Section 6: a key UPDATE also waits for the KeyShare holders carried
+		 * to this row. A non-key UPDATE carries them to the new version, below,
+		 * once it has a row number.
+		 */
+		if (passed && keyUpdate)
+			carried = pgcolumnar_carried_holder(PgColumnarStorageId(rel), oldRowNumber);
+		if (passed && !TransactionIdIsValid(carried) &&
+			PgColumnarRowMarkStillMine(PgColumnarStorageId(rel), oldRowNumber))
 			break;
 
 		/*
@@ -4687,6 +4741,11 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 		 * and took this mark's entry over while this writer waited to test.
 		 * Take the mark and the bucket back, wait for the lock holding
 		 * neither, and decide again: the holder may have written the row.
+		 *
+		 * #2557: a KeyShare holder carried to this version is waited for the
+		 * same way. Heap waits before it sets xmax. A mark left up while this
+		 * waits makes the holder's own next lock of the row, or its follow to
+		 * this version, wait for this transaction: 40P01.
 		 */
 		PgColumnarUnmarkRowDeleted(rel, oldRowNumber);
 		PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), oldRowNumber);
@@ -4694,16 +4753,9 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 			PgColumnarSerializeRowGiveBack(rel, oldRowNumber);
 		if (!passed)
 			PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
+		else if (TransactionIdIsValid(carried))
+			XactLockTableWait(carried, rel, otid, XLTW_Update);
 	}
-
-	/*
-	 * Section 6: a key UPDATE also waits for the KeyShare holders carried to
-	 * this row. A non-key UPDATE carries them to the new version, below, once
-	 * it has a row number.
-	 */
-	if (keyUpdate && holders4d)
-		pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), oldRowNumber,
-								snapshot, otid, XLTW_Update);
 
 	writeState = PgColumnarGetWriteState(rel);
 	slot_getallattrs(slot);

@@ -1263,6 +1263,18 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- A transaction that locked the same row twice could deadlock with a waiting
+  `DELETE` or key `UPDATE`, where heap does not (#2557). The first lock was
+  `FOR KEY SHARE`, as the foreign-key check of a child `INSERT` takes. Another
+  session's non-key `UPDATE` then committed and carried that lock to the row's
+  new version. A `DELETE` of the new version waited for the lock with its mark
+  already visible. The first transaction's next lock or `UPDATE` of the row, or
+  its next child `INSERT`, met that mark and waited for the `DELETE`: `40P01`.
+  A lock still on its way along the versions could meet it too. Now the writer
+  takes its mark back before it waits for a carried lock. It already did so for
+  any other row lock (#2471), and heap waits the same way. Twenty-six arms in
+  `test/row_lock_pin.sh` and `test/pytest/test_row_lock_pin.py`, thirteen of
+  them heap controls.
 - A `FOR KEY SHARE` lock that follows another transaction's non-key `UPDATE` to
   the row's new version raised `40001` in one more case (#2553). While the lock
   was part-way along the chain, a committed non-key `UPDATE` replaced that
