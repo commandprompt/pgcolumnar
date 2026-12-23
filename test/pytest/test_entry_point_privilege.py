@@ -88,6 +88,7 @@ BAR_ASSERTED_IN = {
     "tier_partition": "test_tier_partition.py",
     "partition_create_ahead": "test_partition_lifecycle.py",
     "reserve_row_numbers_test": "test_row_number_giveback.py",
+    **{f: "test_owner_analyze.py" for f in ("analyze_catalog", "unbuilt_projections")},
 }
 # Relation-taking, with no bar to assert: they return what pg_inherits and the
 # partition bounds already tell any role, and the plan's statements run as their caller.
@@ -96,8 +97,10 @@ BAR_ASSERTED_IN = {
 # catalog-governed. alter_table_set_access_method runs ALTER TABLE ... SET ACCESS METHOD
 # as its caller, so core's ownership check on that statement is its bar; it took text
 # until it took regclass, which is what made it relation-taking by its declaration.
+# caller_owns_table (#2561) answers only whether the calling role owns the relation,
+# which pg_class shows any role, and is revoked from PUBLIC.
 NO_BAR_NEEDED = {"partition_drop_candidates", "partition_drop_plan", "check_sketch_column",
-                 "alter_table_set_access_method"}
+                 "alter_table_set_access_method", "caller_owns_table"}
 FILE_SIBLINGS = ("export_arrow", "export_parquet", "import_arrow", "import_parquet")
 
 

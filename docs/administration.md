@@ -561,9 +561,7 @@ without the role is refused, and that a role with the role reaches the file. It
 also fails if a function that takes a file path is missing from the list. A new
 server-file function therefore cannot slip past the boundary.
 
-Every other `pgcolumnar.*` function runs with ordinary table privileges, with two
-exceptions. `pgcolumnar.analyze` and `pgcolumnar.rebuild_projections` need a superuser
-at present (#2561).
+Every other `pgcolumnar.*` function runs with ordinary table privileges.
 
 This matches core, where `pg_read_server_files` and `pg_write_server_files` let a
 DBA delegate server-file access without a superuser. It is a deliberate change from

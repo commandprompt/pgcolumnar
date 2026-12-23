@@ -323,6 +323,8 @@ rollup_source_retired:rollup
 tier_partition:tier_partition
 partition_create_ahead:partition_lifecycle
 reserve_row_numbers_test:row_number_giveback
+analyze_catalog:owner_analyze
+unbuilt_projections:owner_analyze
 "
 # Relation-taking, with no bar to assert, each for its reason:
 #   partition_drop_candidates, partition_drop_plan  return what pg_inherits and the
@@ -332,10 +334,15 @@ reserve_row_numbers_test:row_number_giveback
 #                                                   and collation, which pg_attribute shows
 #                                                   any role, and writes nothing (#1309);
 #                                                   set_options, its caller, is catalog-governed
+#   caller_owns_table                               answers only whether the calling role
+#                                                   owns the relation, which pg_class shows
+#                                                   any role, and is revoked from PUBLIC; the
+#                                                   two #2561 helpers that call it are homed
+#                                                   in owner_analyze
 #   alter_table_set_access_method                   runs ALTER TABLE ... SET ACCESS METHOD
 #                                                   as its caller, so core's ownership
 #                                                   check on that statement is its bar
-NO_BAR_NEEDED="partition_drop_candidates partition_drop_plan check_sketch_column alter_table_set_access_method"
+NO_BAR_NEEDED="partition_drop_candidates partition_drop_plan check_sketch_column alter_table_set_access_method caller_owns_table"
 bar_home() { awk -v f="$1" -F: '$1 == f { print $2 }' <<<"$BAR_ASSERTED_IN"; }
 unhomed="" badhome="" stalehome=""
 for fn in $relfns; do
