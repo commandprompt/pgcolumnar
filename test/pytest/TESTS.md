@@ -19339,7 +19339,7 @@ Removal proof, in both harnesses on PG 18, with the same names red in each; main
 
 ## 439. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads
 
-The twin of `test/iceberg_hostile_metadata.sh`, with the same 32 check names (#2434). The tables are generated at test time by `test/fixtures/iceberg/gen_hostile_metadata.py`. Each memory reading is the VmHWM of a backend opened for one statement, at work_mem 64kB, judged against a control that reads the same data file; an arm whose peak is below its control's is not a measurement (#2199), and its claim then declines as `UNMET_PRECONDITION`. The DEBUG1 lines the scan prints count what it read, and stand in for time.
+The twin of `test/iceberg_hostile_metadata.sh`, with the same 33 check names (#2434). The tables are generated at test time by `test/fixtures/iceberg/gen_hostile_metadata.py`. Each memory reading is the VmHWM of a backend opened for one statement, at work_mem 64kB, judged against a control that reads the same data file; an arm whose peak is below its control's is not a measurement (#2199), and its claim then declines as `UNMET_PRECONDITION`. The DEBUG1 lines the scan prints count what it read, and stand in for time.
 
 Before the fix a manifest listed eight times held eight times its decoded entries: 198 MB, against 26 MB for one listing. Sixteen deletion vectors naming data files the snapshot lacks were each decoded to the 16M-position cap, 143 MB in all; a vector naming 4,194,304 positions past its file's rows kept them, 69 MB. Each vector re-read its whole Puffin file. A position-delete file listed four times was read and kept four times, 129 MB against 37 MB. A metadata file of 1,000,100 empty JSON arrays was built as jsonb, and 30,000,000 zeros raised XX000 at a 1 GB allocation. The REST arm serves a loadTable reply of 1,000,100 empty arrays from `test/iceberg_rest_server.py`'s `hugejson` table.
 
@@ -19377,10 +19377,13 @@ The two JSON limits are the superuser settings `pgcolumnar.iceberg_json_max_valu
 | a value default of 9,000,000 | 3: the default refusal, the hints arm, and the zeros refusal names the wrong limit |
 | both settings `PGC_USERSET` | the superuser arm |
 
+An arm counts as unmeasured only when its peak is more than 1,024 kB below its control's (#2564). The past-rows arm costs what the control costs, so the two land in either order, and one CI run read it 4 kB below and stopped the job as INCOMPLETE. Five runs put the control at 1,992 to 2,636 kB, so an arm that read nothing is still refused. Two mutants, each red in both harnesses on PG 18: a margin of 0, and a margin of 4,096 kB, which accepts a reading of 0.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
+| `test_measurement_rule_allows_noise` | a reading one page below its control counts, a reading of 0 does not |
 | `test_premise_hostile_generator` | the generator wrote the tables |
 | `test_rows` | one case per table: the rows each returns, with and without hostile duplicates |
 | `test_premise_removed_entries_add_no_row` | a manifest of removed entries listed once or eight times adds no row |
