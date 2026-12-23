@@ -5130,17 +5130,18 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			uint64		moved = 0;
 
 			/*
-			 * #2522: an online rewrite moved the version before the pin. Under
-			 * READ COMMITTED the follow goes on to the row the rewrite's map
-			 * names, as the first row's lock does (#2425 M): it is the same
-			 * version, so heap's chain walk would lock it in place. What this
-			 * call took on the retired row number goes now, its tag and its
-			 * pin (a storage pin, as no group holds that number), as heap
-			 * holds nothing on a version it does not lock. writer stays: it
-			 * wrote the moved row's contents too.
+			 * #2522: an online rewrite moved the version before the pin. The
+			 * follow goes on to the row the rewrite's map names, as the first
+			 * row's lock does (#2425 M): it is the same version, so heap's
+			 * chain walk would lock it in place. What this call took on the
+			 * retired row number goes now, its tag and its pin (a storage pin,
+			 * as no group holds that number), as heap holds nothing on a
+			 * version it does not lock. writer stays: it wrote the moved row's
+			 * contents too. #2523: at REPEATABLE READ too, with no
+			 * FIND_LAST_VERSION, as a move is not a change to the row and heap
+			 * grants this lock (#2550 review).
 			 */
-			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0 &&
-				pgcolumnar_row_fate(storageId, forward,
+			if (pgcolumnar_row_fate(storageId, forward,
 									PGCOLUMNAR_ROW_MARK_UNKNOWN,
 									&moved) == PGCOLUMNAR_ROW_MARK_REWRITTEN &&
 				moved != 0)

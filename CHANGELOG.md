@@ -1270,7 +1270,9 @@ true until the next version shipped.
   row, and heap grants this lock behind a non-key `UPDATE`. Columnar now follows
   the rewrite's map to the moved row, locks it there, and returns the row the
   snapshot sees. Another session's `DELETE` or key `UPDATE` of the moved row
-  waits. So does a chain of a non-key `UPDATE` and a rewrite, in either order.
+  waits. So does a chain of a non-key `UPDATE` and a rewrite, in either order,
+  and a lock that follows another transaction's non-key `UPDATE` to the new
+  version while a rewrite moves that version, as at READ COMMITTED (#2522).
   A stronger lock mode, or a key `UPDATE` or `DELETE` of the moved row, still
   gives `40001`, as on heap.
 - At READ COMMITTED, a `FOR KEY SHARE` lock that follows another transaction's
