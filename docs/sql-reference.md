@@ -489,6 +489,11 @@ not exist before 18. The table's owner may run it. It reads the table with the
 caller's rights. A read the caller may not make is refused with `42501`, such as a
 foreign child table that names a server file.
 
+It reads every row, whatever row-level security policies the table has, because
+the statistics serve every role. A superuser can always do that. So can the owner,
+unless the table has `FORCE ROW LEVEL SECURITY`: then the owner gets `42501`, not
+statistics of only the rows a policy shows them.
+
 <!-- doc-run: needs: PostgreSQL 18 or later -->
 ```sql
 SELECT pgcolumnar.analyze('events', ARRAY['customer_id']);   -- one column

@@ -1901,7 +1901,10 @@ true until the next version shipped.
   includes inheritance children, and the owner may attach a foreign child that names
   a server file. With `SECURITY DEFINER`, that read reached the file and put its
   values in `pg_stats`. Now it is refused with `42501`, as the owner's own `SELECT`
-  is. `test/owner_analyze.sh` and its pytest twin hold this.
+  is. `analyze` also runs with `row_security` off, so a policy never narrows its
+  read. Under `FORCE ROW LEVEL SECURITY` the owner gets `42501`, where the owner's
+  run stored statistics of only the rows the policy showed.
+  `test/owner_analyze.sh` and its pytest twin hold this.
 - Test only: `fsst_verdict_cache` failed a nightly run on a busy machine (#2559).
   It compared the elapsed time of one uncached and one cached load. Both
   harnesses now compare the CPU time that each load's backend used.

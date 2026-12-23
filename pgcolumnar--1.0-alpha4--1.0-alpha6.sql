@@ -508,6 +508,7 @@ CREATE OR REPLACE FUNCTION pgcolumnar."analyze"(rel regclass, columns text[] DEF
 	RETURNS void
 	LANGUAGE plpgsql
 	SET search_path = pg_catalog, pg_temp
+	SET row_security = off
 	AS $$
 DECLARE
 	sid        bigint;
@@ -575,6 +576,14 @@ BEGIN
 	 * pgcolumnar_parquet server. As the caller, reading it needs what a direct
 	 * SELECT needs. As the function's owner, a superuser, it reached the file and
 	 * put its values in pg_stats: SECURITY DEFINER here would be that hole.
+	 *
+	 * ROW SECURITY OFF, so a policy never filters the read (#2565 review B1).
+	 * Statistics describe the whole table, and the planner uses them for every
+	 * role. Under FORCE ROW LEVEL SECURITY the owner's read went through the
+	 * policy, and analyze stored statistics of the rows the policy showed, with
+	 * no message. With row_security off core refuses that read with 42501
+	 * instead. A superuser, and an owner whose policy is not forced, bypass the
+	 * policy and read every row, as core ANALYZE does.
 	 */
 	SELECT c.storage_id, c.written_columns INTO sid, written
 		FROM pgcolumnar.analyze_catalog(rel) c;
