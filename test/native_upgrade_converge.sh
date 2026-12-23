@@ -342,6 +342,37 @@ done
 rm -f "$REF"
 P -d postgres -c "DROP DATABASE IF EXISTS conv_fresh;" >/dev/null
 
+# ---- each release upgrades under a FOR ALL TABLES publication (#2563) --------
+#
+# The publication covers the catalog tables, and core refuses an UPDATE or
+# DELETE statement on a published table without a replica identity, even one
+# that matches no row. The upgrade script's own UPDATE of free_space (#2445)
+# ran before the script gave the table its identity, so ALTER EXTENSION failed
+# and the database stayed at the old version. Each starting point gets a
+# columnar table with rows and options, then the publication, then the
+# upgrade; the table must then read, take a row, and take new options.
+# want: the upgrade, the version, the rows and their sum, set_options, the option
+pub_upgrade_want="OK|$TARGET|1001|501501|OK|lz4"
+for from in "${_NUC_FIXTURES[@]}"; do
+	db="conv_pub_$(echo "$from" | tr '.-' '__')"
+	P -d postgres -c "DROP DATABASE IF EXISTS $db;" >/dev/null
+	P -d postgres -c "CREATE DATABASE $db;" >/dev/null
+	P -d "$db" -c "CREATE EXTENSION pgcolumnar VERSION '$from';" >/dev/null
+	P -d "$db" -c "CREATE TABLE pt (a int) USING pgcolumnar;" >/dev/null
+	P -d "$db" -c "INSERT INTO pt SELECT g FROM generate_series(1, 1000) g;" >/dev/null
+	P -d "$db" -c "SELECT pgcolumnar.set_options('pt', compression => 'zstd');" >/dev/null
+	P -d "$db" -c "SET client_min_messages = error; CREATE PUBLICATION conv_pub FOR ALL TABLES;" >/dev/null
+	upg="$(P -d "$db" -v ON_ERROR_STOP=1 -c "ALTER EXTENSION pgcolumnar UPDATE TO '$TARGET';" 2>&1 | grep -m1 '^ERROR' || true)"
+	ver="$(P -d "$db" -c "SELECT extversion FROM pg_extension WHERE extname='pgcolumnar';")"
+	P -d "$db" -c "INSERT INTO pt VALUES (1001);" >/dev/null 2>&1
+	rows="$(P -d "$db" -c "SELECT count(*) || '|' || sum(a) FROM pt;" 2>&1)"
+	setopt="$(P -d "$db" -v ON_ERROR_STOP=1 -c "SELECT pgcolumnar.set_options('pt', compression => 'lz4');" 2>&1 | grep -m1 '^ERROR' || true)"
+	opt="$(P -d "$db" -c "SELECT compression FROM pgcolumnar.options WHERE regclass = 'pt'::regclass;" 2>&1)"
+	check "$from -> $TARGET upgrades under a FOR ALL TABLES publication, and the table reads, writes and takes options" \
+		"${upg:-OK}|$ver|$rows|${setopt:-OK}|$opt" "$pub_upgrade_want"
+	P -d postgres -c "DROP DATABASE IF EXISTS $db;" >/dev/null
+done
+
 # ---- the window: this library over the previous release's catalog (#1341 item 66) ----
 #
 # docs/installation.md steps 1 and 2 put the new library in place; step 3,

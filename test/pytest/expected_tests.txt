@@ -3347,4 +3347,6 @@ guard_tests 973
 # its own lock was carried to (SELFCARRIED), a DELETE and a key UPDATE with their heap controls.
 # cluster_tests 11719 -> 11762 for #2563: 43 in test_publication_all_tables.py (42 checks under a FOR ALL
 # TABLES publication and the partition of a pgcolumnar parent).
-cluster_tests 11762
+# cluster_tests 11762 -> 11766 for the #2566 review: 4 in test_native_upgrade_converge.py, an upgrade from each
+# fixture under a FOR ALL TABLES publication.
+cluster_tests 11766

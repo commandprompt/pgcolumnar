@@ -502,6 +502,50 @@ def test_each_release_upgrades_to_a_fresh_catalog(pgc_cluster, staging, referenc
         _admin(pgc_cluster, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
 
 
+@pytest.mark.parametrize("from_", VERSIONS)
+def test_each_release_upgrades_under_a_for_all_tables_publication(pgc_cluster, staging, from_, expect):
+    """The publication covers the catalog tables, and core refuses an UPDATE or DELETE
+    statement on a published table without a replica identity, even one that matches no
+    row (#2563). The upgrade script's own UPDATE of free_space (#2445) ran before the
+    script gave the table its identity, so ALTER EXTENSION failed and the database stayed
+    at the old version. Each starting point gets a columnar table with rows and options,
+    then the publication, then the upgrade; the table must then read, take a row, and
+    take new options."""
+    target, _ = _target_and_previous()
+    db = "pgc_conv_pub_" + re.sub(r"[.-]", "_", from_)
+    _admin(pgc_cluster, f"DROP DATABASE IF EXISTS {db}")
+    _admin(pgc_cluster, f"CREATE DATABASE {db}")
+
+    def attempt(dsn, sql):
+        try:
+            with psycopg.connect(dsn, autocommit=True) as c:
+                c.execute(sql)
+            return "OK"
+        except psycopg.Error as exc:
+            return f"ERROR:  {str(exc).splitlines()[0]}"
+
+    try:
+        dsn = pgc_cluster.dsn(dbname=db)
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(f"CREATE EXTENSION pgcolumnar VERSION '{from_}'")
+            c.execute("CREATE TABLE pt (a int) USING pgcolumnar")
+            c.execute("INSERT INTO pt SELECT g FROM generate_series(1, 1000) g")
+            c.execute("SELECT pgcolumnar.set_options('pt', compression => 'zstd')")
+            c.execute("SET client_min_messages = error")
+            c.execute("CREATE PUBLICATION conv_pub FOR ALL TABLES")
+        upg = attempt(dsn, f"ALTER EXTENSION pgcolumnar UPDATE TO '{target}'")
+        ver = _one(dsn, "SELECT extversion FROM pg_extension WHERE extname = 'pgcolumnar'")
+        attempt(dsn, "INSERT INTO pt VALUES (1001)")
+        rows = _one(dsn, "SELECT count(*) || '|' || sum(a) FROM pt")
+        setopt = attempt(dsn, "SELECT pgcolumnar.set_options('pt', compression => 'lz4')")
+        opt = _one(dsn, "SELECT compression FROM pgcolumnar.options WHERE regclass = 'pt'::regclass")
+        expect.text(f"{upg}|{ver}|{rows}|{setopt}|{opt}", f"OK|{target}|1001|501501|OK|lz4",
+                    f"{from_} -> {target} upgrades under a FOR ALL TABLES publication, "
+                    "and the table reads, writes and takes options")
+    finally:
+        _admin(pgc_cluster, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+
+
 def test_the_alpha4_upgrade_widens_freed_xid_in_epoch_1(pgc_cluster, staging, expect):
     """1.0-alpha4 stored free_space.freed_xid as the 32-bit xid; 1.0-alpha6 stores the full
     64-bit one in the same bigint column, so only the values change (#2445). In epoch 0 the
