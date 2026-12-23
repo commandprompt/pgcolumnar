@@ -1740,6 +1740,36 @@ check "heap control: at READ COMMITTED, a FOR KEY SHARE part-way along the versi
 check "at READ COMMITTED, a FOR KEY SHARE part-way along the versions does not deadlock with a key UPDATE of the newest one that waits for it" \
 	"$(carrywait follow cwc_fkurc pgcolumnar rc "SELECT v FROM @ WHERE id = 1 FOR KEY SHARE" "UPDATE @ SET id = 9001 WHERE id = 1")" "hold:yes d:waits paused:yes a:ok:0 D:ok"
 
+# carryown T AM SQL (#2558 review): a's own KeyShare lock is carried to the row's new
+# version, and a then writes that version. It must not wait for itself (SELFCARRIED: an
+# assertion failure ends the backend). One psql runs a, and \! runs the other session, so
+# a lost backend cannot break a fifo. -> "<a's outcome>|<rows with key 1>"
+carryown() {
+	local t="$1" am="$2" dq="${3//@/$1}" out i
+	# an arm before may have lost the server: each arm must fail on its own result
+	for i in $(seq 1 150); do [ "$(q "SELECT 1" 2>/dev/null)" = 1 ] && break; sleep 0.2; done
+	fresh "$t" "$am"
+	out="$(env PGOPTIONS='-c statement_timeout=30s' PATH="$PGC_BINDIR:$PATH" \
+		psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX -v VERBOSITY=sqlstate -v ON_ERROR_STOP=1 2>&1 <<-SQL
+			BEGIN;
+			SELECT 'locked' FROM $t WHERE id = 1 FOR KEY SHARE;
+			\! psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -qAtX -c "UPDATE $t SET v = 6 WHERE id = 1 RETURNING 'updated'"
+			$dq;
+			COMMIT;
+			SELECT 'done';
+		SQL
+	)"
+	echo "$(tr '\n' ' ' <<<"$out" | sed 's/ *$//')|$(q "SELECT count(*) FROM $t WHERE id = 1")"
+}
+check "heap control: at READ COMMITTED, a transaction whose own FOR KEY SHARE a committed non-key UPDATE carried to the row's new version can DELETE the row" \
+	"$(carryown coh_del heap "DELETE FROM @ WHERE id = 1")" "locked updated done|0"
+check "at READ COMMITTED, a transaction whose own FOR KEY SHARE a committed non-key UPDATE carried to the row's new version can DELETE the row" \
+	"$(carryown cop_del pgcolumnar "DELETE FROM @ WHERE id = 1")" "locked updated done|0"
+check "heap control: at READ COMMITTED, a transaction whose own FOR KEY SHARE a committed non-key UPDATE carried to the row's new version can change the row's key" \
+	"$(carryown coh_key heap "UPDATE @ SET id = 9001 WHERE id = 1")" "locked updated done|0"
+check "at READ COMMITTED, a transaction whose own FOR KEY SHARE a committed non-key UPDATE carried to the row's new version can change the row's key" \
+	"$(carryown cop_key pgcolumnar "UPDATE @ SET id = 9001 WHERE id = 1")" "locked updated done|0"
+
 check "no backend was terminated by a signal" "$(( $(crashes) - CRASHES_BEFORE ))" "0"
 
 pgc_summary

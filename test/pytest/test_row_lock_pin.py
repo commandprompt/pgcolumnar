@@ -1571,6 +1571,43 @@ def _carry_wait(dsn, t, am, kind, iso, first, dsql, second):
     return f"hold:{h} d:{dw} paused:{p} a:{ao} D:{do}"
 
 
+# #2558 review: a writes the version its own KeyShare lock was carried to
+OWN = {"del": "DELETE FROM @ WHERE id = 1", "key": "UPDATE @ SET id = 9001 WHERE id = 1"}
+OWN_CHECKS = [
+    ("del", "heap", "heap control: at READ COMMITTED, a transaction whose own FOR KEY SHARE a committed non-key UPDATE carried to the row's new version can DELETE the row"),
+    ("del", "pgcolumnar", "at READ COMMITTED, a transaction whose own FOR KEY SHARE a committed non-key UPDATE carried to the row's new version can DELETE the row"),
+    ("key", "heap", "heap control: at READ COMMITTED, a transaction whose own FOR KEY SHARE a committed non-key UPDATE carried to the row's new version can change the row's key"),
+    ("key", "pgcolumnar", "at READ COMMITTED, a transaction whose own FOR KEY SHARE a committed non-key UPDATE carried to the row's new version can change the row's key"),
+]
+
+
+def _carry_own(dsn, t, am, sql):
+    """As the shell's carryown(): a's own KeyShare lock is carried to the row's new version
+    by a committed non-key UPDATE, and a then writes that version. It must not wait for
+    itself. A lost backend (SELFCARRIED) is an outcome here, not a failed fixture, and
+    each arm waits for the server first, so it fails on its own result."""
+    for _ in range(150):
+        try:
+            psycopg.connect(dsn).close()
+            break
+        except psycopg.OperationalError:
+            time.sleep(0.2)
+    try:
+        _fresh(dsn, t, am)
+        with psycopg.connect(dsn, autocommit=True) as a:
+            a.execute("SET statement_timeout = '30s'")
+            a.execute("BEGIN")
+            out = ["locked" for _ in a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE")]
+            with psycopg.connect(dsn, autocommit=True) as b:
+                out += ["updated" for _ in b.execute(f"UPDATE {t} SET v = 6 WHERE id = 1 RETURNING v")]
+            a.execute(sql.replace("@", t))
+            a.execute("COMMIT")
+            out.append("done")
+        return f"{' '.join(out)}|" + rl1._read(dsn, f"SELECT count(*) FROM {t} WHERE id = 1")
+    except psycopg.Error as e:
+        return f"error {e.sqlstate}"
+
+
 @pytest.fixture(scope="module")
 def rp(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -1672,6 +1709,9 @@ def rp(pgc_cluster):
         for i, arm in CARRY.items():
             for am in ("heap", "pgcolumnar"):
                 r[("carry", i, am)] = _carry_wait(dsn, f"cw{am[0]}_{i}", am, *arm)
+        for k, sql in OWN.items():
+            for am in ("heap", "pgcolumnar"):
+                r[("own", k, am)] = _carry_own(dsn, f"co{am[0]}_{k}", am, sql)
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
     finally:
@@ -2127,6 +2167,11 @@ def test_relock_weaker_vs_esc(rp, expect):
 @pytest.mark.parametrize("arm,am,name,want", CARRY_CHECKS, ids=[f"{c[0]}-{c[1]}" for c in CARRY_CHECKS])
 def test_carry_wait(rp, expect, arm, am, name, want):
     expect.text(rp[("carry", arm, am)], want, name)
+
+
+@pytest.mark.parametrize("op,am,name", OWN_CHECKS, ids=[f"{c[0]}-{c[1]}" for c in OWN_CHECKS])
+def test_carry_own(rp, expect, op, am, name):
+    expect.text(rp[("own", op, am)], "locked updated done|0", name)
 
 
 def test_pin_no_crash(rp, expect):
