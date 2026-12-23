@@ -883,3 +883,9 @@
 17 test_ttl_virtual_generated.py::test_virtual_expire_refuses_stale_date
 17 test_ttl_virtual_generated.py::test_virtual_expire_refuses_non_time_before_42804
 17 test_ttl_virtual_generated.py::test_virtual_non_virtual_column_still_expires
+
+# A FOR ALL TABLES publication and pgcolumnar's options (#2563): the arm for a
+# partition of a pgcolumnar parent needs a pgcolumnar partitioned parent, which
+# PostgreSQL 15 and 16 cannot hold.
+15 test_publication_all_tables.py::test_a_partition_of_a_pgcolumnar_parent
+16 test_publication_all_tables.py::test_a_partition_of_a_pgcolumnar_parent
