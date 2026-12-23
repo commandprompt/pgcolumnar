@@ -417,8 +417,8 @@ returned `inserted` true on pgcolumnar and false on heap.
 
 ## 7. Storage changes
 
-The delete-vector catalog row grows, and the alpha5 install script and the
-alpha4 to alpha5 upgrade script both change. alpha5 is not tagged, so both are
+The delete-vector catalog row grows, and the alpha6 install script and the
+alpha4 to alpha6 upgrade script both change. alpha6 is not tagged, so both are
 still open. Older rows read the new columns as empty.
 
 **Proposed layout, for review:**

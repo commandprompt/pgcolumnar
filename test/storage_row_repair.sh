@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The alpha5 release notes' repair procedure works as written.
+# The alpha6 release notes' repair procedure works as written.
 #
 # Two alpha4 defects (#1211, #1275) left a table's pgcolumnar.storage row naming a
 # relation that no longer exists, and the upgrade does not repair rows that already
-# exist. RELEASE_NOTES_1.0-alpha5.md, "After the upgrade: repair entries alpha4 left
+# exist. RELEASE_NOTES_1.0-alpha6.md, "After the upgrade: repair entries alpha4 left
 # wrong", gives a query that finds them and two repairs. Instructions are validated
 # by performing them, so this suite performs them.
 #
@@ -23,7 +23,7 @@ pgc_setup "${1:-/usr/lib/postgresql/18/bin/pg_config}"
 
 q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
 
-NOTES="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/RELEASE_NOTES_1.0-alpha5.md"
+NOTES="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/RELEASE_NOTES_1.0-alpha6.md"
 # The first ```sql block after the step that introduces the query.
 FIND_SQL="$(awk '/find the rows that name no relation/ {f=1; next}
 	f && /```sql/ {g=1; next} g && /```/ {exit} g {print}' "$NOTES" 2>/dev/null)"

@@ -1,8 +1,8 @@
-"""The alpha5 release notes' repair procedure works as written.
+"""The alpha6 release notes' repair procedure works as written.
 
 Two alpha4 defects (#1211, #1275) left a table's pgcolumnar.storage row naming a
 relation that no longer exists, and the upgrade does not repair existing rows.
-RELEASE_NOTES_1.0-alpha5.md, "After the upgrade: repair entries alpha4 left wrong",
+RELEASE_NOTES_1.0-alpha6.md, "After the upgrade: repair entries alpha4 left wrong",
 gives a query that finds them and two repairs. This performs them.
 
 Independent of test/storage_row_repair.sh: own tables, own row count, own way of
@@ -18,7 +18,7 @@ import pathlib
 import re
 
 ROWS = 1500
-NOTES = pathlib.Path(__file__).resolve().parents[2] / "RELEASE_NOTES_1.0-alpha5.md"
+NOTES = pathlib.Path(__file__).resolve().parents[2] / "RELEASE_NOTES_1.0-alpha6.md"
 
 
 def _notes_query():

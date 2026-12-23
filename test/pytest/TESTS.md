@@ -133,7 +133,7 @@ behaviour, the source of that number is named.
 - [85. test_native_agg.py: min/max over timestamptz read no data](#85-test_native_aggpy-minmax-over-timestamptz-read-no-data)
 - [86. test_format_downgrade.py: an alpha4 binary refuses what this build wrote](#86-test_format_downgradepy-an-alpha4-binary-refuses-what-this-build-wrote)
 - [87. test_latest_reading.py: the latest-reading recipe does what the document says](#87-test_latest_readingpy-the-latest-reading-recipe-does-what-the-document-says)
-- [88. test_storage_row_repair.py: the alpha5 release notes' repair procedure works as written](#88-test_storage_row_repairpy-the-alpha5-release-notes-repair-procedure-works-as-written)
+- [88. test_storage_row_repair.py: the alpha6 release notes' repair procedure works as written](#88-test_storage_row_repairpy-the-alpha6-release-notes-repair-procedure-works-as-written)
 - [89. test_docs_cross_database_query.py: no documented query asks another database for its extensions](#89-test_docs_cross_database_querypy-no-documented-query-asks-another-database-for-its-extensions)
 - [90. test_partman_columnar.py: pg_partman makes columnar partitions with one setting](#90-test_partman_columnarpy-pg_partman-makes-columnar-partitions-with-one-setting)
 - [91. test_capability_decline.py: a missing pyarrow declines by name, and nothing declines silently](#91-test_capability_declinepy-a-missing-pyarrow-declines-by-name-and-nothing-declines-silently)
@@ -6553,7 +6553,7 @@ assumed: `542af67fbc25` unmutated, `1cd8f666717b` mutated, `542af67fbc25` restor
 
 A COVERING PROJECTION MUST NOT DECIDE WHICH COLUMNS GET STATISTICS (#1276). `analyze()` resolved its storage id with `WHERE s.relation_oid = rel`. `relation_oid` is **not unique** in `pgcolumnar.storage` -- `storage_pkey`, on `storage_id`, is the only unique index -- because a covering projection gets its OWN row carrying the BASE table's `relation_oid`. `SELECT ... INTO` then took whichever row heap order handed back first without complaining about the second. Same root cause as #1210, which fixed the C lookup and does not touch this one.
 
-THE HARM IS MISSING STATISTICS, NOT WRONG ONES. The values come from reading the column; `sid` is only a gate at `alpha5:1532`. A projection NARROWER than its base fails that gate for every column index it does not carry, and `CONTINUE` skips those columns in silence with a successful return. Measured: five columns with statistics became two.
+THE HARM IS MISSING STATISTICS, NOT WRONG ONES. The values come from reading the column; `sid` is only a gate, at the `zone_map` lookup in `analyze`. A projection NARROWER than its base fails that gate for every column index it does not carry, and `CONTINUE` skips those columns in silence with a successful return. Measured: five columns with statistics became two.
 
 A TWO-COLUMN BASE CANNOT SEE IT. The projection carries zone maps for both indexes, the gate passes either way, and the statistics come out identical to the control -- a fixture returning a stable, plausible, meaningless number. Five columns covered by one is the shape that separates them, and the indexes each storage actually carries are read from the catalog and asserted before the arm runs, because a skip and an absence look identical downstream.
 
@@ -6561,7 +6561,7 @@ TWO PREDICTIONS WERE WRITTEN DOWN BEFORE THE FIX AND BOTH ARE ARMS. The `sid IS 
 
 THE REFUSAL IS CAPTURED AS A VALUE, NOT A NOTICE. A `DO` block's `RAISE NOTICE` lands on the message stream rather than in a result set, so an arm reading it gets the empty string back -- which `check_text` refuses as "a side is empty", fail-closed. A helper that RETURNS the sqlstate puts the answer where the arm can see it, and a premise requires that helper to report a **success** too, or "refused" is the only thing it could ever say.
 
-THE FIX IS NOT ONE LINE, AND A GREP IS WHY IT LOOKED LIKE ONE. `pgcolumnar."analyze"` was last defined in `pgcolumnar--1.0-alpha--1.0-alpha2.sql`, a shipped artifact that must not change, so an alpha4 install carries that body until an upgrade script replaces it. A grep for `FUNCTION pgcolumnar.analyze` cannot match `pgcolumnar."analyze"` -- the dot needs exactly one character and the text has two, `.` and `"` -- so the absence read as "new in alpha5". `native_upgrade_converge.sh` refused the incomplete change on all four upgrade paths with one diverging function hash, and the whole corrected body now goes into `pgcolumnar--1.0-alpha4--1.0-alpha5.sql` as well.
+THE FIX IS NOT ONE LINE, AND A GREP IS WHY IT LOOKED LIKE ONE. `pgcolumnar."analyze"` was last defined in `pgcolumnar--1.0-alpha--1.0-alpha2.sql`, a shipped artifact that must not change, so an alpha4 install carries that body until an upgrade script replaces it. A grep for `FUNCTION pgcolumnar.analyze` cannot match `pgcolumnar."analyze"` -- the dot needs exactly one character and the text has two, `.` and `"` -- so the absence read as "new in alpha6". `native_upgrade_converge.sh` refused the incomplete change on all four upgrade paths with one diverging function hash, and the whole corrected body now goes into `pgcolumnar--1.0-alpha4--1.0-alpha6.sql` as well.
 
 ### Every test
 
@@ -6770,7 +6770,7 @@ the first leaves the second unchecked.
 
 ### The claim is reachability, not membership
 
-"a **single** `ALTER EXTENSION pgcolumnar UPDATE` reaches `1.0-alpha5` from **any**
+"a **single** `ALTER EXTENSION pgcolumnar UPDATE` reaches `1.0-alpha6` from **any**
 of them" says the shipped scripts form an unbroken chain. Reading the `A` side of
 each filename cannot see that. @OffgridwithJD broke the chain without editing a
 document:
@@ -6805,7 +6805,7 @@ were confirmed byte-identical to the source afterwards.
 | `CHANGELOG.md` destination back to `1.0-alpha4` | the destination arm |
 | `docs/installation.md` destination back to "reaches it" | the readable-form arm, and the destination arm |
 | a second claim sentence in `docs/limitations.md` | the readable-form arm, `limitations.md=claims=2` |
-| `pgcolumnar--1.0-alpha4--1.0-alpha5.sql` moved aside | the starting-versions arm, with the **want** side moving |
+| `pgcolumnar--1.0-alpha4--1.0-alpha6.sql` moved aside | the starting-versions arm, with the **want** side moving |
 | `default_version` blanked | the control-file premise |
 | the marker phrase erased in all three documents | the population premise |
 | `1.0-alpha2--1.0-alpha3.sql` renamed to `--1.0-alphaX.sql` | the reachability arm, with the **want** side falling to two versions |
@@ -7261,7 +7261,7 @@ ONE CHECK PER TEST (#1339). Three module fixtures take every reading in order, a
 
 ## 86. test_format_downgrade.py: an alpha4 binary refuses what this build wrote
 
-Port of `format_downgrade.sh` (#1137). 1.0-alpha5 stops writing a validity bitmap for a chunk with no nulls, and an alpha4 binary misreads such a chunk without refusing it: with the real `v1.0-alpha4` library, 9 of 40 single-row fetches returned NULL for a row that holds a value. The fix is the format stamp. A table this build writes carries `format_version` 2, alpha4 refuses any stamp but 1, and a table this build only reads keeps 1.
+Port of `format_downgrade.sh` (#1137). 1.0-alpha6 stops writing a validity bitmap for a chunk with no nulls, and an alpha4 binary misreads such a chunk without refusing it: with the real `v1.0-alpha4` library, 9 of 40 single-row fetches returned NULL for a row that holds a value. The fix is the format stamp. A table this build writes carries `format_version` 2, alpha4 refuses any stamp but 1, and a table this build only reads keeps 1.
 
 THE CLAIM IS ABOUT TWO BINARIES, so this test uses both, and it runs only when it is alone: see the second test below. It builds `v1.0-alpha4` from the tag, which it fetches when the checkout is shallow, as CI's is. It writes two tables with the old build, upgrades to this tree, reads one, appends to the other and creates a third. Then it puts the old library back under the upgraded catalog, which is what a package rollback does. `native_format.sh`'s arms stand in for alpha4 with a catalog `UPDATE`; this one does not.
 
@@ -7308,9 +7308,9 @@ Removal proof: the document's `LATERAL` edited to `ORDER BY ts` (ascending) retu
 
 ONE CHECK PER TEST (#1339). A module fixture runs every step in the shell's order, the trap before the document's index exists, and records each reading; each test asserts one. Measured with the document's index statement replaced by `SELECT 1` on PG17: the shell reddens "the document's index exists" and "reads under a tenth of the table". The earlier one-test twin reported only the first. This one reports both.
 
-## 88. test_storage_row_repair.py: the alpha5 release notes' repair procedure works as written
+## 88. test_storage_row_repair.py: the alpha6 release notes' repair procedure works as written
 
-Two alpha4 defects (#1211, #1275) left a table's `pgcolumnar.storage` row naming a relation that no longer exists, and the upgrade does not repair existing rows. `RELEASE_NOTES_1.0-alpha5.md` gives a query that finds them and two repairs: `REFRESH MATERIALIZED VIEW` for a view, and a same-type `ALTER COLUMN ... USING` for a table. Instructions are validated by performing them, so this performs them.
+Two alpha4 defects (#1211, #1275) left a table's `pgcolumnar.storage` row naming a relation that no longer exists, and the upgrade does not repair existing rows. `RELEASE_NOTES_1.0-alpha6.md` gives a query that finds them and two repairs: `REFRESH MATERIALIZED VIEW` for a view, and a same-type `ALTER COLUMN ... USING` for a table. Instructions are validated by performing them, so this performs them.
 
 THE BROKEN STATE IS MADE, NOT INHERITED: each storage row is pointed at a table created and dropped for the purpose. That matches what a real alpha4 build left behind, measured on PG17. THE QUERY IS READ FROM THE NOTES, so an edit to the document is what runs.
 
@@ -15748,7 +15748,7 @@ ON A CLUSTER OF ITS OWN, AND THE PREFIX IS PUT BACK EXACTLY, by `pgc_cluster.sna
 
 The shell gate recorded through its own `chk` and `echo`, so the parity tool read no name from it. It now records through `lib.sh`, as `format_downgrade.sh` does, and grades 12 of 12 by name against this file.
 
-Removal proof, PG18. Renaming `pgcolumnar_vacuum` in C and in the install script, with the upgrade scripts untouched, fails `ALTER EXTENSION UPDATE succeeds`. On the shell twin the same mutation fails seven arms, naming `could not find function "columnar_handler"`. Deleting the rollup tables' `GRANT` from the alpha4-to-alpha5 script fails `upgraded catalog is identical to a fresh install of the new default` on both. Moving `default_version` to a version with an install script but no update path fails `an update path leads from the old version to the new default`.
+Removal proof, PG18. Renaming `pgcolumnar_vacuum` in C and in the install script, with the upgrade scripts untouched, fails `ALTER EXTENSION UPDATE succeeds`. On the shell twin the same mutation fails seven arms, naming `could not find function "columnar_handler"`. Deleting the rollup tables' `GRANT` from the alpha4-to-alpha6 script fails `upgraded catalog is identical to a fresh install of the new default` on both. Moving `default_version` to a version with an install script but no update path fails `an update path leads from the old version to the new default`.
 
 ### Every test
 
@@ -15882,7 +15882,7 @@ Before the fixes in the same change, the arm over the real documentation failed 
 
 ## 361. test_architecture_map.py: the module map names every source file and every catalog
 
-`docs/ARCHITECTURE.md` is how a new developer finds the code, and nothing held it to the tree. By 1.0-alpha5 its module map named none of eleven source files in `src/`, nor the object-store module's own source, and seven catalogs in the install script were absent, rollups among them. Found by the documentation audit after 1.0-alpha4.
+`docs/ARCHITECTURE.md` is how a new developer finds the code, and nothing held it to the tree. During the 1.0-alpha5 development cycle its module map named none of eleven source files in `src/`, nor the object-store module's own source, and seven catalogs in the install script were absent, rollups among them. Found by the documentation audit after 1.0-alpha4.
 
 The map is checked against the tree, not against a list. Every `.c` file in `src/` and `objstore/` must be named in a heading under `## Module map`. Every file a map heading names must exist. Every `CREATE TABLE pgcolumnar.<name>` in the default version's install script must be named in backticks somewhere in the document.
 
@@ -19410,7 +19410,7 @@ A private cluster frees one range of `n` (a recluster) and one tail range of `t`
 
 A third table, `g`, gets a tail range before the jumps and a second one above it after them. Truncating both must log the newer free as the standby conflict horizon (#2440); `pg_waldump` reads it from the `XLOG_BTREE_REUSE_PAGE` record. In 32-bit circular order the old xid "follows" the new one.
 
-Then `pg_resetwal -e 1` moves the cluster into epoch 1, where a full xid and its low 32 bits differ. A range freed there must record at least 2^32. A build from before the 1.0-alpha5 tag stored 32 bits and shares the tag's version string, so no upgrade script runs between them. Such a value, read raw in epoch 1, is an epoch-0 xid about 2^32 old, so it must be widened when read. The suite writes one with an `UPDATE`. With no older snapshot open, a recluster reuses that range (control). With a snapshot older than the free open, a recluster must not reuse it.
+Then `pg_resetwal -e 1` moves the cluster into epoch 1, where a full xid and its low 32 bits differ. A range freed there must record at least 2^32. A development build marked 1.0-alpha5, which was never released, stored 32 bits, and no upgrade script starts at that version. Such a value, read raw in epoch 1, is an epoch-0 xid about 2^32 old, so it must be widened when read. The suite writes one with an `UPDATE`. With no older snapshot open, a recluster reuses that range (control). With a snapshot older than the free open, a recluster must not reuse it.
 
 Red before the fix on PG 15, 16, 17, 18, 19 and 18 cassert, in both harnesses: of the first 12 checks, the two arms failed (the file grew from 311296 to 458752 bytes while the old range stayed free, and truncate returned 0), and the other ten passed. Mutants of the fix, each red in both harnesses on PG 18 and 18 cassert: storing the 32-bit xid (the epoch arm), no widening on read (the belt arm), the 32-bit comparison in the reuse gate or the truncation gate (the matching arm), and the 32-bit circular maximum for the truncation horizon (the horizon arm).
 
@@ -19561,7 +19561,7 @@ Ledger: 48 new rows, 20 dated, 28 `never`. The 20 dated rows are the nine race a
 | mutant | PG 15 and 16 | PG 17 and 18 |
 | --- | --- | --- |
 | main's expectation (the caller's path before 17) | 8: every verb's path arm | not run |
-| no `SET search_path` on the nine verb functions in `pgcolumnar--1.0-alpha5.sql` | 8: every verb's path arm | 0 on 17: `RestrictSearchPath()` and core's index builds still restrict it |
+| no `SET search_path` on the nine verb functions in `pgcolumnar--1.0-alpha6.sql` | 8: every verb's path arm | 0 on 17: `RestrictSearchPath()` and core's index builds still restrict it |
 | that, and no `RestrictSearchPath()` in `switch_to_owner` | not run | 4: the path arms of the four online rewrites |
 | no `SET search_path` on one verb's function, once per verb | 1 on 15: that verb's path arm and no other, for each of the eight | not run |
 

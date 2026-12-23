@@ -554,7 +554,7 @@ changes those names, the recorded names stop resolving, and the extension is ine
 until `ALTER EXTENSION pgcolumnar UPDATE` runs. A build cannot see that, and neither can a suite that
 creates the extension from scratch. That is why it needs its own gate.
 
-The suite installs the previous release and creates a columnar table with rows in it.
+The suite installs `v1.0-alpha`, the oldest release, and creates a columnar table with rows in it.
 It then installs the tree under test over the top and runs the update. Reads, writes,
 table creation and a maintenance call must all still work.
 
@@ -589,7 +589,7 @@ PGC_RUN_UPGRADE=1 PGC_UPGRADE_OLD_SRC=/root/pgcolumnar-1.0-alpha \
 major in the list. It checks the other direction: what an older build does with a
 table that this build has written to.
 
-From 1.0-alpha5, a table that this build writes carries format version 2, and
+From 1.0-alpha6, a table that this build writes carries format version 2, and
 1.0-alpha4 refuses any version except 1. A table that this build only reads keeps
 version 1. The suite tests that promise with both real libraries. It installs
 `v1.0-alpha4` and writes two tables with it. It upgrades to the tree under test,
@@ -697,7 +697,7 @@ instrumented PostgreSQL, and the coverage report. The sanitizer gate,
 `test/pytest/run_san.py`, runs the pytest twins of 25 suites with every
 violation fatal. Each instrumented process writes its report to a file
 (`log_path`), and a report fails its suite even when every test passed (#2038). It also runs the
-extension-upgrade guard. That guard builds the previous release on PostgreSQL
+extension-upgrade guard. That guard builds `v1.0-alpha`, the oldest release, on PostgreSQL
 18, loads data into it, and upgrades it in place. A capability-sweep job runs every suite
 that uses pyarrow twice on PostgreSQL 18. One run has the package installed and
 the other has it masked. The job compares the set of check names each run
@@ -708,8 +708,7 @@ twins the same two ways, with `PGC_REQUIRE` unset, and compares every test's
 check names (#2417). A twin's test may keep its names, or decline by name on
 pyarrow. It may not fail, and it may not lose a name without declining. Per-PR CI
 cannot see this, because it always has pyarrow. That job is not part of the suite
-matrix. The two shell runs and two pytest sessions over the 55 suites and their
-twins take most of half an hour. That is a nightly cost, not one every pull
+matrix. The two shell runs and two pytest sessions over those suites and their twins take most of half an hour. That is a nightly cost, not one every pull
 request should pay. A pytest-cluster job runs the
 pytest corpus on 15 through 18, the same majors as the suites above it. Per-PR
 CI runs that job on 17 and 18. The ends of the range are what the nightly adds,

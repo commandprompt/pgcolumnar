@@ -9,7 +9,7 @@
 
 <a href="docs/installation.md"><img src="badges/postgresql.svg" alt="PostgreSQL 15-18 (+19 beta)"></a>
 <a href="LICENSE"><img src="badges/license.svg" alt="License: MIT"></a>
-<a href="VERSION"><img src="badges/version.svg" alt="Version 1.0-alpha5"></a>
+<a href="VERSION"><img src="badges/version.svg" alt="Version 1.0-alpha6"></a>
 <a href="docs/limitations.md#release-status"><img src="badges/status.svg" alt="Status: pre-release"></a>
 
 <p><strong><a href="https://commandprompt.github.io/pgcolumnar/">Read the documentation at commandprompt.github.io/pgcolumnar</a></strong></p>
@@ -24,7 +24,7 @@ append-mostly data.
 pgColumnar builds from one source tree on PostgreSQL 15 through 18, with 19
 validated against 19beta4, and is
 licensed under the [MIT License](LICENSE). It is [pre-release](docs/limitations.md#release-status); the version marker
-is `1.0-alpha5`, recorded in `VERSION`.
+is `1.0-alpha6`, recorded in `VERSION`.
 The latest published pre-release is `v1.0-alpha4`. A table `USING pgcolumnar` is stored in the
 native on-disk format, PGCN v1.
 

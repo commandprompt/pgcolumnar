@@ -282,7 +282,7 @@ def test_the_prefix_is_put_back_exactly_with_its_bitcode(tmp_path, expect):
             "lib/bitcode/pgcolumnar/src/columnar_tableam.bc",
             "lib/bitcode/pgcolumnar/src/columnar_reader.bc",
             "share/extension/pgcolumnar.control",
-            "share/extension/pgcolumnar--1.0-alpha5.sql"]
+            "share/extension/pgcolumnar--1.0-alpha6.sql"]
     other = ["lib/plpgsql.so", "lib/bitcode/plpgsql.index.bc",
              "lib/bitcode/plpgsql/pl_exec.bc", "share/extension/plpgsql.control"]
     for i, rel in enumerate(tree + other):

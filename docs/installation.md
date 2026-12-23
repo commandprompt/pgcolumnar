@@ -2,8 +2,7 @@
 
 pgColumnar builds with PGXS against an installed PostgreSQL server. The supported
 versions are 15 through 18. The project validates version 19 against 19beta4. Validation
-against the final 19 release is not done yet. PostgreSQL 13 and 14 build, but
-they are not in the tested matrix.
+against the final 19 release is not done yet. PostgreSQL 14 and earlier are not supported, and the extension does not build there.
 
 ## Requirements
 
@@ -210,7 +209,7 @@ the error goes away. **Your data is not affected.** The tables are intact and no
 conversion happens. Only the catalog entry is stale.
 
 Between releases that add a catalog table, the new library can also need a table
-the old catalog does not have. Upgrading from `1.0-alpha4` to `1.0-alpha5`,
+the old catalog does not have. Upgrading from `1.0-alpha4` to `1.0-alpha6`,
 `DROP TABLE`, `TRUNCATE` and `pgcolumnar.vacuum()` on a columnar table fail until
 step 3, and change nothing; reads and writes keep working:
 
@@ -226,16 +225,19 @@ while columnar tables exist, because they depend on the access method. The
 form that succeeds is `DROP EXTENSION pgcolumnar CASCADE`, and it drops every
 columnar table with it.
 
-### Upgrading to 1.0-alpha5
+### Upgrading to 1.0-alpha6
 
-`1.0-alpha5`, recorded in `VERSION`, is what this source tree installs. The
+`1.0-alpha6`, recorded in `VERSION`, is what this source tree installs. The
 latest published pre-release is `v1.0-alpha4`.
-`ALTER EXTENSION pgcolumnar UPDATE` (step 3 above) reaches `1.0-alpha5` from every
+`ALTER EXTENSION pgcolumnar UPDATE` (step 3 above) reaches `1.0-alpha6` from every
 previously published version: `1.0-dev`, which the `v1.0-alpha` tag installed,
 `1.0-alpha`, `1.0-alpha2`, `1.0-alpha3`, and `1.0-alpha4`. PostgreSQL applies
 the shipped upgrade scripts in sequence. One command therefore carries a
 `1.0-dev` install through `1.0-alpha`, `1.0-alpha2`, `1.0-alpha3` and
-`1.0-alpha4` to `1.0-alpha5`.
+`1.0-alpha4` to `1.0-alpha6`.
+
+`1.0-alpha5` was never published. A database built from the development tree can
+report that version. No upgrade script starts there, so the update fails.
 
 The `1.0-alpha` cycle renamed the extension's C symbols into the `pgcolumnar`
 namespace, so that two extensions named `columnar` can be loaded without

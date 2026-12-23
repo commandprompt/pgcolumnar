@@ -293,7 +293,7 @@ configuration reference.
   build writes something that an older reader would misread rather than refuse.
 
       1   through 1.0-alpha4
-      2   1.0-alpha5: a column chunk with no nulls stores no validity bitmap (#1130)
+      2   1.0-alpha6: a column chunk with no nulls stores no validity bitmap (#1130)
 
   A table carries the stamp of the newest build that wrote to it. The first write
   by a newer build raises an older stamp, because that write adds chunks the older

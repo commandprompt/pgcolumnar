@@ -14,7 +14,7 @@ The upgrade window (#1341 item 66): docs/installation.md steps 1 and 2 put a new
 in place; step 3, ALTER EXTENSION UPDATE, brings each database's catalog up to it.
 Between them a database runs the new library over the old catalog, and the library
 deletes from catalog tables the old one does not have (retired_group, new in
-1.0-alpha5). Reads and writes must work there; an operation that needs a missing table
+1.0-alpha6). Reads and writes must work there; an operation that needs a missing table
 must be refused cleanly, change nothing and name step 3; and after step 3 every one of
 them must work on the same rows.
 """
@@ -414,7 +414,7 @@ def reference(pgc_cluster):
 def test_the_staged_fixtures_are_the_committed_ones(staging, expect):
     extdir, staged, died = staging
     target, _ = _target_and_previous()
-    expect.text(target, "1.0-alpha5", "control default_version is 1.0-alpha5")
+    expect.text(target, "1.0-alpha6", "control default_version is 1.0-alpha6")
     expect.text(" ".join(died) or "none", "none",
                 "premise: no earlier run of this suite died with a backup still staged")
     expect.num(len(staged), len(VERSIONS), "premise: every fixture named for staging was staged")
@@ -501,7 +501,7 @@ def test_each_release_upgrades_to_a_fresh_catalog(pgc_cluster, staging, referenc
 
 
 def test_the_alpha4_upgrade_widens_freed_xid_in_epoch_1(pgc_cluster, staging, expect):
-    """1.0-alpha4 stored free_space.freed_xid as the 32-bit xid; 1.0-alpha5 stores the full
+    """1.0-alpha4 stored free_space.freed_xid as the 32-bit xid; 1.0-alpha6 stores the full
     64-bit one in the same bigint column, so only the values change (#2445). In epoch 0 the
     two are the same number, so a private cluster is put into epoch 1 by pg_resetwal -e 1
     before its first start. It installs 1.0-alpha4 and writes the rows that version would

@@ -4,7 +4,7 @@ Two versions guard a table. The metapage in block 0 stamps versionMajor/versionM
 and `PgColumnarReadMetapage` rejects a major this build does not understand.
 `pgcolumnar.storage.format_version` is the data-format stamp. Every decode entry
 point checks it, so a future encoding that keeps the metapage layout is rejected,
-not misread. 1.0-alpha5 stamps 2 (chunks with no validity bitmap, #1130), still
+not misread. 1.0-alpha6 stamps 2 (chunks with no validity bitmap, #1130), still
 reads 1, and an append to a table stamped 1 raises its stamp.
 
 Each range arm runs one query per entry point that checks the stamp:

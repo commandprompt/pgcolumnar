@@ -67,7 +67,7 @@ pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
 EXTDIR="$("$PGC_PG_CONFIG" --sharedir)/extension"
 TARGET="$(sed -n "s/^default_version *= *'\\(.*\\)'.*/\\1/p" "$HERE/../pgcolumnar.control")"
-check "control default_version is 1.0-alpha5" "$TARGET" "1.0-alpha5"
+check "control default_version is 1.0-alpha6" "$TARGET" "1.0-alpha6"
 
 # Stage the frozen old base install scripts so an old-version extension can be
 # created. These are fixtures, not shipped; whatever was there is put back at the
@@ -444,7 +444,7 @@ P -d postgres -c "DROP DATABASE IF EXISTS $WIN;" >/dev/null
 
 # ---- the 1.0-alpha4 upgrade widens free_space.freed_xid to a full xid (#2445) ----
 #
-# 1.0-alpha4 stored the freeing transaction's 32-bit xid; 1.0-alpha5 stores the full
+# 1.0-alpha4 stored the freeing transaction's 32-bit xid; 1.0-alpha6 stores the full
 # 64-bit one, in the same bigint column, so only the values change and the arms above
 # cannot see it. In epoch 0 the two are the same number, so this needs a cluster of
 # its own, put into epoch 1 by pg_resetwal -e 1 before its first start. It installs

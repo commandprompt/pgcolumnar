@@ -30,15 +30,13 @@ On PostgreSQL 15 and later:
 ALTER TABLE events SET ACCESS METHOD pgcolumnar;
 ```
 
-On any supported major, and on 13 and 14 which build but are outside the tested
-matrix, the extension provides a helper:
+The extension also provides a helper:
 
 ```sql
 SELECT pgcolumnar.alter_table_set_access_method('events', 'pgcolumnar');
 ```
 
-On PostgreSQL 13 and 14 the helper rebuilds the table and does not preserve its
-OID or dependent objects such as views and foreign keys. See the
+See the
 [SQL reference](sql-reference.md#pgcolumnaralter_table_set_access_methodt-regclass-method-text).
 
 To convert back to the default heap, use `heap` as the method.
@@ -298,7 +296,7 @@ flag, holds instants: the Parquet format defines it so. `parquet_schema` advises
 times.
 
 The `path` may also be an object-storage URL. Every Parquet read and export
-function accepts an `s3://`, `http://`, or `https://` URL where it accepts a
+function accepts an `s3://`, `gs://`, `http://`, or `https://` URL where it accepts a
 local path. So do the `pgcolumnar_parquet` and `pgcolumnar_iceberg` foreign-data
 wrappers. One exception: `pgcolumnar.parallel_export_parquet` writes only to a
 local directory or an `s3://` prefix.
@@ -310,15 +308,16 @@ SELECT count(*) FROM pgcolumnar.read_parquet('s3://bucket/events.parquet')
 ```
 
 Credentials come from the server process environment (`AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_ENDPOINT_URL`).
+`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_ENDPOINT_URL`), or
+from a web identity token.
 An administrator must first list the endpoint in the superuser-only
 `pgcolumnar.objstore_allowed_endpoints`, which is empty by default and refuses
 every host until then. See [Administration](administration.md#object-storage).
 
 ## Read an Apache Iceberg table
 
-Read an Iceberg table at its current snapshot. Give a metadata path and a column
-definition list. The reader applies the table's delete files and resolves each
+Read an Iceberg table with a metadata path and a column definition list. The default is the
+current snapshot; pass a snapshot id, a time, or a branch or tag to read another one. The reader applies the table's delete files and resolves each
 column by schema field id.
 
 <!-- doc-run: needs: an Iceberg table -->

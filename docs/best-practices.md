@@ -236,7 +236,7 @@ it as narrow as the deployment allows.
 ## Run Iceberg safely
 
 - **The reader is read-only and delete-correct.** `pgcolumnar.iceberg_scan` reads a
-  table at its current snapshot. It applies all three delete kinds: position,
+  table at its current snapshot, or at one you choose. It applies all three delete kinds: position,
   equality, and format-version 3 deletion vectors. It never returns a deleted row,
   and it
   never writes the table.

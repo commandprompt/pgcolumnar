@@ -834,7 +834,7 @@ check "reltuples is untouched, as the doc says" \
 # touch it.)
 #
 # THE HARM IS MISSING STATISTICS, NOT WRONG ONES. The values come from reading
-# the column; sid is only a GATE, at alpha5:1532:
+# the column; sid is only a GATE, at this lookup:
 #
 #     PERFORM 1 FROM pgcolumnar.zone_map z
 #       WHERE z.storage_id = sid AND z.column_index = att.attnum - 1 ...
