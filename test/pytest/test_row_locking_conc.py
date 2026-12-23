@@ -798,14 +798,16 @@ def _mixedcap(dsn, t, am):
         a.close()
 
 
-def _vfull(dsn, t, am):
+def _vfull(dsn, t, am, st="UPDATE"):
     """#2552 review, as the shell's vfull: W's non-key UPDATE waits for L to give row 1's
     tag back while its statement holds AccessShareLock on pgcolumnar.row_group. L, after its
     tag, opens that catalog, and V's VACUUM FULL of it queues behind W, then L behind V. A
     wait the lock manager cannot see leaves the cycle to W's statement_timeout. On heap, L
     locks row 1 first and W's UPDATE, which reads row_group, waits for it in the lock
-    manager; the detector puts L ahead of V. W is bounded at 15 s, L and V at 25 s.
-    -> "W:<W> L:<L> V:<V>", each ok or its SQLSTATE"""
+    manager; the detector puts L ahead of V. W is bounded at 15 s, L and V at 25 s. st is
+    L's lock, UPDATE or SHARE: a FOR SHARE holds the tag in a mode a KeyShare request does
+    not conflict with, so only a wait in NoKeyExclusive is one W really waits in
+    (KEYSHAREWAIT). -> "W:<W> L:<L> V:<V>", each ok or its SQLSTATE"""
     rl1._fresh(dsn, t, am, "nokey")
     got, r = {}, ""
     a, c = (psycopg.connect(dsn, autocommit=True) for _ in range(2))
@@ -819,7 +821,7 @@ def _vfull(dsn, t, am):
         c.execute(f"SELECT v FROM {t} WHERE id = 500 FOR KEY SHARE")
         if am == "heap":
             a.execute("BEGIN")
-            a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
+            a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR {st}")
             wt = _run(w, f"UPDATE {t} SET v = 7 WHERE id = 1 AND (SELECT count(*) FROM pgcolumnar.row_group) >= 0", got, "W")
             if not _waits(dsn, w.info.backend_pid):
                 r += ",W did not wait"
@@ -836,7 +838,7 @@ def _vfull(dsn, t, am):
             a.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
             a.execute("SET pgcolumnar.row_lock_count_hold = 'locker'")
             a.execute("BEGIN")
-            la = _run(a, f"SELECT count(*) FROM (SELECT v FROM {t} WHERE id = 1 FOR UPDATE) s", got, "L")
+            la = _run(a, f"SELECT count(*) FROM (SELECT v FROM {t} WHERE id = 1 FOR {st}) s", got, "L")
             if not _held(dsn, a.info.backend_pid):
                 r += ",L never paused"
             vt = _run(v, "VACUUM FULL pgcolumnar.row_group", got, "V")
@@ -1103,6 +1105,7 @@ def rlc(pgc_cluster):
             r[("transient2", am)] = _transient(dsn, f"tr2_{am[0]}", am, "capture", 2000, 3000)
             r[("mixedcap", am)] = _mixedcap(dsn, f"mc_{am[0]}", am)
             r[("vfull", am)] = _vfull(dsn, f"vf_{am[0]}", am)
+            r[("vfshare", am)] = _vfull(dsn, f"vs_{am[0]}", am, "SHARE")
         for am in ("heap", "pgcolumnar"):
             r[("escks", am)] = _escks(dsn, f"ek_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
@@ -1192,6 +1195,9 @@ MORE = [
      "D:55P03|X:ok:1|1", "D:55P03|X:ok:1|1"),
     # #2552 review: the UPDATE's wait for the locker must be one the deadlock detector sees
     ("vfull", "a non-key UPDATE that waits for a FOR UPDATE to give the row's tag back does not hang when the locker then queues for a catalog lock behind a VACUUM FULL that waits for the UPDATE: W, L and V all finish",
+     "W:ok L:ok V:ok", "W:ok L:ok V:ok"),
+    # the same with FOR SHARE, whose tag mode KeyShare does not conflict with (KEYSHAREWAIT)
+    ("vfshare", "a non-key UPDATE that waits for a FOR SHARE to give the row's tag back does not hang when the locker then queues for a catalog lock behind a VACUUM FULL that waits for the UPDATE: W, L and V all finish",
      "W:ok L:ok V:ok", "W:ok L:ok V:ok"),
 ]
 ALL = ([(k, n, eh, ec) for k, n, eh, ec in NAP] + [(a[0], a[1], a[2], a[3]) for a in SCEN] + MORE)

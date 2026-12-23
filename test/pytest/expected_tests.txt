@@ -3336,4 +3336,7 @@ guard_tests 973
 # restated by jdatcmd onto 5875a0de: 11536 + 2 (this branch's tests) = 11538.
 # restated by jdatcmd onto 7da3512a: 11538 + 35 (this branch's tests) = 11573.
 # restated by jdatcmd onto bdad979c: 11573 + 8 (this branch's tests) = 11581.
-cluster_tests 11581
+# cluster_tests 11581 -> 11583 for the #2552 review's follow-up: vfshare, vfull with a FOR SHARE locker, in
+# test_row_locking_conc.py, its heap control and its pgcolumnar check (KEYSHAREWAIT). By collection: 12556 collected
+# minus 973 guard_tests.
+cluster_tests 11583
