@@ -3345,4 +3345,7 @@ guard_tests 973
 # #2523 (#2550 review): 11612 + 5 (test_row_lock_pin.py: the follow-check arm at REPEATABLE READ, FOR KEY SHARE after
 # compact_rewrite and recluster and a child INSERT after compact_rewrite, with two heap controls) = 11617.
 # Collected: 12590 - 973 guard tests.
-cluster_tests 11617
+# #2523 (#2554 review): 11617 + 12 (test_rr_key_share.py: three arms on heap and columnar at REPEATABLE READ and
+# SERIALIZABLE, two non-key UPDATEs then recluster, its DELETE carry, and UPDATE, recluster, UPDATE, recluster) = 11629.
+# Collected: 12602 - 973 guard tests.
+cluster_tests 11629

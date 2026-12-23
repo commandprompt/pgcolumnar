@@ -22,8 +22,9 @@
 # change to the row. Heap's control is a non-key UPDATE of the same live rows,
 # so the same arms give heap's results there. Columnar raised 40001 until #2523.
 # The chains run a non-key UPDATE before the rewrite, which moves both versions,
-# or after it. A premise per rewrite shows it gave row 1 a new row number while
-# a's snapshot was open.
+# or after it, or two non-key UPDATEs before a recluster, or UPDATE, recluster,
+# UPDATE, recluster. A premise per rewrite shows it gave row 1 a new row number
+# while a's snapshot was open.
 #
 # Usage:  test/rr_key_share.sh [PG_CONFIG]
 
@@ -265,6 +266,12 @@ MG="SELECT rks_move('rks_p', 'merge_small_groups')"
 UPD2="UPDATE rks_p SET v = v + 100 WHERE id IN (1, 2)"
 UR="$UPD2; DELETE FROM rks_p WHERE id = 2 OR id BETWEEN 5 AND 10; SELECT rks_move('rks_p', 'compact_rewrite')"
 RN="$RW; $NK"
+# two non-key UPDATEs of row 1, then recluster: the follow passes a version
+# whose fate is the second UPDATE's NOKEY (compact_rewrite does not reach it)
+UUR="$NK; $NK; $GONE; SELECT rks_move('rks_p', 'recluster')"
+# a non-key UPDATE, a recluster, a non-key UPDATE, a recluster (compact_rewrite
+# leaves these rows where they are)
+URUR="$NK; $RC; $NK; SELECT rks_move('rks_p', 'recluster')"
 
 check "premise: with a's snapshot open, compact_rewrite gave row 1 a new row number" \
 	"$(moved pgcolumnar "$GONE" "SELECT rks_move('rks_p', 'compact_rewrite')")" "moved"
@@ -308,6 +315,12 @@ for ISO in "REPEATABLE READ" "SERIALIZABLE"; do
 			"$(lock "$AM" "$ISO" "$RN" "$KS")" "1|none"
 		check "${H}at $ISO, after FOR KEY SHARE past a compact_rewrite and then a non-key UPDATE, another session's DELETE of the row waits for the locker" \
 			"$(CHG="$RN" carry "$AM" "$ISO" "$KS" "$DEL;")" "none|waits|none|"
+		check "${H}at $ISO, FOR KEY SHARE after two committed non-key UPDATEs and then a recluster returns the old row" \
+			"$(lock "$AM" "$ISO" "$UUR" "$KS")" "1|none"
+		check "${H}at $ISO, after FOR KEY SHARE past two non-key UPDATEs and then a recluster, another session's DELETE of the row waits for the locker" \
+			"$(CHG="$UUR" carry "$AM" "$ISO" "$KS" "$DEL;")" "none|waits|none|"
+		check "${H}at $ISO, FOR KEY SHARE after a non-key UPDATE, a recluster, a non-key UPDATE and a recluster returns the old row" \
+			"$(lock "$AM" "$ISO" "$URUR" "$KS")" "1|none"
 
 		# controls: these conflict with the lock on heap too
 		check "${C}at $ISO, FOR SHARE of a row another session's committed compact_rewrite moved raises 40001" \
