@@ -260,10 +260,14 @@ check "a superuser's rebuild_projections() builds every table's projection" \
 	"$(q "SELECT pgcolumnar.rebuild_projections();")|$(built t)|$(built $SECRET)" "2|1|1"
 
 # A forced policy does not narrow a projection the owner builds: add_projection reads
-# the table's storage, not through a query, so the projection holds every row.
+# the table's storage, not through a query, so the projection holds every row. The
+# ALTER TABLEs build the declared projection themselves (#876), so it is dropped and
+# declared again with no storage.
 fresh
 psql_run "ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t FORCE ROW LEVEL SECURITY;
-          CREATE POLICY t_first_ten ON t USING (id <= 10);" >/dev/null
+          CREATE POLICY t_first_ten ON t USING (id <= 10);
+          SELECT pgcolumnar.drop_projection('t', 'p');
+          INSERT INTO pgcolumnar.projection_declaration VALUES ('t'::regclass, 'p', ARRAY['v'], ARRAY['v']);" >/dev/null
 check "the owner's rebuild_projections(t) under a forced policy builds a projection of every row" \
 	"$(qr "SET ROLE $OWN; SELECT pgcolumnar.rebuild_projections('t');")|$(q "SELECT count(*) FROM pgcolumnar.read_projection('t', 'p');")" \
 	"1|1000"

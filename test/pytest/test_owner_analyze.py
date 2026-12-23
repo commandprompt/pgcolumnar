@@ -302,7 +302,9 @@ def _measure(d, workdir):
     # a forced policy does not narrow a projection the owner builds
     d.fresh()
     d.run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t FORCE ROW LEVEL SECURITY; "
-          "CREATE POLICY t_first_ten ON t USING (id <= 10)")
+          "CREATE POLICY t_first_ten ON t USING (id <= 10); "
+          "SELECT pgcolumnar.drop_projection('t', 'p'); "
+          "INSERT INTO pgcolumnar.projection_declaration VALUES ('t'::regclass, 'p', ARRAY['v'], ARRAY['v'])")
     r["rebuild rls"] = (d.q(f"SET ROLE {OWN}; SELECT pgcolumnar.rebuild_projections('t')") + "|"
                         + d.q("SELECT count(*) FROM pgcolumnar.read_projection('t', 'p')"))
 
