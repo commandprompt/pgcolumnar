@@ -3334,19 +3334,11 @@ guard_tests 973
 # restated by jdatcmd onto ecfb4af7: 11516 + 16 (this branch's tests) = 11532.
 # restated by jdatcmd onto 21f1460c: 11532 + 4 (this branch's tests) = 11536.
 # restated by jdatcmd onto 5875a0de: 11536 + 2 (this branch's tests) = 11538.
-# #2526 (OffgridwithJD): 11190 + 49 (test_rr_key_share.py: eleven arms on heap and columnar at REPEATABLE READ and
-# SERIALIZABLE 44, the two READ COMMITTED controls on both 4, the crash check 1) = 11239.
-# Merged #2526's tests onto #2516 855ecc45: 11353 + 14 (#2518: 12 + 2) + 49 (#2526) = 11416.
-# #2523 (OffgridwithJD): 11416 + 68 (test_rr_key_share.py: sixteen rewrite arms on heap and columnar at REPEATABLE
-# READ and SERIALIZABLE 64, four premises) + 6 (test_row_locking.py: the REPEATABLE READ rewrite arm becomes four,
-# a child INSERT and FOR KEY SHARE at each level, each with heap's control) = 11490.
-# Merged origin/main 430a06c7 into #2523: 11538 (main) + 74 (#2523: 68 test_rr_key_share.py, 6 test_row_locking.py) = 11612.
-# Collected: 12585 - 973 guard tests.
-# #2523 (#2550 review): 11612 + 5 (test_row_lock_pin.py: the follow-check arm at REPEATABLE READ, FOR KEY SHARE after
-# compact_rewrite and recluster and a child INSERT after compact_rewrite, with two heap controls) = 11617.
-# Collected: 12590 - 973 guard tests.
-# #2553 (OffgridwithJD): 11617 + 10 (test_row_lock_pin.py: the follow-check arm with a committed non-key UPDATE
-# before the rewrite, FOR KEY SHARE after compact_rewrite and recluster and a child INSERT after compact_rewrite,
-# at READ COMMITTED and REPEATABLE READ, with four heap controls) = 11627.
-# Collected: 12600 - 973 guard tests.
-cluster_tests 11627
+# restated by jdatcmd onto 7da3512a: 11538 + 35 (this branch's tests) = 11573.
+# restated by jdatcmd onto bdad979c: 11573 + 8 (this branch's tests) = 11581.
+# cluster_tests 11581 -> 11583 for the #2552 review's follow-up: vfshare, vfull with a FOR SHARE locker, in
+# test_row_locking_conc.py, its heap control and its pgcolumnar check (KEYSHAREWAIT). By collection: 12556 collected
+# minus 973 guard_tests.
+# restated by jdatcmd onto 94322891: 11583 + 91 (this branch's tests) = 11674.
+# restated by jdatcmd onto 5d807e93: 11674 + 10 (this branch's tests) = 11684.
+cluster_tests 11684

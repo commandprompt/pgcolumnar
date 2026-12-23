@@ -18,6 +18,10 @@
 # - The cycles the design accepts and documents: R4's, FOR SHARE then UPDATE, and an
 #   escalator's false deadlock. Each is marked "documented" and expects 40P01 where
 #   heap has none.
+# - #2545: a FOR UPDATE that holds a row's tag only on its way to wait for a non-key
+#   UPDATE is not carried to the new version, and a FOR KEY SHARE holder still is. The
+#   UPDATE's wait for such a locker, FOR UPDATE or FOR SHARE, is one the deadlock
+#   detector sees (#2552 review).
 # - A prepared transaction keeps its row lock across a restart.
 # - Without preload, a columnar row lock is never taken without the table.
 #
@@ -823,6 +827,184 @@ ptrcap() {
 	echo "D:$d"
 }
 both1 "a FOR KEY SHARE taken while a non-key UPDATE pauses after its capture follows the forward pointer, so a later DELETE waits for it and gets 55P03 at its lock timeout" "D:55P03" ptrcap
+# #2545: L's FOR UPDATE takes row 1's tag while W's non-key UPDATE is between its tag
+# test and its read of the tag's holders for the carried record. W's hold point
+# (pgcolumnar.row_lock_count_hold) is 'pointer', before the capture, or 'capture', at
+# its first read and between its reads; 'locker' pauses L after its tag. W commits,
+# then D locks the new version FOR UPDATE and deletes it, and L follows to it. On heap,
+# rl_pause() in L's WHERE waits for c's advisory lock 4545 until D holds the new
+# version. Heap carries no FOR UPDATE to a new version, so D does not wait for L, and L
+# finds the row gone. Captured, L was a carried holder: D waited for L while L waited
+# for D's tag, and one got 40P01. With 'capture', L gives its tag back between W's two
+# reads, so only the second read shows it gone. c holds FOR KEY SHARE on row 500, so a
+# row lock of the table is held when W publishes and W reads the holders at all.
+# -> "D:<D's DELETE>|L:<L's FOR UPDATE>|<row 1's count>"
+held() {	# held NAME: yes once rl_NAME pauses at a pgcolumnar hold point, else timeout
+	local i
+	for i in $(seq 1 300); do
+		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rl_$1' AND wait_event_type = 'Extension'")" = 1 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+# transient AM WHOLD WMS LMS: W pauses WMS ms at WHOLD, L LMS ms at 'locker'
+transient() {
+	local am="$1" whold="$2" wms="$3" lms="$4" t d l r=""
+	local lsql="SELECT count(*) FROM (SELECT v FROM %s WHERE id = 1 AND rl_pause() = 0 FOR UPDATE) s;"
+	t="tr${N}_${am:0:1}"
+	fresh "$t" "$am" nokey
+	psql_run "CREATE OR REPLACE FUNCTION rl_pause() RETURNS int LANGUAGE plpgsql VOLATILE AS
+		\$\$ BEGIN PERFORM pg_advisory_lock(4545); PERFORM pg_advisory_unlock(4545); RETURN 0; END \$\$;" >/dev/null
+	send a "ROLLBACK;"; send b "ROLLBACK;"; send c "ROLLBACK;"
+	send c "BEGIN; SELECT v FROM $t WHERE id = 500 FOR KEY SHARE;"
+	[ "$am" = heap ] && send c "SELECT pg_advisory_xact_lock(4545);"
+	sess_sync c "trc$N" >/dev/null
+	if [ "$am" = heap ]; then
+		send a "BEGIN;"
+		send a "\\echo <<a$N>>"
+		send a "${lsql//%s/$t}"
+		send a "\\echo <<ad$N>>"
+		[ "$(observe a "ad$N")" = waits ] || r="$r,L did not wait"
+		bgw "tr$N" "UPDATE $t SET v = 7 WHERE id = 1;"
+	else
+		bgw "tr$N" "SET pgcolumnar.row_lock_hold_ms = $wms; SET pgcolumnar.row_lock_count_hold = '$whold'; UPDATE $t SET v = 7 WHERE id = 1;"
+		[ "$(held "tr$N")" = yes ] || r="$r,W never paused"
+		send a "SET pgcolumnar.row_lock_hold_ms = $lms; SET pgcolumnar.row_lock_count_hold = 'locker'; BEGIN;"
+		send a "\\echo <<a$N>>"
+		send a "${lsql//%s/$t}"
+		send a "\\echo <<ad$N>>"
+		[ "$(held a)" = yes ] || r="$r,L never paused"
+	fi
+	wait "${BGW[tr$N]}"
+	grep -q '^ERROR' "$W/bg_tr$N.out" && r="$r,W failed: $(head -1 "$W/bg_tr$N.out")"
+	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
+	sess_sync b "trb$N" >/dev/null
+	[ "$am" = heap ] && { send c "COMMIT;"; sess_sync c "trd$N" >/dev/null; }
+	send b "\\echo <<b$N>>"
+	send b "WITH d AS (DELETE FROM $t WHERE id = 1 RETURNING 1) SELECT count(*) FROM d;"
+	[ "$(sess_sync b "be$N")" = yes ] || r="$r,D never finished"
+	d="$(since b "b$N")"
+	send b "COMMIT;"
+	[ "$(sess_sync a "ae$N")" = yes ] || r="$r,L never finished"
+	l="$(since a "a$N")"
+	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	send c "COMMIT;"
+	sess_sync a "af$N" >/dev/null
+	sess_sync b "bf$N" >/dev/null
+	sess_sync c "cf$N" >/dev/null
+	echo "D:${d%%$'\n'*}|L:${l%%$'\n'*}|$(q "SELECT count(*) FROM $t WHERE id = 1")$r"
+}
+both1 "a FOR UPDATE that holds the row's tag when a non-key UPDATE captures its holders is not carried to the new version: a DELETE of that version does not wait for it, and neither gets 40P01" "D:ok:1|L:ok:0|0" transient pointer 1000 4000
+both1 "a FOR UPDATE that held the row's tag at a non-key UPDATE's first read of its holders and gave it back before the second is not carried: a DELETE of the new version does not wait for it, and neither gets 40P01" "D:ok:1|L:ok:0|0" transient capture 2000 3000
+# #2545, the other side: X holds FOR KEY SHARE on row 1 and asks for FOR UPDATE while W's
+# non-key UPDATE is paused before its capture, so X also holds the tag in the stronger
+# mode, paused by 'locker'. X gives that mode back once it reads W's mark and keeps its
+# KEY SHARE, so the capture must still carry X, as heap_update keeps a KEY SHARE locker
+# in the new version's xmax. On heap D's DELETE of the new version comes before X's FOR
+# UPDATE, so what it waits for is the KEY SHARE. -> "D:<D's DELETE>|X:<X's FOR UPDATE>|<row 1's count>"
+mixedcap() {
+	local am="$1" t d x r=""
+	local xsql="SELECT count(*) FROM (SELECT v FROM %s WHERE id = 1 FOR UPDATE) s;"
+	t="mc${N}_${am:0:1}"
+	fresh "$t" "$am" nokey
+	send a "ROLLBACK;"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	sess_sync a "mca$N" >/dev/null
+	if [ "$am" = heap ]; then
+		bgw "mc$N" "UPDATE $t SET v = 7 WHERE id = 1;"
+		wait "${BGW[mc$N]}"
+		d="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM $t WHERE id = 1; ROLLBACK;")"
+		send a "\\echo <<a$N>>"
+		send a "${xsql//%s/$t}"
+	else
+		bgw "mc$N" "SET pgcolumnar.row_lock_hold_ms = 1000; SET pgcolumnar.row_lock_count_hold = 'pointer'; UPDATE $t SET v = 7 WHERE id = 1;"
+		[ "$(held "mc$N")" = yes ] || r="$r,W never paused"
+		send a "SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'locker';"
+		send a "\\echo <<a$N>>"
+		send a "${xsql//%s/$t}"
+		[ "$(held a)" = yes ] || r="$r,X never paused"
+		wait "${BGW[mc$N]}"
+		d="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM $t WHERE id = 1; ROLLBACK;")"
+	fi
+	grep -q '^ERROR' "$W/bg_mc$N.out" && r="$r,W failed: $(head -1 "$W/bg_mc$N.out")"
+	[ "$(sess_sync a "ae$N")" = yes ] || r="$r,X never finished"
+	x="$(since a "a$N")"
+	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync a "af$N" >/dev/null
+	echo "D:$d|X:${x%%$'\n'*}|$(q "SELECT count(*) FROM $t WHERE id = 1")$r"
+}
+both1 "a FOR KEY SHARE holder that also holds the row's tag for FOR UPDATE when a non-key UPDATE captures its holders is still carried: a DELETE of the new version waits for it and gets 55P03 at its lock timeout" "D:55P03|X:ok:1|1" mixedcap
+# #2552 review: W's non-key UPDATE waits for L to give row 1's tag back, and its statement
+# holds AccessShareLock on pgcolumnar.row_group. L, after its tag, opens that catalog. V's
+# VACUUM FULL of it queues behind W, then L's open queues behind V. If W's wait is one the
+# lock manager cannot see, nothing breaks that cycle: W waits until its statement_timeout.
+# The same pause points as transient: 'pointer' pauses W before the capture, 'locker'
+# pauses L after its tag, and V starts while L is paused. Heap's control is the same cycle
+# with W's wait for L in the lock manager: L locks row 1 first, W's UPDATE, which reads
+# pgcolumnar.row_group, waits for it, V queues behind W, and L then reads row_group. The
+# detector puts L ahead of V, and all three finish. Every statement is bounded: W at 15 s,
+# L and V at 25 s, so a stuck W ends first. The VACUUM FULL gives row_group a new
+# relfilenode, which every later arm then runs on. STRENGTH is L's lock, UPDATE or SHARE:
+# a FOR SHARE holds the tag in a mode a KeyShare request does not conflict with, so only
+# a wait in the UPDATE's own mode, NoKeyExclusive, is one W really waits in (#2552
+# review, KEYSHAREWAIT). -> "W:<W> L:<L> V:<V>", each ok or its SQLSTATE
+blocked() {	# blocked NAME: yes once rl_NAME waits for a lock, else timeout
+	local i
+	for i in $(seq 1 300); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		        WHERE s.application_name = 'rl_$1' AND NOT l.granted")" -gt 0 ] 2>/dev/null && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+bgt() {	# bgt NAME TIMEOUT SQL: bgw with statement_timeout TIMEOUT
+	env PGAPPNAME="rl_$1" PGOPTIONS="-c statement_timeout=$2" PATH="$PGC_BINDIR:$PATH" \
+		psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX -v VERBOSITY=sqlstate \
+		-c "$3" >"$W/bg_$1.out" 2>&1 &
+	BGW[$1]=$!
+}
+bgstate() {	# bgstate NAME: the SQLSTATE of rl_NAME's first error, or ok
+	if grep -q '^ERROR' "$W/bg_$1.out"; then sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' "$W/bg_$1.out" | head -1; else echo ok; fi
+}
+vfull() {	# vfull AM [STRENGTH]
+	local am="$1" st="${2:-UPDATE}" t l r=""
+	t="vf${N}_${am:0:1}"
+	fresh "$t" "$am" nokey
+	send a "ROLLBACK;"; send c "ROLLBACK;"
+	send c "BEGIN; SELECT v FROM $t WHERE id = 500 FOR KEY SHARE;"
+	sess_sync c "vfc$N" >/dev/null
+	if [ "$am" = heap ]; then
+		send a "SET statement_timeout = '25s'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR $st;"
+		sess_sync a "vfa$N" >/dev/null
+		bgt "vw$N" 15s "UPDATE $t SET v = 7 WHERE id = 1 AND (SELECT count(*) FROM pgcolumnar.row_group) >= 0;"
+		[ "$(blocked "vw$N")" = yes ] || r="$r,W did not wait"
+		bgt "vv$N" 25s "VACUUM FULL pgcolumnar.row_group;"
+		[ "$(blocked "vv$N")" = yes ] || r="$r,V did not wait"
+		send a "\\echo <<a$N>>"
+		send a "SELECT count(*) >= 0 FROM pgcolumnar.row_group;"
+	else
+		bgt "vw$N" 15s "SET pgcolumnar.row_lock_hold_ms = 1000; SET pgcolumnar.row_lock_count_hold = 'pointer'; UPDATE $t SET v = 7 WHERE id = 1;"
+		[ "$(held "vw$N")" = yes ] || r="$r,W never paused"
+		send a "SET statement_timeout = '25s'; SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'locker'; BEGIN;"
+		send a "\\echo <<a$N>>"
+		send a "SELECT count(*) FROM (SELECT v FROM $t WHERE id = 1 FOR $st) s;"
+		[ "$(held a)" = yes ] || r="$r,L never paused"
+		bgt "vv$N" 25s "VACUUM FULL pgcolumnar.row_group;"
+		[ "$(blocked "vv$N")" = yes ] || r="$r,V did not wait"
+	fi
+	[ "$(sess_sync a "vfd$N")" = yes ] || r="$r,L never finished"
+	l="$(since a "a$N")"
+	send a "ROLLBACK; RESET statement_timeout; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync a "vfe$N" >/dev/null
+	wait "${BGW[vw$N]}"
+	send c "COMMIT;"
+	sess_sync c "vff$N" >/dev/null
+	wait "${BGW[vv$N]}"
+	l="${l%%$'\n'*}"
+	echo "W:$(bgstate "vw$N") L:${l%%:*} V:$(bgstate "vv$N")$r"
+}
+both1 "a non-key UPDATE that waits for a FOR UPDATE to give the row's tag back does not hang when the locker then queues for a catalog lock behind a VACUUM FULL that waits for the UPDATE: W, L and V all finish" "W:ok L:ok V:ok" vfull
+both1 "a non-key UPDATE that waits for a FOR SHARE to give the row's tag back does not hang when the locker then queues for a catalog lock behind a VACUUM FULL that waits for the UPDATE: W, L and V all finish" "W:ok L:ok V:ok" vfull SHARE
 # finding 5: nothing pruned row_lock_record or row_forward. L's FOR KEY SHARE on row 5 is
 # carried by W's non-key UPDATE, and a second non-key UPDATE no one holds writes pointers.
 # After L ends, VACUUM must leave neither table a row for the storage.

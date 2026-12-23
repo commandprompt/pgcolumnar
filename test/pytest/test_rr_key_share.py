@@ -20,7 +20,8 @@ merge_small_groups) that moved the row after a's snapshot. A rewrite is not a
 change to the row; heap's control is a non-key UPDATE of the same live rows, so
 the same arms give heap's results there. Columnar raised 40001 until #2523. The
 chains run a non-key UPDATE before the rewrite, which moves both versions, or
-after it. A premise per rewrite shows it gave row 1 a new row number while a's
+after it, or two non-key UPDATEs before a recluster, or UPDATE, recluster, UPDATE,
+recluster. A premise per rewrite shows it gave row 1 a new row number while a's
 snapshot was open.
 
 Independent of test/rr_key_share.sh: same public seam (a's result and SQLSTATE,
@@ -61,6 +62,12 @@ UPD2 = "UPDATE rkp SET v = v + 100 WHERE id IN (1, 2)"
 UR_MOVE = "DELETE FROM rkp WHERE id = 2 OR id BETWEEN 5 AND 10; SELECT rks_move('rkp', 'compact_rewrite')"
 UR = f"{UPD2}; {UR_MOVE}"
 RN = f"{RW}; {NK}"
+# two non-key UPDATEs of row 1, then recluster: the follow passes a version whose
+# fate is the second UPDATE's NOKEY (compact_rewrite does not reach it)
+UUR = f"{NK}; {NK}; {GONE}; SELECT rks_move('rkp', 'recluster')"
+# a non-key UPDATE, a recluster, a non-key UPDATE, a recluster (compact_rewrite
+# leaves these rows where they are)
+URUR = f"{NK}; {RC}; {NK}; SELECT rks_move('rkp', 'recluster')"
 
 
 def _fresh(conn, am, small=False):
@@ -230,6 +237,9 @@ def _rewrite_arms(ctl, a, b, am, iso):
         "ur delete waits": _carry(ctl, a, b, am, iso, KS, DEL, UR),
         "rn lock": _lock(ctl, a, am, iso, RN, KS),
         "rn delete waits": _carry(ctl, a, b, am, iso, KS, DEL, RN),
+        "uur lock": _lock(ctl, a, am, iso, UUR, KS),
+        "uur delete waits": _carry(ctl, a, b, am, iso, KS, DEL, UUR),
+        "urur lock": _lock(ctl, a, am, iso, URUR, KS),
         "rw ctl share": _lock(ctl, a, am, iso, RW, SH),
         "rw ctl keyupd": _lock(ctl, a, am, iso, f"{RW}; {KEYUPD}", KS),
         "rw ctl delete": _lock(ctl, a, am, iso, f"{RW}; {DEL}", KS),
@@ -509,6 +519,27 @@ def test_delete_waits_after_rewrite_then_update(rks, expect, am, iso):
     h = _h(am)
     expect.text(rks[(am, iso, "rewrite")]["rn delete waits"], "none|waits|none|",
                 f"{h}at {iso}, after FOR KEY SHARE past a compact_rewrite and then a non-key UPDATE, another session's DELETE of the row waits for the locker")
+
+
+@pytest.mark.parametrize("am,iso", AM_ISO, ids=AM_ISO_IDS)
+def test_key_share_after_two_updates_then_recluster_returns_old_row(rks, expect, am, iso):
+    h = _h(am)
+    expect.text(rks[(am, iso, "rewrite")]["uur lock"], "1|none",
+                f"{h}at {iso}, FOR KEY SHARE after two committed non-key UPDATEs and then a recluster returns the old row")
+
+
+@pytest.mark.parametrize("am,iso", AM_ISO, ids=AM_ISO_IDS)
+def test_delete_waits_after_two_updates_then_recluster(rks, expect, am, iso):
+    h = _h(am)
+    expect.text(rks[(am, iso, "rewrite")]["uur delete waits"], "none|waits|none|",
+                f"{h}at {iso}, after FOR KEY SHARE past two non-key UPDATEs and then a recluster, another session's DELETE of the row waits for the locker")
+
+
+@pytest.mark.parametrize("am,iso", AM_ISO, ids=AM_ISO_IDS)
+def test_key_share_after_update_recluster_update_recluster_returns_old_row(rks, expect, am, iso):
+    h = _h(am)
+    expect.text(rks[(am, iso, "rewrite")]["urur lock"], "1|none",
+                f"{h}at {iso}, FOR KEY SHARE after a non-key UPDATE, a recluster, a non-key UPDATE and a recluster returns the old row")
 
 
 @pytest.mark.parametrize("am,iso", AM_ISO, ids=AM_ISO_IDS)
