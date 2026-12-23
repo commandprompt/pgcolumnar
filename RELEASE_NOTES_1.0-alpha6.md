@@ -1084,16 +1084,11 @@ These change no product behaviour.
 
 ## Known issues
 
-Two defects are open:
+One defect is open:
 
 - **`pgcolumnar.analyze` and `pgcolumnar.rebuild_projections` need a superuser** (#2561).
   The table's owner gets `42501`. After a logical restore, run `rebuild_projections` as
   a superuser.
-
-- **A `FOR ALL TABLES` publication blocks changes to storage options** (#2563).
-  `set_options`, `reset_options`, `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET
-  (...)` fail with `cannot update table "options"`. Until this is fixed, name the
-  published tables instead.
 
 These behaviours can surprise you:
 
