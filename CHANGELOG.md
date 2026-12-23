@@ -1273,8 +1273,10 @@ true until the next version shipped.
   waits. So does a chain of a non-key `UPDATE` and a rewrite, in either order,
   and a lock that follows another transaction's non-key `UPDATE` to the new
   version while a rewrite moves that version, as at READ COMMITTED (#2522).
-  A stronger lock mode, or a key `UPDATE` or `DELETE` of the moved row, still
-  gives `40001`, as on heap.
+  A stronger lock mode, or an `UPDATE` or `DELETE` of the moved row, still
+  gives `40001`. Heap gives that only after another session's `UPDATE` of the
+  row, so a rewrite with no such change can cause it on columnar only (see
+  `docs/limitations.md`).
 - At READ COMMITTED, a `FOR KEY SHARE` lock that follows another transaction's
   non-key `UPDATE` to the row's new version now follows an online rewrite's
   record of where that version went, when `compact_rewrite` or `recluster`
