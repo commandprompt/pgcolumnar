@@ -1263,6 +1263,22 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- A `SELECT ... FOR UPDATE` and a `DELETE` of the same row no longer deadlock
+  (`40P01`) behind a non-key `UPDATE` of that row (#2545). Heap has no such
+  deadlock. A row lock stronger than `FOR KEY SHARE` that took the row's lock tag
+  just as the `UPDATE` read the tag's holders was recorded as carried to the new
+  version. Such a lock is only on its way to wait for the `UPDATE`. A `DELETE`
+  of the new version then waited for it, while it waited for the `DELETE`'s lock
+  on that version. Heap keeps only the `FOR KEY SHARE` lockers in an updated
+  row's `xmax`, and now so does pgColumnar. The `UPDATE` waits for such a lock
+  to give the tag back, which it does once it reads the `UPDATE`'s mark. It polls
+  briefly, then waits on the tag in the lock manager, so the deadlock detector
+  sees the wait: a lock that queues for `pgcolumnar.row_group` behind a
+  `VACUUM FULL` of it, which waits for the `UPDATE`, no longer hangs the
+  `UPDATE` until its `statement_timeout` (#2552 review). Then it
+  carries only the transactions that still hold the tag. A `FOR KEY SHARE`
+  holder that also asked for a stronger lock is still carried. The test setting
+  `pgcolumnar.row_lock_count_hold` gains `capture`.
 - A columnar `UPDATE` or `DELETE` no longer fails with `40001` (`row group was
   compacted concurrently`) when `pgcolumnar.recluster` or `compact_rewrite` starts
   after the statement reached its row and commits before the statement ends

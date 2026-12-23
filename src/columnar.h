@@ -1440,6 +1440,7 @@ extern void PgColumnarRowLockHold(void);
 #define PGCOLUMNAR_COUNT_HOLD_REFUSED	9	/* a writer, after a refused publish, before its lookup */
 #define PGCOLUMNAR_COUNT_HOLD_PREMARK	10	/* a writer, after its check, before its mark's pin (#2543) */
 #define PGCOLUMNAR_COUNT_HOLD_PRETAG	12	/* a locker, before it takes the row's tag (#2520) */
+#define PGCOLUMNAR_COUNT_HOLD_CAPTURE	13	/* a non-key UPDATE, reading the old row's tag holders (#2545) */
 extern int	pgcolumnar_row_lock_count_hold;
 extern void PgColumnarRowCountHold(int point);
 extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,

@@ -1659,41 +1659,19 @@ PgColumnarRowTagHeldAgainst(Relation rel, uint64 rowNumber, uint8 kind)
 }
 
 /*
- * PgColumnarRowTagHolders
- *		The top-level xids of the transactions holding row rowNumber's tag, for
- *		the carried record (#2095, section 6, D3). A non-key UPDATE tested the
- *		tag in Exclusive, so only KeyShare holders can remain. Returns how many,
- *		with the xids in *xids, palloc'd. This transaction is never one of them.
- *
- *		The fast path tries the tag in AccessExclusive without waiting. Granted
- *		means nobody else holds it, and costs no GetLockConflicts, whose array
- *		is sized by MaxBackends. A holder that ends between the two calls drops
- *		out, which is right: it holds nothing to carry.
+ * row_tag_holder_xids
+ *		The top-level xids of the other transactions holding tag in a mode that
+ *		conflicts with lockmode, in *xids, palloc'd. Returns how many.
  */
-int
-PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
+static int
+row_tag_holder_xids(const LOCKTAG *tag, LOCKMODE lockmode, TransactionId **xids)
 {
-	uint64		storageId = PgColumnarStorageId(rel);
-	LOCKTAG		rowTag;
-	LockAcquireResult r;
 	VirtualTransactionId *vxids;
 	int			n = 0;
 	int			count = 0;
 	int			i;
 
-	*xids = NULL;
-	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
-						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
-
-	r = LockAcquire(&rowTag, AccessExclusiveLock, false, true /* dontWait */ );
-	if (r != LOCKACQUIRE_NOT_AVAIL)
-	{
-		if (r == LOCKACQUIRE_OK)
-			LockRelease(&rowTag, AccessExclusiveLock, false);
-		return 0;
-	}
-
-	vxids = GetLockConflicts(&rowTag, AccessExclusiveLock, &n);
+	vxids = GetLockConflicts(tag, lockmode, &n);
 	*xids = palloc(sizeof(TransactionId) * Max(n, 1));
 	for (i = 0; i < n; i++)
 	{
@@ -1738,6 +1716,116 @@ PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
 	}
 	pfree(vxids);
 	return count;
+}
+
+/*
+ * PgColumnarRowTagHolders
+ *		The top-level xids of the transactions holding row rowNumber's tag in
+ *		KeyShare, for a non-key UPDATE's carried record (#2095, section 6, D3).
+ *		Returns how many, with the xids in *xids, palloc'd. This transaction is
+ *		never one of them.
+ *
+ *		The fast path tries the tag in AccessExclusive without waiting. Granted
+ *		means nobody else holds it, and costs no GetLockConflicts, whose array
+ *		is sized by MaxBackends. A holder that ends between the two calls drops
+ *		out, which is right: it holds nothing to carry.
+ *
+ *		#2545: the UPDATE tested the tag in Exclusive, but a FOR SHARE or
+ *		stronger locker can take it after that test and before this read. It
+ *		reads the UPDATE's mark next, gives the tag back and waits for the
+ *		UPDATE: it holds no lock the new version keeps, as heap_update keeps
+ *		only the lockers that do not conflict with it. Carried, a DELETE of the
+ *		new version waited for it while holding the tag its follow waited for:
+ *		40P01, where heap has none. So while any holder conflicts with the
+ *		UPDATE, wait for it to go: it is a locker or a writer between two of
+ *		its own steps. Poll first, as row_esc_take does (#2461), then wait on
+ *		the tag in the lock manager (#2552 review). Then a transaction is
+ *		carried only if it holds the tag at a read before and at a read after a
+ *		check that found no such holder, so in KeyShare at the check, the
+ *		stronger mode, if it had one, given back. A KeyShare holder that also
+ *		took a stronger mode is still carried.
+ */
+int
+PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	LOCKTAG		rowTag;
+	LockAcquireResult r;
+	int			polls = 0;
+
+	*xids = NULL;
+	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
+						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
+
+	/* a test pauses here, so a locker can take the tag first (#2545) */
+	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_CAPTURE);
+	r = LockAcquire(&rowTag, AccessExclusiveLock, false, true /* dontWait */ );
+	if (r != LOCKACQUIRE_NOT_AVAIL)
+	{
+		if (r == LOCKACQUIRE_OK)
+			LockRelease(&rowTag, AccessExclusiveLock, false);
+		return 0;
+	}
+
+	for (;;)
+	{
+		TransactionId *before;
+		TransactionId *after;
+		VirtualTransactionId *strong;
+		int			nbefore;
+		int			nafter;
+		int			nstrong = 0;
+		int			count = 0;
+		int			i;
+		int			j;
+
+		nbefore = row_tag_holder_xids(&rowTag, AccessExclusiveLock, &before);
+		/* and here, so a holder read in the first can go before the check */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_CAPTURE);
+		strong = GetLockConflicts(&rowTag, row_tag_mode(LockTupleNoKeyExclusive),
+								  &nstrong);
+		pfree(strong);
+		if (nstrong > 0)
+		{
+			pfree(before);
+			CHECK_FOR_INTERRUPTS();
+
+			/*
+			 * A holder can block, holding the tag, on a lock queued behind a
+			 * session that waits for this transaction: a VACUUM FULL of
+			 * pgcolumnar.row_group waits for this statement's AccessShareLock,
+			 * and the locker's open of row_group queues behind it. A sleep is
+			 * a wait no one sees, and only the lock manager's detector can see
+			 * that cycle and move the locker ahead. So after a short poll, wait
+			 * on the tag itself in the mode the check tests (#2552 review).
+			 */
+			if (++polls < 100)
+				pg_usleep(1000L);
+			else
+			{
+				LOCKMODE	lm = row_tag_mode(LockTupleNoKeyExclusive);
+
+				(void) LockAcquire(&rowTag, lm, false, false);
+				LockRelease(&rowTag, lm, false);
+			}
+			continue;
+		}
+		nafter = row_tag_holder_xids(&rowTag, AccessExclusiveLock, &after);
+		for (i = 0; i < nbefore; i++)
+		{
+			for (j = 0; j < nafter; j++)
+			{
+				if (TransactionIdEquals(before[i], after[j]))
+				{
+					before[count++] = before[i];
+					break;
+				}
+			}
+		}
+		pfree(after);
+		*xids = before;
+		return count;
+	}
 }
 
 /* -------------------------------------------------------------------------
