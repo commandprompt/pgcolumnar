@@ -20,7 +20,8 @@
 #   heap has none.
 # - #2545: a FOR UPDATE that holds a row's tag only on its way to wait for a non-key
 #   UPDATE is not carried to the new version, and a FOR KEY SHARE holder still is. The
-#   UPDATE's wait for such a locker is one the deadlock detector sees (#2552 review).
+#   UPDATE's wait for such a locker, FOR UPDATE or FOR SHARE, is one the deadlock
+#   detector sees (#2552 review).
 # - A prepared transaction keeps its row lock across a restart.
 # - Without preload, a columnar row lock is never taken without the table.
 #
@@ -943,8 +944,10 @@ both1 "a FOR KEY SHARE holder that also holds the row's tag for FOR UPDATE when 
 # pgcolumnar.row_group, waits for it, V queues behind W, and L then reads row_group. The
 # detector puts L ahead of V, and all three finish. Every statement is bounded: W at 15 s,
 # L and V at 25 s, so a stuck W ends first. The VACUUM FULL gives row_group a new
-# relfilenode, which every later arm then runs on. -> "W:<W> L:<L> V:<V>", each ok or its
-# SQLSTATE
+# relfilenode, which every later arm then runs on. STRENGTH is L's lock, UPDATE or SHARE:
+# a FOR SHARE holds the tag in a mode a KeyShare request does not conflict with, so only
+# a wait in the UPDATE's own mode, NoKeyExclusive, is one W really waits in (#2552
+# review, KEYSHAREWAIT). -> "W:<W> L:<L> V:<V>", each ok or its SQLSTATE
 blocked() {	# blocked NAME: yes once rl_NAME waits for a lock, else timeout
 	local i
 	for i in $(seq 1 300); do
@@ -963,15 +966,15 @@ bgt() {	# bgt NAME TIMEOUT SQL: bgw with statement_timeout TIMEOUT
 bgstate() {	# bgstate NAME: the SQLSTATE of rl_NAME's first error, or ok
 	if grep -q '^ERROR' "$W/bg_$1.out"; then sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' "$W/bg_$1.out" | head -1; else echo ok; fi
 }
-vfull() {
-	local am="$1" t l r=""
+vfull() {	# vfull AM [STRENGTH]
+	local am="$1" st="${2:-UPDATE}" t l r=""
 	t="vf${N}_${am:0:1}"
 	fresh "$t" "$am" nokey
 	send a "ROLLBACK;"; send c "ROLLBACK;"
 	send c "BEGIN; SELECT v FROM $t WHERE id = 500 FOR KEY SHARE;"
 	sess_sync c "vfc$N" >/dev/null
 	if [ "$am" = heap ]; then
-		send a "SET statement_timeout = '25s'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
+		send a "SET statement_timeout = '25s'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR $st;"
 		sess_sync a "vfa$N" >/dev/null
 		bgt "vw$N" 15s "UPDATE $t SET v = 7 WHERE id = 1 AND (SELECT count(*) FROM pgcolumnar.row_group) >= 0;"
 		[ "$(blocked "vw$N")" = yes ] || r="$r,W did not wait"
@@ -984,7 +987,7 @@ vfull() {
 		[ "$(held "vw$N")" = yes ] || r="$r,W never paused"
 		send a "SET statement_timeout = '25s'; SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'locker'; BEGIN;"
 		send a "\\echo <<a$N>>"
-		send a "SELECT count(*) FROM (SELECT v FROM $t WHERE id = 1 FOR UPDATE) s;"
+		send a "SELECT count(*) FROM (SELECT v FROM $t WHERE id = 1 FOR $st) s;"
 		[ "$(held a)" = yes ] || r="$r,L never paused"
 		bgt "vv$N" 25s "VACUUM FULL pgcolumnar.row_group;"
 		[ "$(blocked "vv$N")" = yes ] || r="$r,V did not wait"
@@ -1001,6 +1004,7 @@ vfull() {
 	echo "W:$(bgstate "vw$N") L:${l%%:*} V:$(bgstate "vv$N")$r"
 }
 both1 "a non-key UPDATE that waits for a FOR UPDATE to give the row's tag back does not hang when the locker then queues for a catalog lock behind a VACUUM FULL that waits for the UPDATE: W, L and V all finish" "W:ok L:ok V:ok" vfull
+both1 "a non-key UPDATE that waits for a FOR SHARE to give the row's tag back does not hang when the locker then queues for a catalog lock behind a VACUUM FULL that waits for the UPDATE: W, L and V all finish" "W:ok L:ok V:ok" vfull SHARE
 # finding 5: nothing pruned row_lock_record or row_forward. L's FOR KEY SHARE on row 5 is
 # carried by W's non-key UPDATE, and a second non-key UPDATE no one holds writes pointers.
 # After L ends, VACUUM must leave neither table a row for the storage.
