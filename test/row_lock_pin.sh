@@ -313,16 +313,19 @@ check "a FOR KEY SHARE that followed a non-key UPDATE's new version while it was
 # -> "hold:<a in the follow's hold, or - on heap> rw:<row 1 moved|stayed> a:<a's outcome>
 #     spin:<a's storage pins> tags:<a's row tags> del:<DELETE> [orphans:<child rows without a parent>]"
 followcheck() {
-	local t="$1" am="$2" verb="$3" fk="${4:-}" h="-" rw ao sp tg d c0 o=""
+	local t="$1" am="$2" verb="$3" fk="${4:-}" iso="${5:-}" h="-" rw ao sp tg d c0 o="" beg="BEGIN;"
+	[ "$iso" = rr ] && beg="BEGIN ISOLATION LEVEL REPEATABLE READ;"
 	fresh "$t" "$am"
 	[ "$fk" = fk ] && psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null
 	send b "BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 10;"
 	sess_sync b "${t}b" >/dev/null
 	send a "\\echo <<${t}a>>"
 	if [ "$fk" = fk ]; then
-		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; INSERT INTO ${t}_c VALUES (1);"
+		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin'; $beg INSERT INTO ${t}_c VALUES (1);"
+	elif [ "$am:$iso" = heap:rr ]; then
+		send a "$beg DECLARE ${t}k CURSOR FOR SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	else
-		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin'; $beg SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	fi
 	if [ "$am" = pgcolumnar ]; then h="$(in_hold_tags a 2)"; else sess_sync a "${t}a1" >/dev/null; fi
 	send b "COMMIT;"
@@ -335,6 +338,7 @@ followcheck() {
 		*:recluster) qt "SELECT pgcolumnar.recluster('$t', 'v', 'id')" >/dev/null ;;
 	esac
 	[ "$(ctid $t 1)" = "$c0" ] && rw=stayed || rw=moved
+	[ "$am:$iso" = heap:rr ] && [ "$fk" != fk ] && send a "FETCH ${t}k;"
 	sess_sync a "${t}a2" >/dev/null
 	ao="$(since a "${t}a")"
 	sp="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_a' AND l.locktype = 'advisory' AND l.objsubid = 117")"
@@ -355,6 +359,24 @@ check "heap control: a child INSERT whose foreign-key check followed an open non
 	"$(followcheck fchk heap - fk)" "hold:- rw:moved a:ok spin:0 tags:0 del:55P03 orphans:0"
 check "a child INSERT whose foreign-key check paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version succeeds at READ COMMITTED, and a DELETE of the parent waits" \
 	"$(followcheck fck pgcolumnar compact_rewrite fk)" "hold:yes rw:moved a:ok spin:0 tags:2 del:55P03 orphans:0"
+
+# The same at REPEATABLE READ (#2550 review, #2523): the lock has no FIND_LAST_VERSION.
+# A rewrite is not a change to the row, so the follow goes on through the rewrite's map
+# as at READ COMMITTED (FOLLOWMAPFLAG). Heap has no hold point, so its control declares
+# a cursor for the lock in a's REPEATABLE READ transaction while b is open and fetches
+# it after b commits and a non-key UPDATE, the rewrite's stand-in, moves the new version:
+# heap locks the version a's snapshot sees and follows the chain past both UPDATEs.
+# Heap's child INSERT takes its check's lock at once, as at READ COMMITTED.
+check "heap control: a FOR KEY SHARE at REPEATABLE READ, from a cursor declared while a non-key UPDATE is open and fetched after it commits and another non-key UPDATE moves the new version, is granted, and a DELETE waits" \
+	"$(followcheck fchrr heap - - rr)" "hold:- rw:moved a:ok:0 spin:0 tags:0 del:55P03"
+check "a FOR KEY SHARE at REPEATABLE READ paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version follows the rewrite's map and is granted, and a DELETE waits" \
+	"$(followcheck fcrr pgcolumnar compact_rewrite - rr)" "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03"
+check "a FOR KEY SHARE at REPEATABLE READ paused between the follow's tag and its pin while the writer commits and recluster moves the new version follows the rewrite's map and is granted, and a DELETE waits" \
+	"$(followcheck fcrrr pgcolumnar recluster - rr)" "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03"
+check "heap control: a child INSERT at REPEATABLE READ whose foreign-key check followed an open non-key UPDATE succeeds, and a DELETE of the parent waits after the UPDATE commits and another non-key UPDATE moves the new version" \
+	"$(followcheck fchkrr heap - fk rr)" "hold:- rw:moved a:ok spin:0 tags:0 del:55P03 orphans:0"
+check "a child INSERT at REPEATABLE READ whose foreign-key check paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version succeeds, and a DELETE of the parent waits" \
+	"$(followcheck fckrr pgcolumnar compact_rewrite fk rr)" "hold:yes rw:moved a:ok spin:0 tags:2 del:55P03 orphans:0"
 
 # Two hops. b's non-key UPDATE of row 1 is open, and a pauses at the follow's pin on the
 # new version. b commits, and c updates that version's non-key column and stays open, so

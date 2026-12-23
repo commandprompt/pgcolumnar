@@ -1263,6 +1263,20 @@ true until the next version shipped.
   pin on every version (#2511).
 
 ### Fixed
+- At REPEATABLE READ and SERIALIZABLE, `SELECT ... FOR KEY SHARE` of a row an
+  online rewrite (`compact_rewrite`, `recluster`, `merge_small_groups`) moved
+  after the snapshot failed with `40001`, and so did a child `INSERT`, whose
+  foreign-key check takes that lock (#2523). A rewrite is not a change to the
+  row, and heap grants this lock behind a non-key `UPDATE`. Columnar now follows
+  the rewrite's map to the moved row, locks it there, and returns the row the
+  snapshot sees. Another session's `DELETE` or key `UPDATE` of the moved row
+  waits. So does a chain of a non-key `UPDATE` and a rewrite, in either order,
+  and a lock that follows another transaction's non-key `UPDATE` to the new
+  version while a rewrite moves that version, as at READ COMMITTED (#2522).
+  A stronger lock mode, or an `UPDATE` or `DELETE` of the moved row, still
+  gives `40001`. Heap gives that only after another session's `UPDATE` of the
+  row, so a rewrite with no such change can cause it on columnar only (see
+  `docs/limitations.md`).
 - A `SELECT ... FOR UPDATE` and a `DELETE` of the same row no longer deadlock
   (`40P01`) behind a non-key `UPDATE` of that row (#2545). Heap has no such
   deadlock. A row lock stronger than `FOR KEY SHARE` that took the row's lock tag

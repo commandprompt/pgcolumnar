@@ -1156,15 +1156,17 @@ lock fails with `0A000`.
   Another open transaction runs a non-key `UPDATE` on a row and then deletes it.
   `FOR KEY SHARE SKIP LOCKED` follows to the new version and skips the row.
   Heap waits in the update chain instead (#2425).
-- **At REPEATABLE READ, an online rewrite can move a row a later lock needs.**
-  The rewrites are `compact_rewrite`, `recluster`, `merge_small_groups` and the
-  maintenance daemon. A row lock keeps a rewrite off the row's row group. But a
-  lock that starts after the rewrite commits finds the row gone from its old
-  place. Each later lock of a moved row gets `40001` for the rest of the
-  transaction. That includes the foreign-key check of a child `INSERT`. Heap's
-  foreign-key checks do not fail here. It also includes `FOR KEY SHARE`, which heap
-  grants, because a rewrite does not change the row (#2523). At READ COMMITTED the
-  lock follows the row to its new place, as on heap (#2425).
+- **At REPEATABLE READ, a row an online rewrite moved can give `40001`.** The
+  rewrites are `compact_rewrite`, `recluster`, `merge_small_groups` and the
+  maintenance daemon. A rewrite that commits after the transaction's snapshot
+  moves the row from its old place. Then `FOR SHARE`, `FOR NO KEY UPDATE` and
+  `FOR UPDATE` of the row get `40001`, and so do an `UPDATE` and a `DELETE` of
+  it. The same holds at SERIALIZABLE. Heap gives `40001` there only after
+  another session's `UPDATE` of the row. On columnar the maintenance daemon can
+  cause it when no session changed the row. Retry the transaction on `40001`.
+  `FOR KEY SHARE` and the foreign-key check of a child `INSERT` succeed, as on
+  heap (#2523). At READ COMMITTED these locks and writes follow the row to its
+  new place, as on heap (#2425).
 - **`xmax` of a locked row reads 0.** Heap shows the locking transaction's id.
   An `UPDATE` by the transaction that locked the row gives the new version that
   transaction's id, as on heap. So `RETURNING (xmax = 0)` after `ON CONFLICT DO
