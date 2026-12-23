@@ -774,7 +774,12 @@ true until the next version shipped.
   rewrite now sorts the map by placing each row at its old row
   number, not with `qsort`. It finds each group's part by binary search. It
   stores the map's arrays out of line uncompressed, where pglz took most of the
-  time, and builds them in place.
+  time, and builds them in place. `row_forward` also holds the pointers a
+  user's `UPDATE` writes, so they are no longer compressed either: a
+  whole-table `UPDATE` of 1M rows is about 26% faster (median 4407 ms down to
+  3245 ms, 9 runs each, PG 18). The cost is disk space until lazy VACUUM
+  prunes the rows: the map of 1M reclustered rows takes 12.0 MB, up from
+  8.4 MB, and the pointers of a 1M-row `UPDATE` 12.0 MB, up from 7.3 MB.
 - **Each session caches a table's storage id (#2518).** So a bulk `DELETE` is
   about a fifth faster. Every write looked up the storage id by reading the
   table's metapage through the buffer manager, several times for each row.
@@ -1266,6 +1271,16 @@ true until the next version shipped.
   group's pin until it commits, and the rewrite skips that group until then, as
   it skips a group a row lock holds. Past `pgcolumnar.row_lock_buckets` groups in
   one transaction, the writer pins the whole table instead.
+- At READ COMMITTED, a `FOR KEY SHARE` lock that follows another transaction's
+  non-key `UPDATE` to the row's new version now follows an online rewrite's
+  record of where that version went, when `compact_rewrite` or `recluster`
+  moved it while the lock was part-way along the chain (#2522). It locks the
+  moved row and is granted, as heap locks the version in place. Before, it
+  raised `40001` ("columnar: could not serialize access due to concurrent
+  update or delete of the same row"). A child `INSERT`'s foreign-key check of
+  such a row raised it too, and now succeeds. The window was narrow. Five arms
+  in `test/row_lock_pin.sh` and `test/pytest/test_row_lock_pin.py`, two of
+  them heap controls.
 - A READ COMMITTED `SELECT ... FOR UPDATE` (or another lock mode) that found its
   row deleted returned no row, as heap does, but kept its row tag and its row
   group's pin on the deleted version until it committed (#2520). Heap holds no

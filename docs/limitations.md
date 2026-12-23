@@ -1165,13 +1165,6 @@ lock fails with `0A000`.
   foreign-key checks do not fail here. It also includes `FOR KEY SHARE`, which heap
   grants, because a rewrite does not change the row (#2523). At READ COMMITTED the
   lock follows the row to its new place, as on heap (#2425).
-- **A `FOR KEY SHARE` follow can get `40001` from a rewrite.** At READ
-  COMMITTED, `FOR KEY SHARE` follows another transaction's non-key `UPDATE` to
-  the row's new version. If an online rewrite moves that version while the lock
-  is part-way along the chain, the lock gets `40001`. It
-  does not follow the rewrite's record of where the row went, as the other READ
-  COMMITTED locks do. Heap has no such case. The window is narrow. Retry the
-  transaction (#2522).
 - **`xmax` of a locked row reads 0.** Heap shows the locking transaction's id.
   An `UPDATE` by the transaction that locked the row gives the new version that
   transaction's id, as on heap. So `RETURNING (xmax = 0)` after `ON CONFLICT DO

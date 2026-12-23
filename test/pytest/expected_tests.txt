@@ -3332,8 +3332,7 @@ guard_tests 973
 # restated by jdatcmd onto 19e80c7f: 11462 + 5 (this branch's tests) = 11467.
 # restated by jdatcmd onto 50da91cf: 11467 + 49 (this branch's tests) = 11516.
 # restated by jdatcmd onto ecfb4af7: 11516 + 16 (this branch's tests) = 11532.
-# #2543 (OffgridwithJD): 11461 + 24 (test_writer_group_pin.py) = 11485.
-# #2543 pin memory: 11485 + 8 (test_writer_group_pin.py: the ROLLBACK TO SAVEPOINT, released savepoint and second-transaction arms, with heap controls) = 11493.
-# #2546 review: 11493 + 3 (test_writer_group_pin.py: the second table in the same group number, its skip, and heap's control) = 11496.
-# merge of main 1033c7ba into #2546: 11532 + 35 (test_writer_group_pin.py) = 11567.
-cluster_tests 11567
+# restated by jdatcmd onto 21f1460c: 11532 + 4 (this branch's tests) = 11536.
+# restated by jdatcmd onto 5875a0de: 11536 + 2 (this branch's tests) = 11538.
+# restated by jdatcmd onto 7da3512a: 11538 + 35 (this branch's tests) = 11573.
+cluster_tests 11573
