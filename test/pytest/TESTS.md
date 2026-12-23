@@ -21025,9 +21025,9 @@ Red on the base (`f1a67b3c`, PG 18 debug), the same in both harnesses: 14 of 24 
 
 ## 469. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works
 
-The twin of `test/publication_all_tables.sh`, with the same 32 check names (#2563). A `FOR ALL TABLES` publication covers the extension's own catalog tables, and core refuses an UPDATE or DELETE statement on a published table that has no replica identity (55000). `pgcolumnar.options` had none, so `set_options`, `reset_options`, `ALTER TABLE ... SET` and `RESET`, `CREATE TABLE ... WITH` and a partition of a parent with options all failed once the publication existed, and `rebuild_projections` failed on `pgcolumnar.projection_declaration`. The C code's catalog writes are not checked by core and kept working; their arms hold that the fix leaves them working. Every catalog with a unique index on NOT NULL columns now uses it as its replica identity. The publication lives in a private database, and is dropped with it.
+The twin of `test/publication_all_tables.sh`, with the same 43 check names (#2563). A `FOR ALL TABLES` publication covers the extension's own catalog tables, and core refuses an UPDATE or DELETE statement on a published table that has no replica identity (55000). `pgcolumnar.options` had none, so `set_options`, `reset_options`, `ALTER TABLE ... SET` and `RESET`, `CREATE TABLE ... WITH` and a partition of a parent with options all failed once the publication existed, and `rebuild_projections` failed on `pgcolumnar.projection_declaration`. `refresh_rollup` failed on the rollup's partials table, which `create_rollup` makes in the source's schema; that table now gets replica identity `FULL`. The rollup arms check the rollup's rows after each refresh, for a rollup made before the publication and one made under it. The C code's catalog writes are not checked by core and kept working; their arms hold that the fix leaves them working. Every catalog with a unique index on NOT NULL columns now uses it as its replica identity. The publication lives in a private database, and is dropped with it.
 
-Red on the base (`1132b754`, PG 18 debug), the same checks in both harnesses: 19 of 32 pass and 13 fail. They are the eight option writes and `rebuild_projections` (each 55000), the partition of a pgcolumnar parent (its parent fails with 55000), and the three catalog arms. The C-write arms, the maintenance verbs and the heap controls pass on the base.
+Red on the base (`1132b754`, PG 18 debug), the same checks in both harnesses: 23 of 43 pass and 20 fail. They are the eight option writes and `rebuild_projections` (each 55000), the partition of a pgcolumnar parent (its parent fails with 55000), the five refreshes (55000 on the partials table), the partials identity, `rebase_rollup` (whose want follows the refreshes), and the three catalog arms. The C-write arms, the renames, the maintenance verbs, `create_rollup` and the heap controls pass on the base.
 
 Mutants of the fix, PG 18 debug, each in its own tree with the new tests. The same checks are red in both harnesses:
 
@@ -21037,6 +21037,7 @@ Mutants of the fix, PG 18 debug, each in its own tree with the new tests. The sa
 | `NOOPTIONS` | the `options` identity dropped from both scripts | the same 12 here; `native_upgrade_converge` passes |
 | `NOPROJDECL` | the `projection_declaration` identity dropped from both scripts | 4: `rebuild_projections` and the three catalog arms |
 | `NODELVEC` | the `delete_vector` identity dropped from both scripts | 2: the two catalog arms over every catalog with a unique index |
+| `NOROLLUPID` | `create_rollup` without `REPLICA IDENTITY FULL` on the partials table | 7: the five refreshes, the partials identity and `rebase_rollup` |
 
 ### Every test
 
