@@ -143,6 +143,8 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"rewritten", PGCOLUMNAR_COUNT_HOLD_REWRITTEN, false},
 	{"retake", PGCOLUMNAR_COUNT_HOLD_RETAKE, false},
 	{"refused", PGCOLUMNAR_COUNT_HOLD_REFUSED, false},
+	{"premark", PGCOLUMNAR_COUNT_HOLD_PREMARK, false},
+	{"pretag", PGCOLUMNAR_COUNT_HOLD_PRETAG, false},
 	{"capture", PGCOLUMNAR_COUNT_HOLD_CAPTURE, false},
 	{NULL, 0, false}
 };
@@ -3899,7 +3901,9 @@ static bool pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber
  *		command is a later one (a BEFORE trigger, a volatile function).
  *	E1. Another transaction still writing the row: wait for it.
  *	E2. The row's group pin, taken and given back: it waits out an online
- *		rewrite still open, which holds the pin to its commit.
+ *		rewrite still open, which holds the pin to its commit. The writer
+ *		takes it again to keep, just before its mark (#2543,
+ *		pgcolumnar_pin_mark_group).
  *	E3. A row the latest snapshot no longer shows live: its fate
  *		(pgcolumnar_row_fate) gives TM_Deleted, or TM_Updated with the next
  *		version, the moved-partitions marker, or the row's own tid when no next
@@ -4362,6 +4366,68 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 }
 
 /*
+ * pgcolumnar_pin_mark_group
+ *		#2543: just before a writer marks row in its buffer, pin the group the
+ *		mark goes to, held to commit (PgColumnarRowGroupPinHold). The mark
+ *		takes no lock on the group: the delete lock (class 101) comes only
+ *		with the flush. Without the pin, an online rewrite that started after
+ *		the precheck took the group's delete lock and pin, retired the group
+ *		and committed, and the flush raised 40001 "row group was compacted
+ *		concurrently", for one writer alone at READ COMMITTED. With it, the
+ *		rewrite skips the group, as it skips a group a row lock pins.
+ *
+ *		No read of the group follows the pin (#2546 review). A pin new to the
+ *		transaction may have waited for a rewrite, or come after one
+ *		committed, and the group may be retired since the precheck. The
+ *		liveness read after the mark's publish (#2471, B6) meets that as it
+ *		meets a writer that committed after the precheck: the row is not
+ *		live, so the caller takes its mark back and reports the row's fate.
+ *		One rule, in one place. A row with no committed group is this
+ *		transaction's own, still buffered: nothing to pin.
+ *
+ *		A pin stays once taken. A statement that waited for another writer
+ *		and changed nothing before it marked holds none; a writer that finds
+ *		its row dead after the publish keeps the pin it took, to commit.
+ *
+ *		THE LAST PIN, REMEMBERED. A bulk DELETE marks every row of a group in
+ *		turn, and each asked the lock manager again for a pin this transaction
+ *		held already: +4.7% on a 500k-row DELETE. pin_mark_last names the last
+ *		group pinned here, and a mark in it again skips the call. It names the
+ *		transaction (its local xid), since a transaction's pins end at its
+ *		commit, and the subtransaction: ROLLBACK TO SAVEPOINT releases every
+ *		lock taken since the savepoint, this pin among them, and the savepoint
+ *		then runs as a new subtransaction. A pin taken in a subtransaction that
+ *		commits passes to its parent, which a mark there asks for again once:
+ *		the lock manager answers it is held. Set only once the pin is held, so
+ *		an error in the wait leaves nothing remembered.
+ */
+static struct
+{
+	LocalTransactionId lxid;
+	SubTransactionId subid;
+	uint64		storageId;
+	uint64		group;
+}			pin_mark_last = {InvalidLocalTransactionId, InvalidSubTransactionId, 0, 0};
+
+static void
+pgcolumnar_pin_mark_group(Relation rel, uint64 storageId, uint64 row)
+{
+	uint64		group;
+
+	if (!PgColumnarDeleteVectorGroupOf(rel, storageId, row, &group))
+		return;
+	if (pin_mark_last.lxid == PGC_TAM_MY_LXID &&
+		pin_mark_last.subid == GetCurrentSubTransactionId() &&
+		pin_mark_last.storageId == storageId && pin_mark_last.group == group)
+		return;
+	PgColumnarRowGroupPinHold(storageId, group);
+	pin_mark_last.lxid = PGC_TAM_MY_LXID;
+	pin_mark_last.subid = GetCurrentSubTransactionId();
+	pin_mark_last.storageId = storageId;
+	pin_mark_last.group = group;
+}
+
+/*
  * pgcolumnar_tuple_delete
  *		Mark the row addressed by tid as deleted in the delete vector (spec 9). The
  *		stripe is not rewritten. The tid is the synthetic item pointer the scan
@@ -4421,6 +4487,10 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 
 		/* after the waits, before the write, as heap_delete does (#2498) */
 		pgcolumnar_serializable_conflict_in(rel, tid);
+
+		/* #2543: the group's pin, held to commit, before the mark */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
+		pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), rowNumber);
 
 		PgColumnarMarkRowDeleted(rel, rowNumber, cid, kind);
 
@@ -4573,6 +4643,10 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 			pgcolumnar_update_changes_key(rel, oldRowNumber, slot);
 		*lockmode = keyUpdate ? LockTupleExclusive : LockTupleNoKeyExclusive;
 		markKind = keyUpdate ? PGCOLUMNAR_ROW_MARK_UPDATE : PGCOLUMNAR_ROW_MARK_NOKEY;
+
+		/* #2543: the group's pin, held to commit, before the mark */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
+		pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), oldRowNumber);
 
 		PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, markKind);
 
@@ -5036,6 +5110,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 	{
 		TM_Result	r;
 		uint8		fresh;
+		bool		pinHeld;
 		TransactionId xwait;
 		uint8		kind;
 
@@ -5077,7 +5152,8 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		}
 		r = PgColumnarRowGroupPinTaken(rel, forward, mode, wait_policy, &fresh,
 									   &pins[npins]);
-		if (pins[npins].held)
+		pinHeld = pins[npins].held;
+		if (pinHeld)
 			npins++;
 		if (fresh != 0)
 		{
@@ -5101,6 +5177,35 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		/* step 5 review B2: then checked, as the first row is (D2) */
 		if (!pgcolumnar_version_in_place(rel, storageId, forward, writer))
 		{
+			uint64		moved = 0;
+
+			/*
+			 * #2522: an online rewrite moved the version before the pin. Under
+			 * READ COMMITTED the follow goes on to the row the rewrite's map
+			 * names, as the first row's lock does (#2425 M): it is the same
+			 * version, so heap's chain walk would lock it in place. What this
+			 * call took on the retired row number goes now, its tag and its
+			 * pin (a storage pin, as no group holds that number), as heap
+			 * holds nothing on a version it does not lock. writer stays: it
+			 * wrote the moved row's contents too.
+			 */
+			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0 &&
+				pgcolumnar_row_fate(storageId, forward,
+									PGCOLUMNAR_ROW_MARK_UNKNOWN,
+									&moved) == PGCOLUMNAR_ROW_MARK_REWRITTEN &&
+				moved != 0)
+			{
+				if (pinHeld)
+					PgColumnarRowGroupPinGiveBack(&pins[--npins]);
+				if (ntaken > 0 && taken[ntaken - 1].row == forward)
+				{
+					ntaken--;
+					PgColumnarRowTagRelease(rel, forward, mode,
+											taken[ntaken].fresh);
+				}
+				forward = moved;
+				continue;
+			}
 			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
@@ -5262,6 +5367,22 @@ handback:
 	}
 
 done:
+
+	/*
+	 * #2520: a version found deleted ends the chain, and the lock holds
+	 * nothing on the versions it passed, as heap's chain walk holds nothing
+	 * when it fails on one: their fresh tags and their group pins go now.
+	 */
+	if (result == TM_Deleted)
+	{
+		int			i;
+
+		for (i = 0; i < ntaken; i++)
+			PgColumnarRowTagRelease(rel, taken[i].row, mode, taken[i].fresh);
+		for (i = 0; i < npins; i++)
+			PgColumnarRowGroupPinGiveBack(&pins[i]);
+	}
+
 	/* step 4 approval, nit 1: every return frees the list of fresh tags */
 	if (taken != NULL)
 		pfree(taken);
@@ -5292,6 +5413,35 @@ pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber, CommandId 
 {
 	return PgColumnarDeleteVectorBufferedMarkCid(rel, rowNumber, cid) ||
 		PgColumnarCidMarkCid(storageId, rowNumber, cid);
+}
+
+/*
+ * pgcolumnar_deleted_give_back
+ *		#2520: a lock that finds its version deleted returns TM_Deleted and
+ *		holds nothing on it, as heap holds no tuple lock on a row it finds
+ *		deleted. So it gives back the tag it took fresh on the version and the
+ *		group pin it took, as the follow gives back a dead version's (#2425),
+ *		and any pins a hand-back passed it (#2515).
+ */
+static TM_Result
+pgcolumnar_deleted_give_back(Relation rel, uint64 rowNumber, LockTupleMode mode,
+							 uint8 fresh, PgColumnarPinTaken *pinTaken,
+							 PgColumnarPinTaken **handPins, int *nHandPins)
+{
+	if (fresh != 0)
+		PgColumnarRowTagRelease(rel, rowNumber, mode, fresh);
+	PgColumnarRowGroupPinGiveBack(pinTaken);
+	if (*handPins != NULL)
+	{
+		int			i;
+
+		for (i = 0; i < *nHandPins; i++)
+			PgColumnarRowGroupPinGiveBack(&(*handPins)[i]);
+		pfree(*handPins);
+		*handPins = NULL;
+		*nHandPins = 0;
+	}
+	return TM_Deleted;
 }
 
 static TM_Result
@@ -5357,6 +5507,8 @@ next_version:
 	 */
 	(void) GetCurrentTransactionId();
 
+	/* a test pauses here, before the tag (#2520) */
+	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PRETAG);
 	result = PgColumnarRowTagLock(rel, rowNumber, mode, wait_policy, &fresh);
 	if (result != TM_Ok)
 		return result;
@@ -5544,8 +5696,40 @@ next_version:
 		deadRow = rowNumber;
 		goto follow_chain;
 	}
+
+	/*
+	 * #2526: at REPEATABLE READ and SERIALIZABLE a FOR KEY SHARE, as a foreign
+	 * key check takes, of a row a committed UPDATE that changed no key column
+	 * replaced. The two do not conflict, so heap_lock_tuple locks the version
+	 * the caller's snapshot sees and returns it, and carries the lock to the
+	 * newer versions (heap_lock_updated_tuple), so a later DELETE or key
+	 * UPDATE of them waits for this transaction. Do the same: keep the tag and
+	 * pin on this version, follow to the new one as for an open non-key UPDATE
+	 * (K2), and fill the slot from the caller's snapshot below. A key UPDATE,
+	 * a DELETE, a move or a stronger mode still fails.
+	 */
+	if (!live && mode == LockTupleKeyShare)
+	{
+		uint64		next;
+
+		if (pgcolumnar_row_fate(storageId, rowNumber, kind, &next) ==
+			PGCOLUMNAR_ROW_MARK_NOKEY && next != 0)
+		{
+			live = true;
+			follow = true;
+			forward = next;
+			followWriter = InvalidTransactionId;	/* committed */
+		}
+	}
 	if (!live)
-		return pgcolumnar_gone_result(storageId, rowNumber, kind, flags, tmfd);
+	{
+		result = pgcolumnar_gone_result(storageId, rowNumber, kind, flags, tmfd);
+		if (result == TM_Deleted)	/* #2520 */
+			return pgcolumnar_deleted_give_back(rel, rowNumber, mode, fresh,
+												&pinTaken, &handPins,
+												&nHandPins);
+		return result;
+	}
 
 	if (follow)
 	{
@@ -5565,6 +5749,15 @@ next_version:
 			deadRow = restart;
 			goto follow_chain;
 		}
+		/*
+		 * #2520: a later version the follow found deleted. The follow gave
+		 * back what it took on the versions it passed; this gives back the
+		 * first row's.
+		 */
+		if (result == TM_Deleted)
+			return pgcolumnar_deleted_give_back(rel, rowNumber, mode, fresh,
+												&pinTaken, &handPins,
+												&nHandPins);
 		if (result != TM_Ok)
 		{
 			/* SKIP LOCKED: a skipped row must not stay locked */
@@ -5607,8 +5800,11 @@ follow_chain:
 											   : PGCOLUMNAR_ROW_MARK_UNKNOWN,
 											   &next);
 
+		/* #2520: nothing stays on a deleted version, as on heap */
 		if (fate == PGCOLUMNAR_ROW_MARK_DELETE)
-			return TM_Deleted;
+			return pgcolumnar_deleted_give_back(rel, rowNumber, mode, fresh,
+												&pinTaken, &handPins,
+												&nHandPins);
 		if (fate == PGCOLUMNAR_ROW_MARK_MOVE)
 			ereport(ERROR,
 					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
@@ -9783,7 +9979,7 @@ _PG_init(void)
 
 	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
 							 "Dev/test: the step 4d, step 5, #2461 or gate point that pauses for row_lock_hold_ms.",
-							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again. refused: a DELETE or UPDATE whose publish another writer's mark refused, before it looks that mark up. capture: a non-key UPDATE reading the old row's tag holders, before its first read and between its reads.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again. refused: a DELETE or UPDATE whose publish another writer's mark refused, before it looks that mark up. premark: a DELETE or UPDATE after its check found the row live, before it pins the row's group to mark it. pretag: a row lock before it takes the row's tag. capture: a non-key UPDATE reading the old row's tag holders, before its first read and between its reads.",
 							 &pgcolumnar_row_lock_count_hold,
 							 PGCOLUMNAR_COUNT_HOLD_NONE,
 							 pgcolumnar_count_hold_options,

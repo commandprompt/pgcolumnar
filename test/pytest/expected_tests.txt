@@ -3329,6 +3329,11 @@ guard_tests 973
 # #2471 review B5, B6, E4NOBUCKET: 11443 + 18 (test_rc_follow.py: three refused-publish holder arms, four commit-window
 # arms and two bucket give-back arms, each with heap's control) = 11461. Collected: 12434 - 973 guard tests.
 # #2524 (MBOUND): 11461 + 1 (test_rc_follow.py: the map's arrays as SQL builds them) = 11462.
-# #2545 (OffgridwithJD): 11462 + 6 (test_row_locking_conc.py: the transient, transient2 and mixedcap arms, each with heap's control) = 11468. Collected: 12441 - 973 guard tests.
-# #2552 review (OffgridwithJD): 11468 + 2 (test_row_locking_conc.py: the vfull arm and heap's control) = 11470. Collected: 12443 - 973 guard tests.
-cluster_tests 11470
+# restated by jdatcmd onto 19e80c7f: 11462 + 5 (this branch's tests) = 11467.
+# restated by jdatcmd onto 50da91cf: 11467 + 49 (this branch's tests) = 11516.
+# restated by jdatcmd onto ecfb4af7: 11516 + 16 (this branch's tests) = 11532.
+# restated by jdatcmd onto 21f1460c: 11532 + 4 (this branch's tests) = 11536.
+# restated by jdatcmd onto 5875a0de: 11536 + 2 (this branch's tests) = 11538.
+# restated by jdatcmd onto 7da3512a: 11538 + 35 (this branch's tests) = 11573.
+# restated by jdatcmd onto bdad979c: 11573 + 8 (this branch's tests) = 11581.
+cluster_tests 11581

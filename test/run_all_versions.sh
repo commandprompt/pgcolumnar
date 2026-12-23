@@ -385,6 +385,7 @@ SUITES=(
 	row_locking_conc
 	row_number_giveback
 	row_triggers
+	rr_key_share
 	savepoint_flush
 	scan_decode_cost
 	scan_direction
@@ -442,6 +443,7 @@ SUITES=(
 	wide_table_projection
 	write_fsst_compressed
 	write_minmax_fastpath
+	writer_group_pin
 	zlib_optional
 	zonemap_boundaries
 	zonemap_cost

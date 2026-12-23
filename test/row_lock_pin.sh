@@ -292,35 +292,69 @@ followbuf() {
 check "a FOR KEY SHARE that followed a non-key UPDATE's new version while it was still buffered keeps a rewrite off it, and a DELETE of it waits" \
 	"$(followbuf)" "hold:yes a:ok:0 spin:1 bstill:1 rw:0 del:55P03"
 
-# ---- the follow pins, then checks (step 5 review, B2) ------------------------------------
-# b's non-key UPDATE of rows 1..10 is open. a takes FOR KEY SHARE on row 1 and pauses at
-# the pin hold twice: before row 1's pin, then before the follow's pin on row 1's new
-# version. The premise picks the second: a holds both tags. Meanwhile b commits, rows
-# 2..10 are deleted, and compact_rewrite moves the new version. a must not keep a lock on
-# a row number the rewrite retired: it gets 40001, so its transaction ends, and a DELETE
-# of row 1 then goes through (FOLLOWNOCHECK).
-# -> "hold:<a in the follow's hold> rw:<groups rewritten> a:<a's outcome> del:<DELETE>"
+# ---- the follow pins, then checks (step 5 review, B2; #2522) ------------------------------
+# b's non-key UPDATE of rows 1..10 is open. a locks row 1 FOR KEY SHARE, or a child
+# INSERT's foreign-key check does, and pauses at the pin hold twice: before row 1's pin,
+# then before the follow's pin on row 1's new version. The premise picks the second: a
+# holds both tags. Meanwhile b commits, rows 2..10 are deleted, and an online rewrite,
+# compact_rewrite or recluster, moves the new version. merge_small_groups cannot: it
+# moves only a group committed before every running snapshot, and a's statement took its
+# snapshot before b committed. a must not keep a lock on the row number the rewrite
+# retired (FOLLOWNOCHECK). Since #2522 it follows the rewrite's map to the moved
+# version, as heap's chain walk locks the version in place, and is granted: a DELETE of
+# row 1 then waits for a (FOLLOWMAP40001). Heap's control is a non-key UPDATE of row 1 in
+# the rewrite's place, which moves the row to a new version too. Heap has no hold point,
+# so its "hold" is "-", and b commits once a's statement has returned.
+# a gives back what it took on the retired row number, a storage pin (class 117) since no
+# group holds that number, so a holds none once granted (FOLLOWMAPKEEPSPIN), and the
+# fresh row tag it took on that number (FOLLOWMAPKEEPTAG): a holds two row tags (class
+# 114), row 1's and the moved row's, where keeping the retired one makes three. Heap
+# takes no advisory locks, so its counts are 0.
+# -> "hold:<a in the follow's hold, or - on heap> rw:<row 1 moved|stayed> a:<a's outcome>
+#     spin:<a's storage pins> tags:<a's row tags> del:<DELETE> [orphans:<child rows without a parent>]"
 followcheck() {
-	local t="fc" h rw ao d
-	fresh "$t"
+	local t="$1" am="$2" verb="$3" fk="${4:-}" h="-" rw ao sp tg d c0 o=""
+	fresh "$t" "$am"
+	[ "$fk" = fk ] && psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null
 	send b "BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 10;"
-	sess_sync b "fcb" >/dev/null
-	send a "\\echo <<fca>>"
-	send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
-	h="$(in_hold_tags a 2)"
+	sess_sync b "${t}b" >/dev/null
+	send a "\\echo <<${t}a>>"
+	if [ "$fk" = fk ]; then
+		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; INSERT INTO ${t}_c VALUES (1);"
+	else
+		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	fi
+	if [ "$am" = pgcolumnar ]; then h="$(in_hold_tags a 2)"; else sess_sync a "${t}a1" >/dev/null; fi
 	send b "COMMIT;"
-	sess_sync b "fcb2" >/dev/null
+	sess_sync b "${t}b2" >/dev/null
 	q "DELETE FROM $t WHERE id BETWEEN 2 AND 10" >/dev/null
-	rw="$(qt "SELECT pgcolumnar.compact_rewrite('$t', 0.0)")"
-	sess_sync a "fca2" >/dev/null
-	ao="$(since a "fca")"
+	c0="$(ctid $t 1)"
+	case "$am:$verb" in
+		heap:*) q "UPDATE $t SET v = v WHERE id = 1" >/dev/null ;;
+		*:compact_rewrite) qt "SELECT pgcolumnar.compact_rewrite('$t', 0.0)" >/dev/null ;;
+		*:recluster) qt "SELECT pgcolumnar.recluster('$t', 'v', 'id')" >/dev/null ;;
+	esac
+	[ "$(ctid $t 1)" = "$c0" ] && rw=stayed || rw=moved
+	sess_sync a "${t}a2" >/dev/null
+	ao="$(since a "${t}a")"
+	sp="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_a' AND l.locktype = 'advisory' AND l.objsubid = 117")"
+	tg="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_a' AND l.locktype = 'advisory' AND l.objsubid = 114")"
 	d="$(q_state "DELETE FROM $t WHERE id = 1")"
 	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
-	sess_sync a "fca3" >/dev/null
-	echo "hold:$h rw:$rw a:$ao del:$d"
+	sess_sync a "${t}a3" >/dev/null
+	[ "$fk" = fk ] && o=" orphans:$(q "SELECT count(*) FROM ${t}_c c WHERE NOT EXISTS (SELECT 1 FROM $t p WHERE p.id = c.pid)")"
+	echo "hold:$h rw:$rw a:$ao spin:$sp tags:$tg del:$d$o"
 }
-check "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version gets 40001 at READ COMMITTED" \
-	"$(followcheck)" "hold:yes rw:1 a:40001 del:ok"
+check "heap control: a FOR KEY SHARE that followed an open non-key UPDATE is granted, and a DELETE waits after the UPDATE commits and another non-key UPDATE moves the new version" \
+	"$(followcheck fch heap -)" "hold:- rw:moved a:ok:0 spin:0 tags:0 del:55P03"
+check "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version follows the rewrite's map and is granted at READ COMMITTED, and a DELETE waits" \
+	"$(followcheck fc pgcolumnar compact_rewrite)" "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03"
+check "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and recluster moves the new version follows the rewrite's map and is granted at READ COMMITTED, and a DELETE waits" \
+	"$(followcheck fcr pgcolumnar recluster)" "hold:yes rw:moved a:ok:0 spin:0 tags:2 del:55P03"
+check "heap control: a child INSERT whose foreign-key check followed an open non-key UPDATE succeeds, and a DELETE of the parent waits after the UPDATE commits and another non-key UPDATE moves the new version" \
+	"$(followcheck fchk heap - fk)" "hold:- rw:moved a:ok spin:0 tags:0 del:55P03 orphans:0"
+check "a child INSERT whose foreign-key check paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version succeeds at READ COMMITTED, and a DELETE of the parent waits" \
+	"$(followcheck fck pgcolumnar compact_rewrite fk)" "hold:yes rw:moved a:ok spin:0 tags:2 del:55P03 orphans:0"
 
 # Two hops. b's non-key UPDATE of row 1 is open, and a pauses at the follow's pin on the
 # new version. b commits, and c updates that version's non-key column and stays open, so
@@ -612,14 +646,15 @@ check "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UP
 
 # The same with the writer first. a holds FOR KEY SHARE on row 2000, so a writer tests
 # the row's tag (step 4d). b deletes row 950 and pauses at the test hold, its mark
-# published and its tag test still to come. c's compact_rewrite then rewrites row 950's
-# group and stays open, and a locks row 950 FOR UPDATE and waits for c's pin. When b's
-# pause ends it must not wait for a, which came after it and holds nothing it has a
-# right to: if a kept the tag across its pin wait, b waits on a (KEEPTAGPIN). Given
-# back, b waits for c only.
-# -> "hold:<b paused> rw:<c's rewrite> l:<whom a waits for> w:<whom b waits for> L:<a> W:<b>"
+# published and its tag test still to come. Until #2543 c's compact_rewrite then
+# rewrote row 950's group and stayed open, a locked row 950 FOR UPDATE and waited for
+# c's pin, and b's pause ended waiting for c, not for a (KEEPTAGPIN), then failed with
+# 40001 once c committed. Since #2543 b pins the group before its mark and holds the
+# pin to commit, so c skips the group and holds no pin there, and that state cannot
+# arise. a waits for b, as on heap, and finds the row deleted; b commits.
+# -> "hold:<b paused> rw:<c's rewrite> l:<whom a waits for> L:<a> W:<b>"
 pinwaitfirst() {
-	local t="pwf" h r l w lo wo
+	local t="pwf" h r l lo wo
 	fresh "$t"
 	q "DELETE FROM $t WHERE id BETWEEN 100 AND 900" >/dev/null
 	send a "BEGIN; SELECT v FROM $t WHERE id = 2000 FOR KEY SHARE;"
@@ -634,7 +669,6 @@ pinwaitfirst() {
 	send a "\\echo <<pwfa>>"
 	send a "SELECT id FROM $t WHERE id = 950 FOR UPDATE;"
 	l="$(blocked_by a)"
-	w="$(blocked_by b)"
 	send c "COMMIT;"
 	sess_sync c "pwfc3" >/dev/null
 	sess_sync b "pwfb2" >/dev/null
@@ -645,10 +679,10 @@ pinwaitfirst() {
 	sess_sync a "pwfa3" >/dev/null
 	send b "RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
 	sess_sync b "pwfb3" >/dev/null
-	echo "hold:$h rw:$r l:$l w:$w L:$lo W:$wo"
+	echo "hold:$h rw:$r l:$l L:$lo W:$wo"
 }
-check "a writer paused between its publish and its tag test waits for the rewrite, not for a FOR UPDATE that came later and waits for the rewrite's pin" \
-	"$(pinwaitfirst)" "hold:yes rw:ok:1 l:R w:R L:ok:950 W:40001"
+check "a writer paused between its publish and its tag test keeps its row group's pin: the rewrite beside it skips the group, and a FOR UPDATE that came later waits for the writer and finds the row deleted, with no 40P01" \
+	"$(pinwaitfirst)" "hold:yes rw:ok:0 l:W L:ok W:ok"
 
 # ---- a locker that waits on a writer's xid holds no tag the writer waits on (#2461) ----
 # a holds FOR KEY SHARE on row 2, so a writer of the table tests the row's tag (step 4d).

@@ -774,7 +774,12 @@ true until the next version shipped.
   rewrite now sorts the map by placing each row at its old row
   number, not with `qsort`. It finds each group's part by binary search. It
   stores the map's arrays out of line uncompressed, where pglz took most of the
-  time, and builds them in place.
+  time, and builds them in place. `row_forward` also holds the pointers a
+  user's `UPDATE` writes, so they are no longer compressed either: a
+  whole-table `UPDATE` of 1M rows is about 26% faster (median 4407 ms down to
+  3245 ms, 9 runs each, PG 18). The cost is disk space until lazy VACUUM
+  prunes the rows: the map of 1M reclustered rows takes 12.0 MB, up from
+  8.4 MB, and the pointers of a 1M-row `UPDATE` 12.0 MB, up from 7.3 MB.
 - **Each session caches a table's storage id (#2518).** So a bulk `DELETE` is
   about a fifth faster. Every write looked up the storage id by reading the
   table's metapage through the buffer manager, several times for each row.
@@ -1274,6 +1279,41 @@ true until the next version shipped.
   carries only the transactions that still hold the tag. A `FOR KEY SHARE`
   holder that also asked for a stronger lock is still carried. The test setting
   `pgcolumnar.row_lock_count_hold` gains `capture`.
+- A columnar `UPDATE` or `DELETE` no longer fails with `40001` (`row group was
+  compacted concurrently`) when `pgcolumnar.recluster` or `compact_rewrite` starts
+  after the statement reached its row and commits before the statement ends
+  (#2543). One writer was enough: with `recluster` in a loop, 3 percent of
+  single-row updates failed at READ COMMITTED. The writer now keeps its row
+  group's pin until it commits, and the rewrite skips that group until then, as
+  it skips a group a row lock holds. Past `pgcolumnar.row_lock_buckets` groups in
+  one transaction, the writer pins the whole table instead.
+- At READ COMMITTED, a `FOR KEY SHARE` lock that follows another transaction's
+  non-key `UPDATE` to the row's new version now follows an online rewrite's
+  record of where that version went, when `compact_rewrite` or `recluster`
+  moved it while the lock was part-way along the chain (#2522). It locks the
+  moved row and is granted, as heap locks the version in place. Before, it
+  raised `40001` ("columnar: could not serialize access due to concurrent
+  update or delete of the same row"). A child `INSERT`'s foreign-key check of
+  such a row raised it too, and now succeeds. The window was narrow. Five arms
+  in `test/row_lock_pin.sh` and `test/pytest/test_row_lock_pin.py`, two of
+  them heap controls.
+- A READ COMMITTED `SELECT ... FOR UPDATE` (or another lock mode) that found its
+  row deleted returned no row, as heap does, but kept its row tag and its row
+  group's pin on the deleted version until it committed (#2520). Heap holds no
+  tuple lock there. The kept pin counted against the row-lock budget and kept
+  an online rewrite off that row group. This happened after a plain DELETE,
+  after an UPDATE or a `compact_rewrite` that the lock followed to a version
+  then deleted (#2425), after `FOR KEY SHARE` followed an open non-key UPDATE to
+  a version its writer deleted, and in `INSERT ... ON CONFLICT DO UPDATE`. Every
+  lock that finds its version deleted now gives back the tag and the pin it took
+  on it, as the follow already does for a dead version it passes.
+- At REPEATABLE READ and SERIALIZABLE, `SELECT ... FOR KEY SHARE` of a row
+  another session changed after the snapshot with a committed non-key `UPDATE`
+  failed with `40001`, and so did a child `INSERT`, whose foreign-key check takes
+  that lock (#2526). Heap locks the version the snapshot sees and returns it.
+  Columnar now does the same, and carries the lock to the new version, so
+  another session's `DELETE` or key `UPDATE` of it waits. A key `UPDATE`, a
+  `DELETE` or a stronger lock mode still gives `40001`, as on heap.
 - `pgcolumnar.expire` now retires a row group written before `ALTER TABLE ...
   ADD COLUMN` added the retention column, when the default given there is past the
   retention (#2538). Such a group stores no value for the column, and `expire`
