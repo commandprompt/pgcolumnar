@@ -1272,7 +1272,7 @@ true until the next version shipped.
   its next child `INSERT`, met that mark and waited for the `DELETE`: `40P01`.
   A lock still on its way along the versions could meet it too. Now the writer
   takes its mark back before it waits for a carried lock. It already did so for
-  any other row lock (#2471), and heap waits the same way. Twenty-six arms in
+  any other row lock (#2471), and heap waits the same way. Thirty arms in
   `row_lock_pin` and five in `row_locking_conc`, in both harnesses, compare it
   with heap.
 - A `FOR KEY SHARE` lock that follows another transaction's non-key `UPDATE` to

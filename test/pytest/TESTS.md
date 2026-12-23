@@ -20303,7 +20303,7 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 
 ## 459. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
-The twin of `test/row_lock_pin.sh`, with the same 116 check names (#2095 step 5, #2461, the #2095 gate review, the #2474 review, #2522 and #2523). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
+The twin of `test/row_lock_pin.sh`, with the same 120 check names (#2095 step 5, #2461, the #2095 gate review, the #2474 review, #2522 and #2523). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
 `compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. After each pin the follow checks its version, as the first row does (step 5 review, B2). Once the version's writer has committed, the latest snapshot must show it in a group. No group means a rewrite moved it before the pin, and the follow gets 40001. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
 
@@ -20465,6 +20465,8 @@ Removal proof: without the change to `src/columnar_tableam.c`, PG 18, all 13 pgc
 
 The wait with the mark table full has its arms in section 456.
 
+Two more arms cover a writer's own carried lock (`test_carry_own`, #2558 review). `a` locks row 1 FOR KEY SHARE, and a committed non-key UPDATE carries that lock to the new version. Then `a` deletes the row, or changes its key, and must not wait for itself. SELFCARRIED drops that test from `pgcolumnar_carried_holder`. On a build with assertions the backend then aborts, so both arms and the crash guard fail. Each arm waits for the server first, so the second one fails on its own result.
+
 ### Every test
 
 | test | what it holds |
@@ -20559,6 +20561,7 @@ The wait with the mark table full has its arms in section 456.
 | `test_relock_weaker_vs_esc_heap` | heap control: a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while another session locks 1500 other rows FOR UPDATE |
 | `test_relock_weaker_vs_esc` | a session holding FOR UPDATE on row 1 can re-lock row 1 FOR KEY SHARE NOWAIT while an escalator holds FOR UPDATE on other rows of the same table |
 | `test_carry_wait` | thirteen cases where a transaction locks, or follows to, a row whose DELETE or key UPDATE waits for its carried lock: heap's results on heap and on pgcolumnar, with no deadlock (#2557) |
+| `test_carry_own` | a transaction whose own FOR KEY SHARE was carried to a row's new version can delete that row or change its key, on heap and on pgcolumnar (SELFCARRIED) |
 | `test_pin_no_crash` | no backend was terminated by a signal |
 
 ## 460. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results
