@@ -3345,4 +3345,6 @@ guard_tests 973
 # test_row_locking_conc.py (two arms with the mark table full, their heap controls and the usage check).
 # cluster_tests 11715 -> 11719 for the #2558 review: 4 in test_row_lock_pin.py, a transaction that writes the version
 # its own lock was carried to (SELFCARRIED), a DELETE and a key UPDATE with their heap controls.
-cluster_tests 11719
+# cluster_tests 11719 -> 11760 for #2561: 41 in test_owner_analyze.py, 33 checks by name and the eight
+# analyze arms, which decline below PostgreSQL 18.
+cluster_tests 11760

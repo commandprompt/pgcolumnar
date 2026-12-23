@@ -514,6 +514,7 @@ behaviour, the source of that number is named.
 - [466. test_ttl_fast_default.py: expire judges a row group older than the retention column by the column's missing value](#466-test_ttl_fast_defaultpy-expire-judges-a-row-group-older-than-the-retention-column-by-the-columns-missing-value)
 - [467. test_rr_key_share.py: FOR KEY SHARE and a foreign-key check at REPEATABLE READ after a concurrent non-key UPDATE give heap's results](#467-test_rr_key_sharepy-for-key-share-and-a-foreign-key-check-at-repeatable-read-after-a-concurrent-non-key-update-give-heaps-results)
 - [468. test_writer_group_pin.py: a writer holds its row group's pin to commit, so a rewrite cannot retire the group between its mark and its flush](#468-test_writer_group_pinpy-a-writer-holds-its-row-groups-pin-to-commit-so-a-rewrite-cannot-retire-the-group-between-its-mark-and-its-flush)
+- [469. test_owner_analyze.py: a table's owner may analyze it and rebuild its projections](#469-test_owner_analyzepy-a-tables-owner-may-analyze-it-and-rebuild-its-projections)
 
 ## 1. How to read a test in here
 
@@ -21021,3 +21022,36 @@ Red on the base (`f1a67b3c`, PG 18 debug), the same in both harnesses: 14 of 24 
 | `test_recluster_before_the_pin_rewrites_the_writers_group` | a `recluster` between the writer's check and its pin rewrites the writer's group too |
 | `test_update_after_a_retire_before_its_pin_follows` | that UPDATE reads the group again once it holds the pin, finds it retired, and updates the moved row |
 | `test_writer_group_pin_no_crash` | no backend was terminated by a signal |
+
+## 469. test_owner_analyze.py: a table's owner may analyze it and rebuild its projections
+
+The twin of `test/owner_analyze.sh`, with the same 41 check names (#2561). `pgcolumnar.analyze` and `pgcolumnar.rebuild_projections` read the extension's catalogs, which carry no GRANT, at the caller's rights. So a table's owner who is not a superuser got 42501 on their own table.
+
+Both functions stay at the caller's rights. Their catalog reads moved into two `SECURITY DEFINER` helpers with `search_path` pinned. `analyze_catalog(rel)` returns the table's storage id and its columns with zone maps. `unbuilt_projections(rel)` returns the declarations with no projection behind them, of `rel` or, with no argument, of every table the caller owns. It also removes a declaration whose relation is gone (#304). Both judge `GetOuterUserId()` through the C function `caller_owns_table`, revoked from PUBLIC. `analyze_catalog` judges it again after `ShareUpdateExclusiveLock`.
+
+`analyze` itself must not be `SECURITY DEFINER`. Its `SELECT` of each column includes the table's inheritance children. The owner attaches a foreign child on a `pgcolumnar_parquet` server, naming a file the suite wrote with the sentinel 424242 in every row. The owner may not read it, so their `SELECT` is refused with 42501. `analyze` must be refused the same way, and no row in `pg_stats` may hold the sentinel. The no-argument `rebuild_projections` of a role that owns nothing must build nothing, and nothing it prints may name another role's table. One arm keeps `analyze`'s old answer for a table whose only written column was dropped: it collects nothing and raises P0001. The helper's first version returned NULL there, not an empty array, and `analyze` then read the new column (red on 0b9a4da4).
+
+Red on #2562's head (1132b754), both harnesses, the same checks: 17 of 41 on PG 18.7, and 14 of 33 on PG 15 with the eight `analyze` arms skipped. The foreign-child arms pass there, since `analyze` ran at the caller's rights already. With the fix: all 41 on PG 18 and 19, and 33 with 8 skipped on PG 15, 16 and 17, in both harnesses.
+
+Removal proof, PG 18, one part of the fix removed in each mutant. Each turns red the same checks in both harnesses:
+
+| mutant | what it removes | red |
+| --- | --- | --- |
+| NODEFINER | `SECURITY DEFINER` on both helpers | 11: the owner's calls, the non-owner's no-argument rebuild, the #304 cleanup, the lock wait and the planted-operator arm |
+| NOOWNER | the helpers' owner checks and their filter | 9: the non-owner's calls and race, the owner's no-argument rebuild, which reaches the other table, and the planted-operator arm |
+| GETUSER | `caller_owns_table` judging `GetUserId()`, the helpers' owner | 9: the same as NOOWNER |
+| POSTLOCK | the check after the lock | 1: the `analyze_catalog` race |
+| NOPIN | the helpers' pinned `search_path` | 1: the planted-operator arm |
+| ANADEFINER | `analyze` made `SECURITY DEFINER` | 2: the foreign-child arm and the sentinel in `pg_stats` |
+| REBDEFINER | `rebuild_projections` made `SECURITY DEFINER` | 1: the `rebuild_projections` race |
+
+The upgrade script carries the same definitions. UPGDEF drops `SECURITY DEFINER` from `analyze_catalog` in the upgrade script only. `native_upgrade_converge` then reddens all four upgrade paths in both harnesses, and `test_extension_upgrade.py` one test.
+
+Ledger: 41 rows, all on 15;16;17;18;19, 21 dated 2026-12-23 and 20 `never`. The `never` rows are the premises, the heap controls, and the checks that hold before the fix as well: a non-owner's `analyze` and named `rebuild_projections` are refused, a superuser is allowed, and the foreign child is refused at the caller's rights.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_an_owner_may_read_their_own_catalog_rows` | one test per check, by the shell's name: the premises; `analyze_catalog` for the owner, a non-owner and a superuser; the foreign child's premises; `rebuild_projections` with and without an argument for the owner, a non-owner and a superuser, the non-owner's messages, and `unbuilt_projections` called directly; the #304 cleanup by a non-owner; the planted operators; PUBLIC's lack of EXECUTE on `caller_owns_table`; and the ownership race on `analyze_catalog` and `rebuild_projections`, with core's `ANALYZE` as the heap control |
+| `test_an_owner_may_analyze_their_own_table` | the `analyze` arms: the owner, named columns, a non-owner, a superuser, the heap control, a table whose only written column was dropped, and the foreign child on a server file; declines below PostgreSQL 18 |

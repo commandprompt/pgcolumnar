@@ -883,3 +883,30 @@
 17 test_ttl_virtual_generated.py::test_virtual_expire_refuses_stale_date
 17 test_ttl_virtual_generated.py::test_virtual_expire_refuses_non_time_before_42804
 17 test_ttl_virtual_generated.py::test_virtual_non_virtual_column_still_expires
+
+# A table's owner and pgcolumnar.analyze (#2561): analyze writes through
+# pg_restore_attribute_stats, which PostgreSQL 18 added.
+15 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_heap]
+15 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_own]
+15 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_cols]
+15 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_other]
+15 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_su]
+15 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_dropped]
+15 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[kid_analyze]
+15 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[kid_sentinel]
+16 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_heap]
+16 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_own]
+16 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_cols]
+16 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_other]
+16 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_su]
+16 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_dropped]
+16 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[kid_analyze]
+16 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[kid_sentinel]
+17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_heap]
+17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_own]
+17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_cols]
+17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_other]
+17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_su]
+17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[analyze_dropped]
+17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[kid_analyze]
+17 test_owner_analyze.py::test_an_owner_may_analyze_their_own_table[kid_sentinel]
