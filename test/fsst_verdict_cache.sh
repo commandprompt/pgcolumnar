@@ -43,18 +43,25 @@ PROSE="'the quick brown fox jumps over the lazy dog number ' || g || ' in the mo
 MD5="md5(g::text)"
 
 # Load <table> with <expr> at a given pgcolumnar.fsst_verdict_reuse, and leave
-# the elapsed milliseconds in LOAD_MS.
-LOAD_MS=0
+# the CPU ticks the loading backend used in LOAD_CPU, 0 if they were not read.
+#
+# CPU time, not elapsed time (#2559). Each load has a new session, so the
+# session's own total is the load's cost. Elapsed time also counts the time the
+# backend waited for a CPU: on a busy machine one pair of loads read 0.95 by the
+# clock and 0.60 by CPU time.
+LOAD_CPU=0
+CPU_TICKS="SELECT 'ticks=' || (f[12]::bigint + f[13]::bigint) FROM (SELECT
+	string_to_array(regexp_replace(pg_read_file('/proc/self/stat'), '^.*[)] ', ''), ' ') AS f) s"
 load() {  # load <table> <expr> <reuse>
-	local tbl="$1" expr="$2" reuse="$3" t0 t1
+	local tbl="$1" expr="$2" reuse="$3" out
 	psql_run "DROP TABLE IF EXISTS $tbl;
 		CREATE TABLE $tbl (t text) USING pgcolumnar;
 		SELECT pgcolumnar.set_options('$tbl', stripe_row_limit => $((ROWS / NGROUPS)));" >/dev/null
-	t0=$(date +%s%N)
-	psql_run "SET pgcolumnar.fsst_verdict_reuse = $reuse;
-		INSERT INTO $tbl SELECT $expr FROM generate_series(1,$ROWS) g;" >/dev/null
-	t1=$(date +%s%N)
-	LOAD_MS=$(( (t1 - t0) / 1000000 ))
+	out="$(psql_run "SET pgcolumnar.fsst_verdict_reuse = $reuse;
+		INSERT INTO $tbl SELECT $expr FROM generate_series(1,$ROWS) g;
+		$CPU_TICKS;")"
+	LOAD_CPU="$(printf '%s\n' "$out" | sed -n 's/.*ticks=\([0-9][0-9]*\).*/\1/p')"
+	LOAD_CPU="${LOAD_CPU:-0}"
 }
 
 # The stored bytes, as a fingerprint that does not move with the LSN.
@@ -217,20 +224,22 @@ check_text "and the changing column still returns its values" \
 # --- 4. the win, in this suite rather than from a standalone probe --------------
 #
 # Deliberately loose. The measured saving on this shape is 40 percent and more,
-# so a 10 percent bound fails only if the caching stopped working, not because
-# the box is busy. A tighter bound would buy nothing and would flake.
+# so a 10 percent bound on CPU time fails only if the caching stopped working. A
+# tighter bound would buy nothing. By the clock, a busy machine failed it (#2559).
 load fv_time_off "$MD5" 0
-t_off=$LOAD_MS
+t_off=$LOAD_CPU
 load fv_time_on "$MD5" 16
-t_on=$LOAD_MS
-echo "-- md5 load: uncached=${t_off} ms cached=${t_on} ms"
+t_on=$LOAD_CPU
+echo "-- md5 load: uncached=${t_off} cached=${t_on} CPU ticks"
 # Both loads must have loaded: a load that errored at once is fast too, and with
 # the cached load failed this passed (measured).
 check "caching the verdict makes the load measurably faster" \
 	"$(if [ "$(rows_of fv_time_on)" != "$ROWS" ] || [ "$(rows_of fv_time_off)" != "$ROWS" ]; then
 		echo "a timed load did not load ($(rows_of fv_time_on) / $(rows_of fv_time_off) rows)"
+	   elif [ "$t_on" -le 0 ] || [ "$t_off" -le 0 ]; then
+		echo "the CPU time of a load was not read ($t_on / $t_off ticks)"
 	   elif [ "$t_on" -lt "$(( t_off * 90 / 100 ))" ]; then echo yes
-	   else echo "no ($t_on vs $t_off ms)"; fi)" \
+	   else echo "no ($t_on vs $t_off CPU ticks)"; fi)" \
 	"yes"
 
 pgc_summary

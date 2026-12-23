@@ -6,14 +6,12 @@ hurts) loads at pgcolumnar.fsst_verdict_reuse 16 store the same chunks as at 0, 
 from the catalog rather than the relation file. A bound of one row group re-decides
 every time. On a column that changes character mid-load, a bounded cache tracks the
 uncached decision more closely than an unbounded one. Values match a heap loaded from
-the same generator, and caching makes an md5 load at least 10% faster.
+the same generator, and caching makes an md5 load use at least 10% less CPU time.
 
 ON A PRIVATE DATABASE, built once by a module fixture in the shell's order; each test
 asserts one reading (#1339). A decline and a value comparison carry their row counts,
 and a timed load must have loaded, so an empty or failed load cannot pass.
 """
-import time
-
 import psycopg
 import pytest
 
@@ -46,8 +44,15 @@ def _value(dsn, sql):
     return query_error(f"no value from {sql}") if row is None or row[0] is None else row[0]
 
 
+# The CPU ticks this backend has used, user and system. A load has its own session, so
+# the session's total is the load's cost. Elapsed time also counts waiting for a CPU, and
+# one pair of loads on a busy machine read 0.95 by the clock, 0.60 by CPU time (#2559).
+CPU_TICKS = ("SELECT f[12]::bigint + f[13]::bigint FROM (SELECT string_to_array("
+             "regexp_replace(pg_read_file('/proc/self/stat'), '^.*[)] ', ''), ' ') AS f) s")
+
+
 def _load(dsn, tbl, expr, reuse):
-    """-> elapsed ms of the INSERT, as the shell times it."""
+    """-> the CPU ticks the loading backend used, as the shell reads them; 0 if not read."""
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute(f"DROP TABLE IF EXISTS {tbl}")
@@ -55,14 +60,13 @@ def _load(dsn, tbl, expr, reuse):
             conn.execute(f"SELECT pgcolumnar.set_options('{tbl}', stripe_row_limit => {ROWS // NGROUPS})")
     except psycopg.Error:
         return 0
-    t0 = time.perf_counter()
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute(f"SET pgcolumnar.fsst_verdict_reuse = {reuse}")
             conn.execute(f"INSERT INTO {tbl} SELECT {expr} FROM generate_series(1,{ROWS}) g")
+            return conn.execute(CPU_TICKS).fetchone()[0]
     except psycopg.Error:
-        pass
-    return int((time.perf_counter() - t0) * 1000)
+        return 0
 
 
 def _fingerprint(dsn, tbl):
@@ -244,6 +248,8 @@ def test_caching_the_verdict_makes_the_load_measurably_faster(fv, expect):
     t_on, t_off, rows_on, rows_off = fv["time"]
     if rows_on != ROWS or rows_off != ROWS:
         got = f"a timed load did not load ({rows_on} / {rows_off} rows)"
+    elif t_on <= 0 or t_off <= 0:
+        got = f"the CPU time of a load was not read ({t_on} / {t_off} ticks)"
     else:
-        got = "yes" if t_on < t_off * 90 // 100 else f"no ({t_on} vs {t_off} ms)"
+        got = "yes" if t_on < t_off * 90 // 100 else f"no ({t_on} vs {t_off} CPU ticks)"
     expect.text(got, "yes", "caching the verdict makes the load measurably faster")
