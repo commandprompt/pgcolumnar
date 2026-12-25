@@ -59,6 +59,19 @@ BEGIN
     IF rf_isheap(t) THEN EXECUTE format('UPDATE %s SET v = v WHERE id >= 5000', t); RETURN 0; END IF;
     RETURN pgcolumnar.merge_small_groups(t);
 END $$;
+CREATE OR REPLACE FUNCTION rf_settle() RETURNS void LANGUAGE plpgsql VOLATILE AS $$
+DECLARE
+    cut xid := pg_snapshot_xmax(pg_current_snapshot())::xid;
+    stop timestamptz := clock_timestamp() + interval '20 seconds';
+BEGIN
+    LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN clock_timestamp() > stop OR NOT EXISTS (
+            SELECT 1 FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+            AND (age(backend_xmin) > age(cut) OR age(backend_xid) > age(cut)));
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END $$;
 CREATE OR REPLACE FUNCTION rf_gate() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
 BEGIN
     PERFORM pg_advisory_xact_lock(4242);
@@ -189,11 +202,14 @@ ARMS = [
 # stays open, so a's statement takes its snapshot before the rewrite commits. {t}_ct
 # holds the row's ctid before the rewrite and inside b after it; "moved" says the
 # rewrite gave it a new ctid. Heap's control is a non-key UPDATE of the same rows.
+# merge_small_groups takes only groups committed before every running snapshot, so its
+# setup ends in rf_settle(): it waits for every older transaction and snapshot, such as
+# an automatic ANALYZE's, to end (#2568).
 RWPRE = ["DELETE FROM {t} WHERE id BETWEEN 2 AND 900", "CREATE TABLE {t}_ct AS SELECT ctid AS c FROM {t} WHERE id = 1"]
 MGPRE = ["INSERT INTO {t} SELECT g, 0 FROM generate_series(5000, 5299) g",
          "INSERT INTO {t} SELECT g, 0 FROM generate_series(5300, 5599) g",
          "INSERT INTO {t} SELECT g, 0 FROM generate_series(5600, 5899) g",
-         "VACUUM {t}", "CREATE TABLE {t}_ct AS SELECT ctid AS c FROM {t} WHERE id = 5000"]
+         "VACUUM {t}", "CREATE TABLE {t}_ct AS SELECT ctid AS c FROM {t} WHERE id = 5000", "SELECT rf_settle()"]
 for _fn, _verb, _key, _pre in (("rewrite", "compact_rewrite", 1, RWPRE), ("recluster", "recluster", 1, RWPRE),
                                 ("merge", "merge_small_groups", 5000, MGPRE)):
     _bs = [f"SELECT rf_{_fn}('{{t}}') >= 0", f"INSERT INTO {{t}}_ct SELECT ctid FROM {{t}} WHERE id = {_key}"]

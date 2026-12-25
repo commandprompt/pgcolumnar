@@ -64,6 +64,19 @@ BEGIN
 	IF rf_isheap(t) THEN EXECUTE format('UPDATE %s SET v = v WHERE id >= 5000', t); RETURN 0; END IF;
 	RETURN pgcolumnar.merge_small_groups(t);
 END \$\$;
+CREATE OR REPLACE FUNCTION rf_settle() RETURNS void LANGUAGE plpgsql VOLATILE AS \$\$
+DECLARE
+	cut xid := pg_snapshot_xmax(pg_current_snapshot())::xid;
+	stop timestamptz := clock_timestamp() + interval '20 seconds';
+BEGIN
+	LOOP
+		PERFORM pg_stat_clear_snapshot();
+		EXIT WHEN clock_timestamp() > stop OR NOT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+			AND (age(backend_xmin) > age(cut) OR age(backend_xid) > age(cut)));
+		PERFORM pg_sleep(0.05);
+	END LOOP;
+END \$\$;
 CREATE OR REPLACE FUNCTION rf_gate() RETURNS boolean LANGUAGE plpgsql VOLATILE AS \$\$
 BEGIN
 	PERFORM pg_advisory_xact_lock(4242);
@@ -374,9 +387,12 @@ both "READ COMMITTED FOR UPDATE waiting for a DELETE that commits returns nothin
 # rewrite commits. %s_ct holds row 1's ctid before the rewrite and inside b after it;
 # "moved" says the rewrite gave row 1 a new ctid, so no arm passes on a rewrite that
 # left the row where it was. Heap's control is a non-key UPDATE of the same rows.
+# merge_small_groups takes only groups committed before every running snapshot, so its
+# setup ends in rf_settle(): it waits for every older transaction and snapshot, such as
+# an automatic ANALYZE's, to end (#2568).
 RWROW="SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || CASE WHEN (SELECT count(DISTINCT c) FROM %s_ct) = 2 THEN 'moved' ELSE 'stayed' END FROM %s WHERE id = KEY"
 RWPRE="DELETE FROM %s WHERE id BETWEEN 2 AND 900; CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 1;"
-MGPRE="INSERT INTO %s SELECT g, 0 FROM generate_series(5000, 5299) g; INSERT INTO %s SELECT g, 0 FROM generate_series(5300, 5599) g; INSERT INTO %s SELECT g, 0 FROM generate_series(5600, 5899) g; VACUUM %s; CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 5000;"
+MGPRE="INSERT INTO %s SELECT g, 0 FROM generate_series(5000, 5299) g; INSERT INTO %s SELECT g, 0 FROM generate_series(5300, 5599) g; INSERT INTO %s SELECT g, 0 FROM generate_series(5600, 5899) g; VACUUM %s; CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 5000; SELECT rf_settle();"
 for fn in rewrite recluster merge; do
 	case "$fn" in
 		rewrite) verb=compact_rewrite key=1 pre="$RWPRE" ;;

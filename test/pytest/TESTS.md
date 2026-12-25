@@ -20692,6 +20692,8 @@ Five arms hold that a lock that finds its row deleted holds nothing on it (#2520
 
 One mutant survives: KEEPHANDPINS, which drops the give-back of a hand-back's pins in `pgcolumnar_deleted_give_back`. A hand-back sets `*restart` only on a key UPDATE, so the fate `follow_chain` reads for that version is an UPDATE, never a DELETE, and no arm reaches the give-back with a hand-back's pins still held. It stays as a guard.
 
+The three `merge_small_groups` arms wait before the merge (#2568). It takes only groups committed before every running snapshot, and autovacuum is on in the test cluster. An automatic ANALYZE that ran during the setup made the merge skip the groups, so the row stayed where it was and nothing waited. The setup now ends in `rf_settle()`, which waits up to 20 seconds for every older transaction and snapshot to end. Measured on PG 17 with an `ANALYZE` of another table running: 0 groups merged without the wait, 3 with it. The same holds for an open `REPEATABLE READ` snapshot and for an open transaction with an xid.
+
 No arm runs on a still-buffered row. A premise shows why: an INSERT writes its row group when its statement ends, even inside an open transaction, so no other session can wait on a buffered row.
 
 ### Every test
