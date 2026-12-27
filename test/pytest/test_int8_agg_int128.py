@@ -7,7 +7,10 @@ pgcolumnar.enable_ungrouped_vector_agg on, columnar with it off, and a heap tabl
 Sums past int64 in both directions must be rebuilt from both 64-bit halves, empty and
 all-NULL columns answer NULL, and numeric is unchanged. Two timing arms bound the
 vectorized path at 1.10x the scalar one, unfiltered and filtered, as a ratio of two
-interleaved minima of five. A LATERAL re-executes the node, and each rescan must match
+interleaved minima of five. They read CPU time, because elapsed time gave a false red
+when other work ended partway (#2572). They run in one process: once the fixture is
+analyzed, the planner otherwise picks one parallel plan for both settings, and the ratio
+compares a query with itself. A LATERAL re-executes the node, and each rescan must match
 the heap.
 
 ON A PRIVATE DATABASE, built once by a module fixture in the shell's order; each test
@@ -17,7 +20,6 @@ answer reads <NULL>, never the empty string of a failure, and a rescan reading m
 return its four rows.
 """
 import re
-import time
 
 import psycopg
 import pytest
@@ -27,7 +29,8 @@ from pgc_vacuity import QUERY_ERROR, query_error
 DB = "pgc_int8_agg_int128"
 ON = "SET pgcolumnar.enable_ungrouped_vector_agg = on"
 OFF = "SET pgcolumnar.enable_ungrouped_vector_agg = off"
-RSGUC = (ON, "SET enable_material = off", "SET max_parallel_workers_per_gather = 0")
+SERIAL = "SET max_parallel_workers_per_gather = 0"
+RSGUC = (ON, "SET enable_material = off", SERIAL)
 RSLAT = "SELECT d.i, s.c FROM rs_drv d, LATERAL (SELECT {a} c FROM {t} s2 WHERE s2.v > d.i) s ORDER BY d.i"
 
 
@@ -84,19 +87,25 @@ def _trio(dsn, tbl, q):
 
 
 def _vecplan(dsn, agg, tbl, where=""):
-    plan = _rows(dsn, f"EXPLAIN (COSTS OFF) SELECT {agg} FROM {tbl}{where}", (ON,))
+    plan = _rows(dsn, f"EXPLAIN (COSTS OFF) SELECT {agg} FROM {tbl}{where}", (ON, SERIAL))
     return plan if _failed(plan) else sum(1 for r in plan if "Columnar Vectorized Aggregates" in r[0])
 
 
 def _ms(dsn, setting, sql):
+    """The executor's CPU time in ms, user plus system, or None if it was not read."""
+    seen = []
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute(f"SET pgcolumnar.enable_ungrouped_vector_agg = {setting}")
-            t0 = time.perf_counter()
+            conn.execute(SERIAL)
+            conn.execute("SET client_min_messages = log")
+            conn.add_notice_handler(lambda d: seen.append(d.message_detail or ""))
+            conn.execute("SET log_executor_stats = on")
             conn.execute(sql).fetchall()
-            return (time.perf_counter() - t0) * 1000.0
     except psycopg.Error:
         return None
+    found = [m for m in (re.search(r"^!\t([0-9.]+) s user, ([0-9.]+) s system, ", s, re.M) for s in seen) if m]
+    return (float(found[0][1]) + float(found[0][2])) * 1000.0 if found else None
 
 
 def _min_of_five(dsn, sql):
@@ -161,12 +170,14 @@ def ia(pgc_cluster):
 
         _run(dsn, "DROP TABLE IF EXISTS perf8; CREATE TABLE perf8 (v bigint) USING pgcolumnar; "
                   "INSERT INTO perf8 SELECT (g % 1000)::bigint FROM generate_series(1,4000000) g;")
+        _run(dsn, "ANALYZE perf8")
         r["perf rows"] = _one(dsn, "SELECT count(*) FROM perf8")
         r["vec perf"] = _vecplan(dsn, "sum(v)", "perf8")
         r["perf on"], r["perf off"] = _min_of_five(dsn, "SELECT sum(v) FROM perf8")
 
         _run(dsn, "DROP TABLE IF EXISTS perf8f; CREATE TABLE perf8f (k int, v bigint) USING pgcolumnar; "
                   "INSERT INTO perf8f SELECT g % 1000, ((g*2654435761)::bigint % 1000000007) FROM generate_series(1,4000000) g;")
+        _run(dsn, "ANALYZE perf8f")
         r["perff rows"] = _one(dsn, "SELECT count(*) FROM perf8f")
         r["perff distinct"] = _one(dsn, "SELECT count(DISTINCT v) FROM perf8f")
         r["vec perff"] = _vecplan(dsn, "sum(v)", "perf8f", " WHERE k < 50")

@@ -147,11 +147,11 @@ check "avg(numeric) too" "$(trio d8 'avg(v)')" \
 # nightly.yml, so the _timing form would run in no automated gate while these 22
 # arms still reported PASSED. That is a suite passing with its subject dropped.
 #
-# The exemption is the one cancel_decode.sh already states for itself: this is a
-# ratio between two readings taken back to back in the same run on the same
-# machine, not a ratio against a data-volume baseline. Both readings move
-# together under load, which is what makes it safe on shared hardware where the
-# wall-clock ratio suites are not.
+# CPU time, not elapsed time (#2572). The arm used to compare elapsed minima of
+# five, on the claim that both readings move together under load. They do not
+# when the load ends partway. One scalar reading after the load ends is fast, and
+# every vectorized reading before it was slow. That gave 1.11x in a nightly, and
+# up to 1.83x on correct code when forced. CPU time stayed at 0.44x to 0.47x.
 #
 # THE ASSERTION IS A BOUND, NOT A TARGET. "Not slower than the scalar path" is
 # exactly the defect, and it does not encode how fast this machine is. The gap
@@ -161,18 +161,24 @@ check "avg(numeric) too" "$(trio d8 'avg(v)')" \
 psql_run "DROP TABLE IF EXISTS perf8;"
 psql_run "CREATE TABLE perf8 (v bigint) USING pgcolumnar;"
 psql_run "INSERT INTO perf8 SELECT (g % 1000)::bigint FROM generate_series(1,4000000) g;"
+psql_run "ANALYZE perf8;"
 check_num "premise: the timing fixture loaded every row" \
 	"$(q 'SELECT count(*) FROM perf8;')" "4000000"
 check_num "premise: and the vectorized node really runs, so the ratio compares two paths" \
 	"$(vecplan 'sum(v)' perf8)" "1"
 
-# min of 5 each, INTERLEAVED, which is what makes the ratio self-normalising.
-ms() {
-	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -q \
-		-c "SET pgcolumnar.enable_ungrouped_vector_agg=$1" -c '\timing on' \
-		-c "SELECT sum(v) FROM perf8" 2>/dev/null \
-	| grep -o 'Time: [0-9.]*' | tail -1 | cut -d' ' -f2
+# The executor's CPU time in ms, user plus system, for one query. The plan has one
+# process (lib.sh sets max_parallel_workers_per_gather=0), so no worker's time is
+# missing. A reading that fails is empty, and check_ratio refuses it.
+cpums() {	# $1 on|off, $2 query
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAt \
+		-c "SET pgcolumnar.enable_ungrouped_vector_agg=$1" -c "SET client_min_messages=log" \
+		-c "SET log_executor_stats=on" -c "$2" 2>&1 \
+	| sed -nE 's/^!\t([0-9.]+) s user, ([0-9.]+) s system, .*elapsed$/\1 \2/p' \
+	| awk 'NR==1 { printf "%.3f", ($1 + $2) * 1000 }'
 }
+# min of 5 each, interleaved.
+ms() { cpums "$1" "SELECT sum(v) FROM perf8"; }
 BON=""; BOFF=""
 for _ in 1 2 3 4 5; do
 	x="$(ms on)"; y="$(ms off)"
@@ -180,7 +186,7 @@ for _ in 1 2 3 4 5; do
 	BON="$(awk -v a="$BON" -v b="$x" 'BEGIN{print (b<a)?b:a}')"
 	BOFF="$(awk -v a="$BOFF" -v b="$y" 'BEGIN{print (b<a)?b:a}')"
 done
-echo "-- sum(bigint): vectorized $BON ms, scalar $BOFF ms"
+echo "-- sum(bigint), CPU: vectorized $BON ms, scalar $BOFF ms"
 check_ratio "the vectorized path is not slower than the scalar one" "$BON" "$BOFF" "1.10"
 
 # ---- the FILTERED case, which is what #755 question 3 fixed -----------------
@@ -198,6 +204,7 @@ psql_run "DROP TABLE IF EXISTS perf8f;"
 psql_run "CREATE TABLE perf8f (k int, v bigint) USING pgcolumnar;"
 psql_run "INSERT INTO perf8f SELECT g % 1000, ((g*2654435761)::bigint % 1000000007)
           FROM generate_series(1,4000000) g;"
+psql_run "ANALYZE perf8f;"
 check_num "premise: the filtered fixture loaded every row" \
 	"$(q 'SELECT count(*) FROM perf8f;')" "4000000"
 check "premise: its values are NOT low-cardinality, so the fold is not answered from runs" \
@@ -206,12 +213,7 @@ check "premise: its values are NOT low-cardinality, so the fold is not answered 
 check_num "premise: the vectorized node runs on the FILTERED query too" \
 	"$(q "$ON; EXPLAIN (COSTS OFF) SELECT sum(v) FROM perf8f WHERE k < 50;" | grep -c 'Columnar Vectorized Aggregates')" "1"
 
-msf() {
-	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -q \
-		-c "SET pgcolumnar.enable_ungrouped_vector_agg=$1" -c '\timing on' \
-		-c "SELECT sum(v) FROM perf8f WHERE k < 50" 2>/dev/null \
-	| grep -o 'Time: [0-9.]*' | tail -1 | cut -d' ' -f2
-}
+msf() { cpums "$1" "SELECT sum(v) FROM perf8f WHERE k < 50"; }
 FON=""; FOFF=""
 for _ in 1 2 3 4 5; do
 	x="$(msf on)"; y="$(msf off)"
@@ -219,7 +221,7 @@ for _ in 1 2 3 4 5; do
 	FON="$(awk -v a="$FON" -v b="$x" 'BEGIN{print (b<a)?b:a}')"
 	FOFF="$(awk -v a="$FOFF" -v b="$y" 'BEGIN{print (b<a)?b:a}')"
 done
-echo "-- sum(bigint) WHERE k < 50: vectorized $FON ms, scalar $FOFF ms"
+echo "-- sum(bigint) WHERE k < 50, CPU: vectorized $FON ms, scalar $FOFF ms"
 check_ratio "the FILTERED vectorized path is not slower than the scalar one" "$FON" "$FOFF" "1.10"
 
 # ---- the accumulator must be cleared on a RESCAN ---------------------------
