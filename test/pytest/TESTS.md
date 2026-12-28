@@ -7455,7 +7455,7 @@ THE HEAP MIRROR IS WRITTEN FROM THE GENERATOR, never copied from the columnar ta
 
 The bounds against the exact answer are premises, as pg_partman's are: they state the extension's own error, and a change here that broke them would break the equalities first. That holds for the stored tdigest only since #1339 added "a tdigest stored in a columnar table comes back byte for byte": before it, nothing compared the stored digests, and a reader returning each long value as the previous one passed every tdigest check. The digests are built once into a heap table and stored from there, because a tdigest depends on the order its inputs arrive in.
 
-hll 2.19 does not build against PostgreSQL 19, so `test_hll_over_columnar` is `UNSUPPORTED_MAJOR` there and listed in `expected_unrunnable.txt`. CI installs both extensions from PGDG for 15 to 18.
+CI installs both extensions from PGDG for 15 to 19. `test_hll_over_columnar` was `UNSUPPORTED_MAJOR` on 19 while hll 2.19 did not build there. PGDG's hll 2.21 does, so a missing hll is now a missing dependency on every major (#2574).
 
 ### Every test
 

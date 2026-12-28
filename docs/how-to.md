@@ -606,9 +606,9 @@ tables without anything from pgColumnar: `hll` (HyperLogLog) for distinct counts
 and `tdigest` for percentiles.
 
 Before you start: install the extensions for your PostgreSQL major. PGDG ships
-them as `postgresql-N-hll` and `postgresql-N-tdigest`. Tested with hll 2.19 on
-PostgreSQL 15 to 18 and tdigest 1.4.3 on PostgreSQL 15 to 19. hll 2.19 does not
-build against PostgreSQL 19.
+them as `postgresql-N-hll` and `postgresql-N-tdigest`. Tested with hll 2.21
+and tdigest 1.4.7 on PostgreSQL 15 to 19. The older hll 2.19 does not build
+against PostgreSQL 19.
 
 <!-- doc-run: needs: the hll and tdigest extensions -->
 ```sql
