@@ -1852,10 +1852,11 @@ check_timing() {
 # a loaded machine can move one side and not the other.
 #
 # DO NOT USE IT when the two arms are measured back to back in the same run and
-# compared by minimum. Both readings then move together under load, which is what
-# makes that shape safe on shared hardware -- use check_ratio, which runs
-# everywhere. test/cancel_decode.sh carries the worked argument for its own ratio
-# and test/int8_agg_int128.sh is a second instance.
+# compared by minimum. Use check_ratio, which runs everywhere. Elapsed minima move
+# together only under a steady load: if the load ends partway, one arm can be fast
+# and the other slow (#2572). Where the bound is near the normal ratio, compare CPU
+# time, as test/int8_agg_int128.sh does. test/cancel_decode.sh carries the worked
+# argument for its own ratio.
 #
 # The name says what the helper DOES rather than what it measures. It was
 # check_ratio_timing, which read as "the helper for ratios of timings" -- so an

@@ -10281,7 +10281,7 @@ Every test reads one value from a module fixture that builds a private database 
 
 ## 224. test_int8_agg_int128.py: sum and avg over bigint accumulate in 128 bits
 
-The twin of `test/int8_agg_int128.sh` (#785, #786). Every value arm runs vectorized, scalar and on heap and requires all three to agree, including sums past int64 in both directions, empty and all-NULL columns, and numeric; two timing arms bound the vectorized path at 1.10x the scalar one as a ratio of interleaved minima; and a LATERAL rescan must match the heap.
+The twin of `test/int8_agg_int128.sh` (#785, #786). Every value arm runs vectorized, scalar and on heap and requires all three to agree, including sums past int64 in both directions, empty and all-NULL columns, and numeric; two timing arms bound the vectorized path at 1.10x the scalar one as a ratio of interleaved minima; and a LATERAL rescan must match the heap. The timing arms compare CPU time, not elapsed time, because elapsed time gave a false red when other work ended partway (#2572). They analyze their tables and run in one process. Otherwise, once a table is analyzed, both settings can get the same parallel plan, and the ratio compares a query with itself.
 
 ### Every test
 
