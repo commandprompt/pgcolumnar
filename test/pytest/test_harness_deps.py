@@ -105,6 +105,9 @@ NO_CLUSTER = [
     # #2232: reads the two workflow files' pytest-cluster timeouts as text. Needs no
     # cluster and no driver.
     "test_ci_cluster_timeout.py",
+    # #2579: reads the workflow files, and runs their tag fetch in a scratch git clone.
+    # Needs no cluster and no driver.
+    "test_ci_ledger_prior.py",
     # #2529: reads the workflow files' pip installs as text. Needs no cluster and no
     # driver.
     "test_ci_pyarrow_pinned.py",
@@ -1388,6 +1391,9 @@ SHELL_REFERENCES = {
         "names the matrix and coverage runners' file names as data, to recognise a "
         "workflow step that runs the suites (#1382). It reads only the two workflow "
         "files and never reads or executes the runners themselves",
+    "test_ci_ledger_prior.py":
+        "names the matrix runner's file name as data, to find the workflow jobs that run "
+        "it (#2579). It reads only the two workflow files and never the runner itself",
     "test_pytest_runs_where_the_suites_run.py":
         "reads the matrix runner's default version list as data, so the nightly is held "
         "to the majors that list names (#2574). It never executes the runner",

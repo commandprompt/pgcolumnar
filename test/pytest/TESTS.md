@@ -516,6 +516,7 @@ behaviour, the source of that number is named.
 - [468. test_writer_group_pin.py: a writer holds its row group's pin to commit, so a rewrite cannot retire the group between its mark and its flush](#468-test_writer_group_pinpy-a-writer-holds-its-row-groups-pin-to-commit-so-a-rewrite-cannot-retire-the-group-between-its-mark-and-its-flush)
 - [469. test_owner_analyze.py: a table's owner may analyze it and rebuild its projections](#469-test_owner_analyzepy-a-tables-owner-may-analyze-it-and-rebuild-its-projections)
 - [470. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works](#470-test_publication_all_tablespy-under-a-for-all-tables-publication-every-option-write-maintenance-verb-and-catalog-write-still-works)
+- [471. test_ci_ledger_prior.py: every job that runs the ledger gate has a prior commit](#471-test_ci_ledger_priorpy-every-job-that-runs-the-ledger-gate-has-a-prior-commit)
 
 ## 1. How to read a test in here
 
@@ -21132,3 +21133,19 @@ Mutants of the fix, PG 18 debug, each in its own tree with the new tests. The sa
 | `test_under_a_for_all_tables_publication[suitable_no_id]` | every catalog with a unique index on NOT NULL columns has a replica identity |
 | `test_under_a_for_all_tables_publication[no_id]` | the catalogs without one are exactly `column_extent`, `load_fingerprint` and `row_forward` |
 | `test_a_partition_of_a_pgcolumnar_parent` | a partition of a pgcolumnar parent with options takes them (PG 17+; declines on 15 and 16) |
+
+## 471. test_ci_ledger_prior.py: every job that runs the ledger gate has a prior commit
+
+Pushing the `v1.0-alpha6` tag turned both workflows red, with no suite failed (#2579). The nightly `suites` job checks out the full history, and then fetched the release tags with `--depth=1`. That marks each tagged commit as shallow. On a tag run the tagged commit is HEAD, so `HEAD~1`, the ledger gate's prior, was gone. The `suites` job in `ci.yml` named no prior, and the default needs a pull request or an upstream.
+
+The fetch is driven, not matched as text. Each job's own command is read from the workflow and run in a scratch clone whose HEAD is the tag. A clone uses `file://`, because git ignores `--depth` on a plain path.
+
+Removal proof: on the workflows before the fix, the two property tests failed with `got 'ci.yml:suites=lost nightly.yml:suites=lost'` and `got 'ci.yml:suites=unset nightly.yml:suites=parent'`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_a_depth_one_tag_fetch_loses_the_parent_of_the_tag` | the instrument: in the scratch clone, a depth-1 tag fetch removes HEAD's parent, and the same fetch without a depth keeps it |
+| `test_each_gate_job_keeps_the_parent_of_a_tagged_head` | the tag fetch of each `suites` job, read from its workflow and run, keeps `HEAD~1`. The premise is that these two jobs are the ones that run the suite matrix |
+| `test_each_gate_job_names_the_parent_when_there_is_no_pull_request` | each `suites` job sets `PGC_LEDGER_AGAINST` to `parent` when there is no pull request |
