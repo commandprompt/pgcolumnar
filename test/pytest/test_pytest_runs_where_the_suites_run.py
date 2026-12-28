@@ -153,3 +153,33 @@ def test_pytest_cluster_runs_every_leg_the_suites_job_runs(expect):
     """The property, on the repository's own workflows."""
     expect.text(uncovered(WORKFLOWS / "ci.yml", WORKFLOWS / "nightly.yml") or "none", "none",
                 "pytest-cluster runs every (major, architecture) the suites job runs")
+
+
+def default_majors(text):
+    """The majors run_all_versions.sh runs with no arguments, from its DEFAULT_CONFIGS.
+
+    /usr/local/pgNN is major NN, and /usr/local/pgsql is 18. An entry of any other
+    shape is returned as "?path", so it is named rather than dropped.
+    """
+    m = re.search(r"^DEFAULT_CONFIGS=\(\n(.*?)^\)", text, re.M | re.S)
+    out = []
+    for path in (m.group(1).split() if m else []):
+        d = re.fullmatch(r"/usr/local/pg(\d+|sql)/bin/pg_config", path)
+        out.append("?" + path if not d else "18" if d.group(1) == "sql" else d.group(1))
+    return out
+
+
+def test_the_nightly_runs_the_suites_on_every_supported_major(expect):
+    """PostgreSQL 19 ran in no CI job after PGDG packaged it (#2574). The local matrix's
+    default list says which majors the project supports, so the nightly is held to it."""
+    expect.text(" ".join(default_majors(
+        "DEFAULT_CONFIGS=(\n\t/usr/local/pg17/bin/pg_config\n"
+        "\t/usr/local/pgsql/bin/pg_config\n\t/opt/x/pg_config\n)\n")),
+                "17 18 ?/opt/x/pg_config",
+                "the default list is read as majors, and an entry it cannot read is named")
+    want = default_majors((HERE.parent / "run_all_versions.sh").read_text())
+    expect.at_least(len(want), 5, "premise: the default list names at least five majors")
+    have = {pg for pg, arch in legs((WORKFLOWS / "nightly.yml").read_text())["suites"]
+            if arch == "x86_64"}
+    expect.text(" ".join(v for v in want if v not in have) or "none", "none",
+                "the nightly's suites job runs every major the local matrix runs, on x86_64")

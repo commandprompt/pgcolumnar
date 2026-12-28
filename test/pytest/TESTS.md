@@ -7454,7 +7454,7 @@ THE HEAP MIRROR IS WRITTEN FROM THE GENERATOR, never copied from the columnar ta
 
 The bounds against the exact answer are premises, as pg_partman's are: they state the extension's own error, and a change here that broke them would break the equalities first. That holds for the stored tdigest only since #1339 added "a tdigest stored in a columnar table comes back byte for byte": before it, nothing compared the stored digests, and a reader returning each long value as the previous one passed every tdigest check. The digests are built once into a heap table and stored from there, because a tdigest depends on the order its inputs arrive in.
 
-hll 2.19 does not build against PostgreSQL 19, so `test_hll_over_columnar` is `UNSUPPORTED_MAJOR` there and listed in `expected_unrunnable.txt`. CI installs both extensions from PGDG for 15 to 18.
+CI installs both extensions from PGDG for 15 to 19. `test_hll_over_columnar` was `UNSUPPORTED_MAJOR` on 19 while hll 2.19 did not build there. PGDG's hll 2.21 does, so a missing hll is now a missing dependency on every major (#2574).
 
 ### Every test
 
@@ -15769,12 +15769,15 @@ The property is derived, not listed. In `ci.yml` and in `nightly.yml`, every (ma
 
 Removal proof: before `nightly.yml`'s `pytest-cluster` gained the `{ pg: '18', runner: ubuntu-24.04-arm }` leg, the property arm failed with `got 'nightly.yml:18/aarch64' want 'none'`.
 
+The nightly must also cover every major the project supports (#2574). PGDG packaged PostgreSQL 19, but no CI job ran a test on it. The default list in `run_all_versions.sh` says which majors those are, so the test reads it from there. Because `pytest-cluster` must run every leg the `suites` job runs, this holds both jobs. Removal proof: before `nightly.yml` gained its 19 legs, the arm failed with `got '19' want 'none'`.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_the_reader_names_a_leg_pytest_lacks_and_what_it_cannot_read` | on fixtures: an `include:` matrix, a `pg:` list under a literal `runs-on:`, and `pg:` and `runner:` lists are each read as their (major, architecture) legs. A suites leg missing from pytest-cluster is named, and adding it names nothing. A workflow with no pytest-cluster job, one with no suites legs, and one that cannot be read are each named, not read as covered |
 | `test_pytest_cluster_runs_every_leg_the_suites_job_runs` | the property on `ci.yml` and `nightly.yml` |
+| `test_the_nightly_runs_the_suites_on_every_supported_major` | the nightly `suites` job runs, on x86_64, every major in the default list of `run_all_versions.sh`. On a fixture, an entry the reader cannot turn into a major is named. The premise is that the real list names at least five |
 
 ## 358. test_sanitizer_gate.py: the pytest sanitizer gate decides what run_san.sh decides
 
