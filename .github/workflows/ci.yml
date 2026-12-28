@@ -6,16 +6,14 @@
 #     behaviour break -- previously PG17 only (#236), 18 added to close #243.
 #
 # The heavier coverage runs nightly in .github/workflows/nightly.yml, not per-PR:
-# the full packaged suite matrix (15-18) and the ASAN+UBSAN sanitizer gate -- the
+# the full packaged suite matrix (15-19) and the ASAN+UBSAN sanitizer gate -- the
 # only gate that catches the non-faulting memory-safety class the assert builds
 # miss. Per-PR stays fast; the deep coverage runs once a day and on demand.
 #
-# PostgreSQL 19 is beta and not packaged in PGDG at all, in stable, testing or
-# snapshot, so it cannot be apt-installed here. It is still built here, from
-# source and cached, because "cannot install" is not "cannot compile against" and
-# the newest major is where header and API tightening lands. See the build-beta
-# job for what that blindness cost. Its suites remain a local gate
-# (test/run_all_versions.sh).
+# PostgreSQL 19 is built here from the 19beta4 source, because PGDG had no package
+# for it when that job was written. The newest major is where header and API
+# tightening lands; see the build-beta job for what missing it cost. Its suites and
+# pytest twins run in the nightly, from the packages PGDG now has (#2574).
 #
 # Warnings are failures here for the same reason they are in the local matrix.
 
@@ -611,8 +609,8 @@ jobs:
           # here is reported rather than failed on.
           [ -z "$missing" ] && echo "all resolve" || { echo "unresolved (informational):"; echo "$missing"; }
 
-  # Compile against the newest major, built from source because PGDG does not
-  # package a beta.
+  # Compile against the newest major, built from source because PGDG did not
+  # package it while it was a beta.
   #
   # This exists because of a defect it would have caught. A set-returning function
   # added to the extension used tuplestore_begin_heap without including
@@ -624,8 +622,7 @@ jobs:
   #
   # Build only, not suites. A compile is what catches this class, and it is cheap:
   # the PostgreSQL build is cached, so a hit costs about as long as compiling the
-  # extension. The suites on 19 stay local, where the beta can be validated
-  # against a full matrix.
+  # extension. The suites on 19 run in the nightly (#2574).
   build-beta:
     name: build (PG 19 beta, from source)
     runs-on: ubuntu-latest
@@ -699,7 +696,7 @@ jobs:
           cat build.err || true
 
   # Run the suites on the current majors (17 + 18). This is the per-PR behaviour
-  # gate; the full packaged matrix (15-18) runs nightly, and the local five-major
+  # gate; the full packaged matrix (15-19) runs nightly, and the local five-major
   # matrix (adding PG19) remains the release gate. The two majors run in parallel.
   suites:
     name: suites (PG ${{ matrix.pg }})

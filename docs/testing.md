@@ -673,7 +673,7 @@ workflows, except the four timing suites that `PGC_SKIP_TIMING` drops. A suite
 outside that list runs in no job. `native_scale` was outside
 it until #2018. It checks compaction, recluster and reclaim against a heap
 mirror at 500000 rows, and nothing ran it. It is in the list now, and its pytest
-twin runs in the pytest-cluster job. The nightly runs the suite on 15 to 18 on
+twin runs in the pytest-cluster job. The nightly runs the suite on 15 to 19 on
 x86_64 and on 18 on aarch64. The twin runs at 200000 rows in CI
 (`SCALE_N=200000` in the pytest-cluster jobs), because those jobs run close to
 their time limit. The pytest-cluster jobs also set `PGC_SKIP_TIMING=1`, so a
@@ -691,7 +691,7 @@ it took 36 s of test time at 200000 rows and 157 s at 500000. Its server used
 at most 120 MB of memory and its data directory 301 MB of disk.
 
 **Nightly at 06:00 UTC** (`.github/workflows/nightly.yml`): the full packaged
-suite matrix across 15 to 18 on x86_64, and the current major on aarch64. The
+suite matrix across 15 to 19 on x86_64, and version 18 on aarch64. The
 nightly run also includes the ASAN and UBSAN sanitizer gate, against an
 instrumented PostgreSQL, and the coverage report. The sanitizer gate,
 `test/pytest/run_san.py`, runs the pytest twins of 25 suites with every
@@ -710,7 +710,7 @@ pyarrow. It may not fail, and it may not lose a name without declining. Per-PR C
 cannot see this, because it always has pyarrow. That job is not part of the suite
 matrix. The two shell runs and two pytest sessions over those suites and their twins take most of half an hour. That is a nightly cost, not one every pull
 request should pay. A pytest-cluster job runs the
-pytest corpus on 15 through 18, the same majors as the suites above it. Per-PR
+pytest corpus on 15 through 19, the same majors as the suites above it. Per-PR
 CI runs that job on 17 and 18. The ends of the range are what the nightly adds,
 and the ends are where the gap was. An arm reddened on 15 that had never run on
 15 anywhere. Nothing could say whether it had flaked before. The sanitizer build stays in a cache, because it takes longer to build

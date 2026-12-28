@@ -15769,12 +15769,15 @@ The property is derived, not listed. In `ci.yml` and in `nightly.yml`, every (ma
 
 Removal proof: before `nightly.yml`'s `pytest-cluster` gained the `{ pg: '18', runner: ubuntu-24.04-arm }` leg, the property arm failed with `got 'nightly.yml:18/aarch64' want 'none'`.
 
+The nightly must also cover every major the project supports (#2574). PGDG packaged PostgreSQL 19, but no CI job ran a test on it. The default list in `run_all_versions.sh` says which majors those are, so the test reads it from there. Because `pytest-cluster` must run every leg the `suites` job runs, this holds both jobs. Removal proof: before `nightly.yml` gained its 19 legs, the arm failed with `got '19' want 'none'`.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_the_reader_names_a_leg_pytest_lacks_and_what_it_cannot_read` | on fixtures: an `include:` matrix, a `pg:` list under a literal `runs-on:`, and `pg:` and `runner:` lists are each read as their (major, architecture) legs. A suites leg missing from pytest-cluster is named, and adding it names nothing. A workflow with no pytest-cluster job, one with no suites legs, and one that cannot be read are each named, not read as covered |
 | `test_pytest_cluster_runs_every_leg_the_suites_job_runs` | the property on `ci.yml` and `nightly.yml` |
+| `test_the_nightly_runs_the_suites_on_every_supported_major` | the nightly `suites` job runs, on x86_64, every major in the default list of `run_all_versions.sh`. On a fixture, an entry the reader cannot turn into a major is named. The premise is that the real list names at least five |
 
 ## 358. test_sanitizer_gate.py: the pytest sanitizer gate decides what run_san.sh decides
 
