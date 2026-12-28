@@ -1388,6 +1388,9 @@ SHELL_REFERENCES = {
         "names the matrix and coverage runners' file names as data, to recognise a "
         "workflow step that runs the suites (#1382). It reads only the two workflow "
         "files and never reads or executes the runners themselves",
+    "test_pytest_runs_where_the_suites_run.py":
+        "reads the matrix runner's default version list as data, so the nightly is held "
+        "to the majors that list names (#2574). It never executes the runner",
 }
 
 _SHELL_NAMES = re.compile(
