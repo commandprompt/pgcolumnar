@@ -1394,6 +1394,9 @@ SHELL_REFERENCES = {
     "test_ci_ledger_prior.py":
         "names the matrix runner's file name as data, to find the workflow jobs that run "
         "it (#2579). It reads only the two workflow files and never the runner itself",
+    "test_pytest_runs_where_the_suites_run.py":
+        "reads the matrix runner's default version list as data, so the nightly is held "
+        "to the majors that list names (#2574). It never executes the runner",
 }
 
 _SHELL_NAMES = re.compile(

@@ -15770,12 +15770,15 @@ The property is derived, not listed. In `ci.yml` and in `nightly.yml`, every (ma
 
 Removal proof: before `nightly.yml`'s `pytest-cluster` gained the `{ pg: '18', runner: ubuntu-24.04-arm }` leg, the property arm failed with `got 'nightly.yml:18/aarch64' want 'none'`.
 
+The nightly must also cover every major the project supports (#2574). PGDG packaged PostgreSQL 19, but no CI job ran a test on it. The default list in `run_all_versions.sh` says which majors those are, so the test reads it from there. Because `pytest-cluster` must run every leg the `suites` job runs, this holds both jobs. Removal proof: before `nightly.yml` gained its 19 legs, the arm failed with `got '19' want 'none'`.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_the_reader_names_a_leg_pytest_lacks_and_what_it_cannot_read` | on fixtures: an `include:` matrix, a `pg:` list under a literal `runs-on:`, and `pg:` and `runner:` lists are each read as their (major, architecture) legs. A suites leg missing from pytest-cluster is named, and adding it names nothing. A workflow with no pytest-cluster job, one with no suites legs, and one that cannot be read are each named, not read as covered |
 | `test_pytest_cluster_runs_every_leg_the_suites_job_runs` | the property on `ci.yml` and `nightly.yml` |
+| `test_the_nightly_runs_the_suites_on_every_supported_major` | the nightly `suites` job runs, on x86_64, every major in the default list of `run_all_versions.sh`. On a fixture, an entry the reader cannot turn into a major is named. The premise is that the real list names at least five |
 
 ## 358. test_sanitizer_gate.py: the pytest sanitizer gate decides what run_san.sh decides
 
@@ -20695,6 +20698,8 @@ Five arms hold that a lock that finds its row deleted holds nothing on it (#2520
 | FWDKEEPPIN: `pgcolumnar_follow_forward` keeps the group pins it took when it ends in `TM_Deleted` | the `keyshare` lock check |
 
 One mutant survives: KEEPHANDPINS, which drops the give-back of a hand-back's pins in `pgcolumnar_deleted_give_back`. A hand-back sets `*restart` only on a key UPDATE, so the fate `follow_chain` reads for that version is an UPDATE, never a DELETE, and no arm reaches the give-back with a hand-back's pins still held. It stays as a guard.
+
+The three `merge_small_groups` arms wait before the merge (#2568). It takes only groups committed before every running snapshot, and autovacuum is on in the test cluster. An automatic ANALYZE that ran during the setup made the merge skip the groups, so the row stayed where it was and nothing waited. The setup now ends in `rf_settle()`, which waits up to 20 seconds for every older transaction and snapshot to end. Measured on PG 17 with an `ANALYZE` of another table running: 0 groups merged without the wait, 3 with it. The same holds for an open `REPEATABLE READ` snapshot and for an open transaction with an xid.
 
 No arm runs on a still-buffered row. A premise shows why: an INSERT writes its row group when its statement ends, even inside an open transaction, so no other session can wait on a buffered row.
 
