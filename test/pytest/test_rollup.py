@@ -80,11 +80,12 @@ def _avg_gap(conn, rollup, recompute):
     # The float8 avg within a relative 1e-12 of the recompute's, on every key the
     # recompute has. A NULL key joins through a sentinel no row holds, so NULL keys
     # are compared too; an equality, not IS NOT DISTINCT FROM, keeps it a hash
-    # join (IS NOT DISTINCT FROM ran past the statement timeout).
+    # join (IS NOT DISTINCT FROM ran past the statement timeout). FULL JOIN scans
+    # the recompute once instead of twice (#2581).
     return str(_one(conn, "SELECT coalesce(max(abs(r.avg_temp - o.avg_temp)"
                           " / greatest(abs(o.avg_temp), 1e-300)), 0) < 1e-12"
-                          f" AND count(*) = (SELECT count(*) FROM ({recompute}) z)"
-                          f" FROM {rollup} r JOIN ({recompute}) o"
+                          " AND coalesce(bool_and(r.count IS NOT NULL AND o.count IS NOT NULL), true)"
+                          f" FROM {rollup} r FULL JOIN ({recompute}) o"
                           " ON coalesce(r.bucket, '-infinity') = coalesce(o.bucket, '-infinity')"
                           " AND coalesce(r.sensor, -1) = coalesce(o.sensor, -1)"))
 
@@ -147,14 +148,27 @@ def test_rollup_phase_one(pgc_own_db, pgc_cluster, expect):
     out = {}
 
     def paused():
-        with psycopg.connect(dsn, autocommit=True) as c:
-            c.execute("SET pgcolumnar.rollup_pause = on")
-            out["folded"] = c.execute("SELECT pgcolumnar.refresh_rollup('gauge_15m')").fetchone()[0]
+        try:
+            with psycopg.connect(dsn, autocommit=True) as c:
+                c.execute("SET pgcolumnar.rollup_pause = on")
+                out["folded"] = c.execute("SELECT pgcolumnar.refresh_rollup('gauge_15m')").fetchone()[0]
+        except psycopg.Error as exc:
+            out["error"] = exc
     th = threading.Thread(target=paused)
     th.start()
-    time.sleep(0.8)
+    # Wait until refresh_rollup is actually inside pg_sleep in its single EXECUTE
+    # snapshot so _load commits strictly after that snapshot, even under load (#2581).
+    for _ in range(200):
+        if _one(conn, "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'"
+                      " AND query LIKE '%refresh_rollup%' AND pid <> pg_backend_pid()") == 1:
+            break
+        if not th.is_alive():
+            break
+        time.sleep(0.05)
     _load(conn, 28301, 28520, "2026-02-09 05:00:00+00")
     th.join(60)
+    if "error" in out:
+        raise out["error"]
     expect.num(out.get("folded"), 400, "the paused refresh folded what was there before it began")
     expect.text(_refresh(conn), "220", "the next refresh folds the rows committed during the last one, once")
     expect.text(_matches(conn), _oracle(conn), "and after the refresh that ran beside an insert the rollup equals a full recompute")
@@ -385,7 +399,9 @@ def test_rollup_phase_one(pgc_own_db, pgc_cluster, expect):
     # delete whose buckets hold no history folds. One group per INSERT: OLD
     # retires, KEPT shares OLD's hour H and reaches past the cutoff, LATE is
     # days later.
-    h = f"date_bin('1 hour', now() - interval '20 days', '{ORIGIN}')"
+    # Pin once so crossing the top of an hour mid-test cannot shift bucket h (#2581).
+    h_val = _one(conn, f"SELECT date_bin('1 hour', now() - interval '20 days', '{ORIGIN}')")
+    h = f"'{h_val}'::timestamptz"
 
     def layer(table):
         with conn.cursor() as cur:
