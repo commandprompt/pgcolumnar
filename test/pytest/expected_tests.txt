@@ -3350,4 +3350,5 @@ guard_tests 973
 # cluster_tests 11760 -> 11765 for the #2565 review (B1): 5 in test_owner_analyze.py, the four
 # row-level security arms of analyze (PostgreSQL 18 and later) and the rebuild under a forced policy.
 # restated by jdatcmd onto f2fa28d3: 11765 + 47 (this branch's tests) = 11812.
-cluster_tests 11812
+# 11813 from 11812: the memory-measurement rule in test_iceberg_hostile_metadata.py (#2564).
+cluster_tests 11813

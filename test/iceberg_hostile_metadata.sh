@@ -236,20 +236,30 @@ done
 check_text "premise: the eight memory arms each produced a reading" \
 	"$([ "$_all" = 1 ] && echo 1 || echo "0 (readings [$P_BASE] [$P_REP1] [$P_REP8] [$P_DVCTL] [$P_DVFAKE] [$P_DVPAST] [$P_PD1] [$P_PD4])")" 1
 
-# memory_check NAME CONTROL ARM VERDICT-COMMAND: an arm whose peak is below the
+# memory_check NAME CONTROL ARM VERDICT-COMMAND: an arm whose peak is well below the
 # data file's own control is not a measurement (it reads the same file and more,
 # #2199). The verdicts compare the arm with its nearer control, which a fixed
 # reader can match to within noise in either direction, so that pair is not
 # held to an order.
+#
+# NOISE_KB (#2564): the past-rows arm costs what the data file's control costs, so it
+# lands on either side of it; one CI run read it 4 kB, one page, below. The margin
+# is over the noise and under the control itself, 1992 kB at the least, so an arm
+# that read nothing is still refused.
+NOISE_KB=1024
+unmeasured() { [ $(( $2 + NOISE_KB )) -lt "$1" ]; }
 memory_check() {
 	local name="$1" ctl="$2" arm="$3"; shift 3
-	if [ "$_all" != 1 ] || [ "$arm" -lt "$ctl" ]; then
+	if [ "$_all" != 1 ] || unmeasured "$ctl" "$arm"; then
 		check_unrunnable "$name" UNMET_PRECONDITION \
-			"an arm's peak below its control's is not a measurement, from readings [$ctl] [$arm]"
+			"an arm's peak over $NOISE_KB kB below its control's is not a measurement, from readings [$ctl] [$arm]"
 	else
 		check_text "$name" "$("$@")" 1
 	fi
 }
+rule() { unmeasured "$1" "$2" && echo refused || echo measured; }
+check_text "the measurement rule takes an arm one page below its control, and refuses one that read nothing (#2564)" \
+	"$(rule 2412 2408) $(rule 2412 0) $(rule 1992 0)" "measured refused refused"
 v_rep() { [ "$P_REP8" -lt $(( 2 * P_REP1 )) ] && echo 1 || echo "0 (one listing [$P_REP1] kB, eight [$P_REP8] kB)"; }
 v_fake() { [ $(( P_DVFAKE - P_DVCTL )) -lt 16384 ] && echo 1 || echo "0 ($(( P_DVFAKE - P_DVCTL )) kB above the control)"; }
 v_past() { [ $(( P_DVPAST - P_DVCTL )) -lt 8192 ] && echo 1 || echo "0 ($(( P_DVPAST - P_DVCTL )) kB above the control)"; }

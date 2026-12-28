@@ -1927,6 +1927,9 @@ true until the next version shipped.
   read. Under `FORCE ROW LEVEL SECURITY` the owner gets `42501`, where the owner's
   run stored statistics of only the rows the policy showed.
   `test/owner_analyze.sh` and its pytest twin hold this.
+- `test/iceberg_hostile_metadata.sh` and its pytest twin no longer stop as INCOMPLETE
+  when a memory reading lands just below its control (#2564). A reading now counts
+  unless it is more than 1 MB below. One CI run was 4 kB below.
 - Test only: `fsst_verdict_cache` failed a nightly run on a busy machine (#2559).
   It compared the elapsed time of one uncached and one cached load. Both
   harnesses now compare the CPU time that each load's backend used.
