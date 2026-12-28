@@ -3351,4 +3351,5 @@ guard_tests 973
 # row-level security arms of analyze (PostgreSQL 18 and later) and the rebuild under a forced policy.
 # restated by jdatcmd onto f2fa28d3: 11765 + 47 (this branch's tests) = 11812.
 # 11813 from 11812: the memory-measurement rule in test_iceberg_hostile_metadata.py (#2564).
-cluster_tests 11813
+# 11814 from 11813: test_rollup_refuses_row_level_security in test_rollup.py (#2575).
+cluster_tests 11814

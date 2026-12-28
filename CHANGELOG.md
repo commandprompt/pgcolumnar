@@ -1889,6 +1889,23 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- `pgcolumnar.refresh_rollup` and `pgcolumnar.rebase_rollup` no longer let a
+  row-level security policy silently filter source or partials rows (#2575).
+  Both run with the caller's rights so the rollup catalogs enforce their own
+  owner policies, which meant a caller subject to RLS on the source (the owner
+  under `FORCE ROW LEVEL SECURITY`, or a non-owner with `SELECT` under `ENABLE
+  ROW LEVEL SECURITY`) folded only policy-visible rows while marking whole row
+  groups folded, permanently dropping hidden rows from the rollup even for a
+  later superuser refresh. Under `FORCE ROW LEVEL SECURITY` on the partials
+  table, hidden bucket rows caused duplicate buckets, and `rebase_rollup`
+  recorded narrowed time bounds. Both functions now run their reads of the
+  source and partials with `row_security` off, so PostgreSQL refuses with
+  `42501` and leaves the rollup and `pgcolumnar.rollup_group` untouched, while
+  keeping RLS on `pgcolumnar.rollup`, `rollup_group` and `rollup_leaf` working
+  for non-superuser owners. A superuser, a `BYPASSRLS` role, and an owner whose
+  policy is not forced still read every row. `docs/sql-reference.md`. Twelve
+  checks in `test/rollup.sh` and `test/pytest/test_rollup.py` (eight red on
+  the base).
 - A `FOR ALL TABLES` publication no longer stops a table's options being set
   (#2563). The publication covers the pgcolumnar catalog tables, and core
   refuses an `UPDATE` or `DELETE` statement on a published table that has no

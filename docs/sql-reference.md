@@ -1036,6 +1036,12 @@ tree, the parent and any sub-partitioned partition, with a `SHARE UPDATE
 EXCLUSIVE` lock until it commits. So `ATTACH`, `DETACH` (`CONCURRENTLY` too) and
 `DROP` of a partition wait for it, at any level.
 
+It reads every row of the source and partials with `row_security` off, so a
+row-level security policy never drops rows from the rollup. A superuser, a
+`BYPASSRLS` role, or the table's owner without `FORCE ROW LEVEL SECURITY` reads
+every row. Any other caller subject to a policy on the source or partials gets
+`42501`, and nothing changes (#2575).
+
 ### pgcolumnar.row_tid(row_number bigint) returns tid
 
 Returns the item pointer that a columnar table gives the row with this row
@@ -1050,7 +1056,9 @@ whose buckets are history and that is out of the tree stays recorded as such, so
 re-attaching it later is still refused. Over a partitioned source it locks the
 partition set as `refresh_rollup` does. Use it after
 a rewrite of the source, or after a refusal to recompute history, when the
-rollup is right as it stands.
+rollup is right as it stands. It reads the source and partials with
+`row_security` off, as `refresh_rollup` does, and refuses with `42501` if a
+policy applies to the caller (#2575).
 
 ### pgcolumnar.tier_partition(partition regclass, server name, path text, lock_wait interval DEFAULT '10 seconds') returns bigint
 

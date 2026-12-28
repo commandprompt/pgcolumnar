@@ -922,6 +922,244 @@ def test_the_how_to_rollup_example_runs_as_written(pgc_own_db, expect):
     expect.text(run("## Keep a rollup up to date"), "ok", "the how-to's rollup example runs after it")
 
 
+def test_rollup_refuses_row_level_security(pgc_cluster, pgc_own_db, expect):
+    """#2575. refresh_rollup and rebase_rollup fold and record whole row groups.
+    Under an active row-level security policy on the source (or on the partials
+    table), reading with row_security on silently filtered rows and permanently
+    dropped them from the rollup or recorded narrowed group bounds. Both run
+    their reads of the source and partials with row_security = off (raising
+    42501 instead), while keeping RLS on pgcolumnar.rollup, rollup_group and
+    rollup_leaf working for non-superuser owners."""
+    conn = pgc_own_db
+    db = conn.info.dbname
+    roles = ("rls_own_py", "rls_reader_py", "rls_bypass_py")
+
+    def as_role(role, sql):
+        try:
+            with psycopg.connect(f"host=127.0.0.1 port={pgc_cluster.port} user={role} dbname={db}",
+                                 autocommit=True) as c:
+                with c.cursor() as cur:
+                    cur.execute(sql)
+                    if cur.description is None:
+                        return "ok"
+                    row = cur.fetchone()
+                    return "|".join(str(x) for x in row) if row else ""
+        except psycopg.Error as e:
+            return e.sqlstate or "?"
+
+    def run_role(role, *stmts):
+        with psycopg.connect(f"host=127.0.0.1 port={pgc_cluster.port} user={role} dbname={db}",
+                             autocommit=True) as c:
+            with c.cursor() as cur:
+                for st in stmts:
+                    cur.execute(st)
+
+    try:
+        with conn.cursor() as cur:
+            for r in roles:
+                cur.execute(f"DROP ROLE IF EXISTS {r}")
+            cur.execute("CREATE ROLE rls_own_py LOGIN NOSUPERUSER NOBYPASSRLS")
+            cur.execute("CREATE ROLE rls_reader_py LOGIN NOSUPERUSER NOBYPASSRLS")
+            cur.execute("CREATE ROLE rls_bypass_py LOGIN NOSUPERUSER BYPASSRLS")
+            cur.execute("GRANT USAGE, CREATE ON SCHEMA public TO rls_own_py, rls_reader_py, rls_bypass_py")
+            cur.execute("GRANT USAGE ON SCHEMA pgcolumnar TO rls_own_py, rls_reader_py, rls_bypass_py")
+
+        run_role(
+            "rls_own_py",
+            "CREATE TABLE rls_src (id int, ts timestamptz, tenant text, v int) USING pgcolumnar",
+            "SELECT pgcolumnar.set_options('rls_src', stripe_row_limit => 1000)",
+            "INSERT INTO rls_src"
+            " SELECT g, '2026-06-01 00:00:00+00'::timestamptz + (g % 30) * interval '1 min', 't1', 10"
+            " FROM generate_series(1, 1000) g",
+            "INSERT INTO rls_src"
+            " SELECT g, '2026-06-01 00:00:00+00'::timestamptz + (g % 90) * interval '1 min', 't2', 25"
+            " FROM generate_series(1, 2000) g",
+            "ALTER TABLE rls_src ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY rls_only_t1 ON rls_src USING (tenant = 't1')",
+            "GRANT SELECT ON rls_src TO rls_reader_py, rls_bypass_py",
+        )
+
+        expect.text(
+            f"{_one(conn, 'SELECT count(*) FROM rls_src')}|"
+            f"{as_role('rls_reader_py', 'SELECT count(*) FROM rls_src')}|"
+            f"{as_role('rls_own_py', 'SELECT count(*) FROM rls_src')}",
+            "3000|1000|3000",
+            "premise: the policy hides t2 rows from a non-owner while a superuser sees all of them (#2575)",
+        )
+
+        # Positive control: non-superuser owner under non-forced ENABLE RLS.
+        run_role(
+            "rls_own_py",
+            f"SELECT pgcolumnar.create_rollup('rls_r_own', 'rls_src', 'ts', '1 hour', '{ORIGIN}', '{{}}',"
+            " '{count,sum}', '{*,v}')",
+        )
+        own_rf = as_role("rls_own_py", "SELECT pgcolumnar.refresh_rollup('rls_r_own')")
+        own_rb = as_role("rls_own_py", "SELECT pgcolumnar.rebase_rollup('rls_r_own')")
+        own_rb_ok = "ok" if own_rb.isdigit() and int(own_rb) > 0 else own_rb
+        own_tot = _one(conn, "SELECT coalesce(sum(count), 0) || '|' || coalesce(sum(sum_v), 0) FROM rls_r_own")
+        own_max = _one(conn, "SELECT (max(ts_max) = (SELECT max(ts) FROM rls_src))::text"
+                             " FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_own'::regclass")
+        expect.text(
+            f"{own_rf}|{own_tot}|{own_rb_ok}|{own_max}",
+            "3000|3000|60000|ok|true",
+            "an owner refreshes and rebases a rollup under non-forced RLS, folding every row (#2575)",
+        )
+
+        rls_after = as_role(
+            "rls_own_py",
+            "SELECT pgcolumnar.refresh_rollup('rls_r_own'), pgcolumnar.rebase_rollup('rls_r_own'),"
+            " current_setting('row_security')",
+        ).split("|")[-1]
+        expect.text(rls_after, "on", "row_security stays on after refresh_rollup and rebase_rollup (#2575)")
+
+        # Under FORCE RLS the owner's refresh_rollup must be refused.
+        run_role(
+            "rls_own_py",
+            "ALTER TABLE rls_src FORCE ROW LEVEL SECURITY",
+            f"SELECT pgcolumnar.create_rollup('rls_r_force', 'rls_src', 'ts', '1 hour', '{ORIGIN}', '{{}}',"
+            " '{count,sum}', '{*,v}')",
+        )
+        force_rf = as_role("rls_own_py", "SELECT pgcolumnar.refresh_rollup('rls_r_force')")
+        force_cnt = _one(conn, "SELECT count(*) FROM rls_r_force")
+        force_grps = _one(conn, "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_force'::regclass")
+        expect.text(
+            f"{force_rf}|{force_cnt}|{force_grps}",
+            "42501|0|0",
+            "under FORCE RLS the owner's refresh_rollup is refused (42501), leaving rollup and groups untouched (#2575)",
+        )
+
+        su_rf = _one(conn, "SELECT pgcolumnar.refresh_rollup('rls_r_force')")
+        su_tot = _one(conn, "SELECT coalesce(sum(count), 0) || '|' || coalesce(sum(sum_v), 0) FROM rls_r_force")
+        expect.text(
+            f"{su_rf}|{su_tot}",
+            "3000|3000|60000",
+            "a superuser's refresh_rollup under FORCE RLS succeeds and folds every row (#2575)",
+        )
+
+        # Dirty-bucket recompute under FORCE RLS must be refused, leaving buckets intact.
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM rls_src WHERE tenant = 't2' AND id <= 10")
+        dirty_rf = as_role("rls_own_py", "SELECT pgcolumnar.refresh_rollup('rls_r_force')")
+        dirty_tot = _one(conn, "SELECT coalesce(sum(count), 0) || '|' || coalesce(sum(sum_v), 0) FROM rls_r_force")
+        expect.text(
+            f"{dirty_rf}|{dirty_tot}",
+            "42501|3000|60000",
+            "under FORCE RLS a dirty-bucket refresh_rollup is refused (42501) and leaves existing buckets intact (#2575)",
+        )
+        _one(conn, "SELECT pgcolumnar.refresh_rollup('rls_r_force')")
+
+        # Under FORCE RLS the owner's rebase_rollup must be refused.
+        run_role(
+            "rls_own_py",
+            f"SELECT pgcolumnar.create_rollup('rls_r_force_rb', 'rls_src', 'ts', '1 hour', '{ORIGIN}', '{{}}',"
+            " '{count,sum}', '{*,v}')",
+        )
+        force_rb = as_role("rls_own_py", "SELECT pgcolumnar.rebase_rollup('rls_r_force_rb')")
+        force_rb_grps = _one(
+            conn, "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_force_rb'::regclass"
+        )
+        expect.text(
+            f"{force_rb}|{force_rb_grps}",
+            "42501|0",
+            "under FORCE RLS the owner's rebase_rollup is refused (42501), leaving rollup_group untouched (#2575)",
+        )
+
+        # Under plain ENABLE RLS, a non-owner granted SELECT is refused on both.
+        run_role("rls_own_py", "ALTER TABLE rls_src NO FORCE ROW LEVEL SECURITY")
+        run_role(
+            "rls_reader_py",
+            f"SELECT pgcolumnar.create_rollup('rls_r_reader', 'rls_src', 'ts', '1 hour', '{ORIGIN}', '{{}}',"
+            " '{count,sum}', '{*,v}')",
+        )
+        rdr_rf = as_role("rls_reader_py", "SELECT pgcolumnar.refresh_rollup('rls_r_reader')")
+        rdr_cnt = _one(conn, "SELECT count(*) FROM rls_r_reader")
+        rdr_grps = _one(conn, "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_reader'::regclass")
+        expect.text(
+            f"{rdr_rf}|{rdr_cnt}|{rdr_grps}",
+            "42501|0|0",
+            "under ENABLE RLS a non-owner's refresh_rollup is refused (42501), leaving rollup and groups untouched (#2575)",
+        )
+        rdr_rb = as_role("rls_reader_py", "SELECT pgcolumnar.rebase_rollup('rls_r_reader')")
+        rdr_rb_grps = _one(
+            conn, "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_reader'::regclass"
+        )
+        expect.text(
+            f"{rdr_rb}|{rdr_rb_grps}",
+            "42501|0",
+            "under ENABLE RLS a non-owner's rebase_rollup is refused (42501), leaving rollup_group untouched (#2575)",
+        )
+
+        # Positive control: BYPASSRLS role under FORCE RLS succeeds.
+        run_role("rls_own_py", "ALTER TABLE rls_src FORCE ROW LEVEL SECURITY")
+        run_role(
+            "rls_bypass_py",
+            f"SELECT pgcolumnar.create_rollup('rls_r_bypass', 'rls_src', 'ts', '1 hour', '{ORIGIN}', '{{}}',"
+            " '{count,sum}', '{*,v}')",
+        )
+        bp_rf = as_role("rls_bypass_py", "SELECT pgcolumnar.refresh_rollup('rls_r_bypass')")
+        bp_rb = as_role("rls_bypass_py", "SELECT pgcolumnar.rebase_rollup('rls_r_bypass')")
+        bp_rb_ok = "ok" if bp_rb.isdigit() and int(bp_rb) > 0 else bp_rb
+        bp_tot = _one(conn, "SELECT coalesce(sum(count), 0) || '|' || coalesce(sum(sum_v), 0) FROM rls_r_bypass")
+        bp_max = _one(conn, "SELECT (max(ts_max) = (SELECT max(ts) FROM rls_src))::text"
+                            " FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_bypass'::regclass")
+        expect.text(
+            f"{bp_rf}|{bp_tot}|{bp_rb_ok}|{bp_max}",
+            "2990|2990|59750|ok|true",
+            "a BYPASSRLS role refreshes and rebases a rollup under FORCE RLS, folding every row (#2575)",
+        )
+
+        # FORCE RLS on the partials table itself.
+        run_role(
+            "rls_own_py",
+            "CREATE TABLE rls_psrc (ts timestamptz, v int) USING pgcolumnar",
+            "INSERT INTO rls_psrc SELECT '2026-06-01 00:05:00+00'::timestamptz, 5 FROM generate_series(1, 100)",
+            f"SELECT pgcolumnar.create_rollup('rls_pr', 'rls_psrc', 'ts', '1 hour', '{ORIGIN}', '{{}}',"
+            " '{count,sum}', '{*,v}')",
+            "SELECT pgcolumnar.refresh_rollup('rls_pr')",
+            "ALTER TABLE rls_pr__partials ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE rls_pr__partials FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY rls_pr_hide ON rls_pr__partials USING (bucket < '2026-01-01'::timestamptz) WITH CHECK (true)",
+            "INSERT INTO rls_psrc SELECT '2026-06-01 00:10:00+00'::timestamptz, 5 FROM generate_series(1, 50)",
+        )
+        pr_rf = as_role("rls_own_py", "SELECT pgcolumnar.refresh_rollup('rls_pr')")
+        pr_rb = as_role("rls_own_py", "SELECT pgcolumnar.rebase_rollup('rls_pr')")
+        pr_parts = _one(conn, "SELECT count(*) || '|' || coalesce(sum(count), 0) FROM rls_pr__partials")
+        pr_grps = _one(conn, "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_pr'::regclass")
+        expect.text(
+            f"{pr_rf}|{pr_rb}|{pr_parts}|{pr_grps}",
+            "42501|42501|1|100|1",
+            "under FORCE RLS on the partials table, refresh_rollup and rebase_rollup are refused (42501) (#2575)",
+        )
+
+        # FORCE RLS on a partitioned source parent (no RLS on leaf).
+        run_role(
+            "rls_own_py",
+            "CREATE TABLE rls_part (ts timestamptz, tenant text, v int) PARTITION BY RANGE (ts)",
+            "CREATE TABLE rls_part_p1 PARTITION OF rls_part"
+            " FOR VALUES FROM ('2026-06-01 00:00:00+00') TO ('2026-06-02 00:00:00+00') USING pgcolumnar",
+            "INSERT INTO rls_part VALUES ('2026-06-01 00:10:00+00', 't1', 10), ('2026-06-01 01:10:00+00', 't2', 25)",
+            "ALTER TABLE rls_part ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE rls_part FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY rls_part_t1 ON rls_part USING (tenant = 't1')",
+            f"SELECT pgcolumnar.create_rollup('rls_r_part', 'rls_part', 'ts', '1 hour', '{ORIGIN}', '{{}}',"
+            " '{count,sum}', '{*,v}')",
+        )
+        pt_rf = as_role("rls_own_py", "SELECT pgcolumnar.refresh_rollup('rls_r_part')")
+        pt_rb = as_role("rls_own_py", "SELECT pgcolumnar.rebase_rollup('rls_r_part')")
+        pt_cnt = _one(conn, "SELECT count(*) FROM rls_r_part")
+        pt_grps = _one(conn, "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_part'::regclass")
+        expect.text(
+            f"{pt_rf}|{pt_rb}|{pt_cnt}|{pt_grps}",
+            "42501|42501|0|0",
+            "under FORCE RLS on a partitioned source, refresh_rollup and rebase_rollup are refused (42501) (#2575)",
+        )
+    finally:
+        with conn.cursor() as cur:
+            for r in roles:
+                cur.execute(f"DROP OWNED BY {r} CASCADE")
+                cur.execute(f"DROP ROLE IF EXISTS {r}")
+
+
 def test_row_tid_refuses_a_row_number_below_one(pgc_conn, expect):
     """Row numbers start at 1 (#1341). LAST IN THE FILE, AND A TEST OF ITS OWN: without
     the floor, row_tid(0) crashed the backend (measured on PG17), which would take the
