@@ -107,6 +107,7 @@ NO_CLUSTER = [
     "test_ci_cluster_timeout.py",
     # #2529: reads the workflow files' pip installs as text. Needs no cluster and no
     # driver.
+    "test_ci_ledger_prior.py",
     "test_ci_pyarrow_pinned.py",
     # #2038: drives run_coverage.py on a stand-in tree with stand-in make, pytest,
     # lcov and genhtml. Needs no cluster and no driver.

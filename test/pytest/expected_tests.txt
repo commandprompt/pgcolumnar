@@ -415,7 +415,8 @@
 # measured both ways.
 # #2529 (jdatcmd): 968 + 5 (test_ci_pyarrow_pinned.py: the two workflow arms and the three
 # reader arms on fixtures) = 973.
-guard_tests 973
+# guard_tests 973 -> 976 for #2579: the three tests of test_ci_ledger_prior.py.
+guard_tests 976
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and

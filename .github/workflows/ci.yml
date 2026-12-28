@@ -738,10 +738,11 @@ jobs:
       # THE RELEASE TAGS, FOR native_upgrade_converge'S FIXTURE ARMS (#1341). Each
       # released fixture must be byte-identical to what its tag shipped, compared by
       # blob id against `v<version>:pgcolumnar--<version>.sql`. actions/checkout
-      # fetches no tags, so these arms used to skip on every CI run. Depth 1 is
-      # enough: only the file at each tagged commit is read.
+      # fetches no tags, so these arms used to skip on every CI run. No --depth: this
+      # checkout has the full history, and a depth-1 fetch marks each tagged commit as
+      # shallow. On a tag run that commit is HEAD, so the ledger gate lost HEAD~1 (#2579).
       - name: fetch the release tags, for the fixture-blob comparisons
-        run: git fetch --depth=1 origin '+refs/tags/v1.0-alpha*:refs/tags/v1.0-alpha*'
+        run: git fetch origin '+refs/tags/v1.0-alpha*:refs/tags/v1.0-alpha*'
 
       # The repository and the package lists first, on their own, because the
       # cache key below is derived from the versions apt resolves and cannot be
@@ -895,8 +896,11 @@ jobs:
           # GITHUB_BASE_REF is passed by name because `sudo -E` stopped carrying
           # it when ubuntu-latest moved to ubuntu-26.04. Without it the ledger
           # gate cannot find the PR's base, and every PR fails here.
+          # PGC_LEDGER_AGAINST is `parent` on a push, which has no PR: a tag push has no
+          # upstream either, so `auto` found no prior and the gate failed (#2579).
           sudo -E env "PATH=$PATH" PGC_SKIP_TIMING=1 PGC_JOBS=4 \
             PGC_REQUIRE_ISOLATION=1 "GITHUB_BASE_REF=${GITHUB_BASE_REF:-}" \
+            "PGC_LEDGER_AGAINST=${{ github.base_ref == '' && 'parent' || 'auto' }}" \
             bash test/run_all_versions.sh /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
 
       # THE BUILD WITHOUT libbrotlidec (#2124), as in the pytest job: the shell twin
