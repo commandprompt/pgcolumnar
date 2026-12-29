@@ -275,6 +275,55 @@ check "what is kept past the statement stays within pgcolumnar.fetch_cache_keep"
 check "under a setting smaller than the whole group, the columns that fit are still kept" \
 	"$(set -- $bound; [ "$#" -eq 2 ] && [ "$2" -gt 0 ] 2>/dev/null && echo kept || echo "got: $bound")" "kept"
 
+# ---- 8. more than four groups, in turn (#2611) ---------------------------------------
+ensure_session
+# Eight groups of 2,000 rows, and a key whose consecutive values lie in consecutive
+# groups. A range of 8 keys visits each group once, one of 80 visits each ten times.
+# With the setting at 0 each statement starts with nothing decoded, so the table's
+# buffers count the decodes: ten visits must cost no more than one.
+q "SET pgcolumnar.stripe_row_limit = 2000; SET pgcolumnar.chunk_group_row_limit = 2000;
+   CREATE TABLE fck_m (a int, b int) USING pgcolumnar;
+   INSERT INTO fck_m SELECT (p % 2000) * 8 + p / 2000, p FROM generate_series(0, 15999) p ORDER BY p;
+   CREATE INDEX ON fck_m (a);" >/dev/null
+check "premise: the table has eight row groups" \
+	"$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('fck_m')")" "8"
+MBUF="SELECT pg_stat_get_xact_blocks_fetched('fck_m'::regclass);"
+turns() {	# turns KEYS -> the table's buffers, then the sum
+	set -- $(ask "BEGIN; $MBUF SELECT sum(b) FROM fck_m WHERE a < $1; $MBUF COMMIT;")
+	[ "$#" -eq 3 ] && echo "$(( $3 - $1 )) $2" || echo "none $*"
+}
+ask "SET pgcolumnar.fetch_cache_keep = 0; SELECT sum(b) FROM fck_m WHERE a < 8;" >/dev/null
+once="$(turns 8)"; tens="$(turns 80)"
+ask "RESET pgcolumnar.fetch_cache_keep;" >/dev/null
+echo "-- eight groups in turn, table buffers and sum: one visit each $once, ten visits each $tens"
+check "premise: one visit to each of eight groups reads the table's buffers" \
+	"$([ "${once%% *}" -gt 0 ] 2>/dev/null && echo yes || echo "got: $once")" "yes"
+check "ten visits in turn to each of eight groups read no more of the table's buffers than one visit" \
+	"$([ "${tens%% *}" -le "${once%% *}" ] 2>/dev/null && echo "no more" || echo "ten visits ${tens%% *}, one visit ${once%% *}")" "no more"
+check_text "index fetches in turn from eight groups return the same sum as a scan" \
+	"${tens#* }" "$(q "SELECT sum(b) FROM fck_m WHERE a < 80")"
+
+# The memory of all of them together. 24 groups that decode to about 8 MB each are
+# 192 MB. The limit is 128 MB, what four full groups could always take. The setting
+# is raised so that the end of the statement keeps what the statement held.
+ensure_session
+q "SET pgcolumnar.stripe_row_limit = 2000; SET pgcolumnar.chunk_group_row_limit = 2000;
+   CREATE TABLE fck_w (a int, c text) USING pgcolumnar;
+   ALTER TABLE fck_w ALTER COLUMN c SET STORAGE PLAIN;
+   INSERT INTO fck_w SELECT (p % 2000) * 24 + p / 2000, repeat(chr(97 + p % 26), 4000)
+     FROM generate_series(0, 47999) p ORDER BY p;
+   CREATE INDEX ON fck_w (a);" >/dev/null
+held="$(ask "SET pgcolumnar.fetch_cache_keep = '1GB';
+             SELECT sum(length(c)) FROM fck_w WHERE a < 48;
+             SELECT count(*) FROM pg_backend_memory_contexts WHERE name = 'columnar fetch group';
+             $KEPT
+             RESET pgcolumnar.fetch_cache_keep; SELECT 1;")"
+echo "-- 24 groups of about 8 MB in turn: sum, groups held, bytes held: $held"
+check "more than four groups are held at once while they fit" \
+	"$(set -- $held; [ "$#" -eq 4 ] && [ "$1" = 192000 ] && [ "$2" -gt 4 ] 2>/dev/null && echo yes || echo "got: $held")" "yes"
+check "the groups held at once stay within 128 MB together" \
+	"$(set -- $held; [ "$#" -eq 4 ] && [ "$3" -gt 0 ] && [ "$3" -le 134217728 ] 2>/dev/null && echo within || echo "got: $held")" "within"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

@@ -194,6 +194,39 @@ def fck(pgc_cluster):
             r["bound value"] = _row(a, "SELECT a, b, c FROM fckp_k WHERE a = 11")
             r["bound kept"] = _one(a, KEPT)
             _set(a, "RESET pgcolumnar.fetch_cache_keep")
+
+            # 8. more than four groups, in turn (#2611): consecutive keys lie in
+            # consecutive groups, and each statement starts with nothing decoded
+            b.execute("SET pgcolumnar.stripe_row_limit = 2000")
+            b.execute("SET pgcolumnar.chunk_group_row_limit = 2000")
+            b.execute("CREATE TABLE fckp_m (a int, b int) USING pgcolumnar")
+            b.execute("INSERT INTO fckp_m SELECT (p % 2000) * 8 + p / 2000, p "
+                      "FROM generate_series(0, 15999) p ORDER BY p")
+            b.execute("CREATE INDEX ON fckp_m (a)")
+            r["turn groups"] = _one(b, "SELECT count(*) FROM pgcolumnar.row_group "
+                                       "WHERE storage_id = pgcolumnar.get_storage_id('fckp_m')")
+            _set(a, "SET pgcolumnar.fetch_cache_keep = 0")
+            _one(a, "SELECT sum(b) FROM fckp_m WHERE a < 8")
+            buf = "SELECT pg_stat_get_xact_blocks_fetched('fckp_m'::regclass)"
+            for keys in (8, 80):
+                with a.transaction():
+                    before = _one(a, buf)
+                    total = _one(a, f"SELECT sum(b) FROM fckp_m WHERE a < {keys}")
+                    r[f"turn {keys}"] = (_one(a, buf) - before, total)
+            r["turn want"] = _one(b, "SELECT sum(b) FROM fckp_m WHERE a < 80")
+
+            # 24 groups that decode to about 8 MB each, and a setting that keeps
+            # what the statement held
+            b.execute("CREATE TABLE fckp_w (a int, c text) USING pgcolumnar")
+            b.execute("ALTER TABLE fckp_w ALTER COLUMN c SET STORAGE PLAIN")
+            b.execute("INSERT INTO fckp_w SELECT (p % 2000) * 24 + p / 2000, repeat(chr(97 + p % 26), 4000) "
+                      "FROM generate_series(0, 47999) p ORDER BY p")
+            b.execute("CREATE INDEX ON fckp_w (a)")
+            _set(a, "SET pgcolumnar.fetch_cache_keep = '1GB'")
+            total = _one(a, "SELECT sum(length(c)) FROM fckp_w WHERE a < 48")
+            r["held"] = (total, _one(a, "SELECT count(*) FROM pg_backend_memory_contexts "
+                                        "WHERE name = 'columnar fetch group'"), _one(a, KEPT))
+            _set(a, "RESET pgcolumnar.fetch_cache_keep")
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -286,6 +319,27 @@ def test_kept_stays_within_the_setting(fck, expect):
                 "within", "what is kept past the statement stays within pgcolumnar.fetch_cache_keep")
     expect.text("kept" if not err and bound else f"got: {err} {value} {bound}", "kept",
                 "under a setting smaller than the whole group, the columns that fit are still kept")
+
+
+def test_more_than_four_groups_in_turn(fck, expect):
+    (once, _), (tens, total) = fck["turn 8"], fck["turn 80"]
+    print(f"-- eight groups in turn, table buffers: one visit each {once}, ten visits each {tens}")
+    expect.num(fck["turn groups"], 8, "premise: the table has eight row groups")
+    expect.text("yes" if once > 0 else f"got: {once}", "yes",
+                "premise: one visit to each of eight groups reads the table's buffers")
+    expect.text("no more" if tens <= once else f"ten visits {tens}, one visit {once}", "no more",
+                "ten visits in turn to each of eight groups read no more of the table's buffers than one visit")
+    expect.text(str(total), str(fck["turn want"]),
+                "index fetches in turn from eight groups return the same sum as a scan")
+
+
+def test_groups_held_at_once(fck, expect):
+    total, groups, held = fck["held"]
+    print(f"-- 24 groups of about 8 MB in turn: sum {total}, groups held {groups}, bytes held {held}")
+    expect.text("yes" if total == 192000 and groups > 4 else f"got: {total} {groups}", "yes",
+                "more than four groups are held at once while they fit")
+    expect.text("within" if 0 < held <= 134217728 else f"got: {held}", "within",
+                "the groups held at once stay within 128 MB together")
 
 
 def test_fetch_cache_keep_no_crash(fck, expect):
