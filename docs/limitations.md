@@ -3,7 +3,7 @@
 ## Release status
 
 pgColumnar is pre-release. The version marker is `1.0-alpha6`, recorded in `VERSION`.
-The latest published pre-release is `v1.0-alpha4`.
+The latest published pre-release is `v1.0-alpha6`.
 
 On PGXN the same release is `1.0.0-alpha.6`. The two differ because PGXN requires a
 semantic version. A semantic version has three integer components, and `1.0-alpha3`
@@ -47,7 +47,8 @@ Thus a missing barrier in concurrent code can be invisible on one architecture a
 a defect on the other. The aarch64 gate runs the concurrency and isolation suites
 on real hardware. That is evidence. It is not a proof.
 
-PostgreSQL 19 coverage is against 19beta4, not a final release.
+PostgreSQL 19 coverage is against 19.0. The nightly runs every suite on it. A pull
+request compiles against it and runs no suite on it.
 
 The sections below are the standing functional limitations, separate from that
 work.
@@ -184,9 +185,8 @@ Use ordinary SQL against the table when policies must apply.
 ## PostgreSQL versions
 
 pgColumnar builds from one source tree on PostgreSQL 15, 16, 17, 18, and
-19. Every test suite runs on all five majors. The project validates 19 against 19beta4 and not against a final release. It will
-validate 19 again after the release. It validates 15 through 18 against released
-versions. PostgreSQL 14 and earlier are not supported, and the extension does not build there.
+19. Every test suite runs on all five majors. The project validates each one
+against a released version, and 19 against 19.0. PostgreSQL 14 and earlier are not supported, and the extension does not build there.
 
 These behaviors depend on the major:
 

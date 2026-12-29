@@ -15779,6 +15779,7 @@ The nightly must also cover every major the project supports (#2574). PGDG packa
 | `test_the_reader_names_a_leg_pytest_lacks_and_what_it_cannot_read` | on fixtures: an `include:` matrix, a `pg:` list under a literal `runs-on:`, and `pg:` and `runner:` lists are each read as their (major, architecture) legs. A suites leg missing from pytest-cluster is named, and adding it names nothing. A workflow with no pytest-cluster job, one with no suites legs, and one that cannot be read are each named, not read as covered |
 | `test_pytest_cluster_runs_every_leg_the_suites_job_runs` | the property on `ci.yml` and `nightly.yml` |
 | `test_the_nightly_runs_the_suites_on_every_supported_major` | the nightly `suites` job runs, on x86_64, every major in the default list of `run_all_versions.sh`. On a fixture, an entry the reader cannot turn into a major is named. The premise is that the real list names at least five |
+| `test_no_page_names_a_beta_of_a_major_the_nightly_packages` | the README, `ci.yml`, `nightly.yml` and the pages in `docs` name no beta or release candidate of a PostgreSQL major the nightly runs from its release packages (#2585). A fixture shows that a pre-release of a packaged major is named and one of a later major is not. Red before the fix on eight lines, `README.md:25` among them |
 
 ## 358. test_sanitizer_gate.py: the pytest sanitizer gate decides what run_san.sh decides
 

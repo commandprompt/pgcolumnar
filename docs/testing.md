@@ -461,8 +461,7 @@ test/run_all_versions.sh /usr/local/pg15/bin/pg_config ... /usr/local/pg19/bin/p
 ```
 
 All suites pass on PostgreSQL 15 through 19. PostgreSQL 19 is validated against
-19beta4; revalidation against the final PostgreSQL 19 release is pending that
-release.
+19.0.
 
 **A suite has three outcomes, and two of them are not failures.** Read which one
 you got before deciding whether something is wrong.
