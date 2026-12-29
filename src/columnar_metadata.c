@@ -19,6 +19,8 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "access/tableam.h"
+#include "executor/tuptable.h"
 #include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/indexing.h"
@@ -1800,6 +1802,164 @@ PgColumnarRetireFullyDeletedGroups(Relation rel)
 
 
 
+/* one delete_vector tuple as DeleteVectorMetadata, palloc'd */
+static DeleteVectorMetadata *
+dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
+{
+	DeleteVectorMetadata *rm = palloc0(sizeof(DeleteVectorMetadata));
+	bool		isnull;
+	Datum		bitmapDatum;
+
+	rm->groupNumber = stripeId;
+	rm->deletedCount = DatumGetInt32(
+		heap_getattr(tuple, Anum_delete_vector_deleted_count, tupdesc, &isnull));
+
+	bitmapDatum = heap_getattr(tuple, Anum_delete_vector_bitmap, tupdesc, &isnull);
+	if (!isnull)
+	{
+		bytea	   *bitmapb = DatumGetByteaP(bitmapDatum);
+
+		rm->bitmapLen = VARSIZE(bitmapb) >= VARHDRSZ ?
+			(uint32) (VARSIZE(bitmapb) - VARHDRSZ) : 0;
+		rm->bitmap = palloc(rm->bitmapLen + 1);
+		memcpy(rm->bitmap, VARDATA(bitmapb), rm->bitmapLen);
+	}
+	else
+	{
+		rm->bitmap = NULL;
+		rm->bitmapLen = 0;
+	}
+	return rm;
+}
+
+/* dst |= src, dst growing to src's length */
+static void
+dv_bits_or(DeleteVectorMetadata *dst, const DeleteVectorMetadata *src)
+{
+	uint32		i;
+
+	if (src->bitmapLen > dst->bitmapLen)
+	{
+		char	   *grown = palloc0(src->bitmapLen + 1);
+
+		if (dst->bitmapLen > 0)
+			memcpy(grown, dst->bitmap, dst->bitmapLen);
+		dst->bitmap = grown;
+		dst->bitmapLen = src->bitmapLen;
+	}
+	for (i = 0; i < src->bitmapLen; i++)
+		dst->bitmap[i] |= src->bitmap[i];
+}
+
+/*
+ * dv_read_own_writer
+ *		The group's marks as an MVCC snapshot of a transaction that may have
+ *		written them itself (#2609).
+ *
+ *		A flush ORs the group's stored marks into its own and writes the result
+ *		as its version of the group's one delete_vector row. Under SnapshotSelf
+ *		(PgColumnarUpsertDeleteVector), the stored row is the latest committed
+ *		one, E, even when this transaction's snapshot predates it. So this
+ *		transaction's version carries marks of transactions its snapshot does
+ *		not see. And its snapshot sees two versions of the row: its own, and
+ *		the committed one before E's writer, whose deleter it does not see. An
+ *		MVCC index scan returns only the first visible member of a HOT chain,
+ *		that older one, and this transaction's own marks were lost.
+ *
+ *		So every version is read here, and the snapshot is given:
+ *		- the committed versions it sees;
+ *		- E, when E's writer is visible to it. This transaction deleted E, so E
+ *		  is not visible to a later command of its own, which must still see
+ *		  every mark in it;
+ *		- its own visible version, without E's marks: what is left are the
+ *		  marks this transaction made. No other transaction can write the row
+ *		  while this one holds its version, so E is the base of all of them.
+ */
+static List *
+dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
+				   uint64 stripeId)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	List	   *result = NIL;
+	DeleteVectorMetadata *own = NULL;
+	DeleteVectorMetadata *base = NULL;
+
+	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) scan->slot;
+		bool		visible;
+		bool		ownXmin;
+		bool		builtOn = false;
+		bool		baseSeen = false;
+		TransactionId xmin;
+
+		visible = table_tuple_satisfies_snapshot(rel, scan->slot, snapshot);
+
+		LockBuffer(bslot->buffer, BUFFER_LOCK_SHARE);
+		xmin = HeapTupleHeaderGetXmin(tuple->t_data);
+		ownXmin = TransactionIdIsCurrentTransactionId(xmin);
+		if (!ownXmin &&
+			!(tuple->t_data->t_infomask & HEAP_XMAX_INVALID) &&
+			!HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask))
+			builtOn = TransactionIdIsCurrentTransactionId(
+				HeapTupleHeaderGetUpdateXid(tuple->t_data));
+		LockBuffer(bslot->buffer, BUFFER_LOCK_UNLOCK);
+
+		/* E is committed: SnapshotSelf, which the upsert read it with, saw it */
+		if (builtOn)
+			baseSeen = !XidInMVCCSnapshot(xmin, snapshot) &&
+				TransactionIdDidCommit(xmin);
+
+		if (ownXmin)
+		{
+			if (visible)
+			{
+				DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
+
+				if (own == NULL)
+					own = rm;
+				else
+					dv_bits_or(own, rm);
+			}
+			continue;
+		}
+		if (builtOn)
+		{
+			DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
+
+			if (base == NULL)
+				base = rm;
+			else
+				dv_bits_or(base, rm);
+			if (baseSeen && !visible)
+				result = lappend(result, dv_tuple_meta(tuple, tupdesc, stripeId));
+		}
+		if (visible)
+			result = lappend(result, dv_tuple_meta(tuple, tupdesc, stripeId));
+	}
+	systable_endscan(scan);
+
+	if (own != NULL)
+	{
+		uint32		i;
+		int			bit;
+
+		if (base != NULL)
+			for (i = 0; i < Min(own->bitmapLen, base->bitmapLen); i++)
+				own->bitmap[i] &= ~base->bitmap[i];
+		own->deletedCount = 0;
+		for (i = 0; i < own->bitmapLen; i++)
+			for (bit = 0; bit < 8; bit++)
+				if (own->bitmap[i] & (1 << bit))
+					own->deletedCount++;
+		result = lappend(result, own);
+	}
+	return result;
+}
+
 /*
  * PgColumnarReadDeleteVectorList
  *		Read all delete_vector rows for a stripe (spec 7.5). Returns a list of
@@ -1821,39 +1981,29 @@ PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId, Snapshot snaps
 	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) stripeId));
 
+	/*
+	 * An MVCC snapshot of a transaction that has an xid may have written the
+	 * marks itself (#2609). One without an xid has written nothing.
+	 */
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_MVCC &&
+		TransactionIdIsValid(GetTopTransactionIdIfAny()))
+	{
+		result = dv_read_own_writer(rel, dvIdx, key, snapshot, stripeId);
+		table_close(rel, AccessShareLock);
+		return result;
+	}
+
 	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
-		DeleteVectorMetadata *rm = palloc0(sizeof(DeleteVectorMetadata));
-		bool		isnull;
-		Datum		bitmapDatum;
+		DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
 
-		rm->groupNumber = stripeId;
 		/*
 		 * HeapTupleSatisfiesDirty judged this tuple just now and left its
 		 * in-progress inserter in the snapshot; the next tuple resets it (#2390).
 		 */
 		if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
 			rm->dirtyXmin = snapshot->xmin;
-		rm->deletedCount = DatumGetInt32(
-			heap_getattr(tuple, Anum_delete_vector_deleted_count, tupdesc, &isnull));
-
-		bitmapDatum = heap_getattr(tuple, Anum_delete_vector_bitmap, tupdesc, &isnull);
-		if (!isnull)
-		{
-			bytea	   *bitmapb = DatumGetByteaP(bitmapDatum);
-
-			rm->bitmapLen = VARSIZE(bitmapb) >= VARHDRSZ ?
-				(uint32) (VARSIZE(bitmapb) - VARHDRSZ) : 0;
-			rm->bitmap = palloc(rm->bitmapLen + 1);
-			memcpy(rm->bitmap, VARDATA(bitmapb), rm->bitmapLen);
-		}
-		else
-		{
-			rm->bitmap = NULL;
-			rm->bitmapLen = 0;
-		}
-
 		result = lappend(result, rm);
 	}
 	systable_endscan(scan);

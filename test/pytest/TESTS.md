@@ -517,6 +517,7 @@ behaviour, the source of that number is named.
 - [469. test_owner_analyze.py: a table's owner may analyze it and rebuild its projections](#469-test_owner_analyzepy-a-tables-owner-may-analyze-it-and-rebuild-its-projections)
 - [470. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works](#470-test_publication_all_tablespy-under-a-for-all-tables-publication-every-option-write-maintenance-verb-and-catalog-write-still-works)
 - [471. test_ci_ledger_prior.py: every job that runs the ledger gate has a prior commit](#471-test_ci_ledger_priorpy-every-job-that-runs-the-ledger-gate-has-a-prior-commit)
+- [472. test_own_marks_snapshot.py: a transaction's own DELETE or UPDATE does not change which other transactions' deletes it sees](#472-test_own_marks_snapshotpy-a-transactions-own-delete-or-update-does-not-change-which-other-transactions-deletes-it-sees)
 
 ## 1. How to read a test in here
 
@@ -21167,3 +21168,31 @@ Removal proof: on the workflows before the fix, the two property tests failed wi
 | `test_a_depth_one_tag_fetch_loses_the_parent_of_the_tag` | the instrument: in the scratch clone, a depth-1 tag fetch removes HEAD's parent, and the same fetch without a depth keeps it |
 | `test_each_gate_job_keeps_the_parent_of_a_tagged_head` | the tag fetch of each `suites` job, read from its workflow and run, keeps `HEAD~1`. The premise is that these two jobs are the ones that run the suite matrix |
 | `test_each_gate_job_names_the_parent_when_there_is_no_pull_request` | each `suites` job sets `PGC_LEDGER_AGAINST` to `parent` when there is no pull request |
+
+## 472. test_own_marks_snapshot.py: a transaction's own DELETE or UPDATE does not change which other transactions' deletes it sees
+
+A row group's delete marks are one `delete_vector` row (#2609). A flush ORs the marks already stored into its own, and writes the result as the transaction's version of the row. The stored marks can be those of a transaction that committed after this one's snapshot. At REPEATABLE READ and SERIALIZABLE, the transaction then saw that transaction's deletes. When the group already had a committed delete, its snapshot saw two versions of the row, and an index scan returned the older one, so it no longer saw its own delete. After COMMIT the stored marks were right; only the transaction's own reads were wrong.
+
+Connection `a` begins at the level and takes its snapshot. Connection `b` deletes or updates a row of the table's one row group and commits. Then `a` deletes or updates another row of it, and reads which of rows 205, 206, 207, 300, 476 and 900 it sees. Each arm runs on heap too, and heap's answer is the one expected. The READ COMMITTED arm holds the other side: a later statement must still count the marks of the version its transaction's own version was built on.
+
+Removal proof: on the source before the fix, the five REPEATABLE READ and SERIALIZABLE arms fail on columnar, with `got [300=300,900]` where heap gives `205,206,207,300=300,900`. A mutant that drops the built-on version for a snapshot that sees its writer fails the READ COMMITTED arm.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_own_marks[rr]` | at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks[ser]` | at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks[pre]` | at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete |
+| `test_own_marks[update]` | at REPEATABLE READ a transaction's own UPDATE does not show it a delete committed after its snapshot |
+| `test_own_marks[other_update]` | at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot |
+| `test_own_marks[rc]` | at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it |
+| `test_own_marks[after]` | after COMMIT another session sees both transactions' deletes |
+| `test_own_marks_heap[rr]` | heap control: at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks_heap[ser]` | heap control: at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks_heap[pre]` | heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete |
+| `test_own_marks_heap[update]` | heap control: at REPEATABLE READ a transaction's own UPDATE does not show it a delete committed after its snapshot |
+| `test_own_marks_heap[other_update]` | heap control: at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot |
+| `test_own_marks_heap[rc]` | heap control: at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it |
+| `test_own_marks_heap[after]` | heap control: after COMMIT another session sees both transactions' deletes |
+| `test_own_marks_no_crash` | no backend was terminated by a signal |
