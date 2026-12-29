@@ -7390,6 +7390,7 @@ Written red first: all seven failed before `pgc_vacuity` had the methods. The fo
 | `test_a_missing_duckdb_declines_by_name_and_the_run_stays_green` | a missing `duckdb` declines by name, with its capability, and the inner run exits 0 |
 | `test_pgc_require_turns_a_duckdb_decline_into_a_failure` | with `PGC_REQUIRE=pyarrow,duckdb` a missing `duckdb` fails, and says duckdb is required |
 | `test_an_unguarded_duckdb_import_is_refused` | a file that imports `duckdb` outside `require_module` is named and the run is refused |
+| `test_each_file_is_scanned_once_however_many_are_named` | #2604: a run that names four files runs all four, scans the one with an unguarded import once, and is still refused |
 
 ## 92. test_tid_range_scan.py: a ctid range reads only the row groups that hold it
 
