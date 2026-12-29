@@ -885,6 +885,34 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- Index fetches that jump between row groups no longer decode a group again each time
+  (#2611). A statement held at most 4 decoded groups, so an index in another order than
+  the rows was very slow on a larger table. It now holds up to 64, within the 128 MB
+  that 4 groups could already take. On a million rows in random order,
+  `ORDER BY id LIMIT 1000` took 4.4 s and now takes 0.1 s, and a join on 3,000 keys
+  took 12.2 s and now takes 0.15 s. A table whose groups do not fit in 128 MB can still
+  be slow this way.
+- A one-row statement finds its row's group with one catalog row, and no longer reads
+  the table's whole list of row groups (#2599). Each backend keeps the row ranges of the
+  last list it read, for up to four tables, and checks a range against the catalog each
+  time. The ranges take at most 1.5 MB a table. On a 20,000-row table after 2,400
+  one-row `UPDATE`s, the next 800 took 2.8 s and now take 1.05 s. Planning still reads
+  the list, and a prepared statement avoids that.
+- A one-row `UPDATE` or `DELETE` no longer reads the delete record of every row group
+  in the table (#2599). Each one-row `UPDATE` adds a row group, so a run of them got
+  slower and slower. After 2,400 of them through the primary key, the next 800 took
+  6.1 s and now take 3.3 s.
+- An index scan reads a row group's delete record once, and not twice for every row
+  it fetches (#2602). Fetching 20,000 rows through an index took 94 ms and now takes
+  32 ms. The planner's charge for a fetched row went down to match.
+- The planner uses the index for a lookup in a small columnar table (#2599). It
+  charged each fetch for a full row group of 150,000 rows, however few the table
+  held, so a table smaller than that was scanned. A one-row `SELECT` by primary key
+  on 20,000 rows takes about half the time. After many one-row updates it also
+  charged each fetch for every page. After 2,400 one-row `UPDATE`s of that table,
+  the next 800 took 13.7 s and now take 4.2 s. That time includes the change above.
+  A fetched row now costs more, so an index range of thousands of rows loses to a
+  scan sooner.
 - An index fetch keeps the row groups it decoded after its statement ends, up to
   the new `pgcolumnar.fetch_cache_keep` (4 MB per backend by default) (#2595).
   Before, the decoded group was dropped at the end of every statement, so a run of
@@ -1921,6 +1949,12 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- At REPEATABLE READ and SERIALIZABLE, a transaction's own DELETE or UPDATE on a
+  columnar table no longer changes which other transactions' deletes it sees
+  (#2609). It saw deletes committed after its snapshot, in the same row group as
+  its own write. Or, when that group already had a committed delete, it stopped
+  seeing its own delete. The stored result after COMMIT was right; only the
+  transaction's own reads were wrong.
 - The docs name `v1.0-alpha6` as the latest published pre-release and PostgreSQL
   19.0 as the version 19 is validated against (#2585). They still named
   `v1.0-alpha4` and 19beta4. The pull request build compiles against 19.0 too, and

@@ -180,6 +180,57 @@ echo "-- row-group and delete record index scans for a 1000-row UPDATE: $scans"
 check "a 1000-row UPDATE of a table with a primary key scans the row-group and delete record indexes fewer than 100 times" \
 	"$(q "SELECT count(*) FROM sic_pk WHERE v = 1")|$([ -n "$scans" ] && [ "$scans" -gt 0 ] && [ "$scans" -lt 100 ] && echo under || echo "scans: ${scans:-none}")" "1000|under"
 
+# ---- 7. a one-row UPDATE reads one group's delete record, not every group's (#2599) ---
+# The flush tests its rows against the marks other transactions committed. It read the
+# record of every group first, so each one-row UPDATE cost more as the table got more
+# groups. The premise is the group count.
+q "DROP TABLE IF EXISTS sic_groups; CREATE TABLE sic_groups (id int PRIMARY KEY, v int) USING pgcolumnar;
+   SELECT pgcolumnar.set_options('sic_groups', stripe_row_limit => 1000);
+   INSERT INTO sic_groups SELECT g, 0 FROM generate_series(1, 100000) g;" >/dev/null
+groups="$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('sic_groups')")"
+scans="$(q "BEGIN; SET LOCAL enable_seqscan = off; SET LOCAL pgcolumnar.enable_custom_scan = off;
+            UPDATE sic_groups SET v = 1 WHERE id = 500;
+            SELECT pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass); COMMIT;" | grep -E '^[0-9]+$' | tail -n 1)"
+echo "-- delete record index scans for a one-row UPDATE of $groups groups: $scans"
+check "a one-row UPDATE of a table with 100 row groups scans the delete record index fewer than 20 times" \
+	"$groups|$(q "SELECT count(*) FROM sic_groups WHERE v = 1")|$([ -n "$scans" ] && [ "$scans" -gt 0 ] && [ "$scans" -lt 20 ] && echo under || echo "scans: ${scans:-none}")" "100|1|under"
+
+# ---- 8. an index scan reads a group's delete record once, not twice a row -------------
+# Every row an index scan fetched read its group's record for the row's liveness and again
+# for its values. The rows deleted first give the record something to hide.
+q "DROP TABLE IF EXISTS sic_range; CREATE TABLE sic_range (id int PRIMARY KEY, v int) USING pgcolumnar;
+   INSERT INTO sic_range SELECT g, 1 FROM generate_series(1, 5000) g; DELETE FROM sic_range WHERE id <= 100;" >/dev/null
+range="$(q "BEGIN; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL pgcolumnar.enable_custom_scan = off;
+            SELECT 'sum ' || sum(v) FROM sic_range WHERE id <= 1000;
+            SELECT pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass);
+            SELECT 'fetched ' || pg_stat_get_xact_numscans('sic_range_pkey'::regclass); COMMIT;")"
+scans="$(grep -E '^[0-9]+$' <<<"$range" | tail -n 1)"
+echo "-- delete record index scans for a 1000-row index range: $scans"
+check "a 1000-row index range in one row group scans the delete record index fewer than 20 times" \
+	"$(grep -oE 'sum [0-9]+' <<<"$range")|$(grep -oE 'fetched [0-9]+' <<<"$range")|$([ -n "$scans" ] && [ "$scans" -gt 0 ] && [ "$scans" -lt 20 ] && echo under || echo "scans: ${scans:-none}")" "sum 900|fetched 1|under"
+
+# ---- 9. the kept record follows the running statement's own deletes (#2606 review) ----
+# The DELETE calls a function for each row. The call for row 5 looks up row 6, which keeps
+# the group's record. Row 5 is then deleted. The call for row 6 looks up row 5: it must read
+# the record again, because the lookup has the snapshot and command of the first one.
+own_delete() {	# own_delete AM -> what each call saw, "key=value", -1 for no row
+	q "DROP TABLE IF EXISTS sic_own, sic_seen; CREATE TABLE sic_own (id int, v int) USING $1;
+	   INSERT INTO sic_own SELECT g, g FROM generate_series(1, 20000) g;
+	   CREATE INDEX sic_own_id ON sic_own (id); ANALYZE sic_own;
+	   CREATE TABLE sic_seen (k int, v int);
+	   CREATE OR REPLACE FUNCTION sic_look(k int) RETURNS bool LANGUAGE plpgsql AS \$\$
+	   BEGIN INSERT INTO sic_seen SELECT k, coalesce((SELECT v FROM sic_own WHERE id = k), -1);
+	   RETURN true; END \$\$;" >/dev/null
+	q "BEGIN; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+	   SET LOCAL pgcolumnar.enable_custom_scan = off;
+	   DELETE FROM sic_own WHERE id IN (5, 6) AND sic_look(11 - id);
+	   SELECT string_agg(k || '=' || v, ' ' ORDER BY k) FROM sic_seen; COMMIT;" | grep "=" | tail -n 1
+}
+check "heap control: a lookup made by a function called per row of a DELETE does not find a row that DELETE already removed" \
+	"$(own_delete heap)" "5=-1 6=6"
+check "a lookup made by a function called per row of a DELETE does not find a row that DELETE already removed" \
+	"$(own_delete pgcolumnar)" "5=-1 6=6"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

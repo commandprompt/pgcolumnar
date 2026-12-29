@@ -19,6 +19,8 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "access/heapam.h"
+#include "executor/tuptable.h"
 #include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/indexing.h"
@@ -38,6 +40,7 @@
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/inval.h"
+#include "utils/memutils.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
@@ -1800,6 +1803,185 @@ PgColumnarRetireFullyDeletedGroups(Relation rel)
 
 
 
+/* one delete_vector tuple as DeleteVectorMetadata, palloc'd */
+static DeleteVectorMetadata *
+dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
+{
+	DeleteVectorMetadata *rm = palloc0(sizeof(DeleteVectorMetadata));
+	bool		isnull;
+	Datum		bitmapDatum;
+
+	rm->groupNumber = stripeId;
+	rm->deletedCount = DatumGetInt32(
+		heap_getattr(tuple, Anum_delete_vector_deleted_count, tupdesc, &isnull));
+
+	bitmapDatum = heap_getattr(tuple, Anum_delete_vector_bitmap, tupdesc, &isnull);
+	if (!isnull)
+	{
+		bytea	   *bitmapb = DatumGetByteaP(bitmapDatum);
+
+		rm->bitmapLen = VARSIZE(bitmapb) >= VARHDRSZ ?
+			(uint32) (VARSIZE(bitmapb) - VARHDRSZ) : 0;
+		rm->bitmap = palloc(rm->bitmapLen + 1);
+		memcpy(rm->bitmap, VARDATA(bitmapb), rm->bitmapLen);
+	}
+	else
+	{
+		rm->bitmap = NULL;
+		rm->bitmapLen = 0;
+	}
+	return rm;
+}
+
+/* dst |= src, dst growing to src's length */
+static void
+dv_bits_or(DeleteVectorMetadata *dst, const DeleteVectorMetadata *src)
+{
+	uint32		i;
+
+	if (src->bitmapLen > dst->bitmapLen)
+	{
+		char	   *grown = palloc0(src->bitmapLen + 1);
+
+		if (dst->bitmapLen > 0)
+			memcpy(grown, dst->bitmap, dst->bitmapLen);
+		dst->bitmap = grown;
+		dst->bitmapLen = src->bitmapLen;
+	}
+	for (i = 0; i < src->bitmapLen; i++)
+		dst->bitmap[i] |= src->bitmap[i];
+}
+
+/*
+ * dv_read_own_writer
+ *		The group's marks as an MVCC snapshot of a transaction that may have
+ *		written them itself (#2609).
+ *
+ *		A flush ORs the group's stored marks into its own and writes the result
+ *		as its version of the group's one delete_vector row. Under SnapshotSelf
+ *		(PgColumnarUpsertDeleteVector), the stored row is the latest committed
+ *		one, E, even when this transaction's snapshot predates it. So this
+ *		transaction's version carries marks of transactions its snapshot does
+ *		not see. And its snapshot sees two versions of the row: its own, and
+ *		the committed one before E's writer, whose deleter it does not see. An
+ *		MVCC index scan returns only the first visible member of a HOT chain,
+ *		that older one, and this transaction's own marks were lost.
+ *
+ *		So every version is read here, and the snapshot is given:
+ *		- the committed versions it sees;
+ *		- E, when E's writer is visible to it. This transaction deleted E, so E
+ *		  is not visible to a later command of its own, which must still see
+ *		  every mark in it;
+ *		- its own visible version, without E's marks: what is left are the
+ *		  marks this transaction made. No other transaction can write the row
+ *		  while this one holds its version, so E is the base of all of them.
+ */
+static List *
+dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
+				   uint64 stripeId)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	List	   *result = NIL;
+	DeleteVectorMetadata *own = NULL;
+	DeleteVectorMetadata *base = NULL;
+	bool		ownMerged = false;
+
+	/*
+	 * At SERIALIZABLE, a read must also notice marks a concurrent transaction
+	 * wrote and this snapshot does not see, and leave the predicate locks that
+	 * let a later writer notice the read. PostgreSQL does both only for an MVCC
+	 * snapshot, not for SnapshotAny. So read once as any other reader does, for
+	 * those checks alone.
+	 */
+	if (IsolationIsSerializable())
+	{
+		scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
+		while (HeapTupleIsValid(systable_getnext(scan)))
+			;
+		systable_endscan(scan);
+	}
+
+	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) scan->slot;
+		bool		visible;
+		bool		ownXmin;
+		bool		builtOn = false;
+		bool		baseSeen = false;
+		TransactionId xmin;
+
+		/*
+		 * One lock for both questions. A transaction that writes the row many
+		 * times leaves a version each time, and every read visits all of them.
+		 */
+		LockBuffer(bslot->buffer, BUFFER_LOCK_SHARE);
+		visible = HeapTupleSatisfiesVisibility(tuple, snapshot, bslot->buffer);
+		xmin = HeapTupleHeaderGetXmin(tuple->t_data);
+		ownXmin = TransactionIdIsCurrentTransactionId(xmin);
+		if (!ownXmin &&
+			!(tuple->t_data->t_infomask & HEAP_XMAX_INVALID) &&
+			!HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask))
+			builtOn = TransactionIdIsCurrentTransactionId(
+				HeapTupleHeaderGetUpdateXid(tuple->t_data));
+		LockBuffer(bslot->buffer, BUFFER_LOCK_UNLOCK);
+
+		/* E is committed: SnapshotSelf, which the upsert read it with, saw it */
+		if (builtOn)
+			baseSeen = !XidInMVCCSnapshot(xmin, snapshot) &&
+				TransactionIdDidCommit(xmin);
+
+		if (ownXmin)
+		{
+			if (visible)
+			{
+				DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
+
+				if (own == NULL)
+					own = rm;
+				else
+				{
+					dv_bits_or(own, rm);
+					ownMerged = true;
+				}
+			}
+			continue;
+		}
+		if (builtOn)
+		{
+			DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
+
+			if (base == NULL)
+				base = rm;
+			else
+				dv_bits_or(base, rm);
+			if (baseSeen && !visible)
+				result = lappend(result, dv_tuple_meta(tuple, tupdesc, stripeId));
+		}
+		if (visible)
+			result = lappend(result, dv_tuple_meta(tuple, tupdesc, stripeId));
+	}
+	systable_endscan(scan);
+
+	if (own != NULL)
+	{
+		if (base != NULL)
+		{
+			uint32		i;
+
+			for (i = 0; i < Min(own->bitmapLen, base->bitmapLen); i++)
+				own->bitmap[i] &= ~base->bitmap[i];
+		}
+		/* the stored count is right unless bits were taken out or ORed in */
+		if (base != NULL || ownMerged)
+			own->deletedCount = (int) pg_popcount(own->bitmap, (int) own->bitmapLen);
+		result = lappend(result, own);
+	}
+	return result;
+}
+
 /*
  * PgColumnarReadDeleteVectorList
  *		Read all delete_vector rows for a stripe (spec 7.5). Returns a list of
@@ -1821,39 +2003,29 @@ PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId, Snapshot snaps
 	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) stripeId));
 
+	/*
+	 * An MVCC snapshot of a transaction that has an xid may have written the
+	 * marks itself (#2609). One without an xid has written nothing.
+	 */
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_MVCC &&
+		TransactionIdIsValid(GetTopTransactionIdIfAny()))
+	{
+		result = dv_read_own_writer(rel, dvIdx, key, snapshot, stripeId);
+		table_close(rel, AccessShareLock);
+		return result;
+	}
+
 	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
-		DeleteVectorMetadata *rm = palloc0(sizeof(DeleteVectorMetadata));
-		bool		isnull;
-		Datum		bitmapDatum;
+		DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
 
-		rm->groupNumber = stripeId;
 		/*
 		 * HeapTupleSatisfiesDirty judged this tuple just now and left its
 		 * in-progress inserter in the snapshot; the next tuple resets it (#2390).
 		 */
 		if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
 			rm->dirtyXmin = snapshot->xmin;
-		rm->deletedCount = DatumGetInt32(
-			heap_getattr(tuple, Anum_delete_vector_deleted_count, tupdesc, &isnull));
-
-		bitmapDatum = heap_getattr(tuple, Anum_delete_vector_bitmap, tupdesc, &isnull);
-		if (!isnull)
-		{
-			bytea	   *bitmapb = DatumGetByteaP(bitmapDatum);
-
-			rm->bitmapLen = VARSIZE(bitmapb) >= VARHDRSZ ?
-				(uint32) (VARSIZE(bitmapb) - VARHDRSZ) : 0;
-			rm->bitmap = palloc(rm->bitmapLen + 1);
-			memcpy(rm->bitmap, VARDATA(bitmapb), rm->bitmapLen);
-		}
-		else
-		{
-			rm->bitmap = NULL;
-			rm->bitmapLen = 0;
-		}
-
 		result = lappend(result, rm);
 	}
 	systable_endscan(scan);
@@ -4812,6 +4984,9 @@ PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups)
 	return newest;
 }
 
+static void row_group_hint_add(uint64 storageId, uint64 groupNumber,
+							   uint64 firstRowNumber, uint64 rowCount);
+
 /*
  * PgColumnarInsertRowGroupRow
  *		Insert the row_group row of a group just written. writerXid is the
@@ -4863,6 +5038,7 @@ PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg, TransactionId writ
 	metadata_flush_insert(rel, tuple);
 	heap_freetuple(tuple);
 	metadata_flush_close(rel, RowExclusiveLock);
+	row_group_hint_add(rg->storageId, rg->groupNumber, rg->firstRowNumber, rg->rowCount);
 }
 
 void
@@ -5345,6 +5521,224 @@ row_group_cmp(const ListCell *a, const ListCell *b)
 	return 0;
 }
 
+/* the fields of one row_group tuple, palloc'd */
+static NativeRowGroupMetadata *
+row_group_from_tuple(HeapTuple tuple, TupleDesc tupdesc, uint64 storageId)
+{
+	NativeRowGroupMetadata *rg = palloc0(sizeof(NativeRowGroupMetadata));
+	bool		isnull;
+
+	rg->storageId = storageId;
+	rg->groupNumber = (uint64) DatumGetInt64(
+		heap_getattr(tuple, Anum_row_group_group_number, tupdesc, &isnull));
+	rg->fileOffset = (uint64) DatumGetInt64(
+		heap_getattr(tuple, Anum_row_group_file_offset, tupdesc, &isnull));
+	rg->rowCount = (uint64) DatumGetInt64(
+		heap_getattr(tuple, Anum_row_group_row_count, tupdesc, &isnull));
+	rg->byteLength = (uint64) DatumGetInt64(
+		heap_getattr(tuple, Anum_row_group_byte_length, tupdesc, &isnull));
+	rg->firstRowNumber = (uint64) DatumGetInt64(
+		heap_getattr(tuple, Anum_row_group_first_row_number, tupdesc, &isnull));
+	return rg;
+}
+
+/* -------------------------------------------------------------------------
+ * Row group hints (#2599).
+ *
+ * Which group holds row N? The catalog's index is on the group number, so the
+ * answer took a read of every group of the storage, three or four times in a
+ * one-row UPDATE. Each such UPDATE adds a group.
+ *
+ * A group's row range never changes once it is written, and a rewrite gives its
+ * copies new numbers. So the ranges of the last list read are kept here, across
+ * statements and transactions, and point at one group.
+ *
+ * A HINT, NEVER AN ANSWER. PgColumnarFindRowGroup reads that group's own catalog
+ * row under the caller's snapshot, and returns it only when the row is visible
+ * and its range holds N. A stale or wrong hint, or a storage id that was given
+ * out again, finds nothing, and the caller reads the list as before. So nothing
+ * here is ever invalidated.
+ * ------------------------------------------------------------------------- */
+#define ROW_GROUP_HINT_STORAGES	4
+#define ROW_GROUP_HINT_MAX		65536	/* groups; a longer list is not kept */
+
+typedef struct RowGroupHint
+{
+	uint64		firstRowNumber;
+	uint64		rowCount;
+	uint64		groupNumber;
+} RowGroupHint;
+
+typedef struct RowGroupHints
+{
+	uint64		storageId;		/* 0: free slot */
+	int			n;
+	int			allocated;
+	RowGroupHint *h;			/* by firstRowNumber, in CacheMemoryContext */
+	uint64		lastUsed;
+} RowGroupHints;
+
+static RowGroupHints rowGroupHints[ROW_GROUP_HINT_STORAGES];
+static uint64 rowGroupHintClock = 0;
+
+static int
+row_group_hint_cmp(const void *a, const void *b)
+{
+	uint64		fa = ((const RowGroupHint *) a)->firstRowNumber;
+	uint64		fb = ((const RowGroupHint *) b)->firstRowNumber;
+
+	return fa < fb ? -1 : fa > fb ? 1 : 0;
+}
+
+/* the storage's slot, or, with create, a free or the least recently used one */
+static RowGroupHints *
+row_group_hint_slot(uint64 storageId, bool create)
+{
+	RowGroupHints *victim = &rowGroupHints[0];
+	int			i;
+
+	for (i = 0; i < ROW_GROUP_HINT_STORAGES; i++)
+	{
+		RowGroupHints *s = &rowGroupHints[i];
+
+		if (s->storageId == storageId)
+		{
+			s->lastUsed = ++rowGroupHintClock;
+			return s;
+		}
+		if (s->lastUsed < victim->lastUsed)
+			victim = s;
+	}
+	if (!create)
+		return NULL;
+	victim->storageId = storageId;
+	victim->n = 0;
+	victim->lastUsed = ++rowGroupHintClock;
+	return victim;
+}
+
+/* room for n entries; false when that is more than is kept */
+static bool
+row_group_hint_room(RowGroupHints *s, int n)
+{
+	if (n > ROW_GROUP_HINT_MAX)
+		return false;
+	if (n > s->allocated)
+	{
+		int			want = Min(ROW_GROUP_HINT_MAX, Max(64, n * 2));
+
+		if (s->h == NULL)
+			s->h = MemoryContextAlloc(CacheMemoryContext, want * sizeof(RowGroupHint));
+		else
+			s->h = repalloc(s->h, want * sizeof(RowGroupHint));
+		s->allocated = want;
+	}
+	return true;
+}
+
+/* keep the ranges of a list just read */
+static void
+row_group_hint_learn(uint64 storageId, List *groups)
+{
+	RowGroupHints *s;
+	ListCell   *lc;
+	bool		sorted = true;
+
+	if (groups == NIL)
+		return;
+	s = row_group_hint_slot(storageId, true);
+	s->n = 0;
+	if (!row_group_hint_room(s, list_length(groups)))
+		return;
+	foreach(lc, groups)
+	{
+		NativeRowGroupMetadata *rg = (NativeRowGroupMetadata *) lfirst(lc);
+		RowGroupHint *h = &s->h[s->n];
+
+		h->firstRowNumber = rg->firstRowNumber;
+		h->rowCount = rg->rowCount;
+		h->groupNumber = rg->groupNumber;
+		if (s->n > 0 && h[-1].firstRowNumber > h->firstRowNumber)
+			sorted = false;
+		s->n++;
+	}
+	if (!sorted)
+		qsort(s->h, s->n, sizeof(RowGroupHint), row_group_hint_cmp);
+}
+
+/* add a group this backend wrote, when it follows the ones known */
+static void
+row_group_hint_add(uint64 storageId, uint64 groupNumber, uint64 firstRowNumber,
+				   uint64 rowCount)
+{
+	RowGroupHints *s = row_group_hint_slot(storageId, false);
+
+	if (s == NULL || s->n == 0 ||
+		s->h[s->n - 1].firstRowNumber >= firstRowNumber ||
+		!row_group_hint_room(s, s->n + 1))
+		return;
+	s->h[s->n].firstRowNumber = firstRowNumber;
+	s->h[s->n].rowCount = rowCount;
+	s->h[s->n].groupNumber = groupNumber;
+	s->n++;
+}
+
+/*
+ * PgColumnarFindRowGroup
+ *		The group holding rowNumber, visible to snapshot, found through a hint and
+ *		one catalog row. NULL means only that there is no usable hint: the caller
+ *		must then read the list. Not for a dirty snapshot, whose caller checks
+ *		that no second group covers the row (#2391).
+ */
+NativeRowGroupMetadata *
+PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
+{
+	RowGroupHints *s = row_group_hint_slot(storageId, false);
+	NativeRowGroupMetadata *rg = NULL;
+	Relation	rel;
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			rgIdx;
+	int			lo = 0;
+	int			hi;
+
+	if (s == NULL || s->n == 0)
+		return NULL;
+	hi = s->n;
+	while (lo < hi)				/* the first entry that starts after rowNumber */
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (s->h[mid].firstRowNumber <= rowNumber)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == 0 || rowNumber - s->h[lo - 1].firstRowNumber >= s->h[lo - 1].rowCount)
+		return NULL;
+
+	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	ScanKeyInit(&key[1], Anum_row_group_group_number, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) s->h[lo - 1].groupNumber));
+	rel = open_columnar_table("row_group", AccessShareLock);
+	rgIdx = pgcolumnar_index_oid("row_group_pkey");
+	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 2, key);
+	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		rg = row_group_from_tuple(tuple, RelationGetDescr(rel), storageId);
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+
+	if (rg != NULL && (rowNumber < rg->firstRowNumber ||
+					   rowNumber - rg->firstRowNumber >= rg->rowCount))
+	{
+		pfree(rg);
+		return NULL;
+	}
+	return rg;
+}
+
 /*
  * PgColumnarReadRowGroupList
  *		The native row groups of a storage, ordered by group number.
@@ -5384,10 +5778,8 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
-		NativeRowGroupMetadata *rg = palloc0(sizeof(NativeRowGroupMetadata));
-		bool		isnull;
+		NativeRowGroupMetadata *rg = row_group_from_tuple(tuple, tupdesc, storageId);
 
-		rg->storageId = storageId;
 		/*
 		 * Under a dirty snapshot, HeapTupleSatisfiesDirty has just judged this
 		 * tuple and left in the snapshot the transactions still inserting and
@@ -5399,22 +5791,13 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 			rg->dirtyXmin = snapshot->xmin;
 			rg->dirtyXmax = snapshot->xmax;
 		}
-		rg->groupNumber = (uint64) DatumGetInt64(
-			heap_getattr(tuple, Anum_row_group_group_number, tupdesc, &isnull));
-		rg->fileOffset = (uint64) DatumGetInt64(
-			heap_getattr(tuple, Anum_row_group_file_offset, tupdesc, &isnull));
-		rg->rowCount = (uint64) DatumGetInt64(
-			heap_getattr(tuple, Anum_row_group_row_count, tupdesc, &isnull));
-		rg->byteLength = (uint64) DatumGetInt64(
-			heap_getattr(tuple, Anum_row_group_byte_length, tupdesc, &isnull));
-		rg->firstRowNumber = (uint64) DatumGetInt64(
-			heap_getattr(tuple, Anum_row_group_first_row_number, tupdesc, &isnull));
 		result = lappend(result, rg);
 	}
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
 
 	list_sort(result, row_group_cmp);
+	row_group_hint_learn(storageId, result);
 	return result;
 }
 
@@ -6050,6 +6433,28 @@ pgcolumnar_effective_stripe_row_limit(Oid relid)
 		opts.stripeRowLimitSet && opts.stripeRowLimit > 0)
 		return opts.stripeRowLimit;
 	return pgcolumnar_stripe_row_limit;
+}
+
+/*
+ * PgColumnarGroupsWritten
+ *		How many row groups were ever written to this relation's storage, for the
+ *		planner (#2599). It is one block to read, where counting the live groups is
+ *		a scan of them. It is never below the live count, and it is above it once a
+ *		group was rolled back, or was merged by an online rewrite. 0 for a relation
+ *		that is not columnar.
+ */
+uint64
+PgColumnarGroupsWritten(Oid relid)
+{
+	Relation	rel;
+	PgColumnarMetapage meta;
+
+	if (!PgColumnarIsColumnarRelation(relid))
+		return 0;
+	rel = table_open(relid, AccessShareLock);
+	PgColumnarReadMetapage(rel, &meta);
+	table_close(rel, AccessShareLock);
+	return (meta.reservedStripeId > 0) ? meta.reservedStripeId - 1 : 0;
 }
 
 /*
