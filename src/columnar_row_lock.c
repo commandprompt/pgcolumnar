@@ -376,6 +376,9 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 	 *
 	 * The order does not matter, because nothing here waits for a bucket: the
 	 * batch is not sorted, and `seen` asks the lock manager for each bucket once.
+	 * A bucket another transaction holds is skipped, and not asked for again at
+	 * its next row, so a flush can hold fewer buckets than its rows have. The
+	 * chunk-group lock and the committed read below cover those rows (#2588).
 	 * A bulk DELETE has far more rows than there are buckets, and the sort and a
 	 * lock call per row were a quarter of its time (#2587).
 	 */
@@ -513,8 +516,8 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
  *		then waits on its storage lock: a deadlock, and one of them gets 40P01.
  *
  *		ONE GROUP, NOT THE LIST. The batch reads every group's committed mask; per
- *		row that would be O(groups). The covering group comes through the fetch
- *		path's memo, and only its delete vector is read.
+ *		row that would be O(groups). PgColumnarWriteRowLive reads one group's, and
+ *		keeps it for the next row of the group (#2589).
  *
  *		A GROUP THAT IS GONE (#2441). When no group covers the row in the latest
  *		state, a concurrent rewrite retired its group and committed: the row lives
@@ -548,12 +551,6 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber, bool *taken)
 	LOCKTAG		tag;
 	LOCKTAG		storageTag;
 	bool		pastBound;
-	Snapshot	meta;
-	NativeRowGroupMetadata *rg;
-	bool		deleted = false;
-	bool		retired;
-	MemoryContext tmp;
-	MemoryContext old;
 	bool		fresh = false;
 
 	*taken = false;
@@ -595,47 +592,14 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber, bool *taken)
 
 	/*
 	 * With the lock held, the latest committed state: a delete committed after
-	 * this statement's snapshot is visible here. This transaction's own deletes
-	 * are in its buffer, not in this committed view, so they are not conflicts.
-	 *
-	 * The reads go in a context of their own, deleted before returning. This runs
-	 * once per updated row, and in the caller's context each call would keep a copy
-	 * of the group's delete bitmap until the statement ends: 402 MB for 25,000 rows
-	 * of a 50,000-row group (OffgridwithJD, review of #1422).
+	 * this statement's snapshot is visible here. The answer comes from the write
+	 * path's memo of the group's marks (#2589). The memo is keyed on the count of
+	 * ended transactions, taken now, after the waits above: a writer waited for
+	 * here has ended, so its marks are read. Reading the marks for every row was
+	 * a fifth of a bulk UPDATE of a table with a primary key.
 	 */
-	tmp = AllocSetContextCreate(CurrentMemoryContext,
-								"pgcolumnar row serialization check",
-								ALLOCSET_SMALL_SIZES);
-	old = MemoryContextSwitchTo(tmp);
-	PushActiveSnapshot(GetLatestSnapshot());
-	meta = PgColumnarCatalogSnapshot(GetActiveSnapshot());
-	rg = PgColumnarLookupRowGroup(storageId, meta, rowNumber);
-	retired = (rg == NULL);
-	if (rg != NULL)
-	{
-		List	   *maskList = PgColumnarReadDeleteVectorList(storageId,
-															  rg->groupNumber, meta);
-		uint64		bit = rowNumber - rg->firstRowNumber;
-		ListCell   *mc;
-
-		foreach(mc, maskList)
-		{
-			DeleteVectorMetadata *rm = (DeleteVectorMetadata *) lfirst(mc);
-
-			if (rm->bitmap != NULL && (bit >> 3) < rm->bitmapLen &&
-				(rm->bitmap[bit >> 3] & (1 << (bit & 7))) != 0)
-			{
-				deleted = true;
-				break;
-			}
-		}
-	}
-	PopActiveSnapshot();
-	MemoryContextSwitchTo(old);
-	MemoryContextDelete(tmp);
-
 	/* a committed change of the row, or a rewrite that moved it: its fate (B1) */
-	if (retired || deleted)
+	if (!PgColumnarWriteRowLive(rel, storageId, rowNumber))
 	{
 		if (fresh)
 			PgColumnarSerializeRowGiveBack(rel, rowNumber);

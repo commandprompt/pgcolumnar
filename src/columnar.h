@@ -1424,6 +1424,7 @@ extern bool PgColumnarRowWriteConflict(Relation rel, ItemPointer otid,
 extern void PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows,
 										 int nrows);
 extern bool PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber, bool *taken);
+extern bool PgColumnarWriteRowLive(Relation rel, uint64 storageId, uint64 rowNumber);
 extern void PgColumnarSerializeRowGiveBack(Relation rel, uint64 rowNumber);
 extern void PgColumnarRowLockHold(void);
 
