@@ -472,9 +472,12 @@ for am in heap pgcolumnar; do
 	            RETURN true;
 	          END \$\$;" >/dev/null
 	psgot="$(q "DELETE FROM $t WHERE id <= 300 AND ${t}_f(id)" >/dev/null; q "SELECT count(*) || ' ' || min(id) || ' in=' || (SELECT count(*) FROM ${t}_in) FROM $t")"
-	pre=""; [ "$am" = heap ] && pre="heap control: "
-	check "${pre}a DELETE over partitions keeps every mark when a block inside it fills the mark table and fails" \
-		"${psgot:-nothing}" "100 301 in=100"
+	case $am in
+	heap) check "heap control: a DELETE over partitions keeps every mark when a block inside it fills the mark table and fails" \
+		"${psgot:-nothing}" "100 301 in=100" ;;
+	*) check "a DELETE over partitions keeps every mark when a block inside it fills the mark table and fails" \
+		"${psgot:-nothing}" "100 301 in=100" ;;
+	esac
 done
 
 # reclaim: W1 updates 10 rows in a sleeping statement and is terminated; then W2
