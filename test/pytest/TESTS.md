@@ -13378,6 +13378,7 @@ The source hashes and counts come from the generator that fills each table, not 
 | `test_pexport_in_txn_count_is_the_committed_count` | in-txn export: read-back count == committed count (no duplication) |
 | `test_pexport_in_txn_has_no_duplicate_ids` | in-txn export: no duplicate ids in the read-back |
 | `test_pexport_in_txn_reads_back_the_committed_rows` | in-txn export: read-back == committed rows (uncommitted rows absent) |
+| `test_pexport_in_txn_after_uncommitted_row_group_retirements` | (#2613) ten checks across three uncommitted-retirement scenarios: uncommitted `recluster` shrinking 4 committed groups to 1, uncommitted `recluster` shrinking 8 committed groups to 2 across 2 workers (`stripe_row_limit => 1000`, asserting 2 part files and exact committed count and hash), and uncommitted `expire` retiring all 4 committed groups (0 visible to dispatcher); all 6 behavioral checks fail red on `main` (`b68720f8`) |
 | `test_pexport_cancel_control_writes_files` | cancel-control: a completed export writes files |
 | `test_pexport_a_file_was_on_disk_before_the_cancel` | a file was on disk before the cancel (cleanup has work to do) |
 | `test_pexport_the_export_was_cancelled_mid_flight` | the export was cancelled mid-flight, not completed first (fixture premise) |

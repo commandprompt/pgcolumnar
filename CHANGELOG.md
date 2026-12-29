@@ -1917,6 +1917,20 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- `pgcolumnar.parallel_export_parquet` on a single columnar table no longer
+  silently drops committed row groups when run inside a transaction that has
+  uncommitted row-group retirements, such as `pgcolumnar.recluster`,
+  `pgcolumnar.compact_rewrite`, `pgcolumnar.compact`,
+  `pgcolumnar.merge_small_groups` or `pgcolumnar.expire` (#2613). The dispatcher
+  sliced row-group indices against its own uncommitted view of
+  `pgcolumnar.row_group`, while the workers imported the exported snapshot and
+  applied those shorter indices to the committed list, silently omitting the
+  remaining committed groups and still writing `_SUCCESS`. Each single-table
+  worker now partitions its own imported-snapshot row-group list across
+  `nworkers` by worker index, so every committed row group visible to the
+  exported snapshot is written exactly once. Added 10 checks (6 red on `main`
+  at `b68720f8`) to `test/parallel_export_parquet.sh` and
+  `test/pytest/test_parallel_export_parquet.py`.
 - The docs name `v1.0-alpha6` as the latest published pre-release and PostgreSQL
   19.0 as the version 19 is validated against (#2585). They still named
   `v1.0-alpha4` and 19beta4. The pull request build compiles against 19.0 too, and

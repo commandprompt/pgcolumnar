@@ -201,6 +201,96 @@ check "in-txn export: read-back == committed rows (uncommitted rows absent)" \
 	"$(pgc_set_hash "SELECT * FROM pgcolumnar.read_parquet('$DTX') AS t($RB)")" \
 	"$(pgc_set_hash "$GEN_TX_COMMITTED")"
 
+# ---- consistency: uncommitted row-group retirements (#2613) -----------------
+# Online maintenance verbs (recluster, compact_rewrite, expire, ...) hold
+# ShareUpdateExclusiveLock, which does not conflict with the export workers'
+# AccessShareLock. Inside a transaction block they retire committed row groups
+# and insert fewer (or zero) uncommitted ones. The workers import the exported
+# snapshot and see the committed row groups, not the caller's uncommitted list;
+# slicing by the dispatcher's shorter list silently dropped committed groups
+# while still writing _SUCCESS.
+GEN_TX_R4="SELECT g, g, g::float8/7, 'r'||g FROM generate_series(1, 400) g"
+psql_run "DROP TABLE IF EXISTS t_tx_r4;
+          CREATE TABLE t_tx_r4 ($COLS) USING pgcolumnar;
+          INSERT INTO t_tx_r4 SELECT g, g, g::float8/7, 'r'||g FROM generate_series(1, 100) g;
+          INSERT INTO t_tx_r4 SELECT g, g, g::float8/7, 'r'||g FROM generate_series(101, 200) g;
+          INSERT INTO t_tx_r4 SELECT g, g, g::float8/7, 'r'||g FROM generate_series(201, 300) g;
+          INSERT INTO t_tx_r4 SELECT g, g, g::float8/7, 'r'||g FROM generate_series(301, 400) g;" >/dev/null
+check_num "premise: uncommitted recluster fixture holds 4 committed row groups (#2613)" \
+	"$(q "SELECT count(*) FROM pgcolumnar.row_group r JOIN pgcolumnar.storage s USING (storage_id)
+	      WHERE s.relation_oid = 't_tx_r4'::regclass")" 4
+DTX_R4="$PGC_WORKDIR/tx_r4"
+TX_R4_N="$(env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At \
+	-v ON_ERROR_STOP=1 \
+	-c "BEGIN;
+	    SELECT pgcolumnar.recluster('t_tx_r4'::regclass, 'id');
+	    SELECT pgcolumnar.parallel_export_parquet('t_tx_r4'::regclass, '$DTX_R4', 2);
+	    COMMIT;" 2>&1 | grep -E '^[0-9]+$' | tail -1)"
+check_num "in-txn export after uncommitted recluster: rows returned == committed count (#2613)" \
+	"$TX_R4_N" 400
+check "in-txn export after uncommitted recluster: read-back == committed rows (#2613)" \
+	"$(pgc_set_hash "SELECT * FROM pgcolumnar.read_parquet('$DTX_R4') AS t($RB)")" \
+	"$(pgc_set_hash "$GEN_TX_R4")"
+
+# Multi-worker case: 8 committed groups (250 rows each), stripe_row_limit 1000 so
+# uncommitted recluster leaves 2 groups and spawns 2 workers. Both workers must
+# partition all 8 committed groups with no gaps and no duplication.
+GEN_TX_R8="SELECT g, g, g::float8/7, 'm'||g FROM generate_series(1, 2000) g"
+psql_run "DROP TABLE IF EXISTS t_tx_r8;
+          CREATE TABLE t_tx_r8 ($COLS) USING pgcolumnar;
+          SELECT pgcolumnar.set_options('t_tx_r8'::regclass, stripe_row_limit => 1000);
+          INSERT INTO t_tx_r8 SELECT g, g, g::float8/7, 'm'||g FROM generate_series(1, 250) g;
+          INSERT INTO t_tx_r8 SELECT g, g, g::float8/7, 'm'||g FROM generate_series(251, 500) g;
+          INSERT INTO t_tx_r8 SELECT g, g, g::float8/7, 'm'||g FROM generate_series(501, 750) g;
+          INSERT INTO t_tx_r8 SELECT g, g, g::float8/7, 'm'||g FROM generate_series(751, 1000) g;
+          INSERT INTO t_tx_r8 SELECT g, g, g::float8/7, 'm'||g FROM generate_series(1001, 1250) g;
+          INSERT INTO t_tx_r8 SELECT g, g, g::float8/7, 'm'||g FROM generate_series(1251, 1500) g;
+          INSERT INTO t_tx_r8 SELECT g, g, g::float8/7, 'm'||g FROM generate_series(1501, 1750) g;
+          INSERT INTO t_tx_r8 SELECT g, g, g::float8/7, 'm'||g FROM generate_series(1751, 2000) g;" >/dev/null
+check_num "premise: multi-worker uncommitted recluster fixture holds 8 committed row groups (#2613)" \
+	"$(q "SELECT count(*) FROM pgcolumnar.row_group r JOIN pgcolumnar.storage s USING (storage_id)
+	      WHERE s.relation_oid = 't_tx_r8'::regclass")" 8
+DTX_R8="$PGC_WORKDIR/tx_r8"
+TX_R8_N="$(env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At \
+	-v ON_ERROR_STOP=1 \
+	-c "BEGIN;
+	    SELECT pgcolumnar.recluster('t_tx_r8'::regclass, 'id');
+	    SELECT pgcolumnar.parallel_export_parquet('t_tx_r8'::regclass, '$DTX_R8', 2);
+	    COMMIT;" 2>&1 | grep -E '^[0-9]+$' | tail -1)"
+check_num "in-txn export after uncommitted recluster (2 workers): rows returned == committed count (#2613)" \
+	"$TX_R8_N" 2000
+check "in-txn export after uncommitted recluster (2 workers): read-back == committed rows (#2613)" \
+	"$(pgc_set_hash "SELECT * FROM pgcolumnar.read_parquet('$DTX_R8') AS t($RB)")" \
+	"$(pgc_set_hash "$GEN_TX_R8")"
+check_num "in-txn export after uncommitted recluster (2 workers): wrote 2 part files (#2613)" \
+	"$(nfiles "$DTX_R8")" 2
+
+# Zero-group case: uncommitted expire retires all 4 committed groups so the
+# dispatcher sees 0 groups; the export must still emit all 400 committed rows.
+GEN_TX_EXP="SELECT g, '2020-01-01 00:00:00+00'::timestamptz + (g || ' seconds')::interval FROM generate_series(1, 400) g"
+psql_run "DROP TABLE IF EXISTS t_tx_exp;
+          CREATE TABLE t_tx_exp (id int, ts timestamptz) USING pgcolumnar;
+          SELECT pgcolumnar.set_options('t_tx_exp'::regclass, ttl_column => 'ts', ttl_interval => '1 day');
+          INSERT INTO t_tx_exp SELECT g, '2020-01-01 00:00:00+00'::timestamptz + (g || ' seconds')::interval FROM generate_series(1, 100) g;
+          INSERT INTO t_tx_exp SELECT g, '2020-01-01 00:00:00+00'::timestamptz + (g || ' seconds')::interval FROM generate_series(101, 200) g;
+          INSERT INTO t_tx_exp SELECT g, '2020-01-01 00:00:00+00'::timestamptz + (g || ' seconds')::interval FROM generate_series(201, 300) g;
+          INSERT INTO t_tx_exp SELECT g, '2020-01-01 00:00:00+00'::timestamptz + (g || ' seconds')::interval FROM generate_series(301, 400) g;" >/dev/null
+check_num "premise: uncommitted expire fixture holds 4 committed row groups (#2613)" \
+	"$(q "SELECT count(*) FROM pgcolumnar.row_group r JOIN pgcolumnar.storage s USING (storage_id)
+	      WHERE s.relation_oid = 't_tx_exp'::regclass")" 4
+DTX_EXP="$PGC_WORKDIR/tx_exp"
+TX_EXP_N="$(env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At \
+	-v ON_ERROR_STOP=1 \
+	-c "BEGIN;
+	    SELECT pgcolumnar.expire('t_tx_exp'::regclass);
+	    SELECT pgcolumnar.parallel_export_parquet('t_tx_exp'::regclass, '$DTX_EXP', 2);
+	    COMMIT;" 2>&1 | grep -E '^[0-9]+$' | tail -1)"
+check_num "in-txn export after uncommitted expire retiring all groups: rows returned == committed count (#2613)" \
+	"$TX_EXP_N" 400
+check "in-txn export after uncommitted expire retiring all groups: read-back == committed rows (#2613)" \
+	"$(pgc_set_hash "SELECT * FROM pgcolumnar.read_parquet('$DTX_EXP') AS t(id int, ts timestamptz)")" \
+	"$(pgc_set_hash "$GEN_TX_EXP")"
+
 # ---- item 2: a cancelled/failed export leaves a clean directory --------------
 # On failure the dispatcher removes the *.parquet it wrote, so read_parquet cannot
 # union a partial set as if complete and a retry is not blocked by require-empty.

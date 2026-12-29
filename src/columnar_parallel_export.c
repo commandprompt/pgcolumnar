@@ -86,8 +86,9 @@ typedef enum PexportState
 
 typedef struct PexportWorkerSlot
 {
-	int32		startIdx;		/* [startIdx, endIdx): row-group indices for a */
-	int32		endIdx;			/*   single table, or leaf-partition indices    */
+	int32		startIdx;		/* [startIdx, endIdx): leaf-partition indices  */
+	int32		endIdx;			/*   for !single_table; single-table workers   */
+								/*   partition their imported-snapshot groups  */
 	pg_atomic_uint32 state;		/* PexportState */
 	int64		rows;			/* rows written (valid when state == PEXPORT_DONE) */
 	int			sqlerrcode;
@@ -889,7 +890,23 @@ pgcolumnar_parallel_export_worker(Datum main_arg)
 			Relation	rel = table_open(hdr->relid, AccessShareLock);
 			List	   *groups = PgColumnarReadRowGroupList(hdr->storageId,
 														  PgColumnarCatalogSnapshot(snap));
-			int			ntake = me->endIdx - me->startIdx;
+			/*
+			 * Partition the imported snapshot's committed row-group list here
+			 * rather than using indices sliced in the dispatcher (#2613). The
+			 * dispatcher's PgColumnarReadRowGroupList sees its own transaction's
+			 * uncommitted row-group retirements and insertions (e.g. recluster,
+			 * compact_rewrite, expire under ShareUpdateExclusiveLock), whereas
+			 * ImportSnapshot sees only the committed row groups. Every worker
+			 * imports the identical snapshot and PgColumnarReadRowGroupList
+			 * returns the same group-number-sorted list, so partitioning by
+			 * widx covers [0, ntotal) completely and disjointly.
+			 */
+			int			ntotal = list_length(groups);
+			int			per = ntotal / hdr->nworkers;
+			int			rem = ntotal % hdr->nworkers;
+			int			startIdx = widx * per + Min(widx, rem);
+			int			ntake = per + (widx < rem ? 1 : 0);
+			int			endIdx = startIdx + ntake;
 			/* always non-NULL, so an empty slice restricts to nothing (not all) */
 			uint64	   *gnos = palloc(sizeof(uint64) * Max(ntake, 1));
 			int			k = 0;
@@ -898,7 +915,7 @@ pgcolumnar_parallel_export_worker(Datum main_arg)
 
 			foreach(lc, groups)
 			{
-				if (idx >= me->startIdx && idx < me->endIdx)
+				if (idx >= startIdx && idx < endIdx)
 				{
 					NativeRowGroupMetadata *rg = (NativeRowGroupMetadata *) lfirst(lc);
 
@@ -1288,17 +1305,29 @@ pgcolumnar_parallel_export_parquet(PG_FUNCTION_ARGS)
 	hdr->opts = opts;
 	hdr->run_lock_key = (uint32) dsmh;	/* unique among live segments */
 
-	/* even-ish contiguous [startIdx, endIdx) task ranges */
-	per = ntasks / workers;
-	rem = ntasks % workers;
+	/*
+	 * Even-ish contiguous [startIdx, endIdx) leaf-partition ranges for
+	 * partitioned tables. Single-table workers partition their own
+	 * imported-snapshot row-group list by worker index (#2613).
+	 */
+	per = single_table ? 0 : ntasks / workers;
+	rem = single_table ? 0 : ntasks % workers;
 	cur = 0;
 	for (i = 0; i < workers; i++)
 	{
-		int			take = per + (i < rem ? 1 : 0);
+		if (single_table)
+		{
+			slots[i].startIdx = 0;
+			slots[i].endIdx = 0;
+		}
+		else
+		{
+			int			take = per + (i < rem ? 1 : 0);
 
-		slots[i].startIdx = cur;
-		slots[i].endIdx = cur + take;
-		cur += take;
+			slots[i].startIdx = cur;
+			slots[i].endIdx = cur + take;
+			cur += take;
+		}
 		slots[i].rows = 0;
 		slots[i].sqlerrcode = 0;
 		slots[i].errmsg[0] = '\0';

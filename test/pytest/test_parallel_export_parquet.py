@@ -758,6 +758,82 @@ def test_pexport_in_txn_reads_back_the_committed_rows(pep, expect):
                 "in-txn export: read-back == committed rows (uncommitted rows absent)")
 
 
+def test_pexport_in_txn_after_uncommitted_row_group_retirements(pep, pgc_cluster, server_dir, expect):
+    """#2613: online maintenance verbs retire committed row groups under
+    ShareUpdateExclusiveLock, so the caller sees fewer (or zero) row groups while
+    the export workers import the exported snapshot and see every committed group.
+    Slicing the workers' list with the dispatcher's uncommitted indices silently
+    dropped committed groups while still writing _SUCCESS."""
+    db = _Db(pgc_cluster.dsn(dbname=DB))
+    out = server_dir / "pep_retire"
+    out.mkdir(exist_ok=True)
+    out.chmod(0o777)
+
+    # 1) 4 committed groups -> uncommitted recluster leaves 1 group
+    gen_r4 = "SELECT g, g, g::float8/7, 'r'||g FROM generate_series(1, 400) g"
+    db.run(f"DROP TABLE IF EXISTS t_tx_r4; CREATE TABLE t_tx_r4 ({COLS}) USING pgcolumnar")
+    for lo in (1, 101, 201, 301):
+        db.run(f"INSERT INTO t_tx_r4 SELECT g, g, g::float8/7, 'r'||g "
+               f"FROM generate_series({lo}, {lo + 99}) g")
+    expect.num(db.one("SELECT count(*) FROM pgcolumnar.row_group r JOIN pgcolumnar.storage s USING (storage_id) "
+                      "WHERE s.relation_oid = 't_tx_r4'::regclass"), 4,
+               "premise: uncommitted recluster fixture holds 4 committed row groups (#2613)")
+    d_r4 = out / "tx_r4"
+    with psycopg.connect(db.dsn) as conn:
+        conn.execute("SELECT pgcolumnar.recluster('t_tx_r4'::regclass, 'id')")
+        r4_n = conn.execute(f"SELECT pgcolumnar.parallel_export_parquet('t_tx_r4'::regclass, '{d_r4}', 2)").fetchone()[0]
+        conn.commit()
+    expect.num(r4_n, 400,
+               "in-txn export after uncommitted recluster: rows returned == committed count (#2613)")
+    expect.text(_shown(db.set_hash(f"SELECT * FROM pgcolumnar.read_parquet('{d_r4}') AS t({RB})")),
+                _shown(db.set_hash(gen_r4)),
+                "in-txn export after uncommitted recluster: read-back == committed rows (#2613)")
+
+    # 2) 8 committed groups (stripe_row_limit 1000) -> uncommitted recluster leaves 2 groups, 2 workers
+    gen_r8 = "SELECT g, g, g::float8/7, 'm'||g FROM generate_series(1, 2000) g"
+    db.run(f"DROP TABLE IF EXISTS t_tx_r8; CREATE TABLE t_tx_r8 ({COLS}) USING pgcolumnar")
+    db.run("SELECT pgcolumnar.set_options('t_tx_r8'::regclass, stripe_row_limit => 1000)")
+    for lo in (1, 251, 501, 751, 1001, 1251, 1501, 1751):
+        db.run(f"INSERT INTO t_tx_r8 SELECT g, g, g::float8/7, 'm'||g "
+               f"FROM generate_series({lo}, {lo + 249}) g")
+    expect.num(db.one("SELECT count(*) FROM pgcolumnar.row_group r JOIN pgcolumnar.storage s USING (storage_id) "
+                      "WHERE s.relation_oid = 't_tx_r8'::regclass"), 8,
+               "premise: multi-worker uncommitted recluster fixture holds 8 committed row groups (#2613)")
+    d_r8 = out / "tx_r8"
+    with psycopg.connect(db.dsn) as conn:
+        conn.execute("SELECT pgcolumnar.recluster('t_tx_r8'::regclass, 'id')")
+        r8_n = conn.execute(f"SELECT pgcolumnar.parallel_export_parquet('t_tx_r8'::regclass, '{d_r8}', 2)").fetchone()[0]
+        conn.commit()
+    expect.num(r8_n, 2000,
+               "in-txn export after uncommitted recluster (2 workers): rows returned == committed count (#2613)")
+    expect.text(_shown(db.set_hash(f"SELECT * FROM pgcolumnar.read_parquet('{d_r8}') AS t({RB})")),
+                _shown(db.set_hash(gen_r8)),
+                "in-txn export after uncommitted recluster (2 workers): read-back == committed rows (#2613)")
+    expect.num(_nfiles(d_r8), 2,
+               "in-txn export after uncommitted recluster (2 workers): wrote 2 part files (#2613)")
+
+    # 3) 4 committed groups -> uncommitted expire retires all 4 groups (0 visible to dispatcher)
+    gen_exp = "SELECT g, '2020-01-01 00:00:00+00'::timestamptz + (g || ' seconds')::interval FROM generate_series(1, 400) g"
+    db.run("DROP TABLE IF EXISTS t_tx_exp; CREATE TABLE t_tx_exp (id int, ts timestamptz) USING pgcolumnar")
+    db.run("SELECT pgcolumnar.set_options('t_tx_exp'::regclass, ttl_column => 'ts', ttl_interval => '1 day')")
+    for lo in (1, 101, 201, 301):
+        db.run("INSERT INTO t_tx_exp SELECT g, '2020-01-01 00:00:00+00'::timestamptz + (g || ' seconds')::interval "
+               f"FROM generate_series({lo}, {lo + 99}) g")
+    expect.num(db.one("SELECT count(*) FROM pgcolumnar.row_group r JOIN pgcolumnar.storage s USING (storage_id) "
+                      "WHERE s.relation_oid = 't_tx_exp'::regclass"), 4,
+               "premise: uncommitted expire fixture holds 4 committed row groups (#2613)")
+    d_exp = out / "tx_exp"
+    with psycopg.connect(db.dsn) as conn:
+        conn.execute("SELECT pgcolumnar.expire('t_tx_exp'::regclass)")
+        exp_n = conn.execute(f"SELECT pgcolumnar.parallel_export_parquet('t_tx_exp'::regclass, '{d_exp}', 2)").fetchone()[0]
+        conn.commit()
+    expect.num(exp_n, 400,
+               "in-txn export after uncommitted expire retiring all groups: rows returned == committed count (#2613)")
+    expect.text(_shown(db.set_hash(f"SELECT * FROM pgcolumnar.read_parquet('{d_exp}') AS t(id int, ts timestamptz)")),
+                _shown(db.set_hash(gen_exp)),
+                "in-txn export after uncommitted expire retiring all groups: read-back == committed rows (#2613)")
+
+
 def test_pexport_cancel_control_writes_files(pep, expect):
     expect.text(pep["control"], "yes", "cancel-control: a completed export writes files")
 
