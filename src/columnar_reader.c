@@ -4571,10 +4571,25 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  * Four entries rather than one. A sequential UPDATE walks rows in row-number
  * order and stays inside one group, which one entry would serve, but an index
  * delivers TIDs in index order, and on a column uncorrelated with row order
- * consecutive fetches land in different groups. One entry hits about 1/G of the
- * time there; a handful covers it and costs nothing measurable.
+ * consecutive fetches land in different groups.
+ *
+ * It was four, whatever the groups' size, until #2611. In random order over seven
+ * groups a fetch then nearly always found its group just thrown out, and decoded
+ * it again: ORDER BY id LIMIT 1000 over a million rows took 4.4 s, and 0.1 s with
+ * all seven held. What bounds the cache now is the memory of all entries together
+ * (COLUMNAR_FETCH_CACHE_TOTAL_BYTES); the count only keeps the lookup short.
  */
-#define COLUMNAR_FETCH_CACHE_ENTRIES	4
+#define COLUMNAR_FETCH_CACHE_ENTRIES	64
+
+/*
+ * The limit on all entries together (#2611), without the columns held past the
+ * per-entry cap, which only one entry has. It is what four full entries could
+ * always take. The least recently used entries go first, but never the last
+ * COLUMNAR_FETCH_CACHE_MIN_ENTRIES, so no table holds fewer groups than before.
+ */
+#define COLUMNAR_FETCH_CACHE_MIN_ENTRIES	4
+#define COLUMNAR_FETCH_CACHE_TOTAL_BYTES \
+	((int64) COLUMNAR_FETCH_CACHE_MIN_ENTRIES * COLUMNAR_FETCH_CACHE_MAX_BYTES)
 
 /*
  * Cap on the decoded size held at once, measured with MemoryContextMemAllocated
@@ -4700,6 +4715,13 @@ static uint64 columnarFetchGeneration = 1;
  * that is reset is zeroed, natts and all, and then holds nothing to release.
  */
 static PgColumnarFetchGroup *columnarFetchHolder = NULL;
+
+/*
+ * The slot the last fetch used, or NULL (#2611). It is tried first, so fetches
+ * that stay in one group do not walk the array. It is only a hint: its key is
+ * checked as any other slot's is.
+ */
+static PgColumnarFetchGroup *columnarFetchLast = NULL;
 
 /*
  * Memoized native-format-version validation for the by-row-number fetch path
@@ -4856,6 +4878,58 @@ pgcolumnar_fetch_release_beyond_cap(PgColumnarFetchGroup *keep)
 }
 
 /*
+ * pgcolumnar_fetch_trim_total
+ *		Drop the least recently used entries until all of them together fit
+ *		under COLUMNAR_FETCH_CACHE_TOTAL_BYTES (#2611). keep is the entry in use,
+ *		and is never dropped. Called when a column was decoded, which is the only
+ *		time an entry grows by more than its bitmaps.
+ */
+static void
+pgcolumnar_fetch_trim_total(PgColumnarFetchGroup *keep)
+{
+	int64		size[COLUMNAR_FETCH_CACHE_ENTRIES];
+	int64		total = 0;
+	int			live = 0;
+	int			i;
+	int			c;
+
+	for (i = 0; i < COLUMNAR_FETCH_CACHE_ENTRIES; i++)
+	{
+		PgColumnarFetchGroup *e = &columnarFetchCache[i];
+
+		size[i] = 0;
+		if (e->cx == NULL)
+			continue;
+		live++;
+		size[i] = (int64) MemoryContextMemAllocated(e->cx, true);
+		if (e == columnarFetchHolder)
+			for (c = 0; c < e->natts; c++)
+				if (e->beyondCap[c])
+					size[i] -= (int64) MemoryContextMemAllocated(e->colCx[c], true);
+		total += size[i];
+	}
+
+	while (total > COLUMNAR_FETCH_CACHE_TOTAL_BYTES &&
+		   live > COLUMNAR_FETCH_CACHE_MIN_ENTRIES)
+	{
+		int			oldest = -1;
+
+		for (i = 0; i < COLUMNAR_FETCH_CACHE_ENTRIES; i++)
+		{
+			PgColumnarFetchGroup *e = &columnarFetchCache[i];
+
+			if (e->cx == NULL || e == keep)
+				continue;
+			if (oldest < 0 || e->lastUsed < columnarFetchCache[oldest].lastUsed)
+				oldest = i;
+		}
+		pgcolumnar_fetch_entry_reset(&columnarFetchCache[oldest]);
+		total -= size[oldest];
+		live--;
+	}
+}
+
+/*
  * PgColumnarReleaseFetchCache
  *		Delete every cached group's memory and forget it: at an abort or a
  *		PREPARE. The end of a top-level statement
@@ -4879,6 +4953,7 @@ PgColumnarReleaseFetchCache(void)
 	for (i = 0; i < COLUMNAR_FETCH_CACHE_ENTRIES; i++)
 		pgcolumnar_fetch_entry_reset(&columnarFetchCache[i]);
 	columnarFetchHolder = NULL;
+	columnarFetchLast = NULL;
 	columnarFetchClock = 0;
 	columnarFetchFmtOk = false;
 }
@@ -5755,6 +5830,20 @@ pgcolumnar_fetch_group_slot(Relation rel, uint64 storageId, uint64 groupNumber,
 
 	*hit = false;
 
+	/* most fetches stay in the group of the one before (#2611) */
+	if (columnarFetchLast != NULL && columnarFetchLast->cx != NULL &&
+		columnarFetchLast->generation == columnarFetchGeneration &&
+		columnarFetchLast->storageId == storageId &&
+		columnarFetchLast->groupNumber == groupNumber &&
+		COLUMNAR_LOCATOR_EQUALS(columnarFetchLast->locator,
+								COLUMNAR_REL_LOCATOR(rel)))
+	{
+		columnarFetchLast->lastUsed = ++columnarFetchClock;
+		*hit = true;
+		pgcolumnar_fetch_release_beyond_cap(columnarFetchLast);
+		return columnarFetchLast;
+	}
+
 	for (i = 0; i < COLUMNAR_FETCH_CACHE_ENTRIES; i++)
 	{
 		PgColumnarFetchGroup *e = &columnarFetchCache[i];
@@ -5796,6 +5885,7 @@ pgcolumnar_fetch_group_slot(Relation rel, uint64 storageId, uint64 groupNumber,
 	 */
 	if (*hit)
 	{
+		columnarFetchLast = victim;
 		pgcolumnar_fetch_release_beyond_cap(victim);
 		return victim;
 	}
@@ -5827,6 +5917,7 @@ pgcolumnar_fetch_group_slot(Relation rel, uint64 storageId, uint64 groupNumber,
 	victim->groupNumber = groupNumber;
 	victim->generation = columnarFetchGeneration;
 	victim->lastUsed = ++columnarFetchClock;
+	columnarFetchLast = victim;
 	pgcolumnar_fetch_release_beyond_cap(victim);
 	return victim;
 }
@@ -6834,6 +6925,9 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 			entry->beyondCap[c] = true;
 			columnarFetchHolder = entry;
 		}
+		/* and all the entries together stay under theirs (#2611) */
+		if (justDecoded)
+			pgcolumnar_fetch_trim_total(entry);
 	}
 	}
 
@@ -6854,8 +6948,9 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 	 *
 	 * Nothing needs defending against now. No allocation spans the group: each
 	 * column reads its own chunk, and every resident column has a releasable
-	 * context, so the per-column cap above is sufficient on its own. What the
-	 * entry retains is
+	 * context, so the per-column cap above bounds an entry on its own, and
+	 * pgcolumnar_fetch_trim_total bounds them together (#2611). Where only
+	 * COLUMNAR_FETCH_CACHE_MIN_ENTRIES are left, they can retain
 	 *
 	 *     4 x (cap + retained position indexes + retained validity bitmaps)
 	 *
