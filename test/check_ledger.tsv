@@ -3027,17 +3027,20 @@ fdw_plan_privilege	fdw_plan_privilege	and a metadata_path that does not exist pl
 fdw_plan_privilege	fdw_plan_privilege	premise: the Parquet file was written	15;16;17;18;19	never	-
 fdw_plan_privilege	fdw_plan_privilege	premise: the reader is not a member of pg_read_server_files	15;16;17;18;19	never	-
 fdw_plan_privilege	fdw_plan_privilege	the unprivileged Iceberg scan is still refused (42501)	15;16;17;18;19	never	-
+fetch_cache_keep	fetch_cache_keep	a function that catches an error per row costs an outer scan's lookups no more of the table's buffers	15;16;17;18;19	2026-12-29	mutant SUBXREL: the fetch cache released at a subtransaction abort
 fetch_cache_keep	fetch_cache_keep	a lookup in a later transaction reads fewer of the table's buffers when its group was kept	15;16;17;18;19	2026-12-29	main 3b5765e8 before #2595: the fetch cache is released at the end of every statement and pgcolumnar.fetch_cache_keep does not exist;mutant NOBUDGET: everything kept whatever pgcolumnar.fetch_cache_keep says
 fetch_cache_keep	fetch_cache_keep	a lookup leaves its decoded group kept past the statement	15;16;17;18;19	2026-12-29	main 3b5765e8 before #2595: the fetch cache is released at the end of every statement and pgcolumnar.fetch_cache_keep does not exist
 fetch_cache_keep	fetch_cache_keep	a lookup of a row a rolled-back transaction wrote and read finds the row written after it, and nothing is kept across the rollback	15;16;17;18;19	2026-12-29	mutant KEEPONABORT: the fetch cache kept at an abort as at a commit
 fetch_cache_keep	fetch_cache_keep	a lookup of every column keeps the whole group by default, and it is over 64 kB	15;16;17;18;19	2026-12-29	main 3b5765e8 before #2595: the fetch cache is released at the end of every statement and pgcolumnar.fetch_cache_keep does not exist
 fetch_cache_keep	fetch_cache_keep	a second lookup after another session drops and creates the extension and the table again returns the new table's row	15;16;17;18;19	2026-12-29	mutant NOLOCATOR: a kept group matched by storage id and group without the table's file
 fetch_cache_keep	fetch_cache_keep	after a column is added with a default, a lookup of an old row returns every column and the default	15;16;17;18;19	2026-12-29	mutant NONATTS: a kept group matched whatever its column count (the backend crashes)
+fetch_cache_keep	fetch_cache_keep	after a savepoint's write is rolled back, a lookup returns the row written in its place, in the transaction and after it	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	after a table made in the transaction is truncated and filled again, a lookup returns the new row	15;16;17;18;19	2026-12-29	mutant NOGEN: the TRUNCATE generation ignored at the lookup and at the trim
 fetch_cache_keep	fetch_cache_keep	after another session drops and creates the extension and the table again, a lookup returns the new table's row	15;16;17;18;19	2026-12-29	mutant NOLOCATOR: a kept group matched by storage id and group without the table's file
 fetch_cache_keep	fetch_cache_keep	after the same session drops and creates the extension and the table again, a lookup returns the new table's row	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	before the rollback, its rows are a row group of their own and the session keeps a decoded group	15;16;17;18;19	2026-12-29	main 3b5765e8 before #2595: the fetch cache is released at the end of every statement and pgcolumnar.fetch_cache_keep does not exist
 fetch_cache_keep	fetch_cache_keep	no backend was terminated by a signal	15;16;17;18;19	2026-12-29	mutant NONATTS: a kept group matched whatever its column count (the backend crashes)
+fetch_cache_keep	fetch_cache_keep	premise: 32 lookups through a function read the table's buffers	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: a lookup by key plans an index scan	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: adding a column with a default keeps the table's storage	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: the session reads every column of row 7	15;16;17;18;19	never	-

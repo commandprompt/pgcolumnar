@@ -4559,11 +4559,12 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  *
  * Entries live in contexts under TopMemoryContext, because they may outlive
  * the transaction. Each one is deleted by PgColumnarKeepFetchCache when it does
- * not fit, or by PgColumnarReleaseFetchCache at an abort, a subtransaction
- * abort or a PREPARE. Before #2595 they lived under TopTransactionContext and
- * the end of each top-level statement deleted them: clearing only their
- * descriptors there had stranded them until the transaction ended, a whole
- * decoded column per statement once #2179 held columns past the cap.
+ * not fit, or by PgColumnarReleaseFetchCache at an abort or a PREPARE. A
+ * subtransaction abort keeps them (see PgColumnarKeepFetchCache). Before
+ * #2595 they lived under TopTransactionContext and the end of each top-level
+ * statement deleted them: clearing only their descriptors there had stranded
+ * them until the transaction ended, a whole decoded column per statement once
+ * #2179 held columns past the cap.
  * ------------------------------------------------------------------------- */
 
 /*
@@ -4856,8 +4857,8 @@ pgcolumnar_fetch_release_beyond_cap(PgColumnarFetchGroup *keep)
 
 /*
  * PgColumnarReleaseFetchCache
- *		Delete every cached group's memory and forget it: at an abort, a
- *		subtransaction abort or a PREPARE. The end of a top-level statement
+ *		Delete every cached group's memory and forget it: at an abort or a
+ *		PREPARE. The end of a top-level statement
  *		and a commit keep what fits instead (PgColumnarKeepFetchCache).
  *
  *		Neither runs at the end of a nested statement. A function called per row runs its
@@ -4906,8 +4907,11 @@ PgColumnarReleaseFetchCache(void)
  *		A column added with a default keeps the storage and the file; the
  *		column count checked on every hit (#2369) tells the entry apart.
  *		Rolled-back transactions and savepoints do not hand their storage ids
- *		or group numbers out again; an abort deletes every entry anyway
- *		(PgColumnarReleaseFetchCache), so none of an aborted write's is kept.
+ *		or group numbers out again, so an entry for a rolled-back write is
+ *		never matched again. An abort deletes every entry anyway
+ *		(PgColumnarReleaseFetchCache). A subtransaction abort does not (#2595
+ *		review): an outer scan that calls a function catching one error per
+ *		row would lose its group once per row.
  *
  *		What it keeps: the columns held past the in-statement cap go first,
  *		as they did. Then the entries are taken most recently used first. Each

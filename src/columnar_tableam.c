@@ -7347,8 +7347,12 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			PgColumnarWriteStateDiscardSubXact(mySubid);
 			PgColumnarDeleteVectorDiscardSubXact(mySubid);
 			PgColumnarCidRegistryDiscardSubXact(mySubid);
-			/* the fetch cache keeps nothing across an abort (#2595) */
-			PgColumnarReleaseFetchCache();
+			/*
+			 * The fetch cache is kept (#2595 review): a rolled-back savepoint
+			 * hands none of its storage ids or group numbers out again, so a kept
+			 * group still names the bytes it decoded. An outer scan that calls a
+			 * function catching one error per row keeps its group, as on main.
+			 */
 
 			/*
 			 * The abort flips the xmin verdict on any group the savepoint

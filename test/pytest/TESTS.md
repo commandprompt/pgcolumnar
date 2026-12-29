@@ -21155,9 +21155,9 @@ Removal proof: on the workflows before the fix, the two property tests failed wi
 
 ## 472. test_fetch_cache_keep.py: an index fetch keeps the groups it decoded past the statement, and never returns a stale row
 
-The twin of `test/fetch_cache_keep.sh`, with the same 21 check names (#2595). An index fetch decodes a whole row group, and the group used to be dropped at the end of every statement, so a run of single-row lookups by key read and decoded the same group again each time. It is now kept up to `pgcolumnar.fetch_cache_keep`, 4 MB per backend by default. A kept group is found again only by the table's storage id, its file and the group number. The arms are the cases that give a table new bytes under a key a kept group could still match: the extension dropped and created again, which reuses the first storage id, by another session and by the same one; columns added with defaults, which keep the storage id and the file; a TRUNCATE of a table made in the same transaction, which keeps both; and a rolled-back write. Then the setting at `0` against the default, by the table's buffers read in a later transaction, and the bound. The session turns the columnar custom scan off, so each lookup is an index fetch.
+The twin of `test/fetch_cache_keep.sh`, with the same 24 check names (#2595). An index fetch decodes a whole row group, and the group used to be dropped at the end of every statement, so a run of single-row lookups by key read and decoded the same group again each time. It is now kept up to `pgcolumnar.fetch_cache_keep`, 4 MB per backend by default. A kept group is found again only by the table's storage id, its file and the group number. The arms are the cases that give a table new bytes under a key a kept group could still match: the extension dropped and created again, which reuses the first storage id, by another session and by the same one; columns added with defaults, which keep the storage id and the file; a TRUNCATE of a table made in the same transaction, which keeps both; a rolled-back write; and a write in a savepoint that is rolled back, which keeps the cache. Then the setting at `0` against the default, by the table's buffers read in a later transaction. Then a function that catches an error per row of an outer scan, which aborts a subtransaction each time and must not cost the scan its group (#2595 review). Then the bound. The session turns the columnar custom scan off, so each lookup is an index fetch.
 
-Red on the base (`3b5765e8`, PG 19.0), the same checks in both harnesses: the shell suite passes 15 of 21 and fails 6. They are the group kept past the statement, the fewer buffers, the decoded group kept before the rollback, the whole group kept by default, and the two bound arms, where the base refuses the setting (`42602`). The pytest twin stops each test at its first failing check, so it fails 3 tests. Every arm that a stale row would fail passes on the base, which keeps nothing.
+Red on the base (`3b5765e8`, PG 19.0), the same checks in both harnesses: the shell suite passes 18 of 24 and fails 6. They are the group kept past the statement, the fewer buffers, the decoded group kept before the rollback, the whole group kept by default, and the two bound arms, where the base refuses the setting (`42602`). The pytest twin stops each test at its first failing check, so it fails 3 tests. Every arm that a stale row would fail passes on the base, which keeps nothing. So does the arm for a function that catches an error per row: the base keeps its group through the statement, and the arm holds that the change does not lose it.
 
 Mutants of the change, PG 19.0, each in its own tree with the new tests. The same checks are red in both harnesses:
 
@@ -21170,6 +21170,7 @@ Mutants of the change, PG 19.0, each in its own tree with the new tests. The sam
 | `NOBUDGET` | everything kept, whatever the setting | nothing kept at `0`, fewer buffers, and the bound |
 | `COLKEEP` | the entry checked against the setting, its columns not | the bound |
 | `BYENTRY` | a group kept whole or not at all, as a first version did | the columns that fit are still kept |
+| `SUBXREL` | the cache released at a subtransaction abort, as a first version did | a function that catches an error per row: 160 buffers against 64 |
 
 ### Every test
 
@@ -21180,6 +21181,8 @@ Mutants of the change, PG 19.0, each in its own tree with the new tests. The sam
 | `test_column_added_with_a_default` | after five columns are added with defaults, which keeps the storage id and the file, a lookup of an old row returns every column and each default |
 | `test_table_truncated_in_its_own_transaction` | after a table made in the transaction is truncated and filled again, which keeps the storage id and the file, a lookup returns the new row |
 | `test_abort` | a lookup of a row that a rolled-back transaction wrote and read finds the row written after it, and nothing is kept across the rollback |
+| `test_a_rolled_back_savepoint_write` | after a savepoint's write is rolled back, a lookup returns the row written in its place, in the transaction and after it |
+| `test_a_function_that_catches_per_row` | 32 lookups through a function that catches an error per row read no more of the table's buffers than through one that catches nothing |
 | `test_kept_past_the_statement` | with the setting at `0` nothing is kept; by default the group is kept, and a lookup in a later transaction reads fewer of the table's buffers |
 | `test_kept_stays_within_the_setting` | under half of a whole group's size, what is kept stays within the setting, and the columns that fit are still kept |
 | `test_fetch_cache_keep_no_crash` | no backend was terminated by a signal |

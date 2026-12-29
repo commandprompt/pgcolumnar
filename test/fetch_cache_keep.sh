@@ -47,7 +47,7 @@ mkdir -p "$W" && chmod 777 "$W"
 # ensure_session, which opens a new session if the last one is gone, so a crash shows
 # in the arm that caused it and the crash count, not in every arm after it.
 trap '' PIPE
-send() { printf '%s\n' "$1" >&"$AFD" 2>/dev/null; }
+send() { printf '%s\n' "$1" 1>&"$AFD" 2>/dev/null; }
 server_ready() {	# the server restarts every backend after one crashes
 	local i
 	for i in $(seq 1 300); do
@@ -187,6 +187,24 @@ check "before the rollback, its rows are a row group of their own and the sessio
 check_text "a lookup of a row a rolled-back transaction wrote and read finds the row written after it, and nothing is kept across the rollback" \
 	"$(set -- $abort; echo "$1 $4 $5")" "aborted30005 0 later30005"
 
+# A rolled-back savepoint keeps the cache (#2595 review), so its write must not be
+# found again: the rows written in its place, in the same transaction, are.
+mk fck_sp kept
+sp="$(ask "SET pgcolumnar.stripe_row_limit = 1000; SET pgcolumnar.chunk_group_row_limit = 1000;
+	     BEGIN;
+	     SAVEPOINT s;
+	     INSERT INTO fck_sp SELECT g, g, 'rolled' || g FROM generate_series(30001, 31000) g;
+	     SELECT c FROM fck_sp WHERE a = 30005;
+	     ROLLBACK TO SAVEPOINT s;
+	     INSERT INTO fck_sp SELECT g, g, 'after' || g FROM generate_series(30001, 31000) g;
+	     SELECT c FROM fck_sp WHERE a = 30005;
+	     COMMIT;
+	     SELECT c FROM fck_sp WHERE a = 30005;
+	     RESET pgcolumnar.stripe_row_limit; RESET pgcolumnar.chunk_group_row_limit;")"
+echo "-- savepoint arm: $sp"
+check_text "after a savepoint's write is rolled back, a lookup returns the row written in its place, in the transaction and after it" \
+	"$sp" "rolled30005 after30005 after30005"
+
 # ---- 6. kept past the statement, and what it saves ----------------------------------
 ensure_session
 # The same lookup twice in the session, each after the row was looked up in an
@@ -215,6 +233,27 @@ check "a lookup leaves its decoded group kept past the statement" \
 	"$([ "$kept" -gt 0 ] 2>/dev/null && echo kept || echo "kept: ${kept:-none}")" "kept"
 check "a lookup in a later transaction reads fewer of the table's buffers when its group was kept" \
 	"$([ "$warm" -lt "$base" ] 2>/dev/null && echo fewer || echo "kept $warm, nothing kept $base")" "fewer"
+
+# A function that catches an error aborts a subtransaction each time (#2595 review).
+# Called per row of an outer scan, it must not cost the scan its decoded group: the
+# outer scan's lookups read the table's buffers as they do with a function that
+# catches nothing. Each lookup is a subquery of the same statement, not SPI.
+q "CREATE FUNCTION fck_catch(x int) RETURNS int LANGUAGE plpgsql AS
+     \$\$ BEGIN PERFORM 1 / (x - x); RETURN 1; EXCEPTION WHEN division_by_zero THEN RETURN 0; END \$\$;
+   CREATE FUNCTION fck_plain(x int) RETURNS int LANGUAGE plpgsql AS
+     \$\$ BEGIN RETURN 0; END \$\$;" >/dev/null
+scan() {	# scan FUNCTION -> the table's buffers read by 32 lookups through it
+	delta "$(ask "BEGIN; $BUF
+	              SELECT sum($1(x) + length((SELECT c FROM fck_k WHERE a = x))) FROM generate_series(9, 40) x;
+	              $BUF COMMIT;")"
+}
+plain="$(scan fck_plain)"
+catch="$(scan fck_catch)"
+echo "-- table buffers for 32 lookups: through a plain function $plain, through one that catches an error $catch"
+check "premise: 32 lookups through a function read the table's buffers" \
+	"$([ "$plain" -gt 0 ] 2>/dev/null && echo yes || echo "plain: $plain")" "yes"
+check "a function that catches an error per row costs an outer scan's lookups no more of the table's buffers" \
+	"$([ "$catch" -le "$plain" ] 2>/dev/null && echo "no more" || echo "catching $catch, plain $plain")" "no more"
 
 # ---- 7. the bound -------------------------------------------------------------------
 ensure_session

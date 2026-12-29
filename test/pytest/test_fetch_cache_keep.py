@@ -146,6 +146,21 @@ def fck(pgc_cluster):
             r["abort premise"] = (groups, before_abort)
             r["abort"] = f"{aborted} {after_abort} {_one(a, 'SELECT c FROM fckp_ab WHERE a = 30005')}"
 
+            # a rolled-back savepoint keeps the cache, so its write must not be found again
+            _mk(b, "fckp_sp", "kept")
+            a.execute("SET pgcolumnar.stripe_row_limit = 1000")
+            a.execute("SET pgcolumnar.chunk_group_row_limit = 1000")
+            with a.transaction():
+                with a.transaction() as sp:
+                    a.execute("INSERT INTO fckp_sp SELECT g, g, 'rolled' || g FROM generate_series(30001, 31000) g")
+                    rolled = _one(a, "SELECT c FROM fckp_sp WHERE a = 30005")
+                    raise psycopg.Rollback(sp)
+                a.execute("INSERT INTO fckp_sp SELECT g, g, 'after' || g FROM generate_series(30001, 31000) g")
+                inside = _one(a, "SELECT c FROM fckp_sp WHERE a = 30005")
+            a.execute("RESET pgcolumnar.stripe_row_limit")
+            a.execute("RESET pgcolumnar.chunk_group_row_limit")
+            r["savepoint"] = f"{rolled} {inside} {_one(a, 'SELECT c FROM fckp_sp WHERE a = 30005')}"
+
             # 6. kept past the statement, against the setting at 0
             _mk(b, "fckp_k", "k")
             _set(a, "SET pgcolumnar.fetch_cache_keep = 0")
@@ -156,6 +171,19 @@ def fck(pgc_cluster):
             _one(a, "SELECT c FROM fckp_k WHERE a = 9")
             r["kept"] = _one(a, KEPT)
             r["warm"] = _lookup_reads(a, "fckp_k", 9)
+
+            # a function that catches an error per row of an outer scan
+            b.execute("CREATE FUNCTION fckp_catch(x int) RETURNS int LANGUAGE plpgsql AS "
+                      "$$ BEGIN PERFORM 1 / (x - x); RETURN 1; "
+                      "EXCEPTION WHEN division_by_zero THEN RETURN 0; END $$")
+            b.execute("CREATE FUNCTION fckp_plain(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 0; END $$")
+            buf = "SELECT pg_stat_get_xact_blocks_fetched('fckp_k'::regclass)"
+            for fn in ("fckp_plain", "fckp_catch"):
+                with a.transaction():
+                    before = _one(a, buf)
+                    _one(a, f"SELECT sum({fn}(x) + length((SELECT c FROM fckp_k WHERE a = x))) "
+                            "FROM generate_series(9, 40) x")
+                    r[fn] = _one(a, buf) - before
 
             # 7. the bound: the whole group under the default, then half of it
             r["full value"] = _row(a, "SELECT a, b, c FROM fckp_k WHERE a = 10")
@@ -213,6 +241,24 @@ def test_abort(fck, expect):
     expect.text(fck["abort"], "aborted30005 0 later30005",
                 "a lookup of a row a rolled-back transaction wrote and read finds the row written after it, "
                 "and nothing is kept across the rollback")
+
+
+def test_a_rolled_back_savepoint_write(fck, expect):
+    expect.text(fck["savepoint"], "rolled30005 after30005 after30005",
+                "after a savepoint's write is rolled back, a lookup returns the row written in its place, "
+                "in the transaction and after it")
+
+
+def test_a_function_that_catches_per_row(fck, expect):
+    plain, catch = fck["fckp_plain"], fck["fckp_catch"]
+    print(f"-- table buffers for 32 lookups: through a plain function {plain}, "
+          f"through one that catches an error {catch}")
+    expect.text("yes" if isinstance(plain, int) and plain > 0 else f"plain: {plain}", "yes",
+                "premise: 32 lookups through a function read the table's buffers")
+    expect.text("no more" if isinstance(catch, int) and isinstance(plain, int) and catch <= plain
+                else f"catching {catch}, plain {plain}", "no more",
+                "a function that catches an error per row costs an outer scan's lookups no more of the "
+                "table's buffers")
 
 
 def test_kept_past_the_statement(fck, expect):
