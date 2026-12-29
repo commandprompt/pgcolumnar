@@ -885,6 +885,11 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- A bulk `UPDATE` that leaves the primary key or unique key as it is takes about
+  half the time (#2589): 1,055 ms against 2,108 ms for 100,000 rows of a
+  300,000-row table. It read the catalog three times for every row, twice in the
+  unique check and once after the row's lock. The transaction's own memory answers
+  all three now.
 - The docs are checked against the code for `1.0-alpha6`. About 400 claims were run or
   read against the source, and some 60 were corrected. The largest corrections: a columnar
   table can receive replicated updates and deletes, a waiting `UPDATE` at `READ
