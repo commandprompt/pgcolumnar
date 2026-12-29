@@ -892,6 +892,12 @@ true until the next version shipped.
   `ORDER BY id LIMIT 1000` took 4.4 s and now takes 0.1 s, and a join on 3,000 keys
   took 12.2 s and now takes 0.15 s. A table whose groups do not fit in 128 MB can still
   be slow this way.
+- An `UPDATE` or `DELETE` of more than 65,536 rows across several tables, such as
+  partitions, no longer flushes once per row (#2619). A writer that finds the shared
+  table of row marks full now writes its marks of every table to the catalog, not only
+  those of the table it is writing. An `UPDATE` of 128,000 rows in 10 partitions took
+  163 s and now takes 0.5 to 0.7 s. Raising `pgcolumnar.row_lock_marks` is no longer
+  needed for this.
 - A one-row statement finds its row's group with one catalog row, and no longer reads
   the table's whole list of row groups (#2599). Each backend keeps the row ranges of the
   last list it read, for up to four tables, and checks a range against the catalog each
