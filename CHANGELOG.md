@@ -1903,9 +1903,10 @@ true until the next version shipped.
   `42501` and leaves the rollup and `pgcolumnar.rollup_group` untouched, while
   keeping RLS on `pgcolumnar.rollup`, `rollup_group` and `rollup_leaf` working
   for non-superuser owners. A superuser, a `BYPASSRLS` role, and an owner whose
-  policy is not forced still read every row. `docs/sql-reference.md`. Twelve
-  checks in `test/rollup.sh` and `test/pytest/test_rollup.py` (eight red on
-  the base).
+  policy is not forced still read every row. Triggers on the partials table run
+  with `row_security` off too. `docs/sql-reference.md`. Fourteen checks in
+  `test/rollup.sh` and `test/pytest/test_rollup.py` (eight red on the base, two
+  covering overlapping-refresh history retention red on `a50888e5`).
 - A `FOR ALL TABLES` publication no longer stops a table's options being set
   (#2563). The publication covers the pgcolumnar catalog tables, and core
   refuses an `UPDATE` or `DELETE` statement on a published table that has no

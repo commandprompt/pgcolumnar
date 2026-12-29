@@ -2004,13 +2004,15 @@ BEGIN
 	-- refresh takes it. Reading retirement here, not in an earlier statement,
 	-- keeps a group expire retires meanwhile from looking deleted.
 	-- pgcolumnar.rollup_pause holds the statement open for that arm.
-	-- Snapshot this rollup's recorded groups while row_security is on, so
+	-- Snapshot this rollup's recorded groups and history AFTER taking
+	-- SHARE UPDATE EXCLUSIVE on r.partials, while row_security is on, so
 	-- pgcolumnar.rollup and pgcolumnar.rollup_group keep enforcing their
-	-- owner policies for non-superuser callers, while the statement below
-	-- reads the source and writes partials with row_security = off (#2575).
-	-- r.partials is locked in SHARE UPDATE EXCLUSIVE mode above, so no
-	-- concurrent refresh_rollup or rebase_rollup can modify this rollup's
-	-- catalog rows in between.
+	-- owner policies for non-superuser callers, a refresh that waited on
+	-- another sees the history that refresh retired (#2575 review B1), and
+	-- the statement below reads the source and writes partials with
+	-- row_security = off (#2575).
+	SELECT x.history, x.history_has_null INTO r.history, r.history_has_null
+	  FROM pgcolumnar.rollup x WHERE x.rollup = r.rollup;
 	SELECT coalesce(array_agg(rg), '{}') INTO rec_rows
 	  FROM pgcolumnar.rollup_group rg
 	 WHERE rg.rollup = r.rollup;

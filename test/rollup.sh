@@ -831,6 +831,54 @@ check "under FORCE RLS on a partitioned source, refresh_rollup and rebase_rollup
 	"$(as_rls rls_own "SELECT pgcolumnar.refresh_rollup('rls_r_part')")|$(as_rls rls_own "SELECT pgcolumnar.rebase_rollup('rls_r_part')")|$(q "SELECT count(*) FROM rls_r_part")|$(q "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_part'::regclass")" \
 	"42501|42501|0|0"
 
+# Overlapping refreshes must re-read pgcolumnar.rollup.history after taking
+# SHARE UPDATE EXCLUSIVE on r.partials (#2575 review B1): otherwise a refresh
+# that waited on the lock starts from stale pre-lock history, overwrites the
+# earlier refresh's retired ranges, and lets a later DELETE recompute and lose
+# the expired bucket's retained rows.
+RH_T200="$(q "SELECT date_bin('1 day', now() - interval '200 days', '$ORIGIN');")"
+RH_T100="$(q "SELECT date_bin('1 day', now() - interval '100 days', '$ORIGIN');")"
+RH_TNOW="$(q "SELECT date_bin('1 day', now() - interval '1 day', '$ORIGIN');")"
+psql_run "CREATE TABLE rh_src (ts timestamptz, v int) USING pgcolumnar;
+          SELECT pgcolumnar.set_options('rh_src', stripe_row_limit => 1000);
+          INSERT INTO rh_src SELECT '$RH_T200'::timestamptz + g * interval '1 s', g FROM generate_series(1, 1000) g;
+          INSERT INTO rh_src SELECT '$RH_T100'::timestamptz + g * interval '1 s', g FROM generate_series(1, 1000) g;
+          INSERT INTO rh_src SELECT '$RH_TNOW'::timestamptz + g * interval '1 s', g FROM generate_series(1, 1000) g;
+          SELECT pgcolumnar.create_rollup('rh_r', 'rh_src', 'ts', '1 day', '$ORIGIN', '{}', '{count,sum}', '{*,v}');
+          SELECT pgcolumnar.refresh_rollup('rh_r');
+          SELECT pgcolumnar.set_options('rh_src', ttl_column => 'ts', ttl_interval => '150 days');
+          SELECT pgcolumnar.expire('rh_src');" >/dev/null
+RH_FIFO="$PGC_WORKDIR/rh_a.in"; mkfifo "$RH_FIFO"
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt < "$RH_FIFO" > "$PGC_WORKDIR/rh_a.out" 2>&1 &
+RH_A_PID=$!; exec 7> "$RH_FIFO"
+echo "BEGIN; SELECT pgcolumnar.refresh_rollup('rh_r'); SELECT 'RH_A_READY';" >&7
+for _i in $(seq 1 200); do grep -q '^RH_A_READY' "$PGC_WORKDIR/rh_a.out" && break; sleep 0.05; done
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt \
+	-c "SELECT pgcolumnar.refresh_rollup('rh_r');" > "$PGC_WORKDIR/rh_b.out" 2>&1 &
+RH_B_PID=$!
+_rh_saw_lock=0
+for _i in $(seq 1 200); do
+	if [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%refresh_rollup(''rh_r'')%' AND pid <> pg_backend_pid();")" = "1" ]; then
+		_rh_saw_lock=1
+		break
+	fi
+	sleep 0.05
+done
+if [ "$_rh_saw_lock" = "1" ]; then
+	psql_run "SELECT pgcolumnar.set_options('rh_src', ttl_column => 'ts', ttl_interval => '50 days');
+	          SELECT pgcolumnar.expire('rh_src');" >/dev/null
+fi
+echo "COMMIT;" >&7; exec 7>&-; wait "$RH_A_PID"; wait "$RH_B_PID"
+check "overlapping refreshes keep both retired groups in rollup history (#2575)" \
+	"$_rh_saw_lock|$(q "SELECT (history @> ('$RH_T200'::timestamptz + interval '1 min'))::text || '|' || (history @> ('$RH_T100'::timestamptz + interval '1 min'))::text FROM pgcolumnar.rollup WHERE rollup = 'rh_r'::regclass")" \
+	"1|true|true"
+psql_run "INSERT INTO rh_src VALUES ('$RH_T200'::timestamptz + interval '20 min', 1), ('$RH_T200'::timestamptz + interval '20 min', 2);
+          SELECT pgcolumnar.refresh_rollup('rh_r');
+          DELETE FROM rh_src WHERE ts = '$RH_T200'::timestamptz + interval '20 min' AND v = 1;" >/dev/null
+check "a delete in a bucket retired by an earlier overlapping refresh is refused (0A000) and keeps its retained count (#2575)" \
+	"$(sqlstate "SELECT pgcolumnar.refresh_rollup('rh_r')")|$(q "SELECT count FROM rh_r WHERE bucket = '$RH_T200'::timestamptz")" \
+	"0A000|1002"
+
 # Row numbers start at 1 (#1341). LAST IN THE SUITE ON PURPOSE: without the floor,
 # row_tid(0) crashed the backend (measured on PG17), and a crash mid-suite takes the
 # checks after it down with it, premises included.

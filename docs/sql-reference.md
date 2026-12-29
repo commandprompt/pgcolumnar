@@ -1040,7 +1040,8 @@ It reads every row of the source and partials with `row_security` off, so a
 row-level security policy never drops rows from the rollup. A superuser, a
 `BYPASSRLS` role, or the table's owner without `FORCE ROW LEVEL SECURITY` reads
 every row. Any other caller subject to a policy on the source or partials gets
-`42501`, and nothing changes (#2575).
+`42501`, and nothing changes (#2575). Any trigger on the partials table runs
+with `row_security` off too.
 
 ### pgcolumnar.row_tid(row_number bigint) returns tid
 

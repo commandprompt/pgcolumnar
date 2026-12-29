@@ -24,6 +24,7 @@ avg of an integer, avg of a float8), so a check of one name asserts one
 property in both twins (#1339).
 """
 
+import concurrent.futures
 import pathlib
 import re
 import threading
@@ -1158,6 +1159,79 @@ def test_rollup_refuses_row_level_security(pgc_cluster, pgc_own_db, expect):
             for r in roles:
                 cur.execute(f"DROP OWNED BY {r} CASCADE")
                 cur.execute(f"DROP ROLE IF EXISTS {r}")
+
+
+def test_rollup_overlapping_refreshes_keep_retired_history(pgc_cluster, pgc_own_db, expect):
+    """#2575 review B1. refresh_rollup must re-read pgcolumnar.rollup.history
+    after acquiring SHARE UPDATE EXCLUSIVE on r.partials; otherwise a refresh
+    that waited on the lock starts from stale pre-lock history, overwrites the
+    earlier refresh's retired ranges, and lets a later DELETE recompute and drop
+    the expired bucket's retained rows."""
+    conn = pgc_own_db
+    dsn = pgc_cluster.dsn(dbname=conn.info.dbname)
+    t200 = _one(conn, f"SELECT date_bin('1 day', now() - interval '200 days', '{ORIGIN}')")
+    t100 = _one(conn, f"SELECT date_bin('1 day', now() - interval '100 days', '{ORIGIN}')")
+    tnow = _one(conn, f"SELECT date_bin('1 day', now() - interval '1 day', '{ORIGIN}')")
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE rh_src (ts timestamptz, v int) USING pgcolumnar")
+        cur.execute("SELECT pgcolumnar.set_options('rh_src', stripe_row_limit => 1000)")
+        cur.execute(f"INSERT INTO rh_src SELECT '{t200}'::timestamptz + g * interval '1 s', g FROM generate_series(1, 1000) g")
+        cur.execute(f"INSERT INTO rh_src SELECT '{t100}'::timestamptz + g * interval '1 s', g FROM generate_series(1, 1000) g")
+        cur.execute(f"INSERT INTO rh_src SELECT '{tnow}'::timestamptz + g * interval '1 s', g FROM generate_series(1, 1000) g")
+        cur.execute(f"SELECT pgcolumnar.create_rollup('rh_r', 'rh_src', 'ts', '1 day', '{ORIGIN}', '{{}}',"
+                    " '{count,sum}', '{*,v}')")
+        cur.execute("SELECT pgcolumnar.refresh_rollup('rh_r')")
+        cur.execute("SELECT pgcolumnar.set_options('rh_src', ttl_column => 'ts', ttl_interval => '150 days')")
+        cur.execute("SELECT pgcolumnar.expire('rh_src')")
+
+    def session_b():
+        with psycopg.connect(dsn, autocommit=True) as cb:
+            return cb.execute("SELECT pgcolumnar.refresh_rollup('rh_r')").fetchone()[0]
+
+    saw_lock = False
+    with psycopg.connect(dsn, autocommit=False) as ca:
+        ca.execute("SELECT pgcolumnar.refresh_rollup('rh_r')")
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(session_b)
+            for _ in range(200):
+                if _one(conn, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
+                              " AND query LIKE '%refresh_rollup(''rh_r'')%' AND pid <> pg_backend_pid()") == 1:
+                    saw_lock = True
+                    break
+                if fut.done():
+                    break
+                time.sleep(0.05)
+            if saw_lock:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pgcolumnar.set_options('rh_src', ttl_column => 'ts', ttl_interval => '50 days')")
+                    cur.execute("SELECT pgcolumnar.expire('rh_src')")
+            ca.commit()
+            fut.result(60)
+
+    covers = _one(
+        conn,
+        f"SELECT (history @> ('{t200}'::timestamptz + interval '1 min'))::text"
+        f" || '|' || (history @> ('{t100}'::timestamptz + interval '1 min'))::text"
+        " FROM pgcolumnar.rollup WHERE rollup = 'rh_r'::regclass",
+    )
+    expect.text(
+        f"{1 if saw_lock else 0}|{covers}",
+        "1|true|true",
+        "overlapping refreshes keep both retired groups in rollup history (#2575)",
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(f"INSERT INTO rh_src VALUES ('{t200}'::timestamptz + interval '20 min', 1),"
+                    f" ('{t200}'::timestamptz + interval '20 min', 2)")
+        cur.execute("SELECT pgcolumnar.refresh_rollup('rh_r')")
+        cur.execute(f"DELETE FROM rh_src WHERE ts = '{t200}'::timestamptz + interval '20 min' AND v = 1")
+    st = _state(conn, "SELECT pgcolumnar.refresh_rollup('rh_r')")
+    cnt = _one(conn, f"SELECT count FROM rh_r WHERE bucket = '{t200}'::timestamptz")
+    expect.text(
+        f"{st}|{cnt}",
+        "0A000|1002",
+        "a delete in a bucket retired by an earlier overlapping refresh is refused (0A000) and keeps its retained count (#2575)",
+    )
 
 
 def test_row_tid_refuses_a_row_number_below_one(pgc_conn, expect):
