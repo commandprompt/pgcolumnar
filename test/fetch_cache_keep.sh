@@ -282,7 +282,8 @@ ensure_session
 # order, so 80 of its keys lie in one group. With the setting at 0 each statement
 # starts with nothing decoded. Every fetch reads the metapage, in one group or in
 # eight, so what the 80 in turn may add to the 80 in one group is each group's
-# decode once, which one visit to each group bounds.
+# decode once, which one visit to each group bounds. The sum reads both columns, so
+# neither index answers it alone.
 q "SET pgcolumnar.stripe_row_limit = 2000; SET pgcolumnar.chunk_group_row_limit = 2000;
    CREATE TABLE fck_m (a int, b int) USING pgcolumnar;
    INSERT INTO fck_m SELECT (p % 2000) * 8 + p / 2000, p FROM generate_series(0, 15999) p ORDER BY p;
@@ -291,10 +292,10 @@ check "premise: the table has eight row groups" \
 	"$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('fck_m')")" "8"
 MBUF="SELECT pg_stat_get_xact_blocks_fetched('fck_m'::regclass);"
 turns() {	# turns CONDITION -> the table's buffers, then the sum
-	set -- $(ask "BEGIN; $MBUF SELECT sum(b) FROM fck_m WHERE $1; $MBUF COMMIT;")
+	set -- $(ask "BEGIN; $MBUF SELECT sum(a + b) FROM fck_m WHERE $1; $MBUF COMMIT;")
 	[ "$#" -eq 3 ] && echo "$(( $3 - $1 )) $2" || echo "none $*"
 }
-ask "SET pgcolumnar.fetch_cache_keep = 0; SELECT sum(b) FROM fck_m WHERE a < 8;" >/dev/null
+ask "SET pgcolumnar.fetch_cache_keep = 0; SELECT sum(a + b) FROM fck_m WHERE a < 8;" >/dev/null
 once="$(turns "a < 8")"; tens="$(turns "a < 80")"; row="$(turns "b < 80")"
 ask "RESET pgcolumnar.fetch_cache_keep;" >/dev/null
 echo "-- eight groups in turn, table buffers and sum: one visit each $once, ten visits each $tens; 80 rows of one group $row"
@@ -305,7 +306,7 @@ check "premise: 80 index fetches in one group read the table's buffers" \
 check "80 index fetches in turn from eight groups read no more of the table's buffers than 80 in one group and a visit to each" \
 	"$([ "${tens%% *}" -le "$(( ${row%% *} + ${once%% *} ))" ] 2>/dev/null && echo "no more" || echo "in turn ${tens%% *}, in one group ${row%% *}, a visit to each ${once%% *}")" "no more"
 check_text "index fetches in turn from eight groups return the same sum as a scan" \
-	"${tens#* }" "$(q "SELECT sum(b) FROM fck_m WHERE a < 80")"
+	"${tens#* }" "$(q "SELECT sum(a + b) FROM fck_m WHERE a < 80")"
 
 # The memory of all of them together. 24 groups that decode to about 8 MB each are
 # 192 MB. The limit is 128 MB, what four full groups could always take. The setting

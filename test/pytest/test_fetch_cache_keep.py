@@ -197,7 +197,8 @@ def fck(pgc_cluster):
 
             # 8. more than four groups, in turn (#2611): consecutive keys lie in
             # consecutive groups, and each statement starts with nothing decoded. The
-            # index on b is in row order, so 80 of its keys lie in one group
+            # index on b is in row order, so 80 of its keys lie in one group. The sum
+            # reads both columns, so neither index answers it alone
             b.execute("SET pgcolumnar.stripe_row_limit = 2000")
             b.execute("SET pgcolumnar.chunk_group_row_limit = 2000")
             b.execute("CREATE TABLE fckp_m (a int, b int) USING pgcolumnar")
@@ -208,14 +209,14 @@ def fck(pgc_cluster):
             r["turn groups"] = _one(b, "SELECT count(*) FROM pgcolumnar.row_group "
                                        "WHERE storage_id = pgcolumnar.get_storage_id('fckp_m')")
             _set(a, "SET pgcolumnar.fetch_cache_keep = 0")
-            _one(a, "SELECT sum(b) FROM fckp_m WHERE a < 8")
+            _one(a, "SELECT sum(a + b) FROM fckp_m WHERE a < 8")
             buf = "SELECT pg_stat_get_xact_blocks_fetched('fckp_m'::regclass)"
             for cond in ("a < 8", "a < 80", "b < 80"):
                 with a.transaction():
                     before = _one(a, buf)
-                    total = _one(a, f"SELECT sum(b) FROM fckp_m WHERE {cond}")
+                    total = _one(a, f"SELECT sum(a + b) FROM fckp_m WHERE {cond}")
                     r[cond] = (_one(a, buf) - before, total)
-            r["turn want"] = _one(b, "SELECT sum(b) FROM fckp_m WHERE a < 80")
+            r["turn want"] = _one(b, "SELECT sum(a + b) FROM fckp_m WHERE a < 80")
 
             # 24 groups that decode to about 8 MB each, and a setting that keeps
             # what the statement held
