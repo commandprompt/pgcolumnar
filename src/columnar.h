@@ -265,6 +265,7 @@ typedef struct PgColumnarOptions
 
 /* GUC-backed instance defaults (spec 8.3) */
 extern int pgcolumnar_stripe_row_limit;
+extern int pgcolumnar_fetch_cache_keep;
 extern int pgcolumnar_chunk_group_row_limit;
 extern int pgcolumnar_encoding_sample_rows;
 extern int pgcolumnar_compression;		/* one of COLUMNAR_COMPRESSION_* */

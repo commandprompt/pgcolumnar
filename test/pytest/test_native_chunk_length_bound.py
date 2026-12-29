@@ -49,6 +49,10 @@ def test_native_chunk_length_bound(pgc_conn, expect):
     )
 
     with pgc_conn.cursor() as cur:
+        # This session looks the row up again after its chunk is damaged by hand. A kept
+        # group (#2595) would answer from memory, and the damaged entry would not be read.
+        # The shell twin uses a new session for each lookup.
+        cur.execute("SET pgcolumnar.fetch_cache_keep=0")
         cur.execute("SET enable_seqscan=off")
         cur.execute("SET enable_bitmapscan=off")
         cur.execute("SET pgcolumnar.enable_custom_scan=off")
