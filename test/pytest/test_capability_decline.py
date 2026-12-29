@@ -263,3 +263,23 @@ def test_an_unguarded_import_is_refused_under_xdist_too(pytester, monkeypatch, e
     expect.num(out.count("REFUSED  test_bad.py imports pyarrow outside require_module"), 1,
                "under -n 2 the controller names the unguarded import, once")
     expect.num(1 if xdist.ret != 0 else 0, 1, "and the -n 2 run is refused, not green")
+
+
+def test_each_file_is_scanned_once_however_many_are_named(pytester, monkeypatch, expect):
+    """A run that names its files collects their directory once per name, and the scan
+    parsed every test file again each time (#2604): 460 files named, 460 scans of each.
+
+    Each scan of a file with an unguarded import adds one REFUSED line, so the lines
+    count the scans. The scan itself is not wrapped: the layer refuses a run in which
+    one of its own names was rebound, and then no inner test runs.
+    """
+    monkeypatch.delenv("PGC_REQUIRE", raising=False)
+    test = "def test_t(expect):\n    expect.num(1, 1, 'fine')\n"
+    pytester.makepyfile(test_a=test, test_b=test, test_d=test,
+                        test_c_bad=test + "\n\ndef never_called():\n    import pyarrow\n")
+    result = pytester.runpytest("-p", "pgc_vacuity", "test_a.py", "test_b.py",
+                                "test_c_bad.py", "test_d.py")
+    expect.outcomes(result, "the four files that were named all ran", passed=4, failed=0)
+    expect.num(result.stdout.str().count("REFUSED  test_c_bad.py imports pyarrow"), 1,
+               "the file with an unguarded import was scanned once, not once per name")
+    expect.num(result.ret, 1, "and the run is refused")

@@ -517,6 +517,7 @@ behaviour, the source of that number is named.
 - [469. test_owner_analyze.py: a table's owner may analyze it and rebuild its projections](#469-test_owner_analyzepy-a-tables-owner-may-analyze-it-and-rebuild-its-projections)
 - [470. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works](#470-test_publication_all_tablespy-under-a-for-all-tables-publication-every-option-write-maintenance-verb-and-catalog-write-still-works)
 - [471. test_ci_ledger_prior.py: every job that runs the ledger gate has a prior commit](#471-test_ci_ledger_priorpy-every-job-that-runs-the-ledger-gate-has-a-prior-commit)
+- [472. test_fetch_cache_keep.py: an index fetch keeps the groups it decoded past the statement, and never returns a stale row](#472-test_fetch_cache_keeppy-an-index-fetch-keeps-the-groups-it-decoded-past-the-statement-and-never-returns-a-stale-row)
 
 ## 1. How to read a test in here
 
@@ -7391,6 +7392,7 @@ Written red first: all seven failed before `pgc_vacuity` had the methods. The fo
 | `test_a_missing_duckdb_declines_by_name_and_the_run_stays_green` | a missing `duckdb` declines by name, with its capability, and the inner run exits 0 |
 | `test_pgc_require_turns_a_duckdb_decline_into_a_failure` | with `PGC_REQUIRE=pyarrow,duckdb` a missing `duckdb` fails, and says duckdb is required |
 | `test_an_unguarded_duckdb_import_is_refused` | a file that imports `duckdb` outside `require_module` is named and the run is refused |
+| `test_each_file_is_scanned_once_however_many_are_named` | #2604: a run that names four files runs all four, scans the one with an unguarded import once, and is still refused |
 
 ## 92. test_tid_range_scan.py: a ctid range reads only the row groups that hold it
 
@@ -8881,8 +8883,8 @@ The pytest twin of `test/native_fetch_bigcap.sh` (ported for #1341), every check
 | `test_only_one_group_holds_a_column_past_the_cap` | after that fetch, read inside the same statement from `pg_backend_memory_contexts` (an InitPlan of its aggregate), the fetch cache holds exactly one column over the cap (#2179): 0 before #2179, 2 when the second group's is never released |
 | `test_an_update_of_every_row_over_wide_groups` | three groups of 140, 140 and 60 rows of 256 KB (two decode past the cap): an UPDATE of every row reads under four times the table's pages, under a statement_timeout (116.6x before #2179), and leaves heap's rows by hash, each row once (#2179) |
 | `test_a_fetch_into_a_new_group_drops_every_column_held_past_the_cap` | two groups whose two columns each decode past the cap: after a fetch that ends on the first row of the second group, the cache holds exactly that group's two columns (#2179); a release only on a cache hit holds 4, one that drops only the first column it finds holds 3 |
-| `test_the_fetch_cache_ends_with_its_statement` | six statements in one transaction each fetch one row of a 140-row group whose column decodes past the cap, and each holds that column while it runs; afterwards the fetch cache's contexts add up to at most one column, and none remain (#2179 review: executor end cleared only the descriptors, so each statement stranded the column until COMMIT) |
-| `test_a_do_block_releases_its_fetches` | a DO block whose query holds a column past the cap leaves no fetch-cache context once it returns: its queries end one level down and leave the cache to it (#2179 review) |
+| `test_the_fetch_cache_ends_with_its_statement` | six statements in one transaction each fetch one row of a 140-row group whose column decodes past the cap, and each holds that column while it runs; afterwards the fetch cache's contexts add up to at most one column, and none remain (#2179 review: executor end cleared only the descriptors, so each statement stranded the column until COMMIT). With `pgcolumnar.fetch_cache_keep` at `0`, as before #2595, for the release itself; under the default, a column past the cap is not kept past its statement (#2595) |
+| `test_a_do_block_releases_its_fetches` | a DO block whose query holds a column past the cap leaves no fetch-cache context once it returns: its queries end one level down and leave the cache to it (#2179 review). With `pgcolumnar.fetch_cache_keep` at `0`; under the default, its column past the cap is not kept past it (#2595) |
 | `test_a_function_that_fetches_per_row` | an outer index fetch of wide values calls a plpgsql function per row that fetches another wide column by index: the outer values equal heap's, no backend dies, and inside the statement at most one column past the cap is held (#2179 review: each nested end stranded one) |
 | `test_a_query_per_row_leaves_the_outer_cache` | a function running a catalog query per row leaves the outer statement's wide column cached: ten rows cost under three times one (#2179 review) |
 | `test_caching_changes_no_row` | the first ten rows equal the same rows read in key order, and every payload is full length |
@@ -21172,3 +21174,37 @@ Removal proof: on the workflows before the fix, the two property tests failed wi
 | `test_a_depth_one_tag_fetch_loses_the_parent_of_the_tag` | the instrument: in the scratch clone, a depth-1 tag fetch removes HEAD's parent, and the same fetch without a depth keeps it |
 | `test_each_gate_job_keeps_the_parent_of_a_tagged_head` | the tag fetch of each `suites` job, read from its workflow and run, keeps `HEAD~1`. The premise is that these two jobs are the ones that run the suite matrix |
 | `test_each_gate_job_names_the_parent_when_there_is_no_pull_request` | each `suites` job sets `PGC_LEDGER_AGAINST` to `parent` when there is no pull request |
+
+## 472. test_fetch_cache_keep.py: an index fetch keeps the groups it decoded past the statement, and never returns a stale row
+
+The twin of `test/fetch_cache_keep.sh`, with the same 24 check names (#2595). An index fetch decodes a whole row group, and the group used to be dropped at the end of every statement, so a run of single-row lookups by key read and decoded the same group again each time. It is now kept up to `pgcolumnar.fetch_cache_keep`, 4 MB per backend by default. A kept group is found again only by the table's storage id, its file and the group number. The arms are the cases that give a table new bytes under a key a kept group could still match: the extension dropped and created again, which reuses the first storage id, by another session and by the same one; columns added with defaults, which keep the storage id and the file; a TRUNCATE of a table made in the same transaction, which keeps both; a rolled-back write; and a write in a savepoint that is rolled back, which keeps the cache. Then the setting at `0` against the default, by the table's buffers read in a later transaction. Then a function that catches an error per row of an outer scan, which aborts a subtransaction each time and must not cost the scan its group (#2595 review). Then the bound. The session turns the columnar custom scan off, so each lookup is an index fetch.
+
+Red on the base (`3b5765e8`, PG 19.0), the same checks in both harnesses: the shell suite passes 18 of 24 and fails 6. They are the group kept past the statement, the fewer buffers, the decoded group kept before the rollback, the whole group kept by default, and the two bound arms, where the base refuses the setting (`42602`). The pytest twin stops each test at its first failing check, so it fails 3 tests. Every arm that a stale row would fail passes on the base, which keeps nothing. So does the arm for a function that catches an error per row: the base keeps its group through the statement, and the arm holds that the change does not lose it.
+
+Mutants of the change, PG 19.0, each in its own tree with the new tests. The same checks are red in both harnesses:
+
+| mutant | change | red |
+| --- | --- | --- |
+| `NOLOCATOR` | a kept group matched by storage id and group, not by the file | the two lookups after another session drops and creates the extension (`old5` and `old6`) |
+| `NONATTS` | a kept group matched whatever its column count | the backend crashes at the lookup after columns were added, and every later arm reports an empty answer |
+| `NOGEN` | the TRUNCATE generation ignored, at the lookup and at the trim | the lookup after the truncate in its own transaction returns `old8` |
+| `KEEPONABORT` | the cache kept at an abort, as at a commit | nothing kept across the rollback |
+| `NOBUDGET` | everything kept, whatever the setting | nothing kept at `0`, fewer buffers, and the bound |
+| `COLKEEP` | the entry checked against the setting, its columns not | the bound |
+| `BYENTRY` | a group kept whole or not at all, as a first version did | the columns that fit are still kept |
+| `SUBXREL` | the cache released at a subtransaction abort, as a first version did | a function that catches an error per row: 160 buffers against 64 |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_extension_dropped_by_another_session` | after another session drops and creates the extension and a table with the same storage id, group and shape, a lookup, and a second one, return the new table's rows |
+| `test_extension_dropped_by_the_same_session` | the same when the session holding the kept group drops and creates the extension itself |
+| `test_column_added_with_a_default` | after five columns are added with defaults, which keeps the storage id and the file, a lookup of an old row returns every column and each default |
+| `test_table_truncated_in_its_own_transaction` | after a table made in the transaction is truncated and filled again, which keeps the storage id and the file, a lookup returns the new row |
+| `test_abort` | a lookup of a row that a rolled-back transaction wrote and read finds the row written after it, and nothing is kept across the rollback |
+| `test_a_rolled_back_savepoint_write` | after a savepoint's write is rolled back, a lookup returns the row written in its place, in the transaction and after it |
+| `test_a_function_that_catches_per_row` | 32 lookups through a function that catches an error per row read no more of the table's buffers than through one that catches nothing |
+| `test_kept_past_the_statement` | with the setting at `0` nothing is kept; by default the group is kept, and a lookup in a later transaction reads fewer of the table's buffers |
+| `test_kept_stays_within_the_setting` | under half of a whole group's size, what is kept stays within the setting, and the columns that fit are still kept |
+| `test_fetch_cache_keep_no_crash` | no backend was terminated by a signal |

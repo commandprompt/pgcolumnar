@@ -2458,17 +2458,16 @@ flush_one_column(Form_pg_attribute att, List *chunkGroups,
 			uint32		rawCompLen;
 			int			rawUsedType;
 			int			rawUsedLevel;
-			uint32		rawFinalLen;
 
-			PgColumnarCompressValueStream(rawRegion->data, rawRegion->len,
-										compressionType,
-										compressionLevel,
-										&rawCodecBuf, &rawCompLen,
-										&rawUsedType, &rawUsedLevel);
-			rawFinalLen = (rawUsedType != COLUMNAR_COMPRESSION_NONE)
-				? rawCompLen : rawRegion->len;
-
-			if (rawFinalLen < finalLen)
+			/*
+			 * A stored size is the only thing raw can win on, and only a codec
+			 * that ran can win it: rawRegion->len > encoded->len >= finalLen.
+			 */
+			if (PgColumnarCompressValueStreamBelow(rawRegion->data, rawRegion->len,
+												   compressionType,
+												   compressionLevel, finalLen,
+												   &rawCodecBuf, &rawCompLen,
+												   &rawUsedType, &rawUsedLevel))
 			{
 				/*
 				 * Storing it unencoded wins. The descriptor must describe the
@@ -2479,15 +2478,11 @@ flush_one_column(Form_pg_attribute att, List *chunkGroups,
 				if (codecBuf != NULL)
 					pfree(codecBuf);
 				codecBuf = rawCodecBuf;
-				finalData = (rawUsedType != COLUMNAR_COMPRESSION_NONE)
-					? rawCodecBuf : rawRegion->data;
-				finalLen = rawFinalLen;
-				blockCodec = (rawUsedType != COLUMNAR_COMPRESSION_NONE)
-					? rawUsedType : COLUMNAR_COMPRESSION_NONE;
+				finalData = rawCodecBuf;
+				finalLen = rawCompLen;
+				blockCodec = rawUsedType;
 				desc = rawDesc;
 			}
-			else
-				pfree(rawCodecBuf);
 		}
 	}
 

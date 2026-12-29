@@ -270,13 +270,13 @@ check "a hit re-checks the group's natts against the scan's column count" \
 # premise a renamed function reads as a missing call, which is the both-readings
 # problem a literal match always has.
 #
-# Each by the call it must make (#2179 review). The end of a top-level statement
-# frees the cache's memory, PgColumnarReleaseFetchCache, because its contexts are
-# still live there. The transaction callback clears the descriptors only,
-# PgColumnarDiscardFetchCache, because the contexts fall with the transaction.
+# Each by the call it must make (#2179 review, #2595). The end of a top-level
+# statement frees what pgcolumnar.fetch_cache_keep does not keep,
+# PgColumnarKeepFetchCache. The contexts live under TopMemoryContext since #2595, so
+# the transaction callback frees them all at an abort, PgColumnarReleaseFetchCache.
 # The call, with its parentheses: a comment that names the function is not one.
-for _fn in pgcolumnar_executor_end:PgColumnarReleaseFetchCache \
-           pgcolumnar_xact_callback:PgColumnarDiscardFetchCache; do
+for _fn in pgcolumnar_executor_end:PgColumnarKeepFetchCache \
+           pgcolumnar_xact_callback:PgColumnarReleaseFetchCache; do
 	_call="${_fn#*:}"; _fn="${_fn%%:*}"
 	_nfc_fn="$(awk "/^$_fn\\(/,/^}/" "$SRC/columnar_tableam.c")"
 

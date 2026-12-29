@@ -265,6 +265,7 @@ typedef struct PgColumnarOptions
 
 /* GUC-backed instance defaults (spec 8.3) */
 extern int pgcolumnar_stripe_row_limit;
+extern int pgcolumnar_fetch_cache_keep;
 extern int pgcolumnar_chunk_group_row_limit;
 extern int pgcolumnar_encoding_sample_rows;
 extern int pgcolumnar_compression;		/* one of COLUMNAR_COMPRESSION_* */
@@ -1281,6 +1282,11 @@ extern bool PgColumnarBlockNextRun(PgColumnarBlockReader *br,
 /* -------------------------------------------------------------------------
  * compression (pgcolumnar_compression.c, spec 5)
  * ------------------------------------------------------------------------- */
+extern bool PgColumnarCompressValueStreamBelow(const char *raw, uint32 rawLen,
+											   int requestedType, int level,
+											   uint32 limit,
+											   char **outData, uint32 *outLen,
+											   int *usedType, int *usedLevel);
 extern void PgColumnarCompressValueStream(const char *raw, uint32 rawLen,
 										int requestedType, int level,
 										char **outData, uint32 *outLen,

@@ -418,7 +418,8 @@
 # restated by jdatcmd onto f2d9012e: 973 + 1 (this branch's guard tests) = 974.
 # restated by jdatcmd onto e49c5475: 974 + 3 (this branch's guard tests) = 977.
 # restated by jdatcmd onto c72032ee: 977 + 1 (this branch's guard tests) = 978.
-guard_tests 978
+# restated by jdatcmd onto ef669e76: 978 + 1 (this branch's guard tests) = 979.
+guard_tests 979
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3362,8 +3363,8 @@ guard_tests 978
 # restated by jdatcmd onto ff1e1266: 11813 + 0 (this branch's tests) = 11813.
 # restated by jdatcmd onto de9fe829: 11813 + 1 (this branch's tests) = 11814.
 # #2597 (jdatcmd): 11814 + 4 (three in test_row_lock_count.py, one in test_row_locking_conc.py) = 11818.
-# #2599 (jdatcmd): 11818 + 1 (test_storage_id_cache.py: one group's delete record per one-row UPDATE) = 11819.
-# #2599 (jdatcmd): 11819 + 1 (test_index_fetch_penalty_crossover.py: a table smaller than a row group) = 11820.
-# #2602 (jdatcmd): 11820 + 1 (test_storage_id_cache.py: an index range reads a group's delete record once) = 11821.
-# #2606 review (jdatcmd): 11821 + 2 (test_storage_id_cache.py: a lookup inside a DELETE, and its heap control) = 11823.
-cluster_tests 11823
+# restated by jdatcmd onto 965a3b2b: 11818 + 10 (this branch's tests) = 11828.
+# restated by jdatcmd onto ef669e76: 11828 + 0 (this branch's tests) = 11828.
+# restated by jdatcmd onto 66e3a85e: 11828 + 0 (this branch's tests) = 11828.
+# restated by jdatcmd onto 95029d10: 11828 + 5 (this branch's tests) = 11833.
+cluster_tests 11833
