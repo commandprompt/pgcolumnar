@@ -95,6 +95,34 @@ def _skew(a, b, am, pre):
     return got
 
 
+def _insert_skew(a, b, am):
+    """-> what became of a: "40001", or "committed". One table, and a's own write is an
+    INSERT: b counts the rows, deletes one and commits; a inserts a row, which b did
+    not count, and reads a range that b's delete is in."""
+    a.execute("DROP TABLE IF EXISTS oms")
+    a.execute(f"CREATE TABLE oms (id int, v int) USING {am}")
+    a.execute("INSERT INTO oms SELECT g, 1 FROM generate_series(1, 4000) g")
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    a.execute("PREPARE r AS SELECT sum(v) FROM oms WHERE id BETWEEN 1 AND 50")
+    a.execute("EXECUTE r")
+    a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    a.execute("SELECT count(*) > 0 FROM pg_class")
+    b.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    b.execute("SELECT count(*) FROM oms")
+    b.execute("DELETE FROM oms WHERE id = 5")
+    b.execute("COMMIT")
+    try:
+        a.execute("INSERT INTO oms VALUES (9999, 1)")
+        a.execute("EXECUTE r")
+        a.execute("COMMIT")
+        got = "committed"
+    except psycopg.Error as e:
+        got = e.sqlstate
+        a.execute("ROLLBACK")
+    a.execute("DEALLOCATE r")
+    return got
+
+
 @pytest.fixture(scope="module")
 def oms(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -122,6 +150,7 @@ def oms(pgc_cluster):
                 r[f"after {am}"] = _one(b, SEEN)
                 r[f"skew {am}"] = _skew(a, b, am, None)
                 r[f"skew marked {am}"] = _skew(a, b, am, "DELETE FROM oms2 WHERE id = 900")
+                r[f"insert skew {am}"] = _insert_skew(a, b, am)
             # 400 of 4000 rows deleted and committed, 200 more by this transaction: 15%.
             # Counting the committed marks again in its own version would give 25%.
             a.execute("DROP TABLE oms")
@@ -159,6 +188,8 @@ CASES = [
      "at SERIALIZABLE a write skew over two tables fails with 40001"),
     ("skew marked", "40001",
      "at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
+    ("insert skew", "40001",
+     "at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot"),
 ]
 
 HEAP_CASES = [
@@ -180,6 +211,8 @@ HEAP_CASES = [
      "heap control: at SERIALIZABLE a write skew over two tables fails with 40001"),
     ("skew marked", "40001",
      "heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
+    ("insert skew", "40001",
+     "heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot"),
 ]
 
 

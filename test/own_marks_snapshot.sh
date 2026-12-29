@@ -160,11 +160,28 @@ skew() {	# skew AM PRE -> what became of A: "40001", or "committed"
 	sync || return
 	since "$m" | grep -o 40001 || echo committed
 }
+# 9. The same in one table, where A's own write is an INSERT. B counts the rows,
+#    deletes one and commits. A inserts a row, which B did not count, and reads a
+#    range that B's delete is in.
+insert_skew() {	# insert_skew AM -> what became of A: "40001", or "committed"
+	local m
+	q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int, v int) USING $1; INSERT INTO oms SELECT g, 1 FROM generate_series(1, 4000) g;" >/dev/null
+	send "PREPARE r AS SELECT sum(v) FROM oms WHERE id BETWEEN 1 AND 50; EXECUTE r;"
+	send "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) > 0 FROM pg_class \\g /dev/null"
+	sync || return
+	q "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM oms; DELETE FROM oms WHERE id = 5; COMMIT;" >/dev/null
+	m=$MARK
+	send "INSERT INTO oms VALUES (9999, 1); EXECUTE r; COMMIT; DEALLOCATE r;"
+	sync || return
+	since "$m" | grep -o 40001 || echo committed
+}
 for am in heap pgcolumnar; do
 	[ $am = heap ] && c="heap control: " || c=""
 	check "${c}at SERIALIZABLE a write skew over two tables fails with 40001" "$(skew $am "")" "40001"
 	check "${c}at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete" \
 		"$(skew $am "DELETE FROM oms2 WHERE id = 900")" "40001"
+	check "${c}at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot" \
+		"$(insert_skew $am)" "40001"
 done
 
 send "\\q"

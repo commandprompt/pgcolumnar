@@ -21213,7 +21213,7 @@ Connection `a` begins at the level and takes its snapshot. Connection `b` delete
 
 Removal proof: on the source before the fix, the five REPEATABLE READ and SERIALIZABLE arms fail on columnar, with `got [300=300,900]` where heap gives `205,206,207,300=300,900`. A mutant that drops the built-on version for a snapshot that sees its writer fails the READ COMMITTED arm. The `compact_rewrite` arm holds the count that goes with the marks: 400 of 4000 rows are deleted and committed, the transaction deletes 200 more, and that must read as 15%. Without the recount it reads as 25%.
 
-The two write-skew arms hold what a SERIALIZABLE read owes other transactions. Connection `a` takes its snapshot. Connection `b` reads `oms`, deletes from `oms2` and commits. Then `a` reads `oms2` and deletes from `oms`, so each read what the other changed and `a` must fail with 40001. A read of the marks that is not a snapshot read misses the conflict, and `a` commits. The planner and an aggregate make snapshot reads of their own, which would hide that, so `a` runs a prepared, already planned read of one row.
+The two write-skew arms hold what a SERIALIZABLE read owes other transactions. Connection `a` takes its snapshot. Connection `b` reads `oms`, deletes from `oms2` and commits. Then `a` reads `oms2` and deletes from `oms`, so each read what the other changed and `a` must fail with 40001. A read of the marks that is not a snapshot read misses the conflict, and `a` commits. The planner and an aggregate make snapshot reads of their own, which would hide that, so `a` runs a prepared, already planned read of one row. A third arm does the same in one table, where `a`'s own write is an INSERT.
 
 ### Every test
 
@@ -21228,6 +21228,7 @@ The two write-skew arms hold what a SERIALIZABLE read owes other transactions. C
 | `test_own_marks[after]` | after COMMIT another session sees both transactions' deletes |
 | `test_own_marks[skew]` | at SERIALIZABLE a write skew over two tables fails with 40001 |
 | `test_own_marks[skew_marked]` | at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete |
+| `test_own_marks[insert_skew]` | at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot |
 | `test_own_marks_heap[rr]` | heap control: at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[ser]` | heap control: at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[pre]` | heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete |
@@ -21237,5 +21238,6 @@ The two write-skew arms hold what a SERIALIZABLE read owes other transactions. C
 | `test_own_marks_heap[after]` | heap control: after COMMIT another session sees both transactions' deletes |
 | `test_own_marks_heap[skew]` | heap control: at SERIALIZABLE a write skew over two tables fails with 40001 |
 | `test_own_marks_heap[skew_marked]` | heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete |
+| `test_own_marks_heap[insert_skew]` | heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot |
 | `test_own_marks_compact_rewrite_count` | compact_rewrite counts the committed deletes and the transaction's own once each |
 | `test_own_marks_no_crash` | no backend was terminated by a signal |
