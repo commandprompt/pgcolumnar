@@ -258,7 +258,8 @@ A delete-vector mark is buffered in the writer's memory until statement end
   (DELETE, UPDATE or move), `key_updated`, and the forward pointer.
 - Its size is the server-start setting `pgcolumnar.row_lock_marks`. It sits in
   shared memory requested beside the cid registry, under its own LWLock
-  tranche. `pgcolumnar.row_lock_mark_usage()` reports `entries_in_use` and
+  tranche. The key's hash picks one of 128 locks, so writers of different rows
+  seldom wait for each other (#2597). `pgcolumnar.row_lock_mark_usage()` reports `entries_in_use` and
   `overflow_flushes`.
 - A writer fills its entry **before** it tests the row tag.
 - **The writer waits holding nothing (#2471 review, B3).** Its first test of
@@ -530,10 +531,10 @@ say so.
   oid, relation oid), not by storage. A rewrite, `TRUNCATE` or `VACUUM FULL`
   gives the table a new storage id but keeps its oid, so the count survives
   them (condition 4). The entries are a fixed hash in the mark table's shared
-  memory, under its LWLock.
-- **The order (condition 1).** A locker raises the count in an exclusive hold
-  of that lock before the hold in which it reads the marks. A writer reads the
-  count in the same exclusive hold in which it publishes its mark. So either
+  memory, under an LWLock of their own.
+- **The order (condition 1).** A locker raises the count before the hold in
+  which it reads the marks. A writer reads the count inside the exclusive hold
+  in which it publishes its mark. So either
   the locker raised first and the writer sees it, or the writer published
   first and the locker sees the mark. No barrier reasoning is needed.
 - **Once per transaction.** Each backend keeps a local list of the relations
@@ -563,11 +564,21 @@ say so.
   second hold: then the capture finds its tag. If not, it reads the mark with
   the pointer set, and follows it. No shared mark is ever left without a pointer
   for a locker to find.
-- **One lock for both (N2).** The count's hash and the mark table share one
-  LWLock, `RowMarks->lock` in `columnar_row_mark.c`. The locker's raise, the
-  writer's publish and the writer's pointer hold all take it in exclusive
-  mode. The locker's read of the marks takes it in shared mode, in a later
-  hold. So the order above holds without any other barrier.
+- **The locks (N2, changed by #2597).** The count and the marks once shared
+  one LWLock. Bulk writers of different tables then waited for each other on it.
+  Now the marks have 128 locks, and the count has its own, `RowMarks->lock`. The
+  writer's publish and pointer holds take the lock of the row's mark, and read
+  the count inside that hold. The locker raises the count first, and later takes
+  the same mark lock to read. One of those two holds comes first. If it is the
+  locker's, its release and the writer's acquire make the raise visible to the
+  writer. If it is the writer's, the locker reads the mark. Before the count's
+  lock a writer reads one flag, `mayHold`. The flag is 0 only while no relation
+  has a holder. It is written under the count's lock, so the same order covers it.
+- **What writers share per row (#2597).** Places in the mark table are taken in
+  batches of up to 64. `fast_writes` is reported in batches too. A writer
+  gives back the places it does not use when its statement flushes, and when it
+  takes a mark back to wait. A full table is swept for dead entries at most once
+  a second, because the sweep holds all 128 locks.
 - **The flushed form (point 1).** Every non-key UPDATE writes its
   `row_forward` rows, whatever the count. So an open flushed non-key mark
   always has a pointer row, and a locker follows it, as in step 4. A locker

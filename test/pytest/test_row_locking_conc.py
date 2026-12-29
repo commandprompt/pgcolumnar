@@ -962,6 +962,23 @@ def _esc_rw(dsn, t, am):
     return f"{g}|{bout}"
 
 
+def _sweeps(dsn):
+    """a DELETE of 1000 rows through 16 places (#2597) -> its overflow flushes and its sweeps"""
+    q = ("SELECT overflow_flushes, split_part(debug_row_mark_cost(), '|', 4)::bigint "
+         "FROM pgcolumnar.row_lock_mark_usage()")
+    try:
+        rl1._one(dsn, "CREATE FUNCTION debug_row_mark_cost() RETURNS text AS 'pgcolumnar', 'pgcolumnar_debug_row_mark_cost' LANGUAGE C")
+        rl1._fresh(dsn, "rc_sw", "pgcolumnar")
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            o0, s0 = conn.execute(q).fetchone()
+            conn.execute("DELETE FROM rc_sw WHERE id <= 1000")
+            o1, s1 = conn.execute(q).fetchone()
+    except psycopg.Error as exc:
+        return f"no: {rl1._err(exc)}"
+    o, s = o1 - o0, s1 - s0
+    return "yes" if o >= 50 and s < 10 else f"no: {o} overflows, {s} sweeps"
+
+
 def _reclaim(dsn):
     t = "rc_p"
     rl1._fresh(dsn, t, "pgcolumnar")
@@ -1124,6 +1141,7 @@ def rlc(pgc_cluster):
             for am in ("heap", "pgcolumnar"):
                 r[("fullcarry_" + op, am)] = _fullcarry(dsn, f"fc{op[0]}_{am[0]}", am, op)
         r["fc_usage"] = " ".join(f"{op}:{USAGE.get('fc_' + op, 'not measured')}" for op in ("delete", "key"))
+        r["sweeps"] = _sweeps(dsn)
         r["reclaim"] = _reclaim(dsn)
         r["reclaim_gone"] = USAGE.get("r1", "") or "none"
         r["stmtflush"] = _stmtflush(dsn)
@@ -1370,6 +1388,11 @@ def test_esc_rewrite_heap_control(rlc, expect):
 def test_esc_rewrite(rlc, expect):
     expect.text(rlc[("escrw", "pgcolumnar")], "0|ok:1490",
                 "while an escalated locker holds 1490 rows, compact_rewrite skips its storage and rewrites no row group")
+
+
+def test_a_full_table_is_seldom_swept(rlc, expect):
+    expect.text(rlc["sweeps"], "yes",
+                "a DELETE of 1000 rows that fills the mark table 50 times or more sweeps it fewer than 10 times")
 
 
 def test_reclaim(rlc, expect):
