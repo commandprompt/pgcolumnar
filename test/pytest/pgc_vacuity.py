@@ -2239,8 +2239,18 @@ def pytest_collect_file(file_path, parent):
     At FILE collection, before the module is imported: a file whose top-level
     `import pyarrow` fails produces no items at all, so a scan over items would
     never see the one file it exists for.
+
+    Once per file in a run (#2604). For each file named on the command line pytest
+    collects the whole directory, and calls this for every file in it. CI names about
+    460 files, so each was parsed 460 times: 13 minutes before the first test ran.
     """
     if file_path.suffix == ".py" and file_path.name.startswith("test_"):
+        scanned = getattr(parent.config, "pgc_capability_scanned", None)
+        if scanned is None:
+            scanned = parent.config.pgc_capability_scanned = set()
+        if file_path in scanned:
+            return None
+        scanned.add(file_path)
         found = _capability_import_sites(file_path)
         if found:
             store = getattr(parent.config, "pgc_capability_imports", None)
