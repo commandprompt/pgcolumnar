@@ -20770,7 +20770,7 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 
 ## 463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage
 
-The twin of `test/storage_id_cache.sh`, with the same 14 check names (#2518, and two from the #2521 review). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
+The twin of `test/storage_id_cache.sh`, with the same 15 check names (#2518, two from the #2521 review, and one from #2589). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
 
 Each arm holds one session open with a warm cache while the table gets a new storage. The three ways: VACUUM FULL in the same session, VACUUM FULL in another session, and a `TRUNCATE` rolled back to a savepoint. Its next `DELETE` must delete the row from the storage the table has now. A fourth arm reads after another session's `TRUNCATE` and `INSERT`. Each arm runs on a heap table as the control. The last arm shows the cache itself: `pg_stat_get_xact_blocks_fetched` counts a 1000-row `DELETE`'s buffer reads of the table. The arm for a reset unlogged table is in `test_unlogged.py` (section 379), which already stops the server.
 
@@ -20801,6 +20801,7 @@ Mutants of the cache, PG 18, both harnesses with the same names:
 | `test_reread` | a read after another session's `TRUNCATE` and `INSERT` sees the new storage's rows |
 | `test_bulk_delete_deleted` | premise: the 1000-row `DELETE` deleted 1000 rows |
 | `test_bulk_delete_reads_few_buffers` | a 1000-row `DELETE` reads the table's buffers fewer than 200 times |
+| `test_pk_update_reads_no_catalog_per_row` | a 1000-row UPDATE of a table with a primary key scans the row-group and delete record indexes fewer than 100 times (#2589). About 3000 on main. With only the liveness memo, about 2000: the unique check read both for the old version of each row |
 | `test_storage_id_cache_no_crash` | no backend was terminated by a signal |
 
 ## 464. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version

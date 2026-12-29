@@ -132,6 +132,17 @@ def sic(pgc_cluster):
                 a.execute("DELETE FROM sicp_reads WHERE id <= 1000")
                 r["reads"] = _one(a, "SELECT pg_stat_get_xact_blocks_fetched('sicp_reads'::regclass)")
             r["left"] = _one(a, "SELECT count(*) FROM sicp_reads")
+            a.execute("CREATE TABLE sicp_pk (id int PRIMARY KEY, v int) USING pgcolumnar")
+            a.execute("INSERT INTO sicp_pk SELECT g, 0 FROM generate_series(1, 2000) g")
+            with a.transaction():
+                # these counters also hold this session's scans not yet reported, so
+                # only the difference across the UPDATE is its own
+                scans = ("SELECT pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass)"
+                         " + pg_stat_get_xact_numscans('pgcolumnar.row_group_pkey'::regclass)")
+                before = _one(a, scans)
+                a.execute("UPDATE sicp_pk SET v = 1 WHERE id <= 1000")
+                r["scans"] = _one(a, scans) - before
+            r["updated"] = _one(a, "SELECT count(*) FROM sicp_pk WHERE v = 1")
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -203,6 +214,14 @@ def test_bulk_delete_reads_few_buffers(sic, expect):
     print(f"-- buffer reads for a 1000-row DELETE: {reads}")
     expect.text("under" if reads is not None and reads < 200 else f"reads: {reads}", "under",
                 "a 1000-row DELETE reads the table's buffers fewer than 200 times, as the storage id is cached")
+
+
+def test_pk_update_reads_no_catalog_per_row(sic, expect):
+    scans = sic["scans"]
+    print(f"-- row-group and delete record index scans for a 1000-row UPDATE: {scans}")
+    under = "under" if scans is not None and 0 < scans < 100 else f"scans: {scans}"
+    expect.text(f"{sic['updated']}|{under}", "1000|under",
+                "a 1000-row UPDATE of a table with a primary key scans the row-group and delete record indexes fewer than 100 times")
 
 
 def test_storage_id_cache_no_crash(sic, expect):
