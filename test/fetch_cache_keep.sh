@@ -329,6 +329,44 @@ check "more than four groups are held at once while they fit" \
 check "the groups held at once stay within 128 MB together" \
 	"$(set -- $held; [ "$#" -eq 4 ] && [ "$3" -gt 0 ] && [ "$3" -le 134217728 ] 2>/dev/null && echo within || echo "got: $held")" "within"
 
+# The groups used last are the ones held. After one visit to each of the 24 in turn,
+# the last four are looked up twice: the first time must read what the second does.
+WBUF="SELECT pg_stat_get_xact_blocks_fetched('fck_w'::regclass);"
+last() {	# the table's buffers to read a row of each of the last four groups
+	set -- $(ask "BEGIN; $WBUF SELECT sum(length(c)) FROM fck_w WHERE a BETWEEN 20 AND 23; $WBUF COMMIT;")
+	[ "$#" -eq 3 ] && [ "$2" = 16000 ] && echo $(( $3 - $1 )) || echo "none $*"
+}
+ask "SET pgcolumnar.fetch_cache_keep = 0; SELECT 1;" >/dev/null
+cold="$(last)"
+ask "SET pgcolumnar.fetch_cache_keep = '1GB'; SELECT sum(length(c)) FROM fck_w WHERE a < 24;" >/dev/null
+first="$(last)"; second="$(last)"
+echo "-- the last four of 24 groups, table buffers: nothing held $cold, after the 24 in turn $first, again $second"
+check "premise: reading the last four groups costs more of the table's buffers with nothing held" \
+	"$([ "$cold" -gt "$second" ] 2>/dev/null && echo more || echo "nothing held $cold, held $second")" "more"
+check "after a visit to each of 24 groups in turn, the last four are still held" \
+	"$([ "$first" -le "$second" ] 2>/dev/null && echo held || echo "first $first, second $second")" "held"
+
+# Four groups are always held, as before, whatever their size. The wide column comes
+# just under the 32 MB one group may hold. The offsets of the 40 short columns after
+# it are kept past that, so four such groups take more than 128 MB.
+ensure_session
+cols=""; vals=""; sum="length(c)"
+for i in $(seq 1 40); do cols="$cols, t$i text"; vals="$vals, 'v' || p % 7"; sum="$sum + length(t$i)"; done
+q "SET pgcolumnar.stripe_row_limit = 20000; SET pgcolumnar.chunk_group_row_limit = 20000;
+   CREATE TABLE fck_f (a int, c text$cols) USING pgcolumnar;
+   ALTER TABLE fck_f ALTER COLUMN c SET STORAGE PLAIN;
+   INSERT INTO fck_f SELECT (p % 20000) * 4 + p / 20000, repeat(chr(97 + p % 26), 1600)$vals
+     FROM generate_series(0, 79999) p ORDER BY p;
+   CREATE INDEX ON fck_f (a);" >/dev/null
+four="$(ask "SET pgcolumnar.fetch_cache_keep = '1GB';
+             SELECT sum($sum) FROM fck_f WHERE a < 8;
+             SELECT count(*) FROM pg_backend_memory_contexts WHERE name = 'columnar fetch group';
+             $KEPT
+             RESET pgcolumnar.fetch_cache_keep; SELECT 1;")"
+echo "-- four groups of over 32 MB in turn: sum, groups held, bytes held: $four"
+check "four groups are held at once even when they take more than 128 MB together" \
+	"$(set -- $four; [ "$#" -eq 4 ] && [ "$1" = 13440 ] && [ "$2" -eq 4 ] && [ "$3" -gt 134217728 ] 2>/dev/null && echo yes || echo "got: $four")" "yes"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

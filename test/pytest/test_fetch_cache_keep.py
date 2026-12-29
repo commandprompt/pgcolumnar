@@ -230,6 +230,37 @@ def fck(pgc_cluster):
             r["held"] = (total, _one(a, "SELECT count(*) FROM pg_backend_memory_contexts "
                                         "WHERE name = 'columnar fetch group'"), _one(a, KEPT))
             _set(a, "RESET pgcolumnar.fetch_cache_keep")
+
+            # the last four of the 24 groups: with nothing held, then twice after a
+            # visit to each of the 24 in turn
+            buf = "SELECT pg_stat_get_xact_blocks_fetched('fckp_w'::regclass)"
+            reads = []
+            for setup in (("SET pgcolumnar.fetch_cache_keep = 0", "SELECT 1"),
+                          ("SET pgcolumnar.fetch_cache_keep = '1GB'",
+                           "SELECT sum(length(c)) FROM fckp_w WHERE a < 24"), None):
+                if setup:
+                    _set(a, setup[0])
+                    _one(a, setup[1])
+                with a.transaction():
+                    before = _one(a, buf)
+                    _one(a, "SELECT sum(length(c)) FROM fckp_w WHERE a BETWEEN 20 AND 23")
+                    reads.append(_one(a, buf) - before)
+            r["last four"] = reads
+
+            # four groups, each just under 32 MB before the offsets of 40 short columns
+            names = [f"t{i}" for i in range(1, 41)]
+            b.execute("SET pgcolumnar.stripe_row_limit = 20000")
+            b.execute("SET pgcolumnar.chunk_group_row_limit = 20000")
+            b.execute(f"CREATE TABLE fckp_f (a int, c text, {', '.join(n + ' text' for n in names)}) USING pgcolumnar")
+            b.execute("ALTER TABLE fckp_f ALTER COLUMN c SET STORAGE PLAIN")
+            b.execute("INSERT INTO fckp_f SELECT (p % 20000) * 4 + p / 20000, repeat(chr(97 + p % 26), 1600)"
+                      + ", 'v' || p % 7" * 40 + " FROM generate_series(0, 79999) p ORDER BY p")
+            b.execute("CREATE INDEX ON fckp_f (a)")
+            total = _one(a, f"SELECT sum(length(c) + {' + '.join(f'length({n})' for n in names)}) "
+                            "FROM fckp_f WHERE a < 8")
+            r["four"] = (total, _one(a, "SELECT count(*) FROM pg_backend_memory_contexts "
+                                        "WHERE name = 'columnar fetch group'"), _one(a, KEPT))
+            _set(a, "RESET pgcolumnar.fetch_cache_keep")
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -348,6 +379,23 @@ def test_groups_held_at_once(fck, expect):
                 "more than four groups are held at once while they fit")
     expect.text("within" if 0 < held <= 134217728 else f"got: {held}", "within",
                 "the groups held at once stay within 128 MB together")
+
+
+def test_the_groups_used_last_are_held(fck, expect):
+    cold, first, second = fck["last four"]
+    print(f"-- the last four of 24 groups, table buffers: nothing held {cold}, "
+          f"after the 24 in turn {first}, again {second}")
+    expect.text("more" if cold > second else f"nothing held {cold}, held {second}", "more",
+                "premise: reading the last four groups costs more of the table's buffers with nothing held")
+    expect.text("held" if first <= second else f"first {first}, second {second}", "held",
+                "after a visit to each of 24 groups in turn, the last four are still held")
+
+
+def test_four_groups_are_always_held(fck, expect):
+    total, groups, held = fck["four"]
+    print(f"-- four groups of over 32 MB in turn: sum {total}, groups held {groups}, bytes held {held}")
+    expect.text("yes" if total == 13440 and groups == 4 and held > 134217728 else f"got: {total} {groups} {held}",
+                "yes", "four groups are held at once even when they take more than 128 MB together")
 
 
 def test_fetch_cache_keep_no_crash(fck, expect):
