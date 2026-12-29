@@ -10817,6 +10817,8 @@ One module fixture copies the warehouse into `server_dir` and reads both sides o
 
 The pytest twin of `test/estimate_deleted.sh` (ported for #1341), every check by the shell's name. After deleting 99% of a table and analysing it, EXPLAIN must estimate the live rows, as heap does, not the physical occupancy; with reltuples left stale on a table of several row groups, the estimate must still follow the deletes, while an undeleted table of the same shape estimates its full size.
 
+The last two are about planning at a deleted end of an index (#2622). When a range reaches the end of a column's histogram, the planner looks up the real minimum in the index and steps over the dead rows one at a time. Before the fix, each read the row-group list and every version of the group's marks: 1435 buffers after 100 DELETEs in one transaction, 223 now. On PG 18, the same check red in both harnesses: without the memo (NOMEMO) the first. With the memo kept whatever this backend changes (NOKEYS), or across a rolled-back DELETE (NOGEN), the second.
+
 ### Every test
 
 A module fixture on a private database runs the shell's sequence; each test asserts one reading. An estimate that is not a number is a failed reading, never zero.
@@ -10834,6 +10836,8 @@ A module fixture on a private database runs the shell's sequence; each test asse
 | `test_the_estimate_follows_the_deletes_with_a_stale_reltuples` | the estimate follows the deletes with a stale reltuples and several groups |
 | `test_the_live_count_really_is_60000` | control: and the live count really is 60000 |
 | `test_an_undeleted_table_estimates_its_full_size` | control: an undeleted table of the same shape estimates its full size |
+| `test_planning_at_a_deleted_end_reads_the_marks_once` | planning a range at the deleted end of an index, after 100 DELETEs in one transaction, reads at most 500 buffers |
+| `test_the_estimate_at_a_deleted_end_is_not_stale` | in one statement, that range's estimate follows a DELETE of its rows, and the DELETE's rollback |
 
 ## 237. test_generated_columns.py: a columnar table with a generated column returns what heap does
 

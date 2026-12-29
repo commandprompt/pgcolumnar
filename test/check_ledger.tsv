@@ -2924,6 +2924,8 @@ estimate_deleted	estimate_deleted	ANALYZE recorded the live count in reltuples	1
 estimate_deleted	estimate_deleted	control: an undeleted table of the same shape estimates its full size	15;16;17;18;19	never	-
 estimate_deleted	estimate_deleted	control: and the live count really is 60000	15;16;17;18;19	never	-
 estimate_deleted	estimate_deleted	control: heap is also near the live count, so the probe reads EXPLAIN	15;16;17;18;19	never	-
+estimate_deleted	estimate_deleted	in one statement, that range's estimate follows a DELETE of its rows, and the DELETE's rollback	15;16;17;18;19	2026-12-29	mutants NOKEYS, NOGEN: the memo is kept across this backend's own changes (#2622)
+estimate_deleted	estimate_deleted	planning a range at the deleted end of an index, after 100 DELETEs in one transaction, reads at most 500 buffers	15;16;17;18;19	2026-12-29	mutant NOMEMO, as 9e19e5be before #2622: 1435 buffers
 estimate_deleted	estimate_deleted	premise: 1000 live rows remain	15;16;17;18;19	never	-
 estimate_deleted	estimate_deleted	premise: columnar holds 100000 rows before delete	15;16;17;18;19	never	-
 estimate_deleted	estimate_deleted	premise: the fixture spans several row groups, not one	15;16;17;18;19	never	-

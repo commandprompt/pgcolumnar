@@ -5457,8 +5457,8 @@ PgColumnarSelfMemoInvalidate(void)
  * transaction had made. The marks are kept as one bitmap, with every version's
  * bits.
  *
- * Kept for one statement and command, and for as long as this backend changes no
- * group and no mark. Another transaction's commit in between is not seen. Only an
+ * Kept for one statement, and for as long as this backend changes no group and no
+ * mark. Another transaction's commit in between is not seen. Only an
  * estimate depends on the answer.
  */
 static struct
@@ -5466,7 +5466,6 @@ static struct
 	MemoryContext cx;			/* NULL = empty; child of TopTransactionContext */
 	uint64		storageId;
 	uint64		generation;		/* columnarSelfMemoGeneration when filled */
-	CommandId	cid;
 	TimestampTz statement;		/* the statement it was filled in */
 	struct GlobalVisState *vistest; /* the snapshot's horizon */
 	List	   *groups;			/* NativeRowGroupMetadata nodes, in cx */
@@ -5599,14 +5598,12 @@ pgcolumnar_self_memo_marks(uint64 storageId, uint64 groupNumber)
 static void
 pgcolumnar_endpoint_memo_fill(uint64 storageId, Snapshot snapshot)
 {
-	CommandId	cid = GetCurrentCommandId(false);
 	TimestampTz statement = GetCurrentStatementStartTimestamp();
 	MemoryContext oldcx;
 
 	if (columnarEndpointMemo.cx != NULL &&
 		columnarEndpointMemo.storageId == storageId &&
 		columnarEndpointMemo.generation == columnarSelfMemoGeneration &&
-		columnarEndpointMemo.cid == cid &&
 		columnarEndpointMemo.statement == statement &&
 		columnarEndpointMemo.vistest == snapshot->vistest)
 		return;
@@ -5622,7 +5619,6 @@ pgcolumnar_endpoint_memo_fill(uint64 storageId, Snapshot snapshot)
 													  ALLOCSET_SMALL_SIZES);
 	columnarEndpointMemo.storageId = storageId;
 	columnarEndpointMemo.generation = columnarSelfMemoGeneration;
-	columnarEndpointMemo.cid = cid;
 	columnarEndpointMemo.statement = statement;
 	columnarEndpointMemo.vistest = snapshot->vistest;
 	oldcx = MemoryContextSwitchTo(columnarEndpointMemo.cx);
