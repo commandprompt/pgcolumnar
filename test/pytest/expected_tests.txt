@@ -3365,4 +3365,5 @@ guard_tests 978
 # #2599 (jdatcmd): 11818 + 1 (test_storage_id_cache.py: one group's delete record per one-row UPDATE) = 11819.
 # #2599 (jdatcmd): 11819 + 1 (test_index_fetch_penalty_crossover.py: a table smaller than a row group) = 11820.
 # #2602 (jdatcmd): 11820 + 1 (test_storage_id_cache.py: an index range reads a group's delete record once) = 11821.
-cluster_tests 11821
+# #2606 review (jdatcmd): 11821 + 2 (test_storage_id_cache.py: a lookup inside a DELETE, and its heap control) = 11823.
+cluster_tests 11823

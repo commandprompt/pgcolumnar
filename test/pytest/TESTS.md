@@ -20821,6 +20821,8 @@ Mutants of the cache, PG 18, both harnesses with the same names:
 | `test_pk_update_reads_no_catalog_per_row` | a 1000-row UPDATE of a table with a primary key scans the row-group and delete record indexes fewer than 100 times (#2589). About 3000 on main. With only the liveness memo, about 2000: the unique check read both for the old version of each row |
 | `test_one_row_update_reads_one_groups_marks` | a one-row UPDATE of a table with 100 row groups scans the delete record index fewer than 20 times (#2599). Before, 105: the flush read the record of every group. Now 5 |
 | `test_index_range_reads_a_groups_marks_once` | #2602: a 1,000-row index range in one row group scans the delete record index fewer than 20 times, and leaves out the 100 rows deleted before it |
+| `test_own_delete_lookup_heap` | heap control for the next test |
+| `test_own_delete_lookup` | a `DELETE` calls a function per row; the call for row 6 does not find row 5, which the same `DELETE` already removed, though an earlier call kept the group's delete record |
 | `test_storage_id_cache_no_crash` | no backend was terminated by a signal |
 
 ## 464. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version

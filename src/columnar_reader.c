@@ -5470,7 +5470,10 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
  *		cannot change the answer. This transaction's own can, inside one command,
  *		because metaSnapshot sees them: every write to delete_vector, and every
  *		subtransaction abort, moves columnarSelfMemoGeneration, and the marks are
- *		read again. A mark still in its buffer is not here;
+ *		read again. Without that, a function called per row of a DELETE finds a
+ *		row that DELETE already removed: the function's first lookup keeps the
+ *		marks, and its next one has the same key (OffgridwithJD, review of
+ *		#2606). A mark still in its buffer is not here;
  *		pgcolumnar_row_visible asks the buffer for it on every call.
  *
  *		Only the last group's marks are kept, as the SnapshotSelf memo does.

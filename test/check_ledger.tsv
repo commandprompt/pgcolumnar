@@ -15369,12 +15369,14 @@ storage_id_cache	storage_id_cache	a DELETE after VACUUM FULL in the same session
 storage_id_cache	storage_id_cache	a DELETE after a TRUNCATE rolled back to a savepoint deletes the row from the old storage	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	a DELETE after a savepoint rollback of the session's first TRUNCATE and INSERT deletes the rows from the old storage	15;16;17;18;19	2026-12-18	columnar_storage.c: a per-session storage id cache keyed by the relation's OID and never cleared (mutation, #2518)
 storage_id_cache	storage_id_cache	a DELETE after another session's VACUUM FULL deletes the row from the new storage	15;16;17;18;19	2026-12-18	columnar_storage.c: a per-session storage id cache keyed by the relation's OID and never cleared (mutation, #2518)
+storage_id_cache	storage_id_cache	a lookup made by a function called per row of a DELETE does not find a row that DELETE already removed	15;16;17;18;19	2026-12-29	mutant FMNOGEN: the kept delete record ignores the own-write generation (#2606 review)
 storage_id_cache	storage_id_cache	a one-row UPDATE of a table with 100 row groups scans the delete record index fewer than 20 times	15;16;17;18;19	2026-12-29	the source before #2599, whose flush reads every group's delete record (105 scans)
 storage_id_cache	storage_id_cache	a read after another session's TRUNCATE and INSERT sees the new storage's rows	15;16;17;18;19	2026-12-18	columnar_storage.c: a per-session storage id cache keyed by the relation's OID and never cleared (mutation, #2518)
 storage_id_cache	storage_id_cache	heap control: a DELETE after VACUUM FULL in the same session deletes the row	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	heap control: a DELETE after a TRUNCATE rolled back to a savepoint deletes the row	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	heap control: a DELETE after a savepoint rollback of the session's first TRUNCATE and INSERT deletes the rows	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	heap control: a DELETE after another session's VACUUM FULL deletes the row	15;16;17;18;19	never	-
+storage_id_cache	storage_id_cache	heap control: a lookup made by a function called per row of a DELETE does not find a row that DELETE already removed	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	heap control: a read after another session's TRUNCATE and INSERT sees the new rows	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	no backend was terminated by a signal	15;16;17;18;19	never	-
 storage_id_cache	storage_id_cache	premise: VACUUM FULL gives a columnar table a new storage id	15;16;17;18;19	never	-

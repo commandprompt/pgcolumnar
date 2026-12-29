@@ -446,10 +446,11 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 
 	/*
 	 * With the locks held, read the latest committed groups once, and the delete
-	 * masks of the groups the flushed rows are in, then classify every row against them. GetLatestSnapshot (pushed
-	 * active, as PG18 asserts for a catalog scan) sees a delete a concurrent
-	 * transaction committed after our own snapshot; our own not-yet-flushed deletes
-	 * are in the buffer, not this committed view, so they are not self-conflicts.
+	 * masks of the groups the flushed rows are in, then classify every row against
+	 * them. GetLatestSnapshot (pushed active, as PG18 asserts for a catalog scan)
+	 * sees a delete a concurrent transaction committed after our own snapshot; our
+	 * own not-yet-flushed deletes are in the buffer, not this committed view, so
+	 * they are not self-conflicts.
 	 */
 	PushActiveSnapshot(GetLatestSnapshot());
 	meta = PgColumnarCatalogSnapshot(GetActiveSnapshot());

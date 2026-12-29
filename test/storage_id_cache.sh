@@ -209,6 +209,28 @@ echo "-- delete record index scans for a 1000-row index range: $scans"
 check "a 1000-row index range in one row group scans the delete record index fewer than 20 times" \
 	"$(grep -oE 'sum [0-9]+' <<<"$range")|$(grep -oE 'fetched [0-9]+' <<<"$range")|$([ -n "$scans" ] && [ "$scans" -gt 0 ] && [ "$scans" -lt 20 ] && echo under || echo "scans: ${scans:-none}")" "sum 900|fetched 1|under"
 
+# ---- 9. the kept record follows the running statement's own deletes (#2606 review) ----
+# The DELETE calls a function for each row. The call for row 5 looks up row 6, which keeps
+# the group's record. Row 5 is then deleted. The call for row 6 looks up row 5: it must read
+# the record again, because the lookup has the snapshot and command of the first one.
+own_delete() {	# own_delete AM -> what each call saw, "key=value", -1 for no row
+	q "DROP TABLE IF EXISTS sic_own, sic_seen; CREATE TABLE sic_own (id int, v int) USING $1;
+	   INSERT INTO sic_own SELECT g, g FROM generate_series(1, 20000) g;
+	   CREATE INDEX sic_own_id ON sic_own (id); ANALYZE sic_own;
+	   CREATE TABLE sic_seen (k int, v int);
+	   CREATE OR REPLACE FUNCTION sic_look(k int) RETURNS bool LANGUAGE plpgsql AS \$\$
+	   BEGIN INSERT INTO sic_seen SELECT k, coalesce((SELECT v FROM sic_own WHERE id = k), -1);
+	   RETURN true; END \$\$;" >/dev/null
+	q "BEGIN; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+	   SET LOCAL pgcolumnar.enable_custom_scan = off;
+	   DELETE FROM sic_own WHERE id IN (5, 6) AND sic_look(11 - id);
+	   SELECT string_agg(k || '=' || v, ' ' ORDER BY k) FROM sic_seen; COMMIT;" | grep = | tail -n 1
+}
+check "heap control: a lookup made by a function called per row of a DELETE does not find a row that DELETE already removed" \
+	"$(own_delete heap)" "5=-1 6=6"
+check "a lookup made by a function called per row of a DELETE does not find a row that DELETE already removed" \
+	"$(own_delete pgcolumnar)" "5=-1 6=6"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

@@ -98,6 +98,25 @@ def _reread(a, b, am):
     return f"{before}|{_one(a, f'SELECT count(*) FROM {t}')}"
 
 
+def _own_delete(a, am):
+    """A DELETE calls a function per row. The call for row 5 looks up row 6, row 5 is then
+    deleted, and the call for row 6 looks up row 5. -> what each call saw, -1 for no row."""
+    t = f"sicp_own_{am}"
+    a.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
+    a.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 20000) g")
+    a.execute(f"CREATE INDEX ON {t} (id)")
+    a.execute(f"ANALYZE {t}")
+    a.execute(f"CREATE TABLE {t}_seen (k int, v int)")
+    a.execute(f"""CREATE FUNCTION {t}_look(k int) RETURNS bool LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO {t}_seen SELECT k, coalesce((SELECT v FROM {t} WHERE id = k), -1);
+        RETURN true; END $$""")
+    with a.transaction():
+        for off in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            a.execute(f"SET LOCAL {off} = off")
+        a.execute(f"DELETE FROM {t} WHERE id IN (5, 6) AND {t}_look(11 - id)")
+        return _one(a, f"SELECT string_agg(k || '=' || v, ' ' ORDER BY k) FROM {t}_seen")
+
+
 @pytest.fixture(scope="module")
 def sic(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -166,6 +185,8 @@ def sic(pgc_cluster):
                 r["range_sum"] = _one(a, "SELECT sum(v) FROM sicp_range WHERE id <= 1000")
                 r["range_scans"] = _one(a, marks) - before
                 r["range_fetched"] = _one(a, "SELECT pg_stat_get_xact_numscans('sicp_range_pkey'::regclass)")
+            for am in ("heap", "pgcolumnar"):
+                r[f"own {am}"] = _own_delete(a, am)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -261,6 +282,16 @@ def test_index_range_reads_a_groups_marks_once(sic, expect):
     under = "under" if scans is not None and 0 < scans < 20 else f"scans: {scans}"
     expect.text(f"sum {sic['range_sum']}|fetched {sic['range_fetched']}|{under}", "sum 900|fetched 1|under",
                 "a 1000-row index range in one row group scans the delete record index fewer than 20 times")
+
+
+def test_own_delete_lookup_heap(sic, expect):
+    expect.text(sic["own heap"], "5=-1 6=6",
+                "heap control: a lookup made by a function called per row of a DELETE does not find a row that DELETE already removed")
+
+
+def test_own_delete_lookup(sic, expect):
+    expect.text(sic["own pgcolumnar"], "5=-1 6=6",
+                "a lookup made by a function called per row of a DELETE does not find a row that DELETE already removed")
 
 
 def test_storage_id_cache_no_crash(sic, expect):
