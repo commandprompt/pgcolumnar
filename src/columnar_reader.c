@@ -4494,7 +4494,8 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  */
 
 /* -------------------------------------------------------------------------
- * Statement-scoped decoded row-group cache (issue #143).
+ * Decoded row-group cache (issue #143), kept past the statement up to
+ * pgcolumnar.fetch_cache_keep (#2595).
  *
  * PgColumnarReadRowByNumber() read and decoded a whole row group to return one
  * row, so fetching N rows out of one group cost N times the group: measured at
@@ -4502,9 +4503,9 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  * single group. Every index scan, bitmap scan, and index-driven UPDATE or DELETE
  * goes through this path.
  *
- * Correctness comes from the scope rather than from an invalidation protocol. A
- * row group's bytes are immutable once written, and four independent things keep
- * a stale entry from being used:
+ * Correctness comes from the key rather than from an invalidation protocol. A
+ * row group's bytes are immutable once written, and these keep a stale entry
+ * from being used:
  *
  *   - the storage id is part of the key, so anything that allocates new storage
  *     (pgcolumnar.vacuum, and any rewrite that goes through a new relfilenode)
@@ -4514,8 +4515,18 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  *   - the geometry an entry was filled with is re-checked against the catalog on
  *     every hit, so a group number that did come back with a different shape is
  *     treated as a miss;
- *   - and an entry is only used within the top-level statement that filled
- *     it, and not across a wipe of a storage's metadata (the generation below).
+ *   - an entry is not used across a wipe of a storage's metadata (the
+ *     generation below);
+ *   - the table's file is in the key, because storage ids start again when the
+ *     extension is dropped and created again, by any session (#2595);
+ *   - and every column count is checked on a hit (#2369), because ADD COLUMN
+ *     keeps the storage and the file.
+ *
+ * Until #2595 an entry was also used only within the top-level statement that
+ * filled it, and the guards above were all that stood behind that. Now the end
+ * of a top-level statement keeps the most recently used entries that fit under
+ * pgcolumnar.fetch_cache_keep, and a commit does the same; an abort keeps none
+ * (PgColumnarKeepFetchCache, PgColumnarReleaseFetchCache).
  *
  * The scope is the top-level statement, NOT the command (#2369). It used to be
  * the command, and a statement nested in the outer one advances the command id
@@ -4546,13 +4557,13 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  * buffered delete marks and the validity bitmap are consulted per fetch; only
  * decoded column values are held here.
  *
- * Entries live in contexts under TopTransactionContext, so an abort or commit
- * frees them without a hook; PgColumnarDiscardFetchCache() clears the descriptors
- * to match. The end of a top-level statement deletes them sooner, with
- * PgColumnarReleaseFetchCache(), because by then they are still live and
- * nothing will use them again: clearing only the descriptors there stranded
- * them until the transaction ended, a whole decoded column per statement once
- * #2179 held columns past the cap.
+ * Entries live in contexts under TopMemoryContext, because they may outlive
+ * the transaction. Each one is deleted by PgColumnarKeepFetchCache when it does
+ * not fit, or by PgColumnarReleaseFetchCache at an abort, a subtransaction
+ * abort or a PREPARE. Before #2595 they lived under TopTransactionContext and
+ * the end of each top-level statement deleted them: clearing only their
+ * descriptors there had stranded them until the transaction ended, a whole
+ * decoded column per statement once #2179 held columns past the cap.
  * ------------------------------------------------------------------------- */
 
 /*
@@ -4585,6 +4596,7 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
 typedef struct PgColumnarFetchGroup
 {
 	MemoryContext cx;			/* holds every pointer below; NULL when free */
+	RelFileLocator locator;		/* the table's file (#2595) */
 	uint64		storageId;
 	uint64		groupNumber;
 	uint64		generation;		/* columnarFetchGeneration when filled */
@@ -4666,6 +4678,13 @@ typedef struct PgColumnarFetchGroup
 
 static PgColumnarFetchGroup columnarFetchCache[COLUMNAR_FETCH_CACHE_ENTRIES];
 static uint64 columnarFetchClock = 0;
+
+/*
+ * pgcolumnar.fetch_cache_keep, in kB: how much of the cache the end of a
+ * top-level statement keeps for the statements after it (#2595). 0 keeps
+ * nothing, as before.
+ */
+int			pgcolumnar_fetch_cache_keep = 4096;
 
 /*
  * Advanced by PgColumnarFetchCacheInvalidate, whenever a storage's row groups
@@ -4836,28 +4855,12 @@ pgcolumnar_fetch_release_beyond_cap(PgColumnarFetchGroup *keep)
 }
 
 /*
- * PgColumnarDiscardFetchCache
- *		Forget every cached group, at transaction end only. The contexts hang
- *		off TopTransactionContext and fall with it, so this only clears the
- *		descriptors that pointed at them. Anywhere else the contexts are live,
- *		and clearing their descriptors strands them until the transaction ends:
- *		use PgColumnarReleaseFetchCache there.
- */
-void
-PgColumnarDiscardFetchCache(void)
-{
-	memset(columnarFetchCache, 0, sizeof(columnarFetchCache));
-	columnarFetchHolder = NULL;
-	columnarFetchClock = 0;
-	columnarFetchFmtOk = false;
-}
-
-/*
  * PgColumnarReleaseFetchCache
- *		Delete every cached group's memory and forget it, while the
- *		transaction is still live: at the end of a top-level statement.
+ *		Delete every cached group's memory and forget it: at an abort, a
+ *		subtransaction abort or a PREPARE. The end of a top-level statement
+ *		and a commit keep what fits instead (PgColumnarKeepFetchCache).
  *
- *		Not at the end of a nested one. A function called per row runs its
+ *		Neither runs at the end of a nested statement. A function called per row runs its
  *		queries through SPI, each ending inside the outer statement. Deleting
  *		there would cost the outer statement its cache once per row, and
  *		nothing needs it: every value a fetch hands back is copied into the
@@ -4877,6 +4880,130 @@ PgColumnarReleaseFetchCache(void)
 	columnarFetchHolder = NULL;
 	columnarFetchClock = 0;
 	columnarFetchFmtOk = false;
+}
+
+/*
+ * PgColumnarKeepFetchCache
+ *		The end of a top-level statement, or a commit: keep what fits under
+ *		pgcolumnar.fetch_cache_keep for the statements after it, and delete
+ *		the rest (#2595).
+ *
+ *		A lookup by key decodes a whole column chunk for each column it needs.
+ *		Before #2595 every statement ended by deleting them, so the next lookup
+ *		of the same group decoded all of it again: 9.6 ms a statement for one
+ *		row of a 400,000-row table, 0.4 ms with the chunks kept (jdatcmd).
+ *
+ *		Keeping an entry longer adds no new way for it to be wrong. A group's
+ *		bytes never change once written, and the key is what tells groups
+ *		apart. Across statements and transactions a key can come back with
+ *		other bytes in two ways, and both are in it:
+ *		  - storage ids start again when the extension is dropped and created
+ *		    again, by any session. The table's file is in the key;
+ *		  - a non-transactional TRUNCATE hands out the same group numbers in the
+ *		    same storage and file. It advances the generation. Core takes that
+ *		    path only for a table made, or given a new file, in the current
+ *		    subtransaction, so no other backend can hold an entry for it.
+ *		A column added with a default keeps the storage and the file; the
+ *		column count checked on every hit (#2369) tells the entry apart.
+ *		Rolled-back transactions and savepoints do not hand their storage ids
+ *		or group numbers out again; an abort deletes every entry anyway
+ *		(PgColumnarReleaseFetchCache), so none of an aborted write's is kept.
+ *
+ *		What it keeps: the columns held past the in-statement cap go first,
+ *		as they did. Then the entries are taken most recently used first. Each
+ *		keeps its own structure (validity bits, position indexes) if that fits,
+ *		and then its decoded columns smallest first while they fit; a column
+ *		that does not fit is released, as the cap releases one, and is decoded
+ *		again on the next fetch that needs it. A group of 150,000 rows decodes
+ *		an md5 text column to about 5 MB, so keeping by entry, as a first
+ *		version did, kept nothing under the default and saved nothing; by
+ *		column, the narrow columns a key lookup reads stay.
+ */
+void
+PgColumnarKeepFetchCache(void)
+{
+	int64		budget = (int64) pgcolumnar_fetch_cache_keep * 1024;
+	bool		done[COLUMNAR_FETCH_CACHE_ENTRIES] = {false};
+	bool		kept[MaxHeapAttributeNumber];
+	int			i;
+
+	pgcolumnar_fetch_release_beyond_cap(NULL);
+	columnarFetchHolder = NULL;
+	columnarFetchFmtOk = false;
+
+	for (;;)
+	{
+		PgColumnarFetchGroup *e = NULL;
+		int			ei = -1;
+		int64		base;
+
+		/* the most recently used live entry not yet judged */
+		for (i = 0; i < COLUMNAR_FETCH_CACHE_ENTRIES; i++)
+		{
+			PgColumnarFetchGroup *x = &columnarFetchCache[i];
+
+			if (done[i] || x->cx == NULL)
+				continue;
+			if (e == NULL || x->lastUsed > e->lastUsed)
+			{
+				e = x;
+				ei = i;
+			}
+		}
+		if (e == NULL)
+			break;
+		done[ei] = true;
+
+		/* the entry's own memory, without its columns' contexts */
+		base = (int64) MemoryContextMemAllocated(e->cx, false);
+		if (e->generation != columnarFetchGeneration || base > budget)
+		{
+			pgcolumnar_fetch_entry_reset(e);
+			continue;
+		}
+		budget -= base;
+
+		/* its decoded columns, smallest first, while they fit */
+		memset(kept, 0, sizeof(bool) * e->natts);
+		for (;;)
+		{
+			int			c;
+			int			best = -1;
+			int64		bestSize = 0;
+
+			for (c = 0; c < e->natts; c++)
+			{
+				int64		size;
+
+				if (e->colCx[c] == NULL || kept[c])
+					continue;
+				size = (int64) MemoryContextMemAllocated(e->colCx[c], true);
+				if (best < 0 || size < bestSize)
+				{
+					best = c;
+					bestSize = size;
+				}
+			}
+			if (best < 0)
+				break;
+			if (bestSize <= budget)
+			{
+				budget -= bestSize;
+				kept[best] = true;
+				continue;
+			}
+			/* the smallest left does not fit, so none of the rest does */
+			for (c = 0; c < e->natts; c++)
+			{
+				if (e->colCx[c] == NULL || kept[c])
+					continue;
+				MemoryContextDelete(e->colCx[c]);
+				e->colCx[c] = NULL;
+				e->rawBuf[c] = NULL;
+			}
+			break;
+		}
+	}
 }
 
 /*
@@ -5518,7 +5645,8 @@ PgColumnarLookupRowGroup(uint64 storageId, Snapshot metaSnapshot, uint64 rowNumb
  * The Asserts at the call sites hold this to be true.
  */
 static PgColumnarFetchGroup *
-pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
+pgcolumnar_fetch_group_slot(Relation rel, uint64 storageId, uint64 groupNumber,
+							bool *hit)
 {
 	PgColumnarFetchGroup *victim = NULL;
 	int			i;
@@ -5543,7 +5671,14 @@ pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
 				victim = e;
 			continue;
 		}
-		if (e->storageId == storageId && e->groupNumber == groupNumber)
+		/*
+		 * The file is in the key because storage ids start again when the
+		 * extension is dropped and created again (#2595): the first table
+		 * after it gets the first storage id, group numbers and shape of the
+		 * dropped one. It has a new file.
+		 */
+		if (e->storageId == storageId && e->groupNumber == groupNumber &&
+			COLUMNAR_LOCATOR_EQUALS(e->locator, COLUMNAR_REL_LOCATOR(rel)))
 		{
 			e->lastUsed = ++columnarFetchClock;
 			*hit = true;
@@ -5577,9 +5712,15 @@ pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
 		pgcolumnar_fetch_entry_reset(victim);
 	}
 
-	victim->cx = AllocSetContextCreate(TopTransactionContext,
+	/*
+	 * Not under TopTransactionContext: an entry may outlive the transaction
+	 * (#2595). Every end that does not keep it deletes it here or in
+	 * PgColumnarReleaseFetchCache.
+	 */
+	victim->cx = AllocSetContextCreate(TopMemoryContext,
 									   "columnar fetch group",
 									   ALLOCSET_DEFAULT_SIZES);
+	victim->locator = COLUMNAR_REL_LOCATOR(rel);
 	victim->storageId = storageId;
 	victim->groupNumber = groupNumber;
 	victim->generation = columnarFetchGeneration;
@@ -6207,10 +6348,10 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 	/*
 	 * The group's bytes and its decoded columns are the expensive part and the
 	 * part that repeats across fetches of the same group, so they come from the
-	 * statement-scoped cache above. A miss fills the entry; a hit skips the read
-	 * and the decode entirely.
+	 * cache above, which can outlive the statement (#2595). A miss fills the
+	 * entry; a hit skips the read and the decode entirely.
 	 */
-	entry = pgcolumnar_fetch_group_slot(storageId, rg->groupNumber, &hit);
+	entry = pgcolumnar_fetch_group_slot(rel, storageId, rg->groupNumber, &hit);
 	Assert(entry != NULL);
 
 	/*
@@ -6236,7 +6377,7 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 		 entry->natts != natts))
 	{
 		pgcolumnar_fetch_entry_reset(entry);
-		entry = pgcolumnar_fetch_group_slot(storageId, rg->groupNumber, &hit);
+		entry = pgcolumnar_fetch_group_slot(rel, storageId, rg->groupNumber, &hit);
 		Assert(entry != NULL);
 		Assert(!hit);
 	}

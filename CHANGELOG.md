@@ -885,6 +885,13 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- An index fetch keeps the row groups it decoded after its statement ends, up to
+  the new `pgcolumnar.fetch_cache_keep` (4 MB per backend by default) (#2595).
+  Before, the decoded group was dropped at the end of every statement, so a run of
+  single-row lookups or updates by key read and decoded the same group again each
+  time. A kept group is found again by the table's storage id, its file and the
+  group, and is dropped at an abort or when a TRUNCATE in the same transaction
+  empties the table. `0` restores the old behaviour.
 - A bulk `UPDATE` that leaves the primary key or unique key as it is takes about
   half the time (#2589): 1,055 ms against 2,108 ms for 100,000 rows of a
   300,000-row table. It read the catalog three times for every row, twice in the
