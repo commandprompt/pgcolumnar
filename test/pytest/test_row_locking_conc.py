@@ -24,6 +24,7 @@ import psycopg
 import pytest
 
 import test_row_locking as rl1
+from pgc_vacuity import query_error
 
 LK = rl1.LK
 U1 = rl1.U1
@@ -1005,7 +1006,8 @@ def _parts(dsn):
                 out[key] = "10 to 40" if 10 <= d <= 40 else str(d)
                 out[key + "_rows"] = conn.execute(after).fetchone()[0]
     except psycopg.Error as exc:
-        out["error"] = rl1._err(exc)
+        for key in ("update", "update_rows", "delete", "delete_rows"):
+            out.setdefault(key, query_error(rl1._err(exc)))
     return out
 
 
