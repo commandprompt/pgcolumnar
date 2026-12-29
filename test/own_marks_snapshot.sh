@@ -131,8 +131,8 @@ check "after COMMIT another session sees both transactions' deletes" \
 # 7. compact_rewrite adds up the marks a group has. 400 of its 4000 rows are deleted
 #    and committed, and this transaction deletes 200 more: 15% of the group. Counting
 #    the committed marks a second time, in this transaction's version, gives 25%.
-NAME="compact_rewrite counts the committed deletes and the transaction's own once each"
-check "$NAME" "$(q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int, v int) USING pgcolumnar;
+check "compact_rewrite counts the committed deletes and the transaction's own once each" \
+	"$(q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int, v int) USING pgcolumnar;
 	INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g; DELETE FROM oms WHERE id <= 400;" >/dev/null
 	q "BEGIN; DELETE FROM oms WHERE id BETWEEN 401 AND 600;
 	SELECT 'at 20%: ' || pgcolumnar.compact_rewrite('oms', 0.20);
@@ -175,14 +175,18 @@ insert_skew() {	# insert_skew AM -> what became of A: "40001", or "committed"
 	sync || return
 	since "$m" | grep -o 40001 || echo committed
 }
-for am in heap pgcolumnar; do
-	[ $am = heap ] && c="heap control: " || c=""
-	check "${c}at SERIALIZABLE a write skew over two tables fails with 40001" "$(skew $am "")" "40001"
-	check "${c}at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete" \
-		"$(skew $am "DELETE FROM oms2 WHERE id = 900")" "40001"
-	check "${c}at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot" \
-		"$(insert_skew $am)" "40001"
-done
+check "heap control: at SERIALIZABLE a write skew over two tables fails with 40001" \
+	"$(skew heap "")" "40001"
+check "heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete" \
+	"$(skew heap "DELETE FROM oms2 WHERE id = 900")" "40001"
+check "heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot" \
+	"$(insert_skew heap)" "40001"
+check "at SERIALIZABLE a write skew over two tables fails with 40001" \
+	"$(skew pgcolumnar "")" "40001"
+check "at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete" \
+	"$(skew pgcolumnar "DELETE FROM oms2 WHERE id = 900")" "40001"
+check "at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot" \
+	"$(insert_skew pgcolumnar)" "40001"
 
 send "\\q"
 exec {AFD}>&-
