@@ -896,6 +896,10 @@ true until the next version shipped.
   FSST encoder looked for a symbol of each length from 8 bytes down to 1. It now looks
   only for the lengths that symbols with the same first two bytes have. The stored
   bytes are the same.
+- Loading fixed-width columns is faster, about 14% for a million timestamps
+  (#2596). The writer compresses such a chunk twice, encoded and raw, and keeps
+  the smaller one. It now stops compressing the raw copy once that copy cannot
+  win. The stored bytes do not change. `pglz` still compresses both in full.
 - A bulk `UPDATE` that leaves the primary key or unique key as it is takes about
   half the time (#2589): 1,055 ms against 2,108 ms for 100,000 rows of a
   300,000-row table. It read the catalog three times for every row, twice in the

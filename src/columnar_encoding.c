@@ -3169,6 +3169,99 @@ pgcolumnar_debug_encoding_selftest(PG_FUNCTION_ARGS)
 			SELFTEST_FAIL("fsst_longest_match: match lengths compared 0x%x, want 0x1fe", lenSeen);
 	}
 
+	/*
+	 * 5. Compressing below a limit against compressing in full (#2596).
+	 *
+	 * The writer asks whether the raw copy of a chunk beats the encoded one, and
+	 * stops the codec once it cannot. The answer and the bytes must be those of
+	 * a full compression, above all when the limit is within a byte of its
+	 * length. Half a megabyte is several zstd blocks. A limit of one byte must
+	 * also stop the codec early, which is the point of the function.
+	 */
+	{
+		static const struct
+		{
+			int			type;
+			int			level;
+		}			codecs[] = {
+			{COLUMNAR_COMPRESSION_PGLZ, 0},
+			{COLUMNAR_COMPRESSION_LZ4, 0},
+			{COLUMNAR_COMPRESSION_ZSTD, 1},
+			{COLUMNAR_COMPRESSION_ZSTD, 3},
+			{COLUMNAR_COMPRESSION_ZSTD, 9}
+		};
+		const uint32 rawLen = 512 * 1024;
+		uint64	   *raw = (uint64 *) palloc(rawLen);
+		uint64		state = UINT64CONST(0x2596);
+		int			shape;
+		uint32		ci;
+		uint32		li;
+
+		for (shape = 0; shape < 4; shape++)
+		{
+			uint32		k;
+
+			for (k = 0; k < rawLen / sizeof(uint64); k++)
+				raw[k] = shape == 0 ? UINT64CONST(1767225600000000) + k * UINT64CONST(1000000) :
+					shape == 1 ? selftest_rand(&state) & UINT64CONST(0x0F0F0F0F0F0F0F0F) :
+					shape == 2 ? selftest_rand(&state) % 1000 :
+					(k % 40000 < 20000 ? k / 512 : selftest_rand(&state));
+
+			for (ci = 0; ci < lengthof(codecs); ci++)
+			{
+				char	   *full;
+				uint32		fullLen;
+				int			fullType;
+				int			fullLevel;
+
+				PgColumnarCompressValueStream((char *) raw, rawLen, codecs[ci].type,
+											  codecs[ci].level, &full, &fullLen,
+											  &fullType, &fullLevel);
+				if (fullType == COLUMNAR_COMPRESSION_NONE)
+				{
+					pfree(full);
+					continue;	/* not built in, or it did not shrink */
+				}
+				for (li = 0; li < 7; li++)
+				{
+					uint32		limits[] = {1, fullLen / 2, fullLen - 1, fullLen,
+					fullLen + 1, fullLen + 100, rawLen};
+					char	   *got;
+					uint32		gotLen;
+					int			gotType;
+					int			gotLevel;
+					bool		below = PgColumnarCompressValueStreamBelow((char *) raw, rawLen,
+																		   codecs[ci].type,
+																		   codecs[ci].level,
+																		   limits[li], &got,
+																		   &gotLen, &gotType,
+																		   &gotLevel);
+
+					cases++;
+					if (below != (fullLen < limits[li]) ||
+						(below && (gotLen != fullLen || gotType != fullType ||
+								   gotLevel != fullLevel ||
+								   memcmp(got, full, fullLen) != 0)))
+						SELFTEST_FAIL("compress below: codec=%d level=%d shape=%d limit=%u: "
+									  "got %s of %u bytes, in full %u",
+									  codecs[ci].type, codecs[ci].level, shape, limits[li],
+									  below ? "a win" : "no win", gotLen, fullLen);
+					/* pglz takes no output limit, and one block is zstd's margin */
+					if (limits[li] == 1 && gotLen != 0 &&
+						codecs[ci].type != COLUMNAR_COMPRESSION_PGLZ &&
+						fullLen > 200 * 1024)
+						SELFTEST_FAIL("compress below: codec=%d level=%d shape=%d "
+									  "did not stop at a limit of 1: reached %u bytes",
+									  codecs[ci].type, codecs[ci].level, shape, gotLen);
+					if (below)
+						pfree(got);
+				}
+				pfree(full);
+			}
+		}
+		pfree(raw);
+	}
+
 	/* How many comparisons ran, so a suite can refuse a pass that came from
 	 * doing nothing, or from the backend dying part way through. */
 	{

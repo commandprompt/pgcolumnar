@@ -1280,6 +1280,11 @@ extern bool PgColumnarBlockNextRun(PgColumnarBlockReader *br,
 /* -------------------------------------------------------------------------
  * compression (pgcolumnar_compression.c, spec 5)
  * ------------------------------------------------------------------------- */
+extern bool PgColumnarCompressValueStreamBelow(const char *raw, uint32 rawLen,
+											   int requestedType, int level,
+											   uint32 limit,
+											   char **outData, uint32 *outLen,
+											   int *usedType, int *usedLevel);
 extern void PgColumnarCompressValueStream(const char *raw, uint32 rawLen,
 										int requestedType, int level,
 										char **outData, uint32 *outLen,
