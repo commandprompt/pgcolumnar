@@ -4375,8 +4375,9 @@ pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
 /*
  * pgcolumnar_publish_mark
  *		Publish a writer's mark of a row in the shared table (#2095, section 5).
- *		A full table makes the writer flush its marks of this relation instead,
- *		which writes the row's mark to the catalog, where a dirty read finds it.
+ *		A full table makes the writer flush its marks of every relation instead,
+ *		which writes the row's mark to the catalog, where a dirty read finds it,
+ *		and frees the places all of them held (#2619).
  *		*dead: the row is no longer live, and the caller takes its mark back and
  *		reports the row's fate (#2425, E4), with *gone the writer that committed
  *		it, when this one waited for it.
@@ -4456,7 +4457,7 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 		return false;			/* not flushed: the caller takes it back */
 	/* a mark in the catalog: the holders are not known, so test as before */
 	*holders = true;
-	PgColumnarFlushDeleteVectorForRelation(rel);
+	PgColumnarFlushDeleteVectorsForRoom();
 	PgColumnarRowMarkCountOverflow();
 	return false;
 }
