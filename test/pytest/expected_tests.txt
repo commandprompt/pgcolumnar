@@ -3370,4 +3370,5 @@ guard_tests 979
 # #2599 cause 2 (jdatcmd): 11833 + 5 (test_update_group_scaling.py: the row group hint) = 11838.
 # #2611 (jdatcmd): 11838 + 4 (test_fetch_cache_keep.py: more than four groups held) = 11842.
 # #2619 (jdatcmd): 11842 + 6 (test_row_locking_conc.py: a full mark table and several tables) = 11848.
-cluster_tests 11848
+# #2626 review (jdatcmd): 11848 + 2 (test_row_locking_conc.py: a block that commits) = 11850.
+cluster_tests 11850
