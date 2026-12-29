@@ -9705,7 +9705,7 @@ Red on main's code (every sampled query raises 0A000). Removal proof, in both ha
 | `test_a_sample_ignores_another_sessions_uncommitted_writes` | another connection inserts 1000 rows and deletes the multiples of 11, flushes them by reading the table, and stays open: no inserted row appears in SYSTEM (100) or BERNOULLI (100), both still equal the committed rows, and the holder itself sees 78,832 |
 | `test_a_sample_over_a_gap_in_the_row_numbers_finishes` | `tsg` holds 50,000 rows below block 1000 and 50,000 past block 3,000,000,000 (`reserve_row_numbers_test`): SYSTEM (100) and BERNOULLI (100) return exactly its rows, and SYSTEM (30) and BERNOULLI (10) sane counts, each under a 60 s statement timeout |
 | `test_an_empty_table_samples_nothing` | SYSTEM (100) and BERNOULLI (100) return no rows from an empty table, nor from one whose 2000 rows are all deleted |
-| `test_a_low_system_percentage_reads_fewer_buffers` | premise: `tsb` spans 100 row groups; SYSTEM (1) REPEATABLE (4) reads the same number of buffers twice, and under a quarter of SYSTEM (100)'s |
+| `test_a_low_system_percentage_reads_fewer_buffers` | premise: `tsb` spans 100 row groups; SYSTEM (1) REPEATABLE (4) reads the same number of buffers twice, each the lowest of three runs (#2594), and under a quarter of SYSTEM (100)'s |
 | `test_planner_hooks_leave_a_sample_to_sample_scan` | a sampled count, sum, projection and grouping each plan a Sample Scan with no custom scan (#866), and each answers about 1000 of `n`'s 10,000 rows |
 | `test_analyze_is_unaffected_by_sampling` | ANALYZE of `tsb` records 100,000 rows and `n_distinct` -1, before and after sample scans of it |
 | `test_tsm_system_rows_returns_exactly_n_rows` | SYSTEM_ROWS (500) returns 500 distinct live rows; SYSTEM_ROWS (200000) returns every live row; SYSTEM_ROWS (500) over the gap returns 500; SYSTEM_ROWS (10) on an empty table returns none. Declared unrunnable when the major has no `tsm_system_rows` |
@@ -15779,7 +15779,7 @@ The nightly must also cover every major the project supports (#2574). PGDG packa
 | `test_the_reader_names_a_leg_pytest_lacks_and_what_it_cannot_read` | on fixtures: an `include:` matrix, a `pg:` list under a literal `runs-on:`, and `pg:` and `runner:` lists are each read as their (major, architecture) legs. A suites leg missing from pytest-cluster is named, and adding it names nothing. A workflow with no pytest-cluster job, one with no suites legs, and one that cannot be read are each named, not read as covered |
 | `test_pytest_cluster_runs_every_leg_the_suites_job_runs` | the property on `ci.yml` and `nightly.yml` |
 | `test_the_nightly_runs_the_suites_on_every_supported_major` | the nightly `suites` job runs, on x86_64, every major in the default list of `run_all_versions.sh`. On a fixture, an entry the reader cannot turn into a major is named. The premise is that the real list names at least five |
-| `test_no_page_names_a_beta_of_a_major_the_nightly_packages` | the README, `ci.yml`, `nightly.yml` and the pages in `docs` name no beta or release candidate of a PostgreSQL major the nightly runs from its release packages (#2585). A fixture shows that a pre-release of a packaged major is named and one of a later major is not. Red before the fix on eight lines, `README.md:25` among them |
+| `test_no_page_names_a_beta_of_a_major_the_nightly_packages` | the README, every workflow and the pages in `docs` name no beta or release candidate of a PostgreSQL major the nightly runs from its release packages (#2585), in any letter case (#2586 review). A fixture shows that a pre-release of a packaged major is named, `19RC1` and `19 Beta 4` too, and one of a later major is not. Red before the fix on eight lines, `README.md:25` among them |
 
 ## 358. test_sanitizer_gate.py: the pytest sanitizer gate decides what run_san.sh decides
 
@@ -20770,7 +20770,7 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 
 ## 463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage
 
-The twin of `test/storage_id_cache.sh`, with the same 14 check names (#2518, and two from the #2521 review). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
+The twin of `test/storage_id_cache.sh`, with the same 15 check names (#2518, two from the #2521 review, and one from #2589). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
 
 Each arm holds one session open with a warm cache while the table gets a new storage. The three ways: VACUUM FULL in the same session, VACUUM FULL in another session, and a `TRUNCATE` rolled back to a savepoint. Its next `DELETE` must delete the row from the storage the table has now. A fourth arm reads after another session's `TRUNCATE` and `INSERT`. Each arm runs on a heap table as the control. The last arm shows the cache itself: `pg_stat_get_xact_blocks_fetched` counts a 1000-row `DELETE`'s buffer reads of the table. The arm for a reset unlogged table is in `test_unlogged.py` (section 379), which already stops the server.
 
@@ -20801,6 +20801,7 @@ Mutants of the cache, PG 18, both harnesses with the same names:
 | `test_reread` | a read after another session's `TRUNCATE` and `INSERT` sees the new storage's rows |
 | `test_bulk_delete_deleted` | premise: the 1000-row `DELETE` deleted 1000 rows |
 | `test_bulk_delete_reads_few_buffers` | a 1000-row `DELETE` reads the table's buffers fewer than 200 times |
+| `test_pk_update_reads_no_catalog_per_row` | a 1000-row UPDATE of a table with a primary key scans the row-group and delete record indexes fewer than 100 times (#2589). About 3000 on main. With only the liveness memo, about 2000: the unique check read both for the old version of each row |
 | `test_storage_id_cache_no_crash` | no backend was terminated by a signal |
 
 ## 464. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version

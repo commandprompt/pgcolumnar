@@ -166,6 +166,20 @@ echo "-- buffer reads for a 1000-row DELETE: $reads"
 check "a 1000-row DELETE reads the table's buffers fewer than 200 times, as the storage id is cached" \
 	"$([ -n "$reads" ] && [ "$reads" -lt 200 ] && echo under || echo "reads: ${reads:-none}")" "under"
 
+# ---- 6. an UPDATE with a unique index reads no catalog per row (#2589) ---------------
+# Two questions were asked of the catalog for every row. After the row's lock: is the
+# row still live? The write path's memo answers it. In the unique check: is the old
+# version, which has the same key, gone? This transaction's own mark answers it. The
+# two took about 3000 scans for 1000 rows.
+q "DROP TABLE IF EXISTS sic_pk; CREATE TABLE sic_pk (id int PRIMARY KEY, v int) USING pgcolumnar;
+   INSERT INTO sic_pk SELECT g, 0 FROM generate_series(1, 2000) g;" >/dev/null
+scans="$(q "BEGIN; UPDATE sic_pk SET v = 1 WHERE id <= 1000;
+            SELECT pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass)
+                 + pg_stat_get_xact_numscans('pgcolumnar.row_group_pkey'::regclass); COMMIT;" | grep -E '^[0-9]+$' | tail -n 1)"
+echo "-- row-group and delete record index scans for a 1000-row UPDATE: $scans"
+check "a 1000-row UPDATE of a table with a primary key scans the row-group and delete record indexes fewer than 100 times" \
+	"$(q "SELECT count(*) FROM sic_pk WHERE v = 1")|$([ -n "$scans" ] && [ "$scans" -gt 0 ] && [ "$scans" -lt 100 ] && echo under || echo "scans: ${scans:-none}")" "1000|under"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

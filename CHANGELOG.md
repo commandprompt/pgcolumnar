@@ -889,6 +889,11 @@ true until the next version shipped.
   FSST encoder looked for a symbol of each length from 8 bytes down to 1. It now looks
   only for the lengths that symbols with the same first two bytes have. The stored
   bytes are the same.
+- A bulk `UPDATE` that leaves the primary key or unique key as it is takes about
+  half the time (#2589): 1,055 ms against 2,108 ms for 100,000 rows of a
+  300,000-row table. It read the catalog three times for every row, twice in the
+  unique check and once after the row's lock. The transaction's own memory answers
+  all three now.
 - A bulk `DELETE` is about 24% faster (#2587). When a statement wrote out its
   deleted rows, it sorted them all and asked the lock manager once per row for at
   most `pgcolumnar.row_lock_buckets` locks. It now asks once per lock, and does

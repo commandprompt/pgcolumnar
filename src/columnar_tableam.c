@@ -2962,6 +2962,20 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	{
 		snapshot->xmin = snapshot->xmax = InvalidTransactionId;
 		snapshot->speculativeToken = 0;
+
+		/*
+		 * A row this transaction has marked deleted, with the mark still in its
+		 * buffer, needs no catalog read (#2589): it is gone, and nobody else is
+		 * writing it. The writer waited for every other one when it published
+		 * the mark, and holds the group's pin against a rewrite. When an UPDATE
+		 * keeps a row's key, the unique check asks this about the row's old
+		 * version, and each answer read the table's whole row-group list and
+		 * the group's marks. This is not in the shared fetch below, because the
+		 * publish finds another writer's flushed mark through that same fetch,
+		 * after it has buffered its own (pgcolumnar_flushed_mark_writer).
+		 */
+		if (PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, snapshot))
+			return false;
 	}
 
 	/*
@@ -4071,6 +4085,19 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 	write_live_memo.rowCount = rg->rowCount;
 	write_live_memo.valid = completions != 0 && PgColumnarRowMarkAvailable();
 	return !dv_row_deleted(write_live_memo.mask, len, row - rg->firstRowNumber);
+}
+
+/*
+ * PgColumnarWriteRowLive
+ *		pgcolumnar_write_live for PgColumnarSerializeRowNow, which asks with the
+ *		row's bucket held (#2589). A miss waits for an online rewrite's pin of the
+ *		group (E2). That is no new wait under the bucket: both callers go on to
+ *		pgcolumnar_pin_mark_group, which waits for the same pin.
+ */
+bool
+PgColumnarWriteRowLive(Relation rel, uint64 storageId, uint64 rowNumber)
+{
+	return pgcolumnar_write_live(rel, storageId, rowNumber);
 }
 
 /*
