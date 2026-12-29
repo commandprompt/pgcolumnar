@@ -20,6 +20,35 @@ from pgc_vacuity import query_error
 
 DB = "pgc_estimate_deleted"
 
+# The planner looks up an indexed column's real minimum when a range reaches the end of its
+# histogram, and steps over the dead rows there one at a time (#2622). Each read the row-group
+# list, and every version of the group's marks that the transaction had made: 1433 buffers after
+# 100 DELETEs. Now one statement reads them once. It must read them again after a DELETE in the
+# same statement, and after that DELETE is rolled back.
+END_FUNCS = """
+CREATE FUNCTION ed_plan(q text, OUT bufs int, OUT est int) LANGUAGE plpgsql AS $f$
+DECLARE j json;
+BEGIN
+  EXECUTE 'EXPLAIN (BUFFERS, FORMAT JSON) ' || q INTO j;
+  bufs := (j->0->'Planning'->>'Shared Hit Blocks')::int + (j->0->'Planning'->>'Shared Read Blocks')::int;
+  est := (j->0->'Plan'->>'Plan Rows')::int;
+END $f$;
+CREATE FUNCTION ed_end(OUT bufs int, OUT ests text) LANGUAGE plpgsql AS $f$
+DECLARE r record; q text := 'SELECT v FROM ed_e WHERE id BETWEEN 1 AND 500';
+BEGIN
+  FOR i IN 1..100 LOOP EXECUTE 'DELETE FROM ed_e WHERE id = ' || i; END LOOP;
+  PERFORM ed_plan(q);
+  r := ed_plan(q); bufs := r.bufs; ests := CASE WHEN r.est BETWEEN 200 AND 1000 THEN 'some' ELSE r.est::text END;
+  BEGIN
+    DELETE FROM ed_e WHERE id <= 2000;
+    r := ed_plan(q); ests := ests || CASE WHEN r.est < 10 THEN ' none' ELSE ' ' || r.est END;
+    RAISE EXCEPTION 'undo';
+  EXCEPTION WHEN raise_exception THEN NULL;
+  END;
+  r := ed_plan(q); ests := ests || CASE WHEN r.est BETWEEN 200 AND 1000 THEN ' some' ELSE ' ' || r.est END;
+END $f$;
+"""
+
 
 def _message(exc):
     return str(exc).splitlines()[0] if str(exc) else type(exc).__name__
@@ -103,6 +132,13 @@ def ed(pgc_cluster):
                   "SELECT pgcolumnar.set_options('ed_n', stripe_row_limit => 20000); "
                   "INSERT INTO ed_n SELECT g, 'x' || g FROM generate_series(1, 100000) g;")
         r["undeleted est"] = _plan_rows(dsn, "SELECT * FROM ed_n")
+
+        _run(dsn, "CREATE TABLE ed_e (id int PRIMARY KEY, v int) USING pgcolumnar; "
+                  "INSERT INTO ed_e SELECT g, g FROM generate_series(1, 100000) g;")
+        _run(dsn, "VACUUM ANALYZE ed_e")
+        _run(dsn, END_FUNCS)
+        got = str(_value(dsn, "SELECT bufs || '|' || ests FROM ed_end()"))
+        r["end bufs"], _, r["end ests"] = got.partition("|")
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -160,3 +196,14 @@ def test_the_live_count_really_is_60000(ed, expect):
 def test_an_undeleted_table_estimates_its_full_size(ed, expect):
     expect.text(_at_least(ed["undeleted est"], 90000, "full", "low"), "full",
                 "control: an undeleted table of the same shape estimates its full size")
+
+
+def test_planning_at_a_deleted_end_reads_the_marks_once(ed, expect):
+    b = ed["end bufs"]
+    expect.text("at most 500" if b.isdigit() and int(b) <= 500 else b, "at most 500",
+                "planning a range at the deleted end of an index, after 100 DELETEs in one transaction, reads at most 500 buffers")
+
+
+def test_the_estimate_at_a_deleted_end_is_not_stale(ed, expect):
+    expect.text(ed["end ests"] or ed["end bufs"], "some none some",
+                "in one statement, that range's estimate follows a DELETE of its rows, and the DELETE's rollback")
