@@ -302,6 +302,7 @@ SUITES=(
 	objstore_userinfo
 	objstore_web_identity
 	on_commit_delete_rows
+	own_marks_snapshot
 	owner_analyze
 	owner_options
 	parallel
