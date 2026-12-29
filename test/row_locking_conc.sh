@@ -452,9 +452,9 @@ check "a DELETE of 400 rows in 4 partitions, through 16 places, finds no place 1
 	"$(parts_run "DELETE FROM pt_p")" "10 to 40"
 check "that DELETE left no row" "$(q "SELECT count(*) FROM pt_p")" "0"
 
-# partsub: the block that finds no place frees the places of the statement around it too,
-# then fails. The outer statement's marks went to the catalog under the block, so its rollback
-# takes them out there: they must stay buffered, and be written again.
+# partsub: a block inside a DELETE fills the mark table and fails. The rows the statement
+# around it had already deleted must stay deleted. A flush for room that wrote and dropped that
+# statement's marks under the block would lose them with the block's rollback.
 for am in heap pgcolumnar; do
 	t="ps_${am:0:1}"
 	parts_fresh "$t" "$am"
@@ -479,6 +479,36 @@ for am in heap pgcolumnar; do
 		"${psgot:-nothing}" "100 301 in=100" ;;
 	esac
 done
+
+# partheld: the block commits instead. Its flush wrote the marks of the statement around it, which
+# stayed buffered until the commit, and their places must go when the buffer does (#2626 review).
+# Else they are held to the end of the transaction, and every later write flushes row by row.
+# The block runs at the first row of the third partition: a later flush of the second's marks
+# would free them, and none comes. ph_ran tells that the block ran.
+partheld() { # inner statement -> places in use after the DELETE, before its commit, then the rows
+	parts_fresh ph_p pgcolumnar
+	psql_run "DROP TABLE IF EXISTS ph_in, ph_ran; CREATE TABLE ph_in (id int, v int) USING pgcolumnar;
+	          INSERT INTO ph_in SELECT g, 0 FROM generate_series(1, 100) g; CREATE TABLE ph_ran (i int);
+	          CREATE OR REPLACE FUNCTION ph_f(i int) RETURNS bool LANGUAGE plpgsql AS \$\$
+	          BEGIN
+	            IF i = 201 THEN
+	              BEGIN
+	                $1;
+	                INSERT INTO ph_ran VALUES (i);
+	              EXCEPTION WHEN division_by_zero THEN NULL;
+	              END;
+	            END IF;
+	            RETURN true;
+	          END \$\$;" >/dev/null
+	q "BEGIN; DELETE FROM ph_p WHERE id <= 300 AND ph_f(id);
+	   SELECT 'in use=' || entries_in_use || ' ran=' || (SELECT count(*) FROM ph_ran) || ' left='
+	          || (SELECT count(*) || ' ' || min(id) FROM ph_p) FROM pgcolumnar.row_lock_mark_usage();
+	   COMMIT;" | grep '^in use='
+}
+check "a DELETE over partitions holds no place in the mark table once it ends, when a block inside it filled the table and committed" \
+	"$(partheld "DELETE FROM ph_in")" "in use=0 ran=1 left=100 301"
+check "a DELETE over partitions holds no place in the mark table once it ends, when a block inside it read the partitions and committed" \
+	"$(partheld "PERFORM count(*) FROM ph_p")" "in use=0 ran=1 left=100 301"
 
 # reclaim: W1 updates 10 rows in a sleeping statement and is terminated; then W2
 # updates 10 rows in one. W1's entries must be gone, not overflowed. A terminated

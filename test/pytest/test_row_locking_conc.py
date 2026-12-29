@@ -1037,6 +1037,38 @@ def _partsub(dsn, t, am):
         return rl1._err(exc)
 
 
+def _partheld(dsn, inner):
+    """a block at the third partition's first row commits (#2626 review)
+    -> the places in use after the DELETE, before its commit, then the rows"""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            _parts_fresh(conn, "ph_p", "pgcolumnar")
+            conn.execute("DROP TABLE IF EXISTS ph_in, ph_ran")
+            conn.execute("CREATE TABLE ph_in (id int, v int) USING pgcolumnar")
+            conn.execute("INSERT INTO ph_in SELECT g, 0 FROM generate_series(1, 100) g")
+            conn.execute("CREATE TABLE ph_ran (i int)")
+            conn.execute(f"""CREATE OR REPLACE FUNCTION ph_f(i int) RETURNS bool LANGUAGE plpgsql AS $$
+                BEGIN
+                  IF i = 201 THEN
+                    BEGIN
+                      {inner};
+                      INSERT INTO ph_ran VALUES (i);
+                    EXCEPTION WHEN division_by_zero THEN NULL;
+                    END;
+                  END IF;
+                  RETURN true;
+                END $$""")
+            conn.execute("BEGIN")
+            conn.execute("DELETE FROM ph_p WHERE id <= 300 AND ph_f(id)")
+            got = conn.execute("SELECT 'in use=' || entries_in_use || ' ran=' || (SELECT count(*) FROM ph_ran) "
+                               "|| ' left=' || (SELECT count(*) || ' ' || min(id) FROM ph_p) "
+                               "FROM pgcolumnar.row_lock_mark_usage()").fetchone()[0]
+            conn.execute("COMMIT")
+            return got
+    except psycopg.Error as exc:
+        return query_error(rl1._err(exc))
+
+
 def _reclaim(dsn):
     t = "rc_p"
     rl1._fresh(dsn, t, "pgcolumnar")
@@ -1203,6 +1235,8 @@ def rlc(pgc_cluster):
         r["parts"] = _parts(dsn)
         for am in ("heap", "pgcolumnar"):
             r[("partsub", am)] = _partsub(dsn, f"ps_{am[0]}", am)
+        r["partheld other"] = _partheld(dsn, "DELETE FROM ph_in")
+        r["partheld read"] = _partheld(dsn, "PERFORM count(*) FROM ph_p")
         r["reclaim"] = _reclaim(dsn)
         r["reclaim_gone"] = USAGE.get("r1", "") or "none"
         r["stmtflush"] = _stmtflush(dsn)
@@ -1483,6 +1517,16 @@ def test_partsub_heap_control(rlc, expect):
 def test_partsub(rlc, expect):
     expect.text(rlc[("partsub", "pgcolumnar")], "100 301 in=100",
                 "a DELETE over partitions keeps every mark when a block inside it fills the mark table and fails")
+
+
+def test_partheld_other(rlc, expect):
+    expect.text(rlc["partheld other"], "in use=0 ran=1 left=100 301",
+                "a DELETE over partitions holds no place in the mark table once it ends, when a block inside it filled the table and committed")
+
+
+def test_partheld_read(rlc, expect):
+    expect.text(rlc["partheld read"], "in use=0 ran=1 left=100 301",
+                "a DELETE over partitions holds no place in the mark table once it ends, when a block inside it read the partitions and committed")
 
 
 def test_reclaim(rlc, expect):

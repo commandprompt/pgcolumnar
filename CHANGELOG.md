@@ -903,6 +903,10 @@ true until the next version shipped.
   each dead row. For each one it read every version of the group's delete record. Now
   one statement reads them once. After 400 single-row `DELETE`s, such a plan took 3.9 s
   and now takes about 0.02 s.
+- A statement's row marks no longer keep their shared places until the transaction ends
+  (#2626). This happened when a function called for a row read the table being changed,
+  inside a block with an `EXCEPTION` clause. If the marks filled the shared table, later
+  bulk writes in every session were slow until that transaction ended.
 - A one-row statement finds its row's group with one catalog row, and no longer reads
   the table's whole list of row groups (#2599). Each backend keeps the row ranges of the
   last list it read, for up to four tables, and checks a range against the catalog each
