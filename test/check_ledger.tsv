@@ -5306,6 +5306,17 @@ iceberg_fdw	iceberg_fdw	month()-on-timestamptz prunes the Jan file (Files Pruned
 iceberg_fdw	iceberg_fdw	month()-on-timestamptz: boundary read matches iceberg_scan	15;16;17;18;19	never	-
 iceberg_fdw	iceberg_fdw	month(): boundary read matches iceberg_scan	15;16;17;18;19	never	-
 iceberg_fdw	iceberg_fdw	no predicate prunes no files	15;16;17;18;19	never	-
+iceberg_fdw	iceberg_fdw	partition qual: control: generic-plan bound parameter returns ids 1 and 2 (#2618)	15;16;17;18;19	never	-
+iceberg_fdw	iceberg_fdw	partition qual: control: generic-plan bound parameter still prunes the us file (Files Pruned: 1) (#2618)	15;16;17;18;19	never	-
+iceberg_fdw	iceberg_fdw	partition qual: control: region IN ('eu', 'zz') returns ids 1 and 2 (#2618)	15;16;17;18;19	never	-
+iceberg_fdw	iceberg_fdw	partition qual: control: region IN ('eu', 'zz') still prunes the us file (Files Pruned: 1) (#2618)	15;16;17;18;19	never	-
+iceberg_fdw	iceberg_fdw	partition qual: correlated volatile SubPlan matches iceberg_scan (same oracle) (#2618)	15;16;17;18;19	2026-12-29	main 82617107: ice_fdw_partition_quals compiles SubPlans via ExecInitQual without contain_subplans, consuming nextval during manifest pruning (#2618)
+iceberg_fdw	iceberg_fdw	partition qual: correlated volatile SubPlan prunes no file (Files Pruned: 0) (#2618)	15;16;17;18;19	2026-12-29	main 82617107: ice_fdw_partition_quals compiles SubPlans via ExecInitQual without contain_subplans and prunes the us file during manifest pruning (#2618)
+iceberg_fdw	iceberg_fdw	partition qual: correlated volatile SubPlan returns id 1 (#2618)	15;16;17;18;19	2026-12-29	main 82617107: ice_fdw_partition_quals compiles SubPlans via ExecInitQual without contain_subplans, consuming nextval during manifest pruning and returning 0 rows (#2618)
+iceberg_fdw	iceberg_fdw	partition qual: guarded CASE with non-leakproof current_setting returns no rows without error (#2618)	15;16;17;18;19	2026-12-29	main 82617107: ice_fdw_partition_quals compiles CASE with non-leakproof current_setting, raising 42704 during manifest pruning (#2618)
+iceberg_fdw	iceberg_fdw	partition qual: guarded division by zero on partition value returns no rows without error (#2618)	15;16;17;18;19	2026-12-29	main 82617107: ice_fdw_partition_quals compiles non-leakproof integer division on partition value, raising 22012 during manifest pruning (#2618)
+iceberg_fdw	iceberg_fdw	partition qual: guarded non-leakproof text::int cast prunes no file (Files Pruned: 0) (#2618)	15;16;17;18;19	2026-12-29	main 82617107: ice_fdw_partition_quals compiles non-leakproof text::int cast, raising 22P02 during EXPLAIN ANALYZE manifest pruning (#2618)
+iceberg_fdw	iceberg_fdw	partition qual: guarded non-leakproof text::int cast returns no rows without error (#2618)	15;16;17;18;19	2026-12-29	main 82617107: ice_fdw_partition_quals compiles non-leakproof text::int cast, raising 22P02 during manifest pruning (#2618)
 iceberg_fdw	iceberg_fdw	region='eu' prunes the us file (Files Pruned: 1)	15;16;17;18;19	never	-
 iceberg_fdw	iceberg_fdw	region='eu' returns the eu rows	15;16;17;18;19	never	-
 iceberg_fdw	iceberg_fdw	region='us' prunes the eu file (Files Pruned: 1)	15;16;17;18;19	never	-

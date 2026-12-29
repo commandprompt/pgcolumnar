@@ -1921,6 +1921,21 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- The Iceberg foreign-data wrapper no longer compiles SubPlans or non-leakproof
+  expressions for identity-partition file pruning (#2618). `ice_fdw_partition_quals()`
+  checked only `contain_volatile_functions()`, which does not descend into a
+  `SubPlan`, so a correlated `EXISTS` containing a volatile function such as
+  `nextval()` registered a duplicate `SubPlanState`, ran during manifest pruning
+  and again per row, and returned wrong results. Non-leakproof casts, division
+  operators and functions (including inside `CASE` branches) also ran against
+  manifest partition values before row-level filters and Iceberg deletes,
+  raising spurious runtime errors on queries that `iceberg_scan` answered with
+  no error. Partition pruning now accepts only a pure, leakproof expression
+  subset (keeping equality, range, `IN` lists, collations and prepared-statement
+  bind parameters prunable), and `ice_fdw_file_excludes()` evaluates each file
+  in a private per-scan `ExprContext` reset per file rather than leaking
+  per-file partition datums across manifests. `test/iceberg_fdw.sh` and
+  `test_iceberg_fdw.py`.
 - The docs name `v1.0-alpha6` as the latest published pre-release and PostgreSQL
   19.0 as the version 19 is validated against (#2585). They still named
   `v1.0-alpha4` and 19beta4. The pull request build compiles against 19.0 too, and
