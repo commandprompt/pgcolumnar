@@ -7321,6 +7321,8 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 				PgColumnarDiscardAllPendingWrites();
 				PgColumnarDiscardAllDeleteVectors();
 				PgColumnarCidRegistryReset();
+				/* the prepared writes may still roll back: keep none (#2595) */
+				PgColumnarReleaseFetchCache();
 			}
 
 			/*
@@ -7344,7 +7346,16 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			PgColumnarDiscardAllPendingWrites();
 			PgColumnarDiscardAllDeleteVectors();
 			PgColumnarCidRegistryReset();
-			PgColumnarDiscardFetchCache();
+
+			/*
+			 * The fetch cache's entries outlive the transaction (#2595): a
+			 * commit keeps what fits, an abort keeps nothing. See
+			 * PgColumnarKeepFetchCache.
+			 */
+			if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_PARALLEL_COMMIT)
+				PgColumnarKeepFetchCache();
+			else
+				PgColumnarReleaseFetchCache();
 			PgColumnarExtentAtXactEnd();
 			PgColumnarRewriteTurnstileAtXactEnd();
 			/*
@@ -7375,6 +7386,12 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			PgColumnarWriteStateDiscardSubXact(mySubid);
 			PgColumnarDeleteVectorDiscardSubXact(mySubid);
 			PgColumnarCidRegistryDiscardSubXact(mySubid);
+			/*
+			 * The fetch cache is kept (#2595 review): a rolled-back savepoint
+			 * hands none of its storage ids or group numbers out again, so a kept
+			 * group still names the bytes it decoded. An outer scan that calls a
+			 * function catching one error per row keeps its group, as on main.
+			 */
 
 			/*
 			 * The abort flips the xmin verdict on any group the savepoint
@@ -7815,16 +7832,16 @@ pgcolumnar_executor_end(QueryDesc *queryDesc)
 	PgColumnarFlushDeleteVectorsOfSubXact(GetCurrentSubTransactionId());
 
 	/*
-	 * The fetch cache is scoped to a top-level statement, so delete its memory
-	 * when one ends rather than waiting for transaction end. Clearing only its
-	 * descriptors here, as this did before, left the contexts allocated and
-	 * unreachable until the transaction ended: once #2179 held a column past
-	 * the cap, that was the whole decoded column per statement, and per call
-	 * of a function that ran a query. A nested statement (SPI) leaves the
-	 * cache to the statement around it; see PgColumnarReleaseFetchCache.
+	 * The end of a top-level statement keeps what fits under
+	 * pgcolumnar.fetch_cache_keep for the next statement and deletes the rest
+	 * now, not at transaction end (#2595). Deleting nothing here, as an early
+	 * version did, left a whole decoded column per statement allocated until
+	 * the transaction ended once #2179 held a column past the cap. A nested
+	 * statement (SPI) leaves the cache to the statement around it; see
+	 * PgColumnarReleaseFetchCache.
 	 */
 	if (pgcolumnar_exec_depth == 0)
-		PgColumnarReleaseFetchCache();
+		PgColumnarKeepFetchCache();
 	/* same statement scope for the group-list memo; its contexts are live */
 	PgColumnarGroupMemoReset(true);
 }
@@ -8892,7 +8909,7 @@ pgcolumnar_process_utility_counted(PlannedStmt *pstmt, const char *queryString,
 	if (pgcolumnar_exec_depth == 0)
 	{
 		PgColumnarObjStoreStatementEnd();
-		PgColumnarReleaseFetchCache();
+		PgColumnarKeepFetchCache();
 	}
 }
 
@@ -9460,6 +9477,22 @@ _PG_init(void)
 							100, INT_MAX,
 							PGC_USERSET,
 							0,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pgcolumnar.fetch_cache_keep",
+							"Decoded row groups a backend keeps past the statement "
+							"that decoded them.",
+							"A lookup by key decodes a whole column chunk for each "
+							"column it reads. This much of what was decoded is kept "
+							"for the statements after it, past a commit too, so the "
+							"next lookup in the same row group decodes nothing. An "
+							"abort keeps none. 0 keeps nothing past the statement, "
+							"which is the behaviour before this setting existed.",
+							&pgcolumnar_fetch_cache_keep,
+							4096,
+							0, MAX_KILOBYTES,
+							PGC_USERSET,
+							GUC_UNIT_KB,
 							NULL, NULL, NULL);
 
 	DefineCustomIntVariable("pgcolumnar.fsst_verdict_reuse",
