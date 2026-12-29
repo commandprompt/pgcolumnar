@@ -885,6 +885,12 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- A one-row statement finds its row's group with one catalog row, and no longer reads
+  the table's whole list of row groups (#2599). Each backend keeps the row ranges of the
+  last list it read, for up to four tables, and checks a range against the catalog each
+  time. The ranges take at most 1.5 MB a table. On a 20,000-row table after 2,400
+  one-row `UPDATE`s, the next 800 took 2.8 s and now take 1.05 s. Planning still reads
+  the list, and a prepared statement avoids that.
 - A one-row `UPDATE` or `DELETE` no longer reads the delete record of every row group
   in the table (#2599). Each one-row `UPDATE` adds a row group, so a run of them got
   slower and slower. After 2,400 of them through the primary key, the next 800 took
