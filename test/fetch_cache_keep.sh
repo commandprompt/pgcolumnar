@@ -278,28 +278,32 @@ check "under a setting smaller than the whole group, the columns that fit are st
 # ---- 8. more than four groups, in turn (#2611) ---------------------------------------
 ensure_session
 # Eight groups of 2,000 rows, and a key whose consecutive values lie in consecutive
-# groups. A range of 8 keys visits each group once, one of 80 visits each ten times.
-# With the setting at 0 each statement starts with nothing decoded, so the table's
-# buffers count the decodes: ten visits must cost no more than one.
+# groups: a range of 80 keys visits each group ten times. The other index is in row
+# order, so 80 of its keys lie in one group. With the setting at 0 each statement
+# starts with nothing decoded. Every fetch reads the metapage, in one group or in
+# eight, so what the 80 in turn may add to the 80 in one group is each group's
+# decode once, which one visit to each group bounds.
 q "SET pgcolumnar.stripe_row_limit = 2000; SET pgcolumnar.chunk_group_row_limit = 2000;
    CREATE TABLE fck_m (a int, b int) USING pgcolumnar;
    INSERT INTO fck_m SELECT (p % 2000) * 8 + p / 2000, p FROM generate_series(0, 15999) p ORDER BY p;
-   CREATE INDEX ON fck_m (a);" >/dev/null
+   CREATE INDEX ON fck_m (a); CREATE INDEX ON fck_m (b);" >/dev/null
 check "premise: the table has eight row groups" \
 	"$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('fck_m')")" "8"
 MBUF="SELECT pg_stat_get_xact_blocks_fetched('fck_m'::regclass);"
-turns() {	# turns KEYS -> the table's buffers, then the sum
-	set -- $(ask "BEGIN; $MBUF SELECT sum(b) FROM fck_m WHERE a < $1; $MBUF COMMIT;")
+turns() {	# turns CONDITION -> the table's buffers, then the sum
+	set -- $(ask "BEGIN; $MBUF SELECT sum(b) FROM fck_m WHERE $1; $MBUF COMMIT;")
 	[ "$#" -eq 3 ] && echo "$(( $3 - $1 )) $2" || echo "none $*"
 }
 ask "SET pgcolumnar.fetch_cache_keep = 0; SELECT sum(b) FROM fck_m WHERE a < 8;" >/dev/null
-once="$(turns 8)"; tens="$(turns 80)"
+once="$(turns "a < 8")"; tens="$(turns "a < 80")"; row="$(turns "b < 80")"
 ask "RESET pgcolumnar.fetch_cache_keep;" >/dev/null
-echo "-- eight groups in turn, table buffers and sum: one visit each $once, ten visits each $tens"
+echo "-- eight groups in turn, table buffers and sum: one visit each $once, ten visits each $tens; 80 rows of one group $row"
 check "premise: one visit to each of eight groups reads the table's buffers" \
 	"$([ "${once%% *}" -gt 0 ] 2>/dev/null && echo yes || echo "got: $once")" "yes"
-check "ten visits in turn to each of eight groups read no more of the table's buffers than one visit" \
-	"$([ "${tens%% *}" -le "${once%% *}" ] 2>/dev/null && echo "no more" || echo "ten visits ${tens%% *}, one visit ${once%% *}")" "no more"
+check "premise: 80 index fetches in one group read the table's buffers" \
+	"$([ "${row%% *}" -gt 0 ] 2>/dev/null && echo yes || echo "got: $row")" "yes"
+check "80 index fetches in turn from eight groups read no more of the table's buffers than 80 in one group and a visit to each" \
+	"$([ "${tens%% *}" -le "$(( ${row%% *} + ${once%% *} ))" ] 2>/dev/null && echo "no more" || echo "in turn ${tens%% *}, in one group ${row%% *}, a visit to each ${once%% *}")" "no more"
 check_text "index fetches in turn from eight groups return the same sum as a scan" \
 	"${tens#* }" "$(q "SELECT sum(b) FROM fck_m WHERE a < 80")"
 

@@ -196,23 +196,25 @@ def fck(pgc_cluster):
             _set(a, "RESET pgcolumnar.fetch_cache_keep")
 
             # 8. more than four groups, in turn (#2611): consecutive keys lie in
-            # consecutive groups, and each statement starts with nothing decoded
+            # consecutive groups, and each statement starts with nothing decoded. The
+            # index on b is in row order, so 80 of its keys lie in one group
             b.execute("SET pgcolumnar.stripe_row_limit = 2000")
             b.execute("SET pgcolumnar.chunk_group_row_limit = 2000")
             b.execute("CREATE TABLE fckp_m (a int, b int) USING pgcolumnar")
             b.execute("INSERT INTO fckp_m SELECT (p % 2000) * 8 + p / 2000, p "
                       "FROM generate_series(0, 15999) p ORDER BY p")
             b.execute("CREATE INDEX ON fckp_m (a)")
+            b.execute("CREATE INDEX ON fckp_m (b)")
             r["turn groups"] = _one(b, "SELECT count(*) FROM pgcolumnar.row_group "
                                        "WHERE storage_id = pgcolumnar.get_storage_id('fckp_m')")
             _set(a, "SET pgcolumnar.fetch_cache_keep = 0")
             _one(a, "SELECT sum(b) FROM fckp_m WHERE a < 8")
             buf = "SELECT pg_stat_get_xact_blocks_fetched('fckp_m'::regclass)"
-            for keys in (8, 80):
+            for cond in ("a < 8", "a < 80", "b < 80"):
                 with a.transaction():
                     before = _one(a, buf)
-                    total = _one(a, f"SELECT sum(b) FROM fckp_m WHERE a < {keys}")
-                    r[f"turn {keys}"] = (_one(a, buf) - before, total)
+                    total = _one(a, f"SELECT sum(b) FROM fckp_m WHERE {cond}")
+                    r[cond] = (_one(a, buf) - before, total)
             r["turn want"] = _one(b, "SELECT sum(b) FROM fckp_m WHERE a < 80")
 
             # 24 groups that decode to about 8 MB each, and a setting that keeps
@@ -322,13 +324,18 @@ def test_kept_stays_within_the_setting(fck, expect):
 
 
 def test_more_than_four_groups_in_turn(fck, expect):
-    (once, _), (tens, total) = fck["turn 8"], fck["turn 80"]
-    print(f"-- eight groups in turn, table buffers: one visit each {once}, ten visits each {tens}")
+    (once, _), (tens, total), (row, _) = fck["a < 8"], fck["a < 80"], fck["b < 80"]
+    print(f"-- eight groups in turn, table buffers: one visit each {once}, "
+          f"ten visits each {tens}; 80 rows of one group {row}")
     expect.num(fck["turn groups"], 8, "premise: the table has eight row groups")
     expect.text("yes" if once > 0 else f"got: {once}", "yes",
                 "premise: one visit to each of eight groups reads the table's buffers")
-    expect.text("no more" if tens <= once else f"ten visits {tens}, one visit {once}", "no more",
-                "ten visits in turn to each of eight groups read no more of the table's buffers than one visit")
+    expect.text("yes" if row > 0 else f"got: {row}", "yes",
+                "premise: 80 index fetches in one group read the table's buffers")
+    expect.text("no more" if tens <= row + once
+                else f"in turn {tens}, in one group {row}, a visit to each {once}", "no more",
+                "80 index fetches in turn from eight groups read no more of the table's buffers than "
+                "80 in one group and a visit to each")
     expect.text(str(total), str(fck["turn want"]),
                 "index fetches in turn from eight groups return the same sum as a scan")
 
