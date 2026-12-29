@@ -885,6 +885,13 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- Index fetches that jump between row groups no longer decode a group again each time
+  (#2611). A statement held at most 4 decoded groups, so an index in another order than
+  the rows was very slow on a larger table. It now holds up to 64, within the 128 MB
+  that 4 groups could already take. On a million rows in random order,
+  `ORDER BY id LIMIT 1000` took 4.4 s and now takes 0.1 s, and a join on 3,000 keys
+  took 12.2 s and now takes 0.15 s. A table whose groups do not fit in 128 MB can still
+  be slow this way.
 - A one-row statement finds its row's group with one catalog row, and no longer reads
   the table's whole list of row groups (#2599). Each backend keeps the row ranges of the
   last list it read, for up to four tables, and checks a range against the catalog each

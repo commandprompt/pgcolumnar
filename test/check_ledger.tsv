@@ -3027,6 +3027,7 @@ fdw_plan_privilege	fdw_plan_privilege	and a metadata_path that does not exist pl
 fdw_plan_privilege	fdw_plan_privilege	premise: the Parquet file was written	15;16;17;18;19	never	-
 fdw_plan_privilege	fdw_plan_privilege	premise: the reader is not a member of pg_read_server_files	15;16;17;18;19	never	-
 fdw_plan_privilege	fdw_plan_privilege	the unprivileged Iceberg scan is still refused (42501)	15;16;17;18;19	never	-
+fetch_cache_keep	fetch_cache_keep	80 index fetches in turn from eight groups read no more of the table's buffers than 80 in one group and a visit to each	15;16;17;18;19	2026-12-29	base fedb1944 before #2611: 4 slots;mutants FOURSLOTS, TRIMTOFOUR, HINTNOGROUP (#2611)
 fetch_cache_keep	fetch_cache_keep	a function that catches an error per row costs an outer scan's lookups no more of the table's buffers	15;16;17;18;19	2026-12-29	mutant SUBXREL: the fetch cache released at a subtransaction abort
 fetch_cache_keep	fetch_cache_keep	a lookup in a later transaction reads fewer of the table's buffers when its group was kept	15;16;17;18;19	2026-12-29	main 3b5765e8 before #2595: the fetch cache is released at the end of every statement and pgcolumnar.fetch_cache_keep does not exist;mutant NOBUDGET: everything kept whatever pgcolumnar.fetch_cache_keep says
 fetch_cache_keep	fetch_cache_keep	a lookup leaves its decoded group kept past the statement	15;16;17;18;19	2026-12-29	main 3b5765e8 before #2595: the fetch cache is released at the end of every statement and pgcolumnar.fetch_cache_keep does not exist
@@ -3036,18 +3037,27 @@ fetch_cache_keep	fetch_cache_keep	a second lookup after another session drops an
 fetch_cache_keep	fetch_cache_keep	after a column is added with a default, a lookup of an old row returns every column and the default	15;16;17;18;19	2026-12-29	mutant NONATTS: a kept group matched whatever its column count (the backend crashes)
 fetch_cache_keep	fetch_cache_keep	after a savepoint's write is rolled back, a lookup returns the row written in its place, in the transaction and after it	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	after a table made in the transaction is truncated and filled again, a lookup returns the new row	15;16;17;18;19	2026-12-29	mutant NOGEN: the TRUNCATE generation ignored at the lookup and at the trim
+fetch_cache_keep	fetch_cache_keep	after a visit to each of 24 groups in turn, the last four are still held	15;16;17;18;19	2026-12-29	mutant EVICTNEWEST: the entries used last are dropped first (#2611)
 fetch_cache_keep	fetch_cache_keep	after another session drops and creates the extension and the table again, a lookup returns the new table's row	15;16;17;18;19	2026-12-29	mutant NOLOCATOR: a kept group matched by storage id and group without the table's file
 fetch_cache_keep	fetch_cache_keep	after the same session drops and creates the extension and the table again, a lookup returns the new table's row	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	before the rollback, its rows are a row group of their own and the session keeps a decoded group	15;16;17;18;19	2026-12-29	main 3b5765e8 before #2595: the fetch cache is released at the end of every statement and pgcolumnar.fetch_cache_keep does not exist
+fetch_cache_keep	fetch_cache_keep	four groups are held at once even when they take more than 128 MB together	15;16;17;18;19	2026-12-29	mutant NOFLOOR: the cache trimmed below four entries (#2611)
+fetch_cache_keep	fetch_cache_keep	index fetches in turn from eight groups return the same sum as a scan	15;16;17;18;19	never	-
+fetch_cache_keep	fetch_cache_keep	more than four groups are held at once while they fit	15;16;17;18;19	2026-12-29	base fedb1944 before #2611: 4 slots;mutants FOURSLOTS, TRIMTOFOUR, HINTNOGROUP (#2611)
 fetch_cache_keep	fetch_cache_keep	no backend was terminated by a signal	15;16;17;18;19	2026-12-29	mutant NONATTS: a kept group matched whatever its column count (the backend crashes)
 fetch_cache_keep	fetch_cache_keep	premise: 32 lookups through a function read the table's buffers	15;16;17;18;19	never	-
+fetch_cache_keep	fetch_cache_keep	premise: 80 index fetches in one group read the table's buffers	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: a lookup by key plans an index scan	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: adding a column with a default keeps the table's storage	15;16;17;18;19	never	-
+fetch_cache_keep	fetch_cache_keep	premise: one visit to each of eight groups reads the table's buffers	15;16;17;18;19	never	-
+fetch_cache_keep	fetch_cache_keep	premise: reading the last four groups with nothing held reads the table's buffers	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: the session reads every column of row 7	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: the session reads row 5 of the first table	15;16;17;18;19	never	-
+fetch_cache_keep	fetch_cache_keep	premise: the table has eight row groups	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: the table made after the extension was created again has the dropped table's storage id, group and shape	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: the third table has the same storage id, group and shape again	15;16;17;18;19	never	-
 fetch_cache_keep	fetch_cache_keep	premise: with nothing kept, a lookup in a later transaction reads the table's buffers	15;16;17;18;19	never	-
+fetch_cache_keep	fetch_cache_keep	the groups held at once stay within 128 MB together	15;16;17;18;19	2026-12-29	mutant NOTRIM: no limit on all entries together (#2611)
 fetch_cache_keep	fetch_cache_keep	under a setting smaller than the whole group, the columns that fit are still kept	15;16;17;18;19	2026-12-29	main 3b5765e8 before #2595: the fetch cache is released at the end of every statement and pgcolumnar.fetch_cache_keep does not exist;mutant BYENTRY: a group kept whole or not at all
 fetch_cache_keep	fetch_cache_keep	what is kept past the statement stays within pgcolumnar.fetch_cache_keep	15;16;17;18;19	2026-12-29	main 3b5765e8 before #2595: the fetch cache is released at the end of every statement and pgcolumnar.fetch_cache_keep does not exist;mutant COLKEEP: the entry checked against pgcolumnar.fetch_cache_keep but not its columns;mutant NOBUDGET: everything kept whatever pgcolumnar.fetch_cache_keep says
 fetch_cache_keep	fetch_cache_keep	with pgcolumnar.fetch_cache_keep at 0, nothing is kept past the statement	15;16;17;18;19	2026-12-29	mutant NOBUDGET: everything kept whatever pgcolumnar.fetch_cache_keep says

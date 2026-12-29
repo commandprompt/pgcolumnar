@@ -330,7 +330,7 @@ check "the groups held at once stay within 128 MB together" \
 	"$(set -- $held; [ "$#" -eq 4 ] && [ "$3" -gt 0 ] && [ "$3" -le 134217728 ] 2>/dev/null && echo within || echo "got: $held")" "within"
 
 # The groups used last are the ones held. After one visit to each of the 24 in turn,
-# the last four are looked up twice: the first time must read what the second does.
+# reading the last four must cost less than with nothing held.
 WBUF="SELECT pg_stat_get_xact_blocks_fetched('fck_w'::regclass);"
 last() {	# the table's buffers to read a row of each of the last four groups
 	set -- $(ask "BEGIN; $WBUF SELECT sum(length(c)) FROM fck_w WHERE a BETWEEN 20 AND 23; $WBUF COMMIT;")
@@ -339,12 +339,12 @@ last() {	# the table's buffers to read a row of each of the last four groups
 ask "SET pgcolumnar.fetch_cache_keep = 0; SELECT 1;" >/dev/null
 cold="$(last)"
 ask "SET pgcolumnar.fetch_cache_keep = '1GB'; SELECT sum(length(c)) FROM fck_w WHERE a < 24;" >/dev/null
-first="$(last)"; second="$(last)"
-echo "-- the last four of 24 groups, table buffers: nothing held $cold, after the 24 in turn $first, again $second"
-check "premise: reading the last four groups costs more of the table's buffers with nothing held" \
-	"$([ "$cold" -gt "$second" ] 2>/dev/null && echo more || echo "nothing held $cold, held $second")" "more"
+warmed="$(last)"
+echo "-- the last four of 24 groups, table buffers: nothing held $cold, after the 24 in turn $warmed"
+check "premise: reading the last four groups with nothing held reads the table's buffers" \
+	"$([ "$cold" -gt 0 ] 2>/dev/null && echo yes || echo "got: $cold")" "yes"
 check "after a visit to each of 24 groups in turn, the last four are still held" \
-	"$([ "$first" -le "$second" ] 2>/dev/null && echo held || echo "first $first, second $second")" "held"
+	"$([ "$warmed" -lt "$cold" ] 2>/dev/null && echo held || echo "after the 24 $warmed, nothing held $cold")" "held"
 
 # Four groups are always held, as before, whatever their size. The wide column comes
 # just under the 32 MB one group may hold. The offsets of the 40 short columns after

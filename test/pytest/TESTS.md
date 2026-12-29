@@ -21186,7 +21186,7 @@ Removal proof: on the workflows before the fix, the two property tests failed wi
 
 ## 472. test_fetch_cache_keep.py: an index fetch keeps the groups it decoded past the statement, and never returns a stale row
 
-The twin of `test/fetch_cache_keep.sh`, with the same 24 check names (#2595). An index fetch decodes a whole row group, and the group used to be dropped at the end of every statement, so a run of single-row lookups by key read and decoded the same group again each time. It is now kept up to `pgcolumnar.fetch_cache_keep`, 4 MB per backend by default. A kept group is found again only by the table's storage id, its file and the group number. The arms are the cases that give a table new bytes under a key a kept group could still match: the extension dropped and created again, which reuses the first storage id, by another session and by the same one; columns added with defaults, which keep the storage id and the file; a TRUNCATE of a table made in the same transaction, which keeps both; a rolled-back write; and a write in a savepoint that is rolled back, which keeps the cache. Then the setting at `0` against the default, by the table's buffers read in a later transaction. Then a function that catches an error per row of an outer scan, which aborts a subtransaction each time and must not cost the scan its group (#2595 review). Then the bound. The session turns the columnar custom scan off, so each lookup is an index fetch.
+The twin of `test/fetch_cache_keep.sh`, with the same 34 check names (#2595, #2611). An index fetch decodes a whole row group, and the group used to be dropped at the end of every statement, so a run of single-row lookups by key read and decoded the same group again each time. It is now kept up to `pgcolumnar.fetch_cache_keep`, 4 MB per backend by default. A kept group is found again only by the table's storage id, its file and the group number. The arms are the cases that give a table new bytes under a key a kept group could still match: the extension dropped and created again, which reuses the first storage id, by another session and by the same one; columns added with defaults, which keep the storage id and the file; a TRUNCATE of a table made in the same transaction, which keeps both; a rolled-back write; and a write in a savepoint that is rolled back, which keeps the cache. Then the setting at `0` against the default, by the table's buffers read in a later transaction. Then a function that catches an error per row of an outer scan, which aborts a subtransaction each time and must not cost the scan its group (#2595 review). Then the bound. The session turns the columnar custom scan off, so each lookup is an index fetch.
 
 Red on the base (`3b5765e8`, PG 19.0), the same checks in both harnesses: the shell suite passes 18 of 24 and fails 6. They are the group kept past the statement, the fewer buffers, the decoded group kept before the rollback, the whole group kept by default, and the two bound arms, where the base refuses the setting (`42602`). The pytest twin stops each test at its first failing check, so it fails 3 tests. Every arm that a stale row would fail passes on the base, which keeps nothing. So does the arm for a function that catches an error per row: the base keeps its group through the statement, and the arm holds that the change does not lose it.
 
@@ -21203,6 +21203,23 @@ Mutants of the change, PG 19.0, each in its own tree with the new tests. The sam
 | `BYENTRY` | a group kept whole or not at all, as a first version did | the columns that fit are still kept |
 | `SUBXREL` | the cache released at a subtransaction abort, as a first version did | a function that catches an error per row: 160 buffers against 64 |
 
+The last four tests are about more than four groups (#2611). The cache had 4 slots, so index fetches in random row order over more groups decoded one for almost every row. It has 64 now, and one limit of 128 MB for all entries together. The first test counts the table's buffers for 80 fetches that go through eight groups in turn. Each fetch also reads the metapage, so the bound is what 80 fetches in one group read, plus one visit to each group. The others hold the memory limit, that the groups used last are the ones held, and that four groups are held whatever their size.
+
+Red on the base (`fedb1944`, PG 18), in both harnesses: 240 buffers against a bound of 185, and only 4 groups held. Mutants on PG 18, the same checks red in both harnesses:
+
+| mutant | change | red |
+| --- | --- | --- |
+| `FOURSLOTS` | 4 slots again | the fetches in turn, and more than four groups held |
+| `NOTRIM` | no limit on all entries together | the 128 MB limit (194 MB held), and the four large groups |
+| `TRIMTOFOUR` | always trimmed to four entries | the fetches in turn, and more than four groups held |
+| `NOFLOOR` | trimmed below four entries | the four large groups: 3 held |
+| `EVICTNEWEST` | the entries used last dropped first | the last four groups still held, and the four large groups |
+| `HINTNOGEN` | the slot tried first matched whatever its generation | the row after a TRUNCATE in the same statement, in `nested_write_fetch_cache` |
+| `HINTNOFILE` | the slot tried first matched without the table's file | the two lookups after another session drops and creates the extension |
+| `HINTNOGROUP` | the slot tried first matched whatever its group | the fetches in turn, the groups held, and the writing trigger in `nested_write_fetch_cache` |
+
+A mutant that does not compare the storage id of the slot tried first stays green: a table's file has only one storage id.
+
 ### Every test
 
 | test | what it holds |
@@ -21216,4 +21233,8 @@ Mutants of the change, PG 19.0, each in its own tree with the new tests. The sam
 | `test_a_function_that_catches_per_row` | 32 lookups through a function that catches an error per row read no more of the table's buffers than through one that catches nothing |
 | `test_kept_past_the_statement` | with the setting at `0` nothing is kept; by default the group is kept, and a lookup in a later transaction reads fewer of the table's buffers |
 | `test_kept_stays_within_the_setting` | under half of a whole group's size, what is kept stays within the setting, and the columns that fit are still kept |
+| `test_more_than_four_groups_in_turn` | 80 index fetches that go through eight groups in turn read no more of the table's buffers than 80 in one group and a visit to each, and return the same sum as a scan |
+| `test_groups_held_at_once` | of 24 groups that decode to about 8 MB each, more than four are held, and all of them together stay within 128 MB |
+| `test_the_groups_used_last_are_held` | after a visit to each of the 24 groups in turn, reading the last four reads fewer of the table's buffers than with nothing held |
+| `test_four_groups_are_always_held` | four groups that take more than 128 MB together are all held, as before #2611 |
 | `test_fetch_cache_keep_no_crash` | no backend was terminated by a signal |

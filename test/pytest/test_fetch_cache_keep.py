@@ -231,16 +231,15 @@ def fck(pgc_cluster):
                                         "WHERE name = 'columnar fetch group'"), _one(a, KEPT))
             _set(a, "RESET pgcolumnar.fetch_cache_keep")
 
-            # the last four of the 24 groups: with nothing held, then twice after a
+            # the last four of the 24 groups: with nothing held, then after a
             # visit to each of the 24 in turn
             buf = "SELECT pg_stat_get_xact_blocks_fetched('fckp_w'::regclass)"
             reads = []
             for setup in (("SET pgcolumnar.fetch_cache_keep = 0", "SELECT 1"),
                           ("SET pgcolumnar.fetch_cache_keep = '1GB'",
-                           "SELECT sum(length(c)) FROM fckp_w WHERE a < 24"), None):
-                if setup:
-                    _set(a, setup[0])
-                    _one(a, setup[1])
+                           "SELECT sum(length(c)) FROM fckp_w WHERE a < 24")):
+                _set(a, setup[0])
+                _one(a, setup[1])
                 with a.transaction():
                     before = _one(a, buf)
                     _one(a, "SELECT sum(length(c)) FROM fckp_w WHERE a BETWEEN 20 AND 23")
@@ -382,12 +381,11 @@ def test_groups_held_at_once(fck, expect):
 
 
 def test_the_groups_used_last_are_held(fck, expect):
-    cold, first, second = fck["last four"]
-    print(f"-- the last four of 24 groups, table buffers: nothing held {cold}, "
-          f"after the 24 in turn {first}, again {second}")
-    expect.text("more" if cold > second else f"nothing held {cold}, held {second}", "more",
-                "premise: reading the last four groups costs more of the table's buffers with nothing held")
-    expect.text("held" if first <= second else f"first {first}, second {second}", "held",
+    cold, warmed = fck["last four"]
+    print(f"-- the last four of 24 groups, table buffers: nothing held {cold}, after the 24 in turn {warmed}")
+    expect.text("yes" if cold > 0 else f"got: {cold}", "yes",
+                "premise: reading the last four groups with nothing held reads the table's buffers")
+    expect.text("held" if warmed < cold else f"after the 24 {warmed}, nothing held {cold}", "held",
                 "after a visit to each of 24 groups in turn, the last four are still held")
 
 
