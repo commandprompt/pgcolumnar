@@ -1894,6 +1894,19 @@ true until the next version shipped.
   `v1.0-alpha4` and 19beta4. The pull request build compiles against 19.0 too, and
   a guard test fails when a page names a beta of a major the nightly runs from
   release packages.
+- Test only: removed intermittent timing races and statement-timeout pressure
+  in `rollup`, `row_group_merge` and `scan_self_visibility` in both harnesses
+  (#2581). `rollup`'s paused-refresh arm now polls `pg_stat_activity` for
+  `PgSleep` instead of sleeping a blind 0.8 to 1 s, pins its `now()` bucket
+  reference once so hour or UTC-midnight rollovers cannot shift it mid-test,
+  and uses a single-scan `FULL JOIN` inside `avg_gap`. `row_group_merge`'s
+  `cd`, `dl` and `rs` arms now poll `wait_event_type = 'Extension'` before
+  starting the concurrent write, wait for `wait_event_type = 'Lock'` instead
+  of blind 4 to 5 s sleeps, and raise `dl`'s `lock_timeout` from 8 s to 30 s.
+  `scan_self_visibility` raises its `statement_timeout` to 120 s, reduces the
+  quadratic `side_ins` loop from 1500 to 200 rows per statement, and samples
+  `sum_rng` across the 2500-row `DELETE` and 1500-row `INSERT` projection
+  arms rather than invoking it on every row.
 - A `FOR ALL TABLES` publication no longer stops a table's options being set
   (#2563). The publication covers the pgcolumnar catalog tables, and core
   refuses an `UPDATE` or `DELETE` statement on a published table that has no

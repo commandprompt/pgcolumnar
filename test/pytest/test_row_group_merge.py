@@ -180,21 +180,33 @@ def _concurrent_delete(dsn, r):
 
     def merge():
         merged["v"] = _value(dsn, "SELECT 'CD_MERGED ' || pgcolumnar.merge_small_groups('cd')",
-                             "SET pgcolumnar.merge_hold_ms = 3000")
+                             "SET pgcolumnar.merge_hold_ms = 4000")
 
     t = threading.Thread(target=merge)
     t.start()
-    for _ in range(100):
+    saw_ext = False
+    for _ in range(200):
         if _value(dsn, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Extension' "
                        "AND query LIKE '%merge_small_groups(''cd'')%' AND pid <> pg_backend_pid()") == "1":
+            saw_ext = True
             break
-        time.sleep(0.1)
+        if not t.is_alive():
+            break
+        time.sleep(0.05)
     held = 0
-    with psycopg.connect(dsn) as d:
-        d.execute("DELETE FROM cd WHERE id BETWEEN 100 AND 149")
-        held = 1
-        time.sleep(5)
-        d.commit()
+    if saw_ext:
+        with psycopg.connect(dsn) as d:
+            d.execute("DELETE FROM cd WHERE id BETWEEN 100 AND 149")
+            held = 1
+            # Wait until merge wakes from its hold and blocks on our group lock (or finishes, #2581).
+            for _ in range(200):
+                st = _value(dsn, "SELECT coalesce(max(CASE WHEN wait_event_type = 'Lock' THEN 'lock' ELSE 'run' END), "
+                                 "'done') FROM pg_stat_activity WHERE query LIKE '%merge_small_groups(''cd'')%' "
+                                 "AND pid <> pg_backend_pid()")
+                if st in ("lock", "done") or not t.is_alive():
+                    break
+                time.sleep(0.1)
+            d.commit()
     t.join()
     r["cd premise"] = f"{held}|{1 if str(merged.get('v', '')).startswith('CD_MERGED ') else 0}"
     r["cd rows"] = _value(dsn, "SELECT count(*) || ':' || count(*) FILTER (WHERE id BETWEEN 100 AND 149) FROM cd")
@@ -248,29 +260,42 @@ def _deadlock(dsn, r):
 
     def merge():
         merged["v"] = _value(dsn, "SELECT 'DL_MERGED ' || pgcolumnar.merge_small_groups('dl')",
-                             "SET pgcolumnar.merge_hold_ms = 3000")
+                             "SET pgcolumnar.merge_hold_ms = 4000")
 
     t = threading.Thread(target=merge)
     t.start()
-    for _ in range(100):
-        if _value(dsn, "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%merge_small_groups(''dl'')%' "
-                       "AND state = 'active' AND pid <> pg_backend_pid()") == "1":
+    # Wait until merge_small_groups chose both runs and entered WaitLatch (#2581).
+    saw_ext = False
+    for _ in range(200):
+        if _value(dsn, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Extension' "
+                       "AND query LIKE '%merge_small_groups(''dl'')%' AND pid <> pg_backend_pid()") == "1":
+            saw_ext = True
             break
-        time.sleep(0.1)
+        if not t.is_alive():
+            break
+        time.sleep(0.05)
     deleted, inserted = 0, "none"
-    with psycopg.connect(dsn) as w:
-        w.execute("DELETE FROM dl WHERE id = 2300")
-        w.execute("SELECT count(*) FROM dl")
-        deleted = 1
-        time.sleep(4)
-        try:
-            w.execute("SET LOCAL lock_timeout = '8s'")
-            w.execute("INSERT INTO dl VALUES (30000, 'x')")
-            w.commit()
-            inserted = "ok"
-        except psycopg.Error as exc:
-            inserted = exc.sqlstate
-            w.rollback()
+    if saw_ext:
+        with psycopg.connect(dsn) as w:
+            w.execute("DELETE FROM dl WHERE id = 2300")
+            w.execute("SELECT count(*) FROM dl")
+            deleted = 1
+            # Wait until merge wakes from its hold and blocks on our group lock (or finishes, #2581).
+            for _ in range(200):
+                st = _value(dsn, "SELECT coalesce(max(CASE WHEN wait_event_type = 'Lock' THEN 'lock' ELSE 'run' END), "
+                                 "'done') FROM pg_stat_activity WHERE query LIKE '%merge_small_groups(''dl'')%' "
+                                 "AND pid <> pg_backend_pid()")
+                if st in ("lock", "done") or not t.is_alive():
+                    break
+                time.sleep(0.1)
+            try:
+                w.execute("SET LOCAL lock_timeout = '30s'")
+                w.execute("INSERT INTO dl VALUES (30000, 'x')")
+                w.commit()
+                inserted = "ok"
+            except psycopg.Error as exc:
+                inserted = exc.sqlstate
+                w.rollback()
     t.join()
     r["dl deleted"] = str(deleted)
     r["dl writer"] = f"{1 if inserted == 'ok' else 0}|{1 if inserted == '40P01' else 0}"
@@ -289,7 +314,7 @@ def _own_snapshot(dsn, r):
         with psycopg.connect(dsn) as c:
             c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
             out["before"] = str(c.execute("SELECT count(*) FROM rs").fetchone()[0])
-            c.execute("SET LOCAL pgcolumnar.merge_hold_ms = 3000")
+            c.execute("SET LOCAL pgcolumnar.merge_hold_ms = 5000")
             try:
                 c.execute("SELECT pgcolumnar.merge_small_groups('rs')")
                 out["merge"] = "ok"
@@ -299,12 +324,20 @@ def _own_snapshot(dsn, r):
 
     t = threading.Thread(target=rr)
     t.start()
-    for _ in range(100):
-        if "before" in out:
+    # Wait until merge_small_groups chose candidates and entered WaitLatch (#2581).
+    # Fail closed: if Extension was never observed, skip the DELETE so the merge
+    # succeeds instead of raising 40001 and the arm fails red.
+    saw_ext = False
+    for _ in range(200):
+        if _value(dsn, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Extension' "
+                       "AND query LIKE '%merge_small_groups(''rs'')%' AND pid <> pg_backend_pid()") == "1":
+            saw_ext = True
             break
-        time.sleep(0.1)
-    time.sleep(0.5)
-    _run(dsn, ["DELETE FROM rs WHERE id <= 10"])
+        if not t.is_alive():
+            break
+        time.sleep(0.05)
+    if saw_ext:
+        _run(dsn, ["DELETE FROM rs WHERE id <= 10"])
     t.join()
     r["rs before"] = out.get("before", "")
     r["rs merge"] = f"{1 if out.get('merge') == '40001' else 0}|{1 if out.get('merge') == 'ok' else 0}"
@@ -318,7 +351,7 @@ def _open_delete(dsn, r):
     with psycopg.connect(dsn) as d:
         d.execute("DELETE FROM od WHERE id = 3")
         r["od retired"] = _value(dsn, "SELECT pgcolumnar.merge_small_groups('od')",
-                                 "SET pgcolumnar.rewrite_lock_timeout = 5000")
+                                 "SET pgcolumnar.rewrite_lock_timeout = 15000")
         d.commit()
     r["od rows"] = _value(dsn, "SELECT count(*) FROM od")
 
