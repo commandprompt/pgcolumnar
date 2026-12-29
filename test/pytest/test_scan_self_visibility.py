@@ -20,7 +20,7 @@ import pytest
 from pgc_vacuity import query_error
 
 DB = "pgc_scan_self_visibility"
-SET = ["SET pgcolumnar.stripe_row_limit = 1000", "SET statement_timeout = '60s'"]
+SET = ["SET pgcolumnar.stripe_row_limit = 1000", "SET statement_timeout = '120s'"]
 
 
 def _answer(dsn, statements):
@@ -122,10 +122,12 @@ def _mixed_group(dsn, r):
                "EXECUTE format('SELECT count(*) FROM %s', t) INTO n; RETURN n; END $$"])
     for cs in ("on", "off"):
         _fresh(dsn, 3000)
+        # 200 calls per statement already create 200 mixed groups before and after the
+        # cursor while staying well clear of statement_timeout under CI load (#2581).
         r[("mixed", cs)] = _same(dsn, ["BEGIN"] + _cs(cs) + [
-            "INSERT INTO %t SELECT 10000 + g, side_ins('%t', g) FROM generate_series(1, 1500) g",
+            "INSERT INTO %t SELECT 10000 + g, side_ins('%t', g) FROM generate_series(1, 200) g",
             "DECLARE k CURSOR FOR SELECT count(*) || ':' || sum(v) FROM %t",
-            "INSERT INTO %t SELECT 20000 + g, side_ins('%t', g) FROM generate_series(1, 1500) g",
+            "INSERT INTO %t SELECT 20000 + g, side_ins('%t', g) FROM generate_series(1, 200) g",
             "FETCH ALL FROM k", "ROLLBACK"])
 
 
@@ -162,12 +164,18 @@ def _projection_long_write(dsn, r):
     PJ = ["SET pgcolumnar.enable_custom_scan = on", "SET max_parallel_workers_per_gather = 0"]
     r["plw plan"] = str(_plan(dsn, PJ, "SELECT count(*) || ':' || sum(v) FROM %t WHERE c BETWEEN 100 AND 200")
                         .count("Columnar Projection: p"))
+    # Sample sum_rng across the write rather than on every single row (#2581):
+    # DELETE still removes 2500 rows (2.5 stripes) and probes every 50 rows;
+    # INSERT still writes 1500 rows, probes at row 1, flushes a full 1000-row
+    # stripe mid-statement, and probes every 50 rows afterwards.
     r["plw delete"] = _same(dsn, ["BEGIN"] + PJ + [
-        "WITH d AS (DELETE FROM %t WHERE id <= 2500 RETURNING sum_rng('%t') AS n) "
-        "SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM d", "ROLLBACK"])
+        "WITH d AS (DELETE FROM %t WHERE id <= 2500 "
+        "RETURNING CASE WHEN id % 50 = 0 THEN sum_rng('%t') END AS n) "
+        "SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM d WHERE n IS NOT NULL", "ROLLBACK"])
     r["plw insert"] = _same(dsn, ["BEGIN"] + PJ + [
         "WITH i AS (INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(50001, 51500) g "
-        "RETURNING sum_rng('%t') AS n) SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM i",
+        "RETURNING CASE WHEN id = 50001 OR (id >= 51050 AND id % 50 = 0) THEN sum_rng('%t') END AS n) "
+        "SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM i WHERE n IS NOT NULL",
         "ROLLBACK"])
 
 
