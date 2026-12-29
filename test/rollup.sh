@@ -698,6 +698,187 @@ run_doc() {	# run_doc HEADING N -> "ok", "no block", or why psql stopped (psql_b
 check "the how-to's partitions example runs" "$(run_doc '## Create time partitions ahead' 1)" "ok"
 check "the how-to's rollup example runs after it" "$(run_doc '## Keep a rollup up to date' 1)" "ok"
 
+# ---- Row-level security on source or partials (#2575) -----------------------
+#
+# refresh_rollup and rebase_rollup fold and record whole row groups of the
+# source. If the caller is subject to an active row-level security policy on
+# the source (or on the partials table), reading with row_security on silently
+# filters rows and permanently drops them from the rollup, or records narrowed
+# group bounds in rollup_group. Both functions must run their reads of the
+# source and partials with row_security = off (raising 42501 instead of
+# silently filtering), while keeping row-level security working on
+# pgcolumnar.rollup, rollup_group and rollup_leaf so ordinary owners still work.
+psql_run "DROP ROLE IF EXISTS rls_own, rls_reader, rls_bypass;
+          CREATE ROLE rls_own LOGIN NOSUPERUSER NOBYPASSRLS;
+          CREATE ROLE rls_reader LOGIN NOSUPERUSER NOBYPASSRLS;
+          CREATE ROLE rls_bypass LOGIN NOSUPERUSER BYPASSRLS;
+          GRANT USAGE, CREATE ON SCHEMA public TO rls_own, rls_reader, rls_bypass;
+          GRANT USAGE ON SCHEMA pgcolumnar TO rls_own, rls_reader, rls_bypass;"
+as_rls() {	# as_rls ROLE SQL -> value or SQLSTATE
+	local out
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U "$1" -d "$PGC_DB" \
+		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -c "$2" 2>&1)"
+	case "$out" in
+		*ERROR:*) sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1 ;;
+		*) echo "$out" ;;
+	esac
+}
+as_rls rls_own "CREATE TABLE rls_src (id int, ts timestamptz, tenant text, v int) USING pgcolumnar;
+                SELECT pgcolumnar.set_options('rls_src', stripe_row_limit => 1000);
+                INSERT INTO rls_src
+                SELECT g, '2026-06-01 00:00:00+00'::timestamptz + (g % 30) * interval '1 min', 't1', 10
+                  FROM generate_series(1, 1000) g;
+                INSERT INTO rls_src
+                SELECT g, '2026-06-01 00:00:00+00'::timestamptz + (g % 90) * interval '1 min', 't2', 25
+                  FROM generate_series(1, 2000) g;
+                ALTER TABLE rls_src ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY rls_only_t1 ON rls_src USING (tenant = 't1');
+                GRANT SELECT ON rls_src TO rls_reader, rls_bypass;" >/dev/null
+
+check "premise: the policy hides t2 rows from a non-owner while a superuser sees all of them (#2575)" \
+	"$(q "SELECT count(*) FROM rls_src")|$(as_rls rls_reader "SELECT count(*) FROM rls_src")|$(as_rls rls_own "SELECT count(*) FROM rls_src")" \
+	"3000|1000|3000"
+
+# Positive control: non-superuser owner under non-forced ENABLE RLS succeeds
+# and folds/records every row, and row_security stays on afterwards.
+as_rls rls_own "SELECT pgcolumnar.create_rollup('rls_r_own', 'rls_src', 'ts', '1 hour', '$ORIGIN', '{}', '{count,sum}', '{*,v}');" >/dev/null
+_rls_own_rf="$(as_rls rls_own "SELECT pgcolumnar.refresh_rollup('rls_r_own')")"
+_rls_own_rb="$(as_rls rls_own "SELECT pgcolumnar.rebase_rollup('rls_r_own')")"
+check "an owner refreshes and rebases a rollup under non-forced RLS, folding every row (#2575)" \
+	"${_rls_own_rf}|$(q "SELECT coalesce(sum(count), 0) || '|' || coalesce(sum(sum_v), 0) FROM rls_r_own")|$([ "${_rls_own_rb:-0}" -gt 0 ] 2>/dev/null && echo ok || echo "$_rls_own_rb")|$(q "SELECT (max(ts_max) = (SELECT max(ts) FROM rls_src))::text FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_own'::regclass")" \
+	"3000|3000|60000|ok|true"
+
+check "row_security stays on after refresh_rollup and rebase_rollup (#2575)" \
+	"$(as_rls rls_own "SELECT pgcolumnar.refresh_rollup('rls_r_own'), pgcolumnar.rebase_rollup('rls_r_own'), current_setting('row_security')" | cut -d'|' -f3)" \
+	"on"
+
+# Under FORCE RLS the owner is subject to the policy: refresh_rollup must be
+# refused with 42501 and leave rollup and rollup_group untouched.
+as_rls rls_own "ALTER TABLE rls_src FORCE ROW LEVEL SECURITY;
+                SELECT pgcolumnar.create_rollup('rls_r_force', 'rls_src', 'ts', '1 hour', '$ORIGIN', '{}', '{count,sum}', '{*,v}');" >/dev/null
+check "under FORCE RLS the owner's refresh_rollup is refused (42501), leaving rollup and groups untouched (#2575)" \
+	"$(as_rls rls_own "SELECT pgcolumnar.refresh_rollup('rls_r_force')")|$(q "SELECT count(*) FROM rls_r_force")|$(q "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_force'::regclass")" \
+	"42501|0|0"
+
+# Because the refused call wrote nothing, a subsequent superuser refresh folds
+# every row (including t2). On the unfixed tree the refused call silently
+# recorded every group and the superuser refresh folded 0 rows.
+check "a superuser's refresh_rollup under FORCE RLS succeeds and folds every row (#2575)" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('rls_r_force')")|$(q "SELECT coalesce(sum(count), 0) || '|' || coalesce(sum(sum_v), 0) FROM rls_r_force")" \
+	"3000|3000|60000"
+
+# Dirty-bucket recompute under FORCE RLS must also be refused, leaving existing
+# accurate buckets intact.
+q "DELETE FROM rls_src WHERE tenant = 't2' AND id <= 10;" >/dev/null
+check "under FORCE RLS a dirty-bucket refresh_rollup is refused (42501) and leaves existing buckets intact (#2575)" \
+	"$(as_rls rls_own "SELECT pgcolumnar.refresh_rollup('rls_r_force')")|$(q "SELECT coalesce(sum(count), 0) || '|' || coalesce(sum(sum_v), 0) FROM rls_r_force")" \
+	"42501|3000|60000"
+q "SELECT pgcolumnar.refresh_rollup('rls_r_force');" >/dev/null
+
+# Under FORCE RLS the owner's rebase_rollup must be refused with 42501, leaving
+# rollup_group untouched.
+as_rls rls_own "SELECT pgcolumnar.create_rollup('rls_r_force_rb', 'rls_src', 'ts', '1 hour', '$ORIGIN', '{}', '{count,sum}', '{*,v}');" >/dev/null
+check "under FORCE RLS the owner's rebase_rollup is refused (42501), leaving rollup_group untouched (#2575)" \
+	"$(as_rls rls_own "SELECT pgcolumnar.rebase_rollup('rls_r_force_rb')")|$(q "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_force_rb'::regclass")" \
+	"42501|0"
+
+# Under plain ENABLE RLS (not forced), a non-owner granted SELECT is still
+# subject to the policy: both refresh_rollup and rebase_rollup must refuse.
+as_rls rls_own "ALTER TABLE rls_src NO FORCE ROW LEVEL SECURITY;" >/dev/null
+as_rls rls_reader "SELECT pgcolumnar.create_rollup('rls_r_reader', 'rls_src', 'ts', '1 hour', '$ORIGIN', '{}', '{count,sum}', '{*,v}');" >/dev/null
+check "under ENABLE RLS a non-owner's refresh_rollup is refused (42501), leaving rollup and groups untouched (#2575)" \
+	"$(as_rls rls_reader "SELECT pgcolumnar.refresh_rollup('rls_r_reader')")|$(q "SELECT count(*) FROM rls_r_reader")|$(q "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_reader'::regclass")" \
+	"42501|0|0"
+check "under ENABLE RLS a non-owner's rebase_rollup is refused (42501), leaving rollup_group untouched (#2575)" \
+	"$(as_rls rls_reader "SELECT pgcolumnar.rebase_rollup('rls_r_reader')")|$(q "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_reader'::regclass")" \
+	"42501|0"
+
+# Positive control: a non-superuser BYPASSRLS role succeeds under FORCE RLS.
+as_rls rls_own "ALTER TABLE rls_src FORCE ROW LEVEL SECURITY;" >/dev/null
+as_rls rls_bypass "SELECT pgcolumnar.create_rollup('rls_r_bypass', 'rls_src', 'ts', '1 hour', '$ORIGIN', '{}', '{count,sum}', '{*,v}');" >/dev/null
+_rls_bp_rf="$(as_rls rls_bypass "SELECT pgcolumnar.refresh_rollup('rls_r_bypass')")"
+_rls_bp_rb="$(as_rls rls_bypass "SELECT pgcolumnar.rebase_rollup('rls_r_bypass')")"
+check "a BYPASSRLS role refreshes and rebases a rollup under FORCE RLS, folding every row (#2575)" \
+	"${_rls_bp_rf}|$(q "SELECT coalesce(sum(count), 0) || '|' || coalesce(sum(sum_v), 0) FROM rls_r_bypass")|$([ "${_rls_bp_rb:-0}" -gt 0 ] 2>/dev/null && echo ok || echo "$_rls_bp_rb")|$(q "SELECT (max(ts_max) = (SELECT max(ts) FROM rls_src))::text FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_bypass'::regclass")" \
+	"2990|2990|59750|ok|true"
+
+# FORCE RLS on the partials table itself (hiding existing bucket rows from
+# UPDATE/DELETE while allowing INSERT, which would otherwise insert duplicate
+# bucket rows): both refresh_rollup and rebase_rollup must refuse with 42501.
+as_rls rls_own "CREATE TABLE rls_psrc (ts timestamptz, v int) USING pgcolumnar;
+                INSERT INTO rls_psrc SELECT '2026-06-01 00:05:00+00'::timestamptz, 5 FROM generate_series(1, 100);
+                SELECT pgcolumnar.create_rollup('rls_pr', 'rls_psrc', 'ts', '1 hour', '$ORIGIN', '{}', '{count,sum}', '{*,v}');
+                SELECT pgcolumnar.refresh_rollup('rls_pr');
+                ALTER TABLE rls_pr__partials ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE rls_pr__partials FORCE ROW LEVEL SECURITY;
+                CREATE POLICY rls_pr_hide ON rls_pr__partials USING (bucket < '2026-01-01'::timestamptz) WITH CHECK (true);
+                INSERT INTO rls_psrc SELECT '2026-06-01 00:10:00+00'::timestamptz, 5 FROM generate_series(1, 50);" >/dev/null
+check "under FORCE RLS on the partials table, refresh_rollup and rebase_rollup are refused (42501) (#2575)" \
+	"$(as_rls rls_own "SELECT pgcolumnar.refresh_rollup('rls_pr')")|$(as_rls rls_own "SELECT pgcolumnar.rebase_rollup('rls_pr')")|$(q "SELECT count(*) || '|' || coalesce(sum(count), 0) FROM rls_pr__partials")|$(q "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_pr'::regclass")" \
+	"42501|42501|1|100|1"
+
+# FORCE RLS on a partitioned parent (with no RLS on the leaf itself): both
+# refresh_rollup and rebase_rollup must refuse with 42501.
+as_rls rls_own "CREATE TABLE rls_part (ts timestamptz, tenant text, v int) PARTITION BY RANGE (ts);
+                CREATE TABLE rls_part_p1 PARTITION OF rls_part
+                  FOR VALUES FROM ('2026-06-01 00:00:00+00') TO ('2026-06-02 00:00:00+00') USING pgcolumnar;
+                INSERT INTO rls_part VALUES ('2026-06-01 00:10:00+00', 't1', 10), ('2026-06-01 01:10:00+00', 't2', 25);
+                ALTER TABLE rls_part ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE rls_part FORCE ROW LEVEL SECURITY;
+                CREATE POLICY rls_part_t1 ON rls_part USING (tenant = 't1');
+                SELECT pgcolumnar.create_rollup('rls_r_part', 'rls_part', 'ts', '1 hour', '$ORIGIN', '{}', '{count,sum}', '{*,v}');" >/dev/null
+check "under FORCE RLS on a partitioned source, refresh_rollup and rebase_rollup are refused (42501) (#2575)" \
+	"$(as_rls rls_own "SELECT pgcolumnar.refresh_rollup('rls_r_part')")|$(as_rls rls_own "SELECT pgcolumnar.rebase_rollup('rls_r_part')")|$(q "SELECT count(*) FROM rls_r_part")|$(q "SELECT count(*) FROM pgcolumnar.rollup_group WHERE rollup = 'rls_r_part'::regclass")" \
+	"42501|42501|0|0"
+
+# Overlapping refreshes must re-read pgcolumnar.rollup.history after taking
+# SHARE UPDATE EXCLUSIVE on r.partials (#2575 review B1): otherwise a refresh
+# that waited on the lock starts from stale pre-lock history, overwrites the
+# earlier refresh's retired ranges, and lets a later DELETE recompute and lose
+# the expired bucket's retained rows.
+RH_T200="$(q "SELECT date_bin('1 day', now() - interval '200 days', '$ORIGIN');")"
+RH_T100="$(q "SELECT date_bin('1 day', now() - interval '100 days', '$ORIGIN');")"
+RH_TNOW="$(q "SELECT date_bin('1 day', now() - interval '1 day', '$ORIGIN');")"
+psql_run "CREATE TABLE rh_src (ts timestamptz, v int) USING pgcolumnar;
+          SELECT pgcolumnar.set_options('rh_src', stripe_row_limit => 1000);
+          INSERT INTO rh_src SELECT '$RH_T200'::timestamptz + g * interval '1 s', g FROM generate_series(1, 1000) g;
+          INSERT INTO rh_src SELECT '$RH_T100'::timestamptz + g * interval '1 s', g FROM generate_series(1, 1000) g;
+          INSERT INTO rh_src SELECT '$RH_TNOW'::timestamptz + g * interval '1 s', g FROM generate_series(1, 1000) g;
+          SELECT pgcolumnar.create_rollup('rh_r', 'rh_src', 'ts', '1 day', '$ORIGIN', '{}', '{count,sum}', '{*,v}');
+          SELECT pgcolumnar.refresh_rollup('rh_r');
+          SELECT pgcolumnar.set_options('rh_src', ttl_column => 'ts', ttl_interval => '150 days');
+          SELECT pgcolumnar.expire('rh_src');" >/dev/null
+RH_FIFO="$PGC_WORKDIR/rh_a.in"; mkfifo "$RH_FIFO"
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt < "$RH_FIFO" > "$PGC_WORKDIR/rh_a.out" 2>&1 &
+RH_A_PID=$!; exec 7> "$RH_FIFO"
+echo "BEGIN; SELECT pgcolumnar.refresh_rollup('rh_r'); SELECT 'RH_A_READY';" >&7
+for _i in $(seq 1 200); do grep -q '^RH_A_READY' "$PGC_WORKDIR/rh_a.out" && break; sleep 0.05; done
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt \
+	-c "SELECT pgcolumnar.refresh_rollup('rh_r');" > "$PGC_WORKDIR/rh_b.out" 2>&1 &
+RH_B_PID=$!
+_rh_saw_lock=0
+for _i in $(seq 1 200); do
+	if [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%refresh_rollup(''rh_r'')%' AND pid <> pg_backend_pid();")" = "1" ]; then
+		_rh_saw_lock=1
+		break
+	fi
+	sleep 0.05
+done
+if [ "$_rh_saw_lock" = "1" ]; then
+	psql_run "SELECT pgcolumnar.set_options('rh_src', ttl_column => 'ts', ttl_interval => '50 days');
+	          SELECT pgcolumnar.expire('rh_src');" >/dev/null
+fi
+echo "COMMIT;" >&7; exec 7>&-; wait "$RH_A_PID"; wait "$RH_B_PID"
+check "overlapping refreshes keep both retired groups in rollup history (#2575)" \
+	"$_rh_saw_lock|$(q "SELECT (history @> ('$RH_T200'::timestamptz + interval '1 min'))::text || '|' || (history @> ('$RH_T100'::timestamptz + interval '1 min'))::text FROM pgcolumnar.rollup WHERE rollup = 'rh_r'::regclass")" \
+	"1|true|true"
+psql_run "INSERT INTO rh_src VALUES ('$RH_T200'::timestamptz + interval '20 min', 1), ('$RH_T200'::timestamptz + interval '20 min', 2);
+          SELECT pgcolumnar.refresh_rollup('rh_r');
+          DELETE FROM rh_src WHERE ts = '$RH_T200'::timestamptz + interval '20 min' AND v = 1;" >/dev/null
+check "a delete in a bucket retired by an earlier overlapping refresh is refused (0A000) and keeps its retained count (#2575)" \
+	"$(sqlstate "SELECT pgcolumnar.refresh_rollup('rh_r')")|$(q "SELECT count FROM rh_r WHERE bucket = '$RH_T200'::timestamptz")" \
+	"0A000|1002"
+
 # Row numbers start at 1 (#1341). LAST IN THE SUITE ON PURPOSE: without the floor,
 # row_tid(0) crashed the backend (measured on PG17), and a crash mid-suite takes the
 # checks after it down with it, premises included.

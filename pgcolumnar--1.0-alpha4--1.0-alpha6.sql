@@ -1788,6 +1788,14 @@ DECLARE
 	part	regclass;
 	held_parts oid[] := '{}';	-- the partitioned members locked so far
 	wabs	interval;
+	rec_rows pgcolumnar.rollup_group[];
+	forget_rows pgcolumnar.rollup_group[];
+	recount_rows pgcolumnar.rollup_group[];
+	record_rows pgcolumnar.rollup_group[];
+	new_hist tstzmultirange;
+	new_hist_null boolean;
+	did_retire boolean;
+	prev_rls text;
 BEGIN
 	-- A REPEATABLE READ caller's snapshot predates the lock below, so a refresh
 	-- that waited for another would fold the same groups again.
@@ -1996,6 +2004,21 @@ BEGIN
 	-- refresh takes it. Reading retirement here, not in an earlier statement,
 	-- keeps a group expire retires meanwhile from looking deleted.
 	-- pgcolumnar.rollup_pause holds the statement open for that arm.
+	-- Snapshot this rollup's recorded groups and history AFTER taking
+	-- SHARE UPDATE EXCLUSIVE on r.partials, while row_security is on, so
+	-- pgcolumnar.rollup and pgcolumnar.rollup_group keep enforcing their
+	-- owner policies for non-superuser callers, a refresh that waited on
+	-- another sees the history that refresh retired (#2575 review B1), and
+	-- the statement below reads the source and writes partials with
+	-- row_security = off (#2575).
+	SELECT x.history, x.history_has_null INTO r.history, r.history_has_null
+	  FROM pgcolumnar.rollup x WHERE x.rollup = r.rollup;
+	SELECT coalesce(array_agg(rg), '{}') INTO rec_rows
+	  FROM pgcolumnar.rollup_group rg
+	 WHERE rg.rollup = r.rollup;
+
+	prev_rls := current_setting('row_security');
+	PERFORM set_config('row_security', 'off', true);
 	EXECUTE format($f$
 		WITH cur AS (
 			SELECT * FROM pgcolumnar.rollup_source_groups(%1$L::regclass)
@@ -2004,13 +2027,13 @@ BEGIN
 			UNION ALL
 			-- the groups of leaves that left the tree, retired as they were
 			SELECT rg.storage_id, rg.group_number, rg.deleted_count
-			  FROM pgcolumnar.rollup_group rg
-			 WHERE rg.rollup = %2$L::regclass AND rg.leaf = ANY (%20$L::oid[])
+			  FROM unnest($1) rg
+			 WHERE rg.leaf = ANY (%20$L::oid[])
 		), held AS (
 			SELECT pg_sleep(CASE WHEN current_setting('pgcolumnar.rollup_pause', true) = 'on'
 								 THEN 2 ELSE 0 END) AS slept
 		), rec AS (
-			SELECT rg.* FROM pgcolumnar.rollup_group rg WHERE rg.rollup = %2$L::regclass
+			SELECT * FROM unnest($1)
 		), retiring AS (
 			SELECT rg.* FROM rec rg
 			 WHERE (rg.storage_id, rg.group_number) IN (SELECT t.storage_id, t.group_number FROM ret t)
@@ -2028,10 +2051,9 @@ BEGIN
 				   coalesce(bool_or(ch.ts_has_null), false) AS n
 			  FROM changed ch
 		), kept AS (
-			SELECT x.history + coalesce((SELECT range_agg(tstzrange(t.ts_min, t.ts_max, '[]')) FROM retiring t
+			SELECT $2 + coalesce((SELECT range_agg(tstzrange(t.ts_min, t.ts_max, '[]')) FROM retiring t
 										  WHERE t.ts_min IS NOT NULL), '{}') AS m,
-				   x.history_has_null OR coalesce((SELECT bool_or(t.ts_has_null) FROM retiring t), false) AS n
-			  FROM pgcolumnar.rollup x WHERE x.rollup = %2$L::regclass
+				   $3 OR coalesce((SELECT bool_or(t.ts_has_null) FROM retiring t), false) AS n
 		), blocked AS (
 			SELECT 1 FROM dirty d, kept k WHERE d.b && k.m OR (d.n AND k.n)
 			UNION ALL
@@ -2085,34 +2107,31 @@ BEGIN
 		), reins AS (
 			INSERT INTO %10$s (bucket%7$s%14$s)
 			SELECT d.bucket%15$s%16$s FROM redo d
-		), forgotten AS (
-			DELETE FROM pgcolumnar.rollup_group rg
-			 WHERE rg.rollup = %2$L::regclass
-			   AND ((rg.storage_id, rg.group_number) IN (SELECT t.storage_id, t.group_number FROM retiring t)
-					OR (rg.storage_id, rg.group_number) IN (SELECT ch.storage_id, ch.group_number FROM changed ch
-															 WHERE ch.now_rows IS NULL))
-		), recounted AS (
-			UPDATE pgcolumnar.rollup_group rg
-			   SET row_count = ch.now_rows, deleted_count = ch.now_deleted
-			  FROM changed ch
-			 WHERE rg.rollup = %2$L::regclass AND rg.storage_id = ch.storage_id
-			   AND rg.group_number = ch.group_number
-			   AND ch.now_rows IS NOT NULL
-		), recorded AS (
-			INSERT INTO pgcolumnar.rollup_group
-			SELECT %2$L::regclass, ng.group_number, ng.row_count, ng.deleted_count,
-				   x.lo, x.hi, coalesce(x.has_null, false), ng.storage_id, ng.leaf::oid
-			  FROM new_groups ng
-			  LEFT JOIN (SELECT w.pgcolumnar__storage, w.pgcolumnar__group, min(w.%5$I) AS lo,
-								max(w.%5$I) AS hi, bool_or(w.%5$I IS NULL) AS has_null
-						   FROM rows w GROUP BY 1, 2) x
-				ON x.pgcolumnar__storage = ng.storage_id AND x.pgcolumnar__group = ng.group_number
-		), historied AS (
-			UPDATE pgcolumnar.rollup x SET history = k.m, history_has_null = k.n
-			  FROM kept k WHERE x.rollup = %2$L::regclass AND EXISTS (SELECT 1 FROM retiring)
 		)
 		SELECT (SELECT count(*) FROM fold) + (SELECT count(*) FROM recomputed),
-			   EXISTS (SELECT 1 FROM blocked)
+			   EXISTS (SELECT 1 FROM blocked),
+			   coalesce((SELECT array_agg(ROW(%2$L::regclass, t.group_number, 0::bigint, 0::bigint,
+											  NULL::timestamptz, NULL::timestamptz, false,
+											  t.storage_id, 0::oid)::pgcolumnar.rollup_group)
+						   FROM (SELECT t.storage_id, t.group_number FROM retiring t
+								 UNION ALL
+								 SELECT ch.storage_id, ch.group_number FROM changed ch
+								  WHERE ch.now_rows IS NULL) t), '{}'),
+			   coalesce((SELECT array_agg(ROW(%2$L::regclass, ch.group_number, ch.now_rows, ch.now_deleted,
+											  NULL::timestamptz, NULL::timestamptz, false,
+											  ch.storage_id, 0::oid)::pgcolumnar.rollup_group)
+						   FROM changed ch WHERE ch.now_rows IS NOT NULL), '{}'),
+			   coalesce((SELECT array_agg(ROW(%2$L::regclass, ng.group_number, ng.row_count, ng.deleted_count,
+											  x.lo, x.hi, coalesce(x.has_null, false),
+											  ng.storage_id, ng.leaf::oid)::pgcolumnar.rollup_group)
+						   FROM new_groups ng
+						   LEFT JOIN (SELECT w.pgcolumnar__storage, w.pgcolumnar__group, min(w.%5$I) AS lo,
+											 max(w.%5$I) AS hi, bool_or(w.%5$I IS NULL) AS has_null
+										FROM rows w GROUP BY 1, 2) x
+							 ON x.pgcolumnar__storage = ng.storage_id AND x.pgcolumnar__group = ng.group_number), '{}'),
+			   (SELECT k.m FROM kept k),
+			   (SELECT k.n FROM kept k),
+			   EXISTS (SELECT 1 FROM retiring)
 		$f$,
 		r.source, r.rollup, rowcols, r.width, r.ts_column, r.origin,
 		keys, dsel,
@@ -2122,13 +2141,36 @@ BEGIN
 		icols,
 		(SELECT coalesce(string_agg(format(', d.%I', x), ''), '') FROM unnest(r.group_by) x),
 		isel, wabs, arm_leaves, arms, gone)
-	INTO folded, refused;
+	INTO folded, refused, forget_rows, recount_rows, record_rows, new_hist, new_hist_null, did_retire
+	USING rec_rows, r.history, r.history_has_null;
+	PERFORM set_config('row_security', prev_rls, true);
 	-- Raised after the statement, so everything it wrote rolls back with it.
 	IF refused THEN
 		RAISE EXCEPTION 'rollup %: a changed row group of its source reaches buckets whose raw rows retention removed', rollup
 			USING ERRCODE = 'feature_not_supported',
 				  DETAIL = 'Recomputing those buckets from the source would drop the history they keep, or the rows to recompute them from are gone.',
 				  HINT = 'If the rollup is right as it stands, pgcolumnar.rebase_rollup records the source''s current row groups.';
+	END IF;
+	IF cardinality(forget_rows) > 0 THEN
+		DELETE FROM pgcolumnar.rollup_group rg
+		 WHERE rg.rollup = r.rollup
+		   AND (rg.storage_id, rg.group_number) IN (
+				   SELECT f.storage_id, f.group_number FROM unnest(forget_rows) f);
+	END IF;
+	IF cardinality(recount_rows) > 0 THEN
+		UPDATE pgcolumnar.rollup_group rg
+		   SET row_count = c.row_count, deleted_count = c.deleted_count
+		  FROM unnest(recount_rows) c
+		 WHERE rg.rollup = r.rollup
+		   AND rg.storage_id = c.storage_id AND rg.group_number = c.group_number;
+	END IF;
+	IF cardinality(record_rows) > 0 THEN
+		INSERT INTO pgcolumnar.rollup_group
+		SELECT * FROM unnest(record_rows);
+	END IF;
+	IF did_retire THEN
+		UPDATE pgcolumnar.rollup x SET history = new_hist, history_has_null = new_hist_null
+		 WHERE x.rollup = r.rollup;
 	END IF;
 	RETURN folded;
 END
@@ -2149,6 +2191,8 @@ DECLARE
 	lf		regclass;
 	part	regclass;
 	held_parts oid[] := '{}';	-- the partitioned members locked so far
+	grp_rows pgcolumnar.rollup_group[];
+	prev_rls text;
 BEGIN
 	SELECT * INTO r FROM pgcolumnar.rollup x WHERE x.rollup = rebase_rollup.rollup;
 	IF NOT FOUND THEN
@@ -2174,6 +2218,16 @@ BEGIN
 			EXIT WHEN NOT FOUND;
 		END LOOP;
 	END IF;
+	-- Read the source and partials with row_security = off so a policy never
+	-- narrows recorded group bounds or runs against filtered partials (#2575).
+	-- Probing r.source and r.partials here also covers a partitioned parent
+	-- whose leaves carry no policy of their own, and an empty source.
+	prev_rls := current_setting('row_security');
+	PERFORM set_config('row_security', 'off', true);
+	EXECUTE format('SELECT FROM %s WHERE false', r.source);
+	EXECUTE format('SELECT FROM %s WHERE false', r.partials);
+	PERFORM set_config('row_security', prev_rls, true);
+
 	-- The caller asserts the rollup is current: the source's groups are recorded
 	-- as folded, and the rollup's rows are not touched (#1294 point 9).
 	-- Each group's time range is read from its rows, one TID range per group,
@@ -2196,19 +2250,29 @@ BEGIN
 	  FROM pg_partition_tree(r.source) t JOIN pg_class c ON c.oid = t.relid
 	 WHERE t.isleaf AND c.relkind = 'f';
 	-- One leaf at a time: a TID names a row only within its own leaf (#2112).
+	-- Each leaf's row read runs with row_security = off; the catalog INSERT
+	-- runs afterwards with row_security restored (#2575).
 	FOR lf IN SELECT l.leaf FROM pgcolumnar.rollup_source_leaves(r.source) l LOOP
+		prev_rls := current_setting('row_security');
+		PERFORM set_config('row_security', 'off', true);
 		EXECUTE format($f$
-			INSERT INTO pgcolumnar.rollup_group
-			SELECT %2$L::regclass, s.group_number, s.row_count, s.deleted_count,
-				   x.lo, x.hi, coalesce(x.has_null, false), s.storage_id, s.leaf::oid
+			SELECT coalesce(array_agg(ROW(%2$L::regclass, s.group_number, s.row_count, s.deleted_count,
+										  x.lo, x.hi, coalesce(x.has_null, false),
+										  s.storage_id, s.leaf::oid)::pgcolumnar.rollup_group), '{}')
 			  FROM pgcolumnar.rollup_source_groups(%1$L::regclass, %4$L::regclass) s,
 			  LATERAL (SELECT min(%3$I) AS lo, max(%3$I) AS hi, bool_or(%3$I IS NULL) AS has_null
 						 FROM ONLY %4$s
 						WHERE ctid >= pgcolumnar.row_tid(s.first_row_number)
 						  AND ctid <= pgcolumnar.row_tid(s.first_row_number + s.row_count - 1)) x
-			$f$, r.source, r.rollup, r.ts_column, lf);
-		GET DIAGNOSTICS k = ROW_COUNT;
-		n := n + k;
+			$f$, r.source, r.rollup, r.ts_column, lf)
+		INTO grp_rows;
+		PERFORM set_config('row_security', prev_rls, true);
+		IF cardinality(grp_rows) > 0 THEN
+			INSERT INTO pgcolumnar.rollup_group
+			SELECT * FROM unnest(grp_rows);
+			GET DIAGNOSTICS k = ROW_COUNT;
+			n := n + k;
+		END IF;
 	END LOOP;
 	UPDATE pgcolumnar.rollup x
 	   SET source_storage = (SELECT CASE WHEN c.relkind = 'p' THEN NULL

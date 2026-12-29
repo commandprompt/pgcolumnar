@@ -13820,6 +13820,8 @@ rls_query_paths	rls_query_paths	premise: the ungrouped vectorized arm's plan fol
 rollup	rollup	* with anything but count is refused	15;16;17;18;19	2026-10-13	create_rollup allowing * with any function
 rollup	rollup	DROP TABLE of a rollup's source is refused while the rollup exists (2BP01, #1376)	15;16;17;18;19	2026-10-14	a rollup's view, partials and source with no dependency between them, and no catalog cleanup (main before #1376's fix)
 rollup	rollup	DROP VIEW of a rollup takes its partials and its catalog rows with it (#1376)	15;16;17;18;19	2026-10-14	a rollup's view, partials and source with no dependency between them, and no catalog cleanup (main before #1376's fix)
+rollup	rollup	a BYPASSRLS role refreshes and rebases a rollup under FORCE RLS, folding every row (#2575)	15;16;17;18;19	never	-
+rollup	rollup	a delete in a bucket retired by an earlier overlapping refresh is refused (0A000) and keeps its retained count (#2575)	15;16;17;18;19	2026-12-29	#2575 a50888e5: refresh_rollup passing pre-lock r.history loses overlapping refresh history
 rollup	rollup	a delete in a bucket that holds retired history is refused, and the rollup is unchanged	15;16;17;18;19	2026-10-14	expire retires nothing;refresh_rollup not storing the retired groups' ranges as history;refresh_rollup recording new groups without their time range;refresh_rollup without the history refusal
 rollup	rollup	a delete in a bucket whose history the same refresh retires is refused, and the rollup is unchanged	15;16;17;18;19	2026-10-14	expire retires nothing;refresh_rollup blocking on stored history only, not on groups the same refresh retires;refresh_rollup recording new groups without their time range;refresh_rollup without the history refusal
 rollup	rollup	a delete in a group that expire then retires is refused, and the rollup is unchanged	15;16;17;18;19	2026-10-14	expire recording a retired group's deleted count as 0;expire retires nothing;refresh_rollup not refusing a retiring group whose deleted count moved
@@ -13843,6 +13845,7 @@ rollup	rollup	a rollup row whose rollup is not a view is refused (42809, #1376)	
 rollup	rollup	a rollup row's view, partials and source cannot be changed once written (0A000, #1376)	15;16;17;18;19	2026-10-14	the rollup trigger with no ownership, kind or no-change checks (8a7fab2, #1406 review)
 rollup	rollup	a rollup with NULL keys and NULL timestamps equals a full recompute	15;16;17;18;19	2026-10-22	refresh_rollup combining min with greatest;refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup matching keys with = instead of IS NOT DISTINCT FROM;rollup sql: a float avg's partials kept as float4, not float8;row_tid mapping 290 rows a block instead of the AM's
 rollup	rollup	a sum over a column that cannot be folded is refused	15;16;17;18;19	2026-10-14	create_rollup without its cannot-be-folded check
+rollup	rollup	a superuser's refresh_rollup under FORCE RLS succeeds and folds every row (#2575)	15;16;17;18;19	2026-12-28	base main before #2575;refresh_rollup without set_config(row_security, off)
 rollup	rollup	a table's owner, not a superuser, creates a rollup of it	15;16;17;18;19	2026-10-13	the rollup catalogs without their grants
 rollup	rollup	a ts_column that is not timestamptz is refused	15;16;17;18;19	2026-10-14	create_rollup without its timestamptz check on ts_column
 rollup	rollup	a width with months is refused	15;16;17;18;19	2026-10-13	create_rollup without the months refusal
@@ -13858,6 +13861,7 @@ rollup	rollup	after rebase_rollup a refresh folds nothing	15;16;17;18;19	2026-10
 rollup	rollup	aggregate functions and columns of different lengths are refused	15;16;17;18;19	2026-10-13	create_rollup without the equal-length check
 rollup	rollup	an aggregate column the source does not have is refused	15;16;17;18;19	2026-10-13	create_rollup without the column-exists check
 rollup	rollup	an aggregate that does not combine is refused	15;16;17;18;19	2026-10-13	create_rollup without the five-function allow-list
+rollup	rollup	an owner refreshes and rebases a rollup under non-forced RLS, folding every row (#2575)	15;16;17;18;19	2026-12-28	refresh_rollup with SET row_security = off on function header;refresh_rollup and rebase_rollup without restoring row_security
 rollup	rollup	and DROP TABLE ... CASCADE takes the rollup's view, partials and catalog rows with it (#1376)	15;16;17;18;19	2026-10-14	a rollup's view, partials and source with no dependency between them, and no catalog cleanup (main before #1376's fix)
 rollup	rollup	and after a delete the rollup equals a full recompute	15;16;17;18;19	2026-10-22	rebase_rollup recording no time ranges;refresh_rollup recomputing every bucket once any group changed;refresh_rollup refusing any change but appends (phase 1, main before this branch);rollup sql: a float avg's partials kept as float4, not float8
 rollup	rollup	and after retention an append still folds	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup not dropping groups retention retired;refresh_rollup returns one more than it folded;row_tid mapping 290 rows a block instead of the AM's
@@ -13895,15 +13899,18 @@ rollup	rollup	expire retired the group the delete thinned	15;16;17;18;19	2026-10
 rollup	rollup	expire retired the old row groups	15;16;17;18;19	2026-10-14	expire reports 0 whatever it retired;expire retires nothing
 rollup	rollup	min and max over a C column and an en_US column keep each column's own order across a refresh	15;16;17;18;19	2026-10-14	the rollup fold of min and max compares in the partials' default collation
 rollup	rollup	nor its retired groups through rollup_source_retired (42501)	15;16;17;18;19	2026-10-14	rollup_source_retired without its require_caller_select guard
+rollup	rollup	overlapping refreshes keep both retired groups in rollup history (#2575)	15;16;17;18;19	2026-12-29	#2575 a50888e5: refresh_rollup passing pre-lock r.history loses overlapping refresh history
 rollup	rollup	pgcolumnar.vacuum gave the source's row groups new identities	15;16;17;18;19	2026-10-14	pgcolumnar.vacuum rewrites nothing
 rollup	rollup	premise: and the fixture has NULL-key and NULL-bucket groups	15;16;17;18;19	never	-
 rollup	rollup	premise: the owner's rollup has group rows another role could reach	15;16;17;18;19	never	-
+rollup	rollup	premise: the policy hides t2 rows from a non-owner while a superuser sees all of them (#2575)	15;16;17;18;19	never	-
 rollup	rollup	premise: the rollup functions exist	15;16;17;18;19	never	-
 rollup	rollup	premise: the source holds every row	15;16;17;18;19	never	-
 rollup	rollup	premise: the two collations disagree on these rows, so the arm can tell them apart	15;16;17;18;19	never	-
 rollup	rollup	rebase_rollup of a table that is not a rollup is refused (42704)	15;16;17;18;19	2026-10-14	rebase_rollup without its not-a-rollup check
 rollup	rollup	rebase_rollup records the source's current row groups	15;16;17;18;19	2026-10-13	rebase_rollup returning 0
 rollup	rollup	refreshes from sessions in different time zones build the same rollup	15;16;17;18;19	2026-10-22	refresh_rollup bucketing with date_trunc, which follows the session's zone;rollup sql: create_rollup storing the origin cut to the hour in the session's zone
+rollup	rollup	row_security stays on after refresh_rollup and rebase_rollup (#2575)	15;16;17;18;19	2026-12-28	refresh_rollup and rebase_rollup without restoring row_security;refresh_rollup with SET row_security = off on function header
 rollup	rollup	row_tid refuses a row number below 1 (22003), and row 1 is accepted	15;16;17;18;19	2026-10-14	row_tid without its floor at row 1 (row_tid(0) then crashed the backend)
 rollup	rollup	the database holding a rollup dumps	15;16;17;18;19	never	-
 rollup	rollup	the dump restores into another database	15;16;17;18;19	never	-
@@ -13927,6 +13934,13 @@ rollup	rollup	the second refresh folds new rows into the existing bucket	15;16;1
 rollup	rollup	the second refresh of the NULL-key rollup folded the append	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup returns one more than it folded;row_tid mapping 290 rows a block instead of the AM's
 rollup	rollup	the zone rollups hold a row per key of the recompute	15;16;17;18;19	2026-10-13	refresh_rollup folding only the first new group;row_tid mapping 290 rows a block instead of the AM's
 rollup	rollup	two refreshes started together fold the new rows once between them	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup returns one more than it folded;refresh_rollup without the self-conflicting lock;row_tid mapping 290 rows a block instead of the AM's
+rollup	rollup	under ENABLE RLS a non-owner's rebase_rollup is refused (42501), leaving rollup_group untouched (#2575)	15;16;17;18;19	2026-12-28	base main before #2575;rebase_rollup without set_config(row_security, off)
+rollup	rollup	under ENABLE RLS a non-owner's refresh_rollup is refused (42501), leaving rollup and groups untouched (#2575)	15;16;17;18;19	2026-12-28	base main before #2575;refresh_rollup without set_config(row_security, off)
+rollup	rollup	under FORCE RLS a dirty-bucket refresh_rollup is refused (42501) and leaves existing buckets intact (#2575)	15;16;17;18;19	2026-12-28	base main before #2575;refresh_rollup without set_config(row_security, off)
+rollup	rollup	under FORCE RLS on a partitioned source, refresh_rollup and rebase_rollup are refused (42501) (#2575)	15;16;17;18;19	2026-12-28	base main before #2575;refresh_rollup without set_config(row_security, off);rebase_rollup without set_config(row_security, off);rebase_rollup without r.source row_security probe
+rollup	rollup	under FORCE RLS on the partials table, refresh_rollup and rebase_rollup are refused (42501) (#2575)	15;16;17;18;19	2026-12-28	base main before #2575;refresh_rollup without set_config(row_security, off);rebase_rollup without set_config(row_security, off);rebase_rollup without r.partials row_security probe
+rollup	rollup	under FORCE RLS the owner's rebase_rollup is refused (42501), leaving rollup_group untouched (#2575)	15;16;17;18;19	2026-12-28	base main before #2575;rebase_rollup without set_config(row_security, off)
+rollup	rollup	under FORCE RLS the owner's refresh_rollup is refused (42501), leaving rollup and groups untouched (#2575)	15;16;17;18;19	2026-12-28	base main before #2575;refresh_rollup without set_config(row_security, off)
 rollup_partitioned	rollup_partitioned	a DETACH CONCURRENTLY out of a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	a DROP of a tracked partition during a paused refresh waits for it, and neither deadlocks	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a VACUUM of a leaf during a paused refresh runs at once (no lock_timeout, 55P03)	15;16;17;18;19	2026-12-03	the tree lock without ONLY, so every leaf is locked too
