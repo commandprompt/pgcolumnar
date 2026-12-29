@@ -4,15 +4,17 @@
 # the suites on 17 and 18. This workflow runs the coverage that is too heavy for
 # every PR, once a day and on demand:
 #
-#   - the full packaged suite matrix (15, 16, 17, 18), so a behaviour, WAL, or
-#     access-method divergence on 15/16 is caught automatically rather than only
-#     by the local by-hand matrix;
+#   - the full packaged suite matrix (15 to 19), so a behaviour, WAL, or
+#     access-method divergence on 15, 16 or 19 is caught automatically rather than
+#     only by the local by-hand matrix;
 #   - the clang ASAN+UBSAN sanitizer gate, the only gate that catches the
 #     non-faulting memory-safety class the assert builds provably miss (issue
 #     #225). An instrumented PostgreSQL build is expensive, so it is cached and
 #     rebuilt only when test/build_san.sh or the pinned major changes.
 #
-# PostgreSQL 19 is beta and not in PGDG stable, so it stays a local gate.
+# PostgreSQL 19 joined the matrix when PGDG packaged 19.0 (#2574). Until then no CI
+# job ran a test on it. test_pytest_runs_where_the_suites_run.py holds the suites job
+# to every major that test/run_all_versions.sh runs by default.
 
 name: nightly deep gate
 
@@ -47,7 +49,7 @@ concurrency:
 
 jobs:
   # Full packaged suite matrix. Same suites the per-PR gate runs on 17/18, here
-  # across every packaged major so 15 and 16 are covered too.
+  # across every packaged major so 15, 16 and 19 are covered too.
   suites:
     name: suites (PG ${{ matrix.pg }}, ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }})
     runs-on: ${{ matrix.runner }}
@@ -69,9 +71,9 @@ jobs:
       # that would show it are the concurrent ones, and they need to execute, not
       # compile.
       #
-      # One major rather than four, because that defect class is a property of
+      # One major rather than five, because that defect class is a property of
       # this extension's own code rather than of a PostgreSQL version boundary,
-      # and a nightly that takes four times as long to say the same thing is a
+      # and a nightly that takes five times as long to say the same thing is a
       # nightly people start ignoring.
       matrix:
         include:
@@ -79,6 +81,7 @@ jobs:
           - { pg: '16', runner: ubuntu-latest }
           - { pg: '17', runner: ubuntu-latest }
           - { pg: '18', runner: ubuntu-latest }
+          - { pg: '19', runner: ubuntu-latest }
           - { pg: '18', runner: ubuntu-24.04-arm }
     steps:
       # fetch-depth: 2, not the default 1, because the ledger gate needs a prior
@@ -97,11 +100,11 @@ jobs:
       # THE RELEASE TAGS, FOR native_upgrade_converge'S FIXTURE ARMS (#1341). Each
       # released fixture must be byte-identical to what its tag shipped, compared by
       # blob id against `v<version>:pgcolumnar--<version>.sql`. actions/checkout
-      # fetches no tags, so these arms used to skip on every CI run. Depth 1 is
-      # enough: only the file at each tagged commit is read, and it leaves the
-      # checkout's own history as it was.
+      # fetches no tags, so these arms used to skip on every CI run. No --depth: this
+      # checkout has the full history, and a depth-1 fetch marks each tagged commit as
+      # shallow. On a tag run that commit is HEAD, so the ledger gate lost HEAD~1 (#2579).
       - name: fetch the release tags, for the fixture-blob comparisons
-        run: git fetch --depth=1 origin '+refs/tags/v1.0-alpha*:refs/tags/v1.0-alpha*'
+        run: git fetch origin '+refs/tags/v1.0-alpha*:refs/tags/v1.0-alpha*'
 
       # The packages are ~102 MB, of which ~91 MB is the LLVM toolchain that
       # postgresql-server-dev-N depends on. That download is what stalls: every
@@ -746,11 +749,8 @@ jobs:
   # corpus ran the matrix below -- so a red on 15 had no baseline anywhere, and
   # building one from scratch is what it cost when it happened.
   #
-  # THE MATRIX MATCHES `suites` ABOVE, DELIBERATELY. 15, 16, 17 and 18 is what the
-  # shell half runs here; PG 19 is in neither half of this workflow, only as a
-  # from-source BUILD in ci.yml, so matching this list keeps the two halves
-  # aligned rather than inventing a gap in the other direction. Adding 19 means
-  # adding a from-source server to this workflow, which is its own change.
+  # THE MATRIX MATCHES `suites` ABOVE, DELIBERATELY: 15 to 19 on x86_64, and 18 on
+  # aarch64. PG 19 joined both halves together (#2574).
   #
   # PR CI runs 17 and 18 of this same job. The ends of the range are what this one
   # adds, and the ends are where the gap was.
@@ -871,6 +871,7 @@ jobs:
           - { pg: '16', runner: ubuntu-latest }
           - { pg: '17', runner: ubuntu-latest }
           - { pg: '18', runner: ubuntu-latest }
+          - { pg: '19', runner: ubuntu-latest }
           - { pg: '18', runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v4

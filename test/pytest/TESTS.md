@@ -516,6 +516,7 @@ behaviour, the source of that number is named.
 - [468. test_writer_group_pin.py: a writer holds its row group's pin to commit, so a rewrite cannot retire the group between its mark and its flush](#468-test_writer_group_pinpy-a-writer-holds-its-row-groups-pin-to-commit-so-a-rewrite-cannot-retire-the-group-between-its-mark-and-its-flush)
 - [469. test_owner_analyze.py: a table's owner may analyze it and rebuild its projections](#469-test_owner_analyzepy-a-tables-owner-may-analyze-it-and-rebuild-its-projections)
 - [470. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works](#470-test_publication_all_tablespy-under-a-for-all-tables-publication-every-option-write-maintenance-verb-and-catalog-write-still-works)
+- [471. test_ci_ledger_prior.py: every job that runs the ledger gate has a prior commit](#471-test_ci_ledger_priorpy-every-job-that-runs-the-ledger-gate-has-a-prior-commit)
 
 ## 1. How to read a test in here
 
@@ -7454,7 +7455,7 @@ THE HEAP MIRROR IS WRITTEN FROM THE GENERATOR, never copied from the columnar ta
 
 The bounds against the exact answer are premises, as pg_partman's are: they state the extension's own error, and a change here that broke them would break the equalities first. That holds for the stored tdigest only since #1339 added "a tdigest stored in a columnar table comes back byte for byte": before it, nothing compared the stored digests, and a reader returning each long value as the previous one passed every tdigest check. The digests are built once into a heap table and stored from there, because a tdigest depends on the order its inputs arrive in.
 
-hll 2.19 does not build against PostgreSQL 19, so `test_hll_over_columnar` is `UNSUPPORTED_MAJOR` there and listed in `expected_unrunnable.txt`. CI installs both extensions from PGDG for 15 to 18.
+CI installs both extensions from PGDG for 15 to 19. `test_hll_over_columnar` was `UNSUPPORTED_MAJOR` on 19 while hll 2.19 did not build there. PGDG's hll 2.21 does, so a missing hll is now a missing dependency on every major (#2574).
 
 ### Every test
 
@@ -15770,12 +15771,15 @@ The property is derived, not listed. In `ci.yml` and in `nightly.yml`, every (ma
 
 Removal proof: before `nightly.yml`'s `pytest-cluster` gained the `{ pg: '18', runner: ubuntu-24.04-arm }` leg, the property arm failed with `got 'nightly.yml:18/aarch64' want 'none'`.
 
+The nightly must also cover every major the project supports (#2574). PGDG packaged PostgreSQL 19, but no CI job ran a test on it. The default list in `run_all_versions.sh` says which majors those are, so the test reads it from there. Because `pytest-cluster` must run every leg the `suites` job runs, this holds both jobs. Removal proof: before `nightly.yml` gained its 19 legs, the arm failed with `got '19' want 'none'`.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_the_reader_names_a_leg_pytest_lacks_and_what_it_cannot_read` | on fixtures: an `include:` matrix, a `pg:` list under a literal `runs-on:`, and `pg:` and `runner:` lists are each read as their (major, architecture) legs. A suites leg missing from pytest-cluster is named, and adding it names nothing. A workflow with no pytest-cluster job, one with no suites legs, and one that cannot be read are each named, not read as covered |
 | `test_pytest_cluster_runs_every_leg_the_suites_job_runs` | the property on `ci.yml` and `nightly.yml` |
+| `test_the_nightly_runs_the_suites_on_every_supported_major` | the nightly `suites` job runs, on x86_64, every major in the default list of `run_all_versions.sh`. On a fixture, an entry the reader cannot turn into a major is named. The premise is that the real list names at least five |
 
 ## 358. test_sanitizer_gate.py: the pytest sanitizer gate decides what run_san.sh decides
 
@@ -20696,6 +20700,8 @@ Five arms hold that a lock that finds its row deleted holds nothing on it (#2520
 
 One mutant survives: KEEPHANDPINS, which drops the give-back of a hand-back's pins in `pgcolumnar_deleted_give_back`. A hand-back sets `*restart` only on a key UPDATE, so the fate `follow_chain` reads for that version is an UPDATE, never a DELETE, and no arm reaches the give-back with a hand-back's pins still held. It stays as a guard.
 
+The three `merge_small_groups` arms wait before the merge (#2568). It takes only groups committed before every running snapshot, and autovacuum is on in the test cluster. An automatic ANALYZE that ran during the setup made the merge skip the groups, so the row stayed where it was and nothing waited. The setup now ends in `rf_settle()`, which waits up to 20 seconds for every older transaction and snapshot to end. Measured on PG 17 with an `ANALYZE` of another table running: 0 groups merged without the wait, 3 with it. The same holds for an open `REPEATABLE READ` snapshot and for an open transaction with an xid.
+
 No arm runs on a still-buffered row. A premise shows why: an INSERT writes its row group when its statement ends, even inside an open transaction, so no other session can wait on a buffered row.
 
 ### Every test
@@ -21128,3 +21134,19 @@ Mutants of the fix, PG 18 debug, each in its own tree with the new tests. The sa
 | `test_under_a_for_all_tables_publication[suitable_no_id]` | every catalog with a unique index on NOT NULL columns has a replica identity |
 | `test_under_a_for_all_tables_publication[no_id]` | the catalogs without one are exactly `column_extent`, `load_fingerprint` and `row_forward` |
 | `test_a_partition_of_a_pgcolumnar_parent` | a partition of a pgcolumnar parent with options takes them (PG 17+; declines on 15 and 16) |
+
+## 471. test_ci_ledger_prior.py: every job that runs the ledger gate has a prior commit
+
+Pushing the `v1.0-alpha6` tag turned both workflows red, with no suite failed (#2579). The nightly `suites` job checks out the full history, and then fetched the release tags with `--depth=1`. That marks each tagged commit as shallow. On a tag run the tagged commit is HEAD, so `HEAD~1`, the ledger gate's prior, was gone. The `suites` job in `ci.yml` named no prior, and the default needs a pull request or an upstream.
+
+The fetch is driven, not matched as text. Each job's own command is read from the workflow and run in a scratch clone whose HEAD is the tag. A clone uses `file://`, because git ignores `--depth` on a plain path.
+
+Removal proof: on the workflows before the fix, the two property tests failed with `got 'ci.yml:suites=lost nightly.yml:suites=lost'` and `got 'ci.yml:suites=unset nightly.yml:suites=parent'`.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_a_depth_one_tag_fetch_loses_the_parent_of_the_tag` | the instrument: in the scratch clone, a depth-1 tag fetch removes HEAD's parent, and the same fetch without a depth keeps it |
+| `test_each_gate_job_keeps_the_parent_of_a_tagged_head` | the tag fetch of each `suites` job, read from its workflow and run, keeps `HEAD~1`. The premise is that these two jobs are the ones that run the suite matrix |
+| `test_each_gate_job_names_the_parent_when_there_is_no_pull_request` | each `suites` job sets `PGC_LEDGER_AGAINST` to `parent` when there is no pull request |

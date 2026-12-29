@@ -24,9 +24,8 @@
 #     That is an arm, not a premise: turning the custom scan off by default reddens it
 #     (#1236: a check a repository change can redden is not a premise).
 #
-# hll 2.19 does not build against PostgreSQL 19 (FuncnameGetCandidates gained an
-# argument), so on 19 the hll arms are named skips that say so. Everywhere else a
-# missing extension FAILS (lib.sh's rule); CI installs both from PGDG.
+# A missing extension FAILS on every major (lib.sh's rule); CI installs both from
+# PGDG. The hll arms were skipped on 19 until PGDG packaged hll 2.21 for it (#2574).
 #
 # Usage:  test/approx_aggregates.sh [PG_CONFIG]
 # Written fresh for pgColumnar.
@@ -85,22 +84,7 @@ check "premise: a tdigest stored in a columnar table still answers: the union of
 	"$(within "$(q "SELECT tdigest_percentile(t, 0.99) FROM ax_td;")" "$EXACT99" 0.001)" "ok"
 
 # ---- hll --------------------------------------------------------------------
-# Listed for the PG19 skips below; each check also spells its name out, so the
-# twins can be graded by name.
-HLL_ARMS=("premise: hll is installed in this database"
-	"the hll aggregate reads through the columnar scan"
-	"hll over a columnar table builds the same sketch, byte for byte, as over heap"
-	"premise: and its estimate is within three standard errors (6.9%) of the exact distinct count"
-	"an hll stored in a columnar table comes back byte for byte"
-	"and the union of the stored sketches counts what one sketch over all rows counts")
 if [ "$(q "SELECT count(*) FROM pg_available_extensions WHERE name = 'hll';")" != 1 ]; then
-	if [ "$PGC_MAJOR" = 19 ]; then
-		for a in "${HLL_ARMS[@]}"; do
-			check_skip "$a" "SKIP  $a (hll 2.19 does not build against PostgreSQL 19)" \
-				"hll 2.19 does not build against PostgreSQL 19"
-		done
-		pgc_summary
-	fi
 	pgc_skip hll "hll is not installed for this major"
 fi
 q "CREATE EXTENSION hll;" >/dev/null
