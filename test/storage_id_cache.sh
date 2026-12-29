@@ -224,7 +224,7 @@ own_delete() {	# own_delete AM -> what each call saw, "key=value", -1 for no row
 	q "BEGIN; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
 	   SET LOCAL pgcolumnar.enable_custom_scan = off;
 	   DELETE FROM sic_own WHERE id IN (5, 6) AND sic_look(11 - id);
-	   SELECT string_agg(k || '=' || v, ' ' ORDER BY k) FROM sic_seen; COMMIT;" | grep = | tail -n 1
+	   SELECT string_agg(k || '=' || v, ' ' ORDER BY k) FROM sic_seen; COMMIT;" | grep "=" | tail -n 1
 }
 check "heap control: a lookup made by a function called per row of a DELETE does not find a row that DELETE already removed" \
 	"$(own_delete heap)" "5=-1 6=6"
