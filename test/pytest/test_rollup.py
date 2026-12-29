@@ -24,6 +24,7 @@ avg of an integer, avg of a float8), so a check of one name asserts one
 property in both twins (#1339).
 """
 
+import concurrent.futures
 import pathlib
 import re
 import threading
@@ -81,11 +82,15 @@ def _avg_gap(conn, rollup, recompute):
     # recompute has. A NULL key joins through a sentinel no row holds, so NULL keys
     # are compared too; an equality, not IS NOT DISTINCT FROM, keeps it a hash
     # join (IS NOT DISTINCT FROM ran past the statement timeout). FULL JOIN scans
-    # the recompute once instead of twice (#2581).
+    # the recompute once instead of twice; the synthetic _m marker avoids depending
+    # on a column named count, and the DISTINCT key check still catches a duplicate
+    # bucket in the rollup (#2581).
     return str(_one(conn, "SELECT coalesce(max(abs(r.avg_temp - o.avg_temp)"
                           " / greatest(abs(o.avg_temp), 1e-300)), 0) < 1e-12"
-                          " AND coalesce(bool_and(r.count IS NOT NULL AND o.count IS NOT NULL), true)"
-                          f" FROM {rollup} r FULL JOIN ({recompute}) o"
+                          " AND coalesce(bool_and(r._m IS NOT NULL AND o._m IS NOT NULL), true)"
+                          " AND count(*) = count(DISTINCT (coalesce(r.bucket, '-infinity'), coalesce(r.sensor, -1)))"
+                          f" FROM (SELECT *, 1 AS _m FROM {rollup}) r"
+                          f" FULL JOIN (SELECT *, 1 AS _m FROM ({recompute}) z) o"
                           " ON coalesce(r.bucket, '-infinity') = coalesce(o.bucket, '-infinity')"
                           " AND coalesce(r.sensor, -1) = coalesce(o.sensor, -1)"))
 
@@ -145,31 +150,29 @@ def test_rollup_phase_one(pgc_own_db, pgc_cluster, expect):
 
     # Rows committed while a refresh runs are the next refresh's.
     _load(conn, 27901, 28300, "2026-02-09 00:00:00+00")
-    out = {}
 
     def paused():
-        try:
-            with psycopg.connect(dsn, autocommit=True) as c:
-                c.execute("SET pgcolumnar.rollup_pause = on")
-                out["folded"] = c.execute("SELECT pgcolumnar.refresh_rollup('gauge_15m')").fetchone()[0]
-        except psycopg.Error as exc:
-            out["error"] = exc
-    th = threading.Thread(target=paused)
-    th.start()
-    # Wait until refresh_rollup is actually inside pg_sleep in its single EXECUTE
-    # snapshot so _load commits strictly after that snapshot, even under load (#2581).
-    for _ in range(200):
-        if _one(conn, "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'"
-                      " AND query LIKE '%refresh_rollup%' AND pid <> pg_backend_pid()") == 1:
-            break
-        if not th.is_alive():
-            break
-        time.sleep(0.05)
-    _load(conn, 28301, 28520, "2026-02-09 05:00:00+00")
-    th.join(60)
-    if "error" in out:
-        raise out["error"]
-    expect.num(out.get("folded"), 400, "the paused refresh folded what was there before it began")
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute("SET pgcolumnar.rollup_pause = on")
+            return c.execute("SELECT pgcolumnar.refresh_rollup('gauge_15m')").fetchone()[0]
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        th = pool.submit(paused)
+        # Wait until refresh_rollup is actually inside pg_sleep in its single EXECUTE
+        # snapshot so _load commits strictly after that snapshot, even under load (#2581).
+        saw_sleep = False
+        for _ in range(200):
+            if _one(conn, "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'"
+                          " AND query LIKE '%refresh_rollup%' AND pid <> pg_backend_pid()") == 1:
+                saw_sleep = True
+                break
+            if th.done():
+                break
+            time.sleep(0.05)
+        if saw_sleep:
+            _load(conn, 28301, 28520, "2026-02-09 05:00:00+00")
+        folded_paused = th.result(60)
+    expect.num(folded_paused, 400, "the paused refresh folded what was there before it began")
     expect.text(_refresh(conn), "220", "the next refresh folds the rows committed during the last one, once")
     expect.text(_matches(conn), _oracle(conn), "and after the refresh that ran beside an insert the rollup equals a full recompute")
 

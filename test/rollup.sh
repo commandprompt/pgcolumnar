@@ -79,9 +79,12 @@ exact() { q "SELECT count(*) || '|' || md5(string_agg(concat_ws(',', coalesce(bu
 avg_gap() {
 	local r="${1:-r_hourly}" o="${2:-$RECOMPUTE}"
 	q "SELECT coalesce(max(abs(r.avg_f - o.avg_f) / greatest(abs(o.avg_f), 1e-300)), 0) < 1e-12
-	   AND coalesce(bool_and(r.count IS NOT NULL AND o.count IS NOT NULL), true)
-	   FROM $r r FULL JOIN ($o) o ON coalesce(r.bucket, '-infinity') = coalesce(o.bucket, '-infinity')
-	                             AND coalesce(r.dev, -1) = coalesce(o.dev, -1);"
+	   AND coalesce(bool_and(r._m IS NOT NULL AND o._m IS NOT NULL), true)
+	   AND count(*) = count(DISTINCT (coalesce(r.bucket, '-infinity'), coalesce(r.dev, -1)))
+	   FROM (SELECT *, 1 AS _m FROM $r) r
+	   FULL JOIN (SELECT *, 1 AS _m FROM ($o) z) o
+	     ON coalesce(r.bucket, '-infinity') = coalesce(o.bucket, '-infinity')
+	    AND coalesce(r.dev, -1) = coalesce(o.dev, -1);"
 }
 # matches [ROLLUP [RECOMPUTE]], oracle [RECOMPUTE]: the exact columns and the float avg
 matches() { echo "$(exact "SELECT * FROM ${1:-r_hourly}")|$(avg_gap "${1:-r_hourly}" "${2:-$RECOMPUTE}")"; }
@@ -116,11 +119,17 @@ env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$P
 refresher=$!
 # Wait until refresh_rollup is actually inside pg_sleep in its single EXECUTE
 # snapshot so load commits strictly after that snapshot, even under load (#2581).
+# Fail closed: if PgSleep was never observed, skip the concurrent load so the
+# next refresh sees 0 instead of 300.
+_saw_sleep=0
 for _i in $(seq 1 200); do
-	[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND query LIKE '%refresh_rollup%' AND pid <> pg_backend_pid();")" = "1" ] && break
+	if [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND query LIKE '%refresh_rollup%' AND pid <> pg_backend_pid();")" = "1" ]; then
+		_saw_sleep=1
+		break
+	fi
 	sleep 0.05
 done
-load 35001 35300 "2026-03-14 06:00:00+00"
+[ "$_saw_sleep" = "1" ] && load 35001 35300 "2026-03-14 06:00:00+00"
 wait "$refresher"
 check "the paused refresh folded what was there before it began" \
 	"$(sed -n 's/^folded=//p' "$PGC_WORKDIR/paused.out")" "500"

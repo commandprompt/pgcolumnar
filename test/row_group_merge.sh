@@ -163,19 +163,29 @@ env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$P
 	-c "SET pgcolumnar.merge_hold_ms = 4000; SELECT 'CD_MERGED ' || pgcolumnar.merge_small_groups('cd');" > "$PGC_WORKDIR/cd_merge.out" 2>&1 &
 CD_MERGE=$!
 # Wait until merge_small_groups chose its runs and entered WaitLatch (#2581).
-for i in $(seq 1 200); do [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Extension' AND query LIKE '%merge_small_groups(''cd'')%' AND pid <> pg_backend_pid();")" = "1" ] && break; sleep 0.05; done
+_cd_saw_ext=0
+for i in $(seq 1 200); do
+	if [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Extension' AND query LIKE '%merge_small_groups(''cd'')%' AND pid <> pg_backend_pid();")" = "1" ]; then
+		_cd_saw_ext=1
+		break
+	fi
+	sleep 0.05
+done
 CD_FIFO="$PGC_WORKDIR/cd.in"; mkfifo "$CD_FIFO"
 env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Xq < "$CD_FIFO" > "$PGC_WORKDIR/cd.out" 2>&1 &
 CD_PID=$!; exec 9> "$CD_FIFO"
-echo "BEGIN; DELETE FROM cd WHERE id BETWEEN 100 AND 149; SELECT 'CD_HELD';" >&9
-for i in $(seq 1 100); do grep -q CD_HELD "$PGC_WORKDIR/cd.out" && break; sleep 0.1; done
-# Wait until the merge wakes from its hold and blocks on our group lock (or finishes).
-for i in $(seq 1 200); do
-	_st="$(q "SELECT coalesce(max(CASE WHEN wait_event_type = 'Lock' THEN 'lock' ELSE 'run' END), 'done') FROM pg_stat_activity WHERE query LIKE '%merge_small_groups(''cd'')%' AND pid <> pg_backend_pid();")"
-	[ "$_st" = "lock" ] || [ "$_st" = "done" ] && break
-	sleep 0.1
-done
-echo "COMMIT;" >&9; exec 9>&-; wait $CD_PID; wait $CD_MERGE
+if [ "$_cd_saw_ext" = "1" ]; then
+	echo "BEGIN; DELETE FROM cd WHERE id BETWEEN 100 AND 149; SELECT 'CD_HELD';" >&9
+	for i in $(seq 1 100); do grep -q CD_HELD "$PGC_WORKDIR/cd.out" && break; sleep 0.1; done
+	# Wait until the merge wakes from its hold and blocks on our group lock (or finishes).
+	for i in $(seq 1 200); do
+		_st="$(q "SELECT coalesce(max(CASE WHEN wait_event_type = 'Lock' THEN 'lock' ELSE 'run' END), 'done') FROM pg_stat_activity WHERE query LIKE '%merge_small_groups(''cd'')%' AND pid <> pg_backend_pid();")"
+		[ "$_st" = "lock" ] || [ "$_st" = "done" ] && break
+		sleep 0.1
+	done
+	echo "COMMIT;" >&9
+fi
+exec 9>&-; wait $CD_PID; wait $CD_MERGE
 check "premise: the DELETE ran during the merge's hold, and both finished" \
 	"$(grep -c CD_HELD "$PGC_WORKDIR/cd.out")|$(grep -c '^CD_MERGED [0-9]' "$PGC_WORKDIR/cd_merge.out")" "1|1"
 check "a DELETE that starts after the merge chose its runs is neither lost nor applied twice" \
@@ -237,19 +247,28 @@ env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$P
 	-c "SET pgcolumnar.merge_hold_ms = 4000; SELECT 'DL_MERGED ' || pgcolumnar.merge_small_groups('dl');" > "$PGC_WORKDIR/dl_merge.out" 2>&1 &
 DL_MERGE=$!
 # Wait until merge_small_groups chose both runs and entered WaitLatch (#2581).
-for i in $(seq 1 200); do [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Extension' AND query LIKE '%merge_small_groups(''dl'')%' AND pid <> pg_backend_pid();")" = "1" ] && break; sleep 0.05; done
+_dl_saw_ext=0
+for i in $(seq 1 200); do
+	if [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Extension' AND query LIKE '%merge_small_groups(''dl'')%' AND pid <> pg_backend_pid();")" = "1" ]; then
+		_dl_saw_ext=1
+		break
+	fi
+	sleep 0.05
+done
 DL_FIFO="$PGC_WORKDIR/dl.in"; mkfifo "$DL_FIFO"
 env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt -v VERBOSITY=sqlstate < "$DL_FIFO" > "$PGC_WORKDIR/dl.out" 2>&1 &
 DL_PID=$!; exec 6> "$DL_FIFO"
-echo "BEGIN; DELETE FROM dl WHERE id = 2300; SELECT count(*) FROM dl; SELECT 'DL_DELETED';" >&6
-for i in $(seq 1 100); do grep -q '^DL_DELETED' "$PGC_WORKDIR/dl.out" && break; sleep 0.1; done
-# Wait until the merge wakes from its hold and blocks on our group lock (or finishes).
-for i in $(seq 1 200); do
-	_st="$(q "SELECT coalesce(max(CASE WHEN wait_event_type = 'Lock' THEN 'lock' ELSE 'run' END), 'done') FROM pg_stat_activity WHERE query LIKE '%merge_small_groups(''dl'')%' AND pid <> pg_backend_pid();")"
-	[ "$_st" = "lock" ] || [ "$_st" = "done" ] && break
-	sleep 0.1
-done
-echo "SET LOCAL lock_timeout = '30s'; INSERT INTO dl VALUES (30000, 'x'); SELECT 'DL_INSERTED'; COMMIT;" >&6
+if [ "$_dl_saw_ext" = "1" ]; then
+	echo "BEGIN; DELETE FROM dl WHERE id = 2300; SELECT count(*) FROM dl; SELECT 'DL_DELETED';" >&6
+	for i in $(seq 1 100); do grep -q '^DL_DELETED' "$PGC_WORKDIR/dl.out" && break; sleep 0.1; done
+	# Wait until the merge wakes from its hold and blocks on our group lock (or finishes).
+	for i in $(seq 1 200); do
+		_st="$(q "SELECT coalesce(max(CASE WHEN wait_event_type = 'Lock' THEN 'lock' ELSE 'run' END), 'done') FROM pg_stat_activity WHERE query LIKE '%merge_small_groups(''dl'')%' AND pid <> pg_backend_pid();")"
+		[ "$_st" = "lock" ] || [ "$_st" = "done" ] && break
+		sleep 0.1
+	done
+	echo "SET LOCAL lock_timeout = '30s'; INSERT INTO dl VALUES (30000, 'x'); SELECT 'DL_INSERTED'; COMMIT;" >&6
+fi
 exec 6>&-; wait $DL_PID; wait $DL_MERGE
 check "premise: the writer deleted a row of the second run while the merge held" "$(grep -c '^DL_DELETED' "$PGC_WORKDIR/dl.out")" "1"
 check "a writer holding a group of the second run, then inserting, is not killed by a deadlock with the merge" \
@@ -271,8 +290,17 @@ RS_PID=$!; exec 5> "$RS_FIFO"
 echo "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 'RS_BEFORE ' || count(*) FROM rs;
       SET LOCAL pgcolumnar.merge_hold_ms = 5000; SELECT 'RS_MERGED ' || pgcolumnar.merge_small_groups('rs');" >&5
 # Wait until merge_small_groups chose candidates and entered WaitLatch (#2581).
-for i in $(seq 1 200); do [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Extension' AND query LIKE '%merge_small_groups(''rs'')%' AND pid <> pg_backend_pid();")" = "1" ] && break; sleep 0.05; done
-psql_run "DELETE FROM rs WHERE id <= 10;"
+# Fail closed: if Extension was never observed, skip the DELETE so the merge
+# does not raise 40001 and the arm fails red.
+_rs_saw_ext=0
+for i in $(seq 1 200); do
+	if [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Extension' AND query LIKE '%merge_small_groups(''rs'')%' AND pid <> pg_backend_pid();")" = "1" ]; then
+		_rs_saw_ext=1
+		break
+	fi
+	sleep 0.05
+done
+[ "$_rs_saw_ext" = "1" ] && psql_run "DELETE FROM rs WHERE id <= 10;"
 echo "ROLLBACK;" >&5; exec 5>&-; wait $RS_PID
 check "premise: the REPEATABLE READ transaction read 600 rows before the merge" "$(sed -n 's/^RS_BEFORE //p' "$PGC_WORKDIR/rs.out")" "600"
 check "a merge in a REPEATABLE READ transaction refuses with 40001 when a DELETE committed after its snapshot" \

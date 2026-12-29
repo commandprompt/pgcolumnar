@@ -161,8 +161,8 @@ check "a cursor through a projection scan declared before an INSERT does not rea
 # mid-statement, so a projection scan the statement's function starts afterwards
 # reads them, through the projection's storage and the base table's liveness.
 # The DELETE takes 2500 rows, two and a half stripes; the INSERT 1500, which
-# still flushes a stripe mid-statement and stays well inside the statement
-# timeout on PG 18 (40 s for 2500 rows there, 15 s for 1500).
+# flushes a full 1000-row stripe mid-statement. Both sample sum_rng across the
+# write rather than calling it on every row (#2581).
 for am in pgcolumnar heap; do
 	psql_run "$SET DROP TABLE IF EXISTS ssv_$am CASCADE; CREATE TABLE ssv_$am (id int, v int, c int) USING $am;
 	          INSERT INTO ssv_$am SELECT g, g, g % 500 FROM generate_series(1, 10000) g;"
