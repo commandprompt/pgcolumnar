@@ -139,12 +139,20 @@ check_text "the large arm produced three readings" \
 # negative overhead means the reading went wrong. CI once read the small scan at
 # 1880 kB against a 127828 kB floor, and the slope below came out 221 bytes an
 # entry from that alone. The checks that compare readings are then unrunnable,
-# not failed and not passed. below_floor READING -> "1" when it holds three
-# numbers and the scan is below the floor.
+# not failed and not passed.
+#
+# A LITTLE BELOW IS JITTER (#2601). The two peaks come from two backends, and each
+# rises by a few MB more or less from run to run. On PG 19 the small scan read up to
+# 2756 kB below the floor, in about 1 of 8 runs. JITTER is what the checks allow. It
+# is a size and not a share of the floor, because the claim is a slope: 5000 kB over
+# 600000 entries moves it by 9 bytes an entry at most, and the limit is 30.
+# below_floor READING -> "1" when it holds three numbers and the scan is below the
+# floor by more than that.
+JITTER=5000
 below_floor() {
 	local c s rest
 	read -r c s rest <<<"$1"
-	pgc_is_number "$c" && pgc_is_number "$s" && [ "$s" -lt "$c" ] && echo 1
+	pgc_is_number "$c" && pgc_is_number "$s" && [ $(( s + JITTER )) -lt "$c" ] && echo 1
 }
 LOW=""
 [ -n "$(below_floor "$small")" ] && LOW="$LOW small"
