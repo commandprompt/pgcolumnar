@@ -1,0 +1,235 @@
+"""A transaction's own DELETE or UPDATE does not change which other transactions'
+deletes it sees (#2609).
+
+A row group's delete marks are one delete_vector row. A flush writes this
+transaction's version of it, with the marks already stored ORed in, and those can be
+marks of a transaction that committed after this one's snapshot. Before #2609, at
+REPEATABLE READ and SERIALIZABLE, the transaction then saw that transaction's
+deletes; or, when the group already had a committed delete, it saw the older
+version and no longer its own delete.
+
+Connection a holds the transaction; connection b, autocommit, writes in between:
+  a: BEGIN at the level, and a read that takes the snapshot
+  b: deletes or updates a row of the table's one row group
+  a: deletes or updates another row of it
+  a: which of rows 205, 206, 207, 300, 476 and 900 it sees, and row 300's value
+Each arm runs on heap too, and heap's answer is the one expected.
+
+Independent of test/own_marks_snapshot.sh: same public seam (what one transaction
+sees of its own and another's writes), own database, its own connections in place
+of the shell's fifo.
+"""
+
+import psycopg
+import pytest
+
+DB = "pgc_oms"
+SEEN = ("SELECT coalesce(string_agg(id || CASE WHEN id = 300 THEN '=' || v ELSE '' END, ',' "
+        "ORDER BY id), 'none') FROM oms WHERE id IN (205, 206, 207, 300, 476, 900)")
+B_DEL = "DELETE FROM oms WHERE id BETWEEN 205 AND 207"
+A_DEL = "DELETE FROM oms WHERE id = 476"
+
+
+def _one(conn, sql):
+    row = conn.execute(sql).fetchone()
+    return row[0] if row else None
+
+
+def _arm(a, b, am, iso, pre, bsql, asql, second=False):
+    """-> what a sees after its own write, and, with second, what its next statement sees"""
+    a.execute("DROP TABLE IF EXISTS oms")
+    a.execute(f"CREATE TABLE oms (id int, v int) USING {am}")
+    a.execute("INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g")
+    if pre:
+        a.execute(pre)
+    a.execute(f"BEGIN ISOLATION LEVEL {iso}")
+    try:
+        a.execute("SELECT count(*) > 0 FROM pg_class")
+        b.execute(bsql)
+        a.execute(asql)
+        got = [_one(a, SEEN)]
+        if second:
+            got.append(_one(a, SEEN))
+        a.execute("COMMIT")
+    except psycopg.Error as e:
+        a.execute("ROLLBACK")
+        return f"ERROR {e.sqlstate}"
+    return "|".join(got)
+
+
+def _skew(a, b, am, pre):
+    """-> what became of a: "40001", or "committed". a takes its snapshot; b reads oms,
+    deletes from oms2 and commits; a reads oms2 and deletes from oms. Each read what the
+    other changed, and a's read has to notice that b wrote marks it does not see.
+
+    Three other reads would notice that and hide one that does not: the planner's, so
+    a's statements are prepared and already planned; an aggregate's, so a reads a row;
+    and one made before a has a transaction id, so a takes its id first."""
+    for t in ("oms", "oms2"):
+        a.execute(f"DROP TABLE IF EXISTS {t}")
+        a.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
+        a.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 4000) g")
+    if pre:
+        a.execute(pre)
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    a.execute("PREPARE d(int) AS DELETE FROM oms WHERE id = $1")
+    a.execute("PREPARE r AS SELECT id FROM oms2 WHERE v = 300")
+    a.execute("EXECUTE d(-1)")
+    a.execute("EXECUTE r")
+    a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    a.execute("SELECT pg_current_xact_id()")
+    b.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    b.execute("SELECT id FROM oms WHERE v = 476")
+    b.execute("DELETE FROM oms2 WHERE id = 300")
+    b.execute("COMMIT")
+    try:
+        a.execute("EXECUTE r")
+        a.execute("EXECUTE d(476)")
+        a.execute("COMMIT")
+        got = "committed"
+    except psycopg.Error as e:
+        got = e.sqlstate
+        a.execute("ROLLBACK")
+    a.execute("DEALLOCATE d")
+    a.execute("DEALLOCATE r")
+    return got
+
+
+def _insert_skew(a, b, am):
+    """-> what became of a: "40001", or "committed". One table, and a's own write is an
+    INSERT: b counts the rows, deletes one and commits; a inserts a row, which b did
+    not count, and reads a range that b's delete is in."""
+    a.execute("DROP TABLE IF EXISTS oms")
+    a.execute(f"CREATE TABLE oms (id int, v int) USING {am}")
+    a.execute("INSERT INTO oms SELECT g, 1 FROM generate_series(1, 4000) g")
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    a.execute("PREPARE r AS SELECT sum(v) FROM oms WHERE id BETWEEN 1 AND 50")
+    a.execute("EXECUTE r")
+    a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    a.execute("SELECT count(*) > 0 FROM pg_class")
+    b.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    b.execute("SELECT count(*) FROM oms")
+    b.execute("DELETE FROM oms WHERE id = 5")
+    b.execute("COMMIT")
+    try:
+        a.execute("INSERT INTO oms VALUES (9999, 1)")
+        a.execute("EXECUTE r")
+        a.execute("COMMIT")
+        got = "committed"
+    except psycopg.Error as e:
+        got = e.sqlstate
+        a.execute("ROLLBACK")
+    a.execute("DEALLOCATE r")
+    return got
+
+
+@pytest.fixture(scope="module")
+def oms(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+        conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        conn.execute(f"CREATE DATABASE {DB}")
+    log = pgc_cluster.datadir / "server.log"
+    crashes = log.read_text(errors="replace").count("terminated by signal")
+    r = {}
+    try:
+        dsn = pgc_cluster.dsn(dbname=DB)
+        with psycopg.connect(dsn, autocommit=True) as a, psycopg.connect(dsn, autocommit=True) as b:
+            a.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+            for am in ("heap", "pgcolumnar"):
+                r[f"rr {am}"] = _arm(a, b, am, "REPEATABLE READ", None, B_DEL, A_DEL)
+                r[f"ser {am}"] = _arm(a, b, am, "SERIALIZABLE", None, B_DEL, A_DEL)
+                r[f"pre {am}"] = _arm(a, b, am, "REPEATABLE READ",
+                                      "DELETE FROM oms WHERE id = 900", B_DEL, A_DEL)
+                r[f"update {am}"] = _arm(a, b, am, "REPEATABLE READ", None, B_DEL,
+                                         "UPDATE oms SET v = v + 1 WHERE id = 476")
+                r[f"other update {am}"] = _arm(a, b, am, "REPEATABLE READ", None,
+                                               "UPDATE oms SET v = v + 1000 WHERE id = 300", A_DEL)
+                r[f"rc {am}"] = _arm(a, b, am, "READ COMMITTED",
+                                     "DELETE FROM oms WHERE id = 900", B_DEL, A_DEL, second=True)
+                _arm(a, b, am, "REPEATABLE READ", None, B_DEL, A_DEL)
+                r[f"after {am}"] = _one(b, SEEN)
+                r[f"skew {am}"] = _skew(a, b, am, None)
+                r[f"skew marked {am}"] = _skew(a, b, am, "DELETE FROM oms2 WHERE id = 900")
+                r[f"insert skew {am}"] = _insert_skew(a, b, am)
+            # 400 of 4000 rows deleted and committed, 200 more by this transaction: 15%.
+            # Counting the committed marks again in its own version would give 25%.
+            a.execute("DROP TABLE oms")
+            a.execute("CREATE TABLE oms (id int, v int) USING pgcolumnar")
+            a.execute("INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g")
+            a.execute("DELETE FROM oms WHERE id <= 400")
+            a.execute("BEGIN")
+            a.execute("DELETE FROM oms WHERE id BETWEEN 401 AND 600")
+            r["rewritten"] = tuple(_one(a, f"SELECT pgcolumnar.compact_rewrite('oms', {f})")
+                                   for f in (0.20, 0.12))
+            a.execute("COMMIT")
+        r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+            conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+
+
+CASES = [
+    ("rr", "205,206,207,300=300,900",
+     "at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot"),
+    ("ser", "205,206,207,300=300,900",
+     "at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot"),
+    ("pre", "205,206,207,300=300",
+     "at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete"),
+    ("update", "205,206,207,300=300,476,900",
+     "at REPEATABLE READ a transaction's own UPDATE does not show it a delete committed after its snapshot"),
+    ("other update", "205,206,207,300=300,900",
+     "at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot"),
+    ("rc", "300=300|300=300",
+     "at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it"),
+    ("after", "300=300,900",
+     "after COMMIT another session sees both transactions' deletes"),
+    ("skew", "40001",
+     "at SERIALIZABLE a write skew over two tables fails with 40001"),
+    ("skew marked", "40001",
+     "at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
+    ("insert skew", "40001",
+     "at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot"),
+]
+
+HEAP_CASES = [
+    ("rr", "205,206,207,300=300,900",
+     "heap control: at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot"),
+    ("ser", "205,206,207,300=300,900",
+     "heap control: at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot"),
+    ("pre", "205,206,207,300=300",
+     "heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete"),
+    ("update", "205,206,207,300=300,476,900",
+     "heap control: at REPEATABLE READ a transaction's own UPDATE does not show it a delete committed after its snapshot"),
+    ("other update", "205,206,207,300=300,900",
+     "heap control: at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot"),
+    ("rc", "300=300|300=300",
+     "heap control: at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it"),
+    ("after", "300=300,900",
+     "heap control: after COMMIT another session sees both transactions' deletes"),
+    ("skew", "40001",
+     "heap control: at SERIALIZABLE a write skew over two tables fails with 40001"),
+    ("skew marked", "40001",
+     "heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
+    ("insert skew", "40001",
+     "heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot"),
+]
+
+
+@pytest.mark.parametrize("key,want,name", HEAP_CASES, ids=[c[0].replace(" ", "_") for c in HEAP_CASES])
+def test_own_marks_heap(oms, expect, key, want, name):
+    expect.text(oms[f"{key} heap"], want, name)
+
+
+@pytest.mark.parametrize("key,want,name", CASES, ids=[c[0].replace(" ", "_") for c in CASES])
+def test_own_marks(oms, expect, key, want, name):
+    expect.text(oms[f"{key} pgcolumnar"], want, name)
+
+
+def test_own_marks_compact_rewrite_count(oms, expect):
+    expect.text("at 20%: {}|at 12%: {}|".format(*oms["rewritten"]), "at 20%: 0|at 12%: 1|",
+                "compact_rewrite counts the committed deletes and the transaction's own once each")
+
+
+def test_own_marks_no_crash(oms, expect):
+    expect.num(oms["crashes"], 0, "no backend was terminated by a signal")
