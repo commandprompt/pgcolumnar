@@ -57,6 +57,44 @@ def _arm(a, b, am, iso, pre, bsql, asql, second=False):
     return "|".join(got)
 
 
+def _skew(a, b, am, pre):
+    """-> what became of a: "40001", or "committed". a takes its snapshot; b reads oms,
+    deletes from oms2 and commits; a reads oms2 and deletes from oms. Each read what the
+    other changed, and a's read has to notice that b wrote marks it does not see.
+
+    Three other reads would notice that and hide one that does not: the planner's, so
+    a's statements are prepared and already planned; an aggregate's, so a reads a row;
+    and one made before a has a transaction id, so a takes its id first."""
+    for t in ("oms", "oms2"):
+        a.execute(f"DROP TABLE IF EXISTS {t}")
+        a.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
+        a.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 4000) g")
+    if pre:
+        a.execute(pre)
+    a.execute("SET plan_cache_mode = force_generic_plan")
+    a.execute("PREPARE d(int) AS DELETE FROM oms WHERE id = $1")
+    a.execute("PREPARE r AS SELECT id FROM oms2 WHERE v = 300")
+    a.execute("EXECUTE d(-1)")
+    a.execute("EXECUTE r")
+    a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    a.execute("SELECT pg_current_xact_id()")
+    b.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    b.execute("SELECT id FROM oms WHERE v = 476")
+    b.execute("DELETE FROM oms2 WHERE id = 300")
+    b.execute("COMMIT")
+    try:
+        a.execute("EXECUTE r")
+        a.execute("EXECUTE d(476)")
+        a.execute("COMMIT")
+        got = "committed"
+    except psycopg.Error as e:
+        got = e.sqlstate
+        a.execute("ROLLBACK")
+    a.execute("DEALLOCATE d")
+    a.execute("DEALLOCATE r")
+    return got
+
+
 @pytest.fixture(scope="module")
 def oms(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -82,6 +120,8 @@ def oms(pgc_cluster):
                                      "DELETE FROM oms WHERE id = 900", B_DEL, A_DEL, second=True)
                 _arm(a, b, am, "REPEATABLE READ", None, B_DEL, A_DEL)
                 r[f"after {am}"] = _one(b, SEEN)
+                r[f"skew {am}"] = _skew(a, b, am, None)
+                r[f"skew marked {am}"] = _skew(a, b, am, "DELETE FROM oms2 WHERE id = 900")
             # 400 of 4000 rows deleted and committed, 200 more by this transaction: 15%.
             # Counting the committed marks again in its own version would give 25%.
             a.execute("DROP TABLE oms")
@@ -115,6 +155,10 @@ CASES = [
      "at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it"),
     ("after", "300=300,900",
      "after COMMIT another session sees both transactions' deletes"),
+    ("skew", "40001",
+     "at SERIALIZABLE a write skew over two tables fails with 40001"),
+    ("skew marked", "40001",
+     "at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
 ]
 
 HEAP_CASES = [
@@ -132,6 +176,10 @@ HEAP_CASES = [
      "heap control: at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it"),
     ("after", "300=300,900",
      "heap control: after COMMIT another session sees both transactions' deletes"),
+    ("skew", "40001",
+     "heap control: at SERIALIZABLE a write skew over two tables fails with 40001"),
+    ("skew marked", "40001",
+     "heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
 ]
 
 

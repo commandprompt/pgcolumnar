@@ -139,6 +139,34 @@ check "$NAME" "$(q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int, v int) U
 	SELECT 'at 12%: ' || pgcolumnar.compact_rewrite('oms', 0.12); COMMIT;" | grep '^at' | tr '\n' '|')" \
 	"at 20%: 0|at 12%: 1|"
 
+# 8. SERIALIZABLE write skew. A takes its snapshot. B reads oms, deletes from oms2
+#    and commits. A then reads oms2 and deletes from oms. Each read what the other
+#    changed, so A must fail. Its read of oms2 has to notice that B wrote marks it
+#    does not see. Three other reads would notice that and hide one that does not:
+#    the planner's, so A's statements are prepared and already planned; an
+#    aggregate's, so A reads a row; and one made before A has a transaction id, so A
+#    takes its id first.
+skew() {	# skew AM PRE -> what became of A: "40001", or "committed"
+	local m
+	q "DROP TABLE IF EXISTS oms, oms2; CREATE TABLE oms (id int, v int) USING $1; CREATE TABLE oms2 (id int, v int) USING $1;
+	   INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g; INSERT INTO oms2 SELECT g, g FROM generate_series(1, 4000) g; $2" >/dev/null
+	send "SET plan_cache_mode = force_generic_plan; PREPARE d(int) AS DELETE FROM oms WHERE id = \$1;"
+	send "PREPARE r AS SELECT id FROM oms2 WHERE v = 300; EXECUTE d(-1); EXECUTE r;"
+	send "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT pg_current_xact_id() \\g /dev/null"
+	sync || return
+	q "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT id FROM oms WHERE v = 476; DELETE FROM oms2 WHERE id = 300; COMMIT;" >/dev/null
+	m=$MARK
+	send "EXECUTE r; EXECUTE d(476); COMMIT; DEALLOCATE d; DEALLOCATE r;"
+	sync || return
+	since "$m" | grep -o 40001 || echo committed
+}
+for am in heap pgcolumnar; do
+	[ $am = heap ] && c="heap control: " || c=""
+	check "${c}at SERIALIZABLE a write skew over two tables fails with 40001" "$(skew $am "")" "40001"
+	check "${c}at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete" \
+		"$(skew $am "DELETE FROM oms2 WHERE id = 900")" "40001"
+done
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

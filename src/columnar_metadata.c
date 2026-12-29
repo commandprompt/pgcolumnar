@@ -1887,6 +1887,21 @@ dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
 	DeleteVectorMetadata *base = NULL;
 	bool		ownMerged = false;
 
+	/*
+	 * At SERIALIZABLE, a read must also notice marks a concurrent transaction
+	 * wrote and this snapshot does not see, and leave the predicate locks that
+	 * let a later writer notice the read. PostgreSQL does both only for an MVCC
+	 * snapshot, not for SnapshotAny. So read once as any other reader does, for
+	 * those checks alone.
+	 */
+	if (IsolationIsSerializable())
+	{
+		scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
+		while (HeapTupleIsValid(systable_getnext(scan)))
+			;
+		systable_endscan(scan);
+	}
+
 	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
