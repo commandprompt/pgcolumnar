@@ -1026,6 +1026,9 @@ PgColumnarFlushDeleteVectorForRelid(Oid relid)
  *		writes several, such as partitions, left the marks of the earlier ones
  *		in the table. They kept it full, and every later row flushed alone
  *		(#2619).
+ *
+ *		Not those of an enclosing statement: its marks would be written and kept
+ *		(delete_vector_flush_under), which frees no place now.
  */
 void
 PgColumnarFlushDeleteVectorsForRoom(void)
@@ -1034,7 +1037,12 @@ PgColumnarFlushDeleteVectorsForRoom(void)
 	ListCell   *lc;
 
 	foreach(lc, PgColumnarDeleteVectorBuffers)
-		delete_vector_flush_under((DeleteVectorBuffer *) lfirst(lc), current);
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		if (buf->subid == current)
+			delete_vector_flush_under(buf, current);
+	}
 }
 
 /*
@@ -1142,6 +1150,8 @@ PgColumnarDeleteVectorPromoteSubXact(SubTransactionId subid, SubTransactionId pa
 		{
 			if (parent == buf->subid)
 			{
+				/* no later flush would free their places (#2626 review) */
+				PgColumnarRowMarkFlushed(buf->storageId, buf->subid);
 				delete_vector_reset_buffer(buf);
 				buf->flushedUnder = InvalidSubTransactionId;
 			}
