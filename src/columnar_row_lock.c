@@ -12,10 +12,11 @@
  * row is duplicated and one update is lost. A heap serializes this transparently.
  *
  * The serialization happens at delete-vector FLUSH time, not per row in the
- * table-AM callbacks, so the row-identity locks can be acquired in a single
- * sorted batch. Sorting orders one flush only, though, and a transaction
- * flushes more than once, so a flush takes no bucket it would have to wait for
- * (#2184); the chunk-group locks, taken first, do the waiting.
+ * table-AM callbacks, so the row-identity locks can be acquired in one batch,
+ * each bucket once (#2587). A transaction flushes more than once, so no order
+ * within one flush would prevent a deadlock, and a flush takes no bucket it
+ * would have to wait for (#2184); the chunk-group locks, taken first, do the
+ * waiting.
  *
  * The flow, gated by pgcolumnar.enable_row_update_lock:
  *   1. PgColumnarRowWriteConflict, called by pgcolumnar_tuple_update and
@@ -26,8 +27,8 @@
  *      fix independent of concurrency.
  *   2. PgColumnarSerializeFlushRows, called from delete_vector_flush_buffer before
  *      the delete-vector upsert and after the flush has taken the chunk-group lock
- *      of every group it marks, sorts the flushed rows by lock key, takes each
- *      one's transaction-scoped advisory lock if it is free (held to commit), then
+ *      of every group it marks, takes the transaction-scoped advisory lock of each
+ *      flushed row's bucket if it is free (held to commit), then
  *      re-reads the LATEST committed state (GetLatestSnapshot, not the caller
  *      snapshot, which PgColumnarCatalogSnapshot only copies) and raises a
  *      retryable serialization_failure if any of these rows was committed-deleted
@@ -244,7 +245,7 @@ row_identity_lock_key(uint64 storageId, uint64 rowNumber)
  *		must not proceed; then *result is TM_SelfModified and tmfd is filled.
  *		Returns false when the write may proceed. The row-identity locking and the
  *		committed-conflict check happen later, in PgColumnarSerializeFlushRows at
- *		flush time, so they can be taken in one sorted batch.
+ *		flush time, so they can be taken in one batch.
  */
 bool
 PgColumnarRowWriteConflict(Relation rel, ItemPointer otid, CommandId cid,
@@ -271,37 +272,6 @@ PgColumnarRowWriteConflict(Relation rel, ItemPointer otid, CommandId cid,
 	}
 
 	return false;
-}
-
-/*
- * one { lock bucket, row number } pair. Sorted by BUCKET, which is the actual
- * lock resource (SET_LOCKTAG_ADVISORY takes the bucket, not the raw key). Sorting
- * by the raw key would not order the buckets consistently, because bucket =
- * key % numBuckets and modulo is not order-preserving, so two transactions could
- * take the same two buckets in opposite order and deadlock. Ordering by the bucket
- * makes every transaction acquire shared buckets ascending, so no cycle forms.
- */
-typedef struct RowLockEntry
-{
-	uint32		bucket;
-	uint64		rowNumber;
-} RowLockEntry;
-
-static int
-rowlockentry_cmp(const void *a, const void *b)
-{
-	const RowLockEntry *ra = (const RowLockEntry *) a;
-	const RowLockEntry *rb = (const RowLockEntry *) b;
-
-	if (ra->bucket < rb->bucket)
-		return -1;
-	if (ra->bucket > rb->bucket)
-		return 1;
-	if (ra->rowNumber < rb->rowNumber)
-		return -1;
-	if (ra->rowNumber > rb->rowNumber)
-		return 1;
-	return 0;
 }
 
 /* a committed row group plus its merged delete mask, for the batch conflict check */
@@ -362,8 +332,8 @@ committedgroup_cmp(const void *a, const void *b)
  * PgColumnarSerializeFlushRows
  *		Serialize the rows about to be flushed as deleted (the delete half of every
  *		UPDATE and every DELETE in this flush) against concurrent writers of the
- *		same rows. Take each row's transaction-scoped advisory lock, in sorted
- *		bucket order, where it is free, then raise a retryable
+ *		same rows. Take the transaction-scoped advisory lock of each row's
+ *		bucket, once, where it is free, then raise a retryable
  *		serialization_failure if any of these rows was committed-deleted by
  *		another transaction. Called from delete_vector_flush_buffer before the
  *		delete-vector upsert and after it has taken the chunk-group lock of every
@@ -375,7 +345,7 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 {
 	MemoryContext tmp;
 	MemoryContext old;
-	RowLockEntry *ents;
+	uint8	   *seen;
 	uint32		numBuckets;
 	Snapshot	meta;
 	List	   *rgList;
@@ -394,40 +364,35 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 	old = MemoryContextSwitchTo(tmp);
 
 	/*
-	 * Compute each row's bucket (the actual lock resource) and sort by it, so the
-	 * whole batch, and every other transaction's batch, acquires shared buckets in
-	 * the same ascending order.
-	 */
-	numBuckets = (uint32) Max(1, pgcolumnar_row_lock_buckets);
-	ents = (RowLockEntry *) palloc(sizeof(RowLockEntry) * nrows);
-	for (i = 0; i < nrows; i++)
-	{
-		uint64		key = row_identity_lock_key(storageId, rows[i]);
-
-		ents[i].bucket = (uint32) (key % numBuckets);
-		ents[i].rowNumber = rows[i];
-	}
-	qsort(ents, nrows, sizeof(RowLockEntry), rowlockentry_cmp);
-
-	/*
 	 * Take each bucket only if it is free, and never wait for one (#2184). A
 	 * transaction flushes more than once (a DELETE, then an UPDATE), and each
-	 * flush's buckets are held to commit, so sorting orders one batch only. Two
-	 * transactions whose rows do not overlap still share buckets, and waiting
-	 * here let the second flush of each wait for a bucket the other's first
-	 * flush held: deadlock_detected between writers of unrelated rows
-	 * (concurrent_diff). Nothing needs this wait: the caller already holds the
-	 * chunk-group lock of every row's group, so a writer of these rows has
-	 * committed and the read below sees it. A bucket taken here is what an
-	 * UPDATE's PgColumnarSerializeRowNow waits on.
+	 * flush's buckets are held to commit. Two transactions whose rows do not
+	 * overlap still share buckets, and waiting here let the second flush of each
+	 * wait for a bucket the other's first flush held: deadlock_detected between
+	 * writers of unrelated rows (concurrent_diff). Nothing needs this wait: the
+	 * caller already holds the chunk-group lock of every row's group, so a writer
+	 * of these rows has committed and the read below sees it. A bucket taken here
+	 * is what an UPDATE's PgColumnarSerializeRowNow waits on.
+	 *
+	 * The order does not matter, because nothing here waits for a bucket: the
+	 * batch is not sorted, and `seen` asks the lock manager for each bucket once.
+	 * A bulk DELETE has far more rows than there are buckets, and the sort and a
+	 * lock call per row were a quarter of its time (#2587).
 	 */
+	numBuckets = (uint32) Max(1, pgcolumnar_row_lock_buckets);
+	seen = (uint8 *) palloc0(numBuckets / 8 + 1);
 	for (i = 0; i < nrows; i++)
 	{
+		uint32		bucket = (uint32) (row_identity_lock_key(storageId, rows[i]) %
+									   numBuckets);
 		LOCKTAG		tag;
 
-		/* a repeated bucket is already held; LockAcquire makes it a no-op */
+		if (seen[bucket >> 3] & (1 << (bucket & 7)))
+			continue;
+		seen[bucket >> 3] |= (uint8) (1 << (bucket & 7));
+
 		SET_LOCKTAG_ADVISORY(tag, MyDatabaseId,
-							 (uint32) storageId, ents[i].bucket,
+							 (uint32) storageId, bucket,
 							 PGCOLUMNAR_LOCKCLASS_ROW_IDENTITY);
 
 		/*
@@ -489,7 +454,7 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 
 	for (i = 0; i < nrows; i++)
 	{
-		if (committed_deleted_in(groups, ngroups, ents[i].rowNumber))
+		if (committed_deleted_in(groups, ngroups, rows[i]))
 		{
 			conflict = true;
 			break;
@@ -523,7 +488,7 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
  *		promises 40001 and says the serialization "needs no unique index".
  *
  *		Called only for a relation with a unique index, so a table without one
- *		keeps the batched, sorted acquisition at flush. The flush still runs and
+ *		keeps the batched acquisition at flush. The flush still runs and
  *		re-takes this lock, which the lock manager makes a no-op. Taking locks in
  *		row order during the statement can deadlock two multi-row UPDATEs that
  *		reach shared rows in opposite orders (40P01, also retryable), as heap can.

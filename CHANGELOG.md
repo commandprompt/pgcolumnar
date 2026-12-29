@@ -885,6 +885,10 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- A bulk `DELETE` is about 24% faster (#2587). When a statement wrote out its
+  deleted rows, it sorted them all and asked the lock manager once per row for at
+  most `pgcolumnar.row_lock_buckets` locks. It now asks once per lock, and does
+  not sort. An `UPDATE` writes out its old rows the same way.
 - The docs are checked against the code for `1.0-alpha6`. About 400 claims were run or
   read against the source, and some 60 were corrected. The largest corrections: a columnar
   table can receive replicated updates and deletes, a waiting `UPDATE` at `READ
