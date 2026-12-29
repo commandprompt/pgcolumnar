@@ -281,7 +281,38 @@ typedef struct CommittedGroup
 	uint64		rowCount;
 	char	   *mask;
 	uint32		maskLen;
+	uint64		groupNumber;
+	bool		loaded;			/* mask was read */
 } CommittedGroup;
+
+/*
+ * Read one group's committed delete masks into g->mask, when the first flushed row
+ * in it is tested. Reading every group's made each one-row UPDATE cost more as the
+ * table got more groups (#2599).
+ */
+static void
+committed_mask_load(uint64 storageId, Snapshot meta, CommittedGroup *g)
+{
+	uint32		want = (uint32) ((g->rowCount + 7) / 8);
+	ListCell   *mc;
+
+	g->loaded = true;
+	foreach(mc, PgColumnarReadDeleteVectorList(storageId, g->groupNumber, meta))
+	{
+		DeleteVectorMetadata *rm = (DeleteVectorMetadata *) lfirst(mc);
+		uint32		b;
+
+		if (rm->bitmap == NULL || rm->bitmapLen == 0)
+			continue;
+		if (g->mask == NULL)
+		{
+			g->mask = (char *) palloc0(want > 0 ? want : 1);
+			g->maskLen = want;
+		}
+		for (b = 0; b < rm->bitmapLen && b < want; b++)
+			g->mask[b] |= rm->bitmap[b];
+	}
+}
 
 /*
  * committed_deleted_in
@@ -290,7 +321,8 @@ typedef struct CommittedGroup
  *		a missing group is not a conflict (left to Phase F3b / read-your-writes).
  */
 static bool
-committed_deleted_in(CommittedGroup *groups, int ngroups, uint64 rowNumber)
+committed_deleted_in(uint64 storageId, Snapshot meta, CommittedGroup *groups,
+					 int ngroups, uint64 rowNumber)
 {
 	int			lo = 0;
 	int			hi = ngroups - 1;
@@ -308,6 +340,8 @@ committed_deleted_in(CommittedGroup *groups, int ngroups, uint64 rowNumber)
 		{
 			uint64		bit = rowNumber - g->firstRowNumber;
 
+			if (!g->loaded)
+				committed_mask_load(storageId, meta, g);
 			return (g->mask != NULL && (bit >> 3) < g->maskLen &&
 					(g->mask[bit >> 3] & (1 << (bit & 7))) != 0);
 		}
@@ -411,8 +445,8 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 	}
 
 	/*
-	 * With the locks held, read the latest committed groups and delete masks once,
-	 * then classify every flushed row against them. GetLatestSnapshot (pushed
+	 * With the locks held, read the latest committed groups once, and the delete
+	 * masks of the groups the flushed rows are in, then classify every row against them. GetLatestSnapshot (pushed
 	 * active, as PG18 asserts for a catalog scan) sees a delete a concurrent
 	 * transaction committed after our own snapshot; our own not-yet-flushed deletes
 	 * are in the buffer, not this committed view, so they are not self-conflicts.
@@ -427,29 +461,10 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 	foreach(lc, rgList)
 	{
 		NativeRowGroupMetadata *rg = (NativeRowGroupMetadata *) lfirst(lc);
-		List	   *maskList = PgColumnarReadDeleteVectorList(storageId,
-															  rg->groupNumber,
-															  meta);
-		uint32		want = (uint32) ((rg->rowCount + 7) / 8);
-		ListCell   *mc;
 
+		groups[i].groupNumber = rg->groupNumber;
 		groups[i].firstRowNumber = rg->firstRowNumber;
 		groups[i].rowCount = rg->rowCount;
-		foreach(mc, maskList)
-		{
-			DeleteVectorMetadata *rm = (DeleteVectorMetadata *) lfirst(mc);
-			uint32		b;
-
-			if (rm->bitmap == NULL || rm->bitmapLen == 0)
-				continue;
-			if (groups[i].mask == NULL)
-			{
-				groups[i].mask = (char *) palloc0(want > 0 ? want : 1);
-				groups[i].maskLen = want;
-			}
-			for (b = 0; b < rm->bitmapLen && b < want; b++)
-				groups[i].mask[b] |= rm->bitmap[b];
-		}
 		i++;
 	}
 	if (ngroups > 1)
@@ -457,7 +472,7 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 
 	for (i = 0; i < nrows; i++)
 	{
-		if (committed_deleted_in(groups, ngroups, rows[i]))
+		if (committed_deleted_in(storageId, meta, groups, ngroups, rows[i]))
 		{
 			conflict = true;
 			break;

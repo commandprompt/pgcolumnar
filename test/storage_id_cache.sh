@@ -180,6 +180,21 @@ echo "-- row-group and delete record index scans for a 1000-row UPDATE: $scans"
 check "a 1000-row UPDATE of a table with a primary key scans the row-group and delete record indexes fewer than 100 times" \
 	"$(q "SELECT count(*) FROM sic_pk WHERE v = 1")|$([ -n "$scans" ] && [ "$scans" -gt 0 ] && [ "$scans" -lt 100 ] && echo under || echo "scans: ${scans:-none}")" "1000|under"
 
+# ---- 7. a one-row UPDATE reads one group's delete record, not every group's (#2599) ---
+# The flush tests its rows against the marks other transactions committed. It read the
+# record of every group first, so each one-row UPDATE cost more as the table got more
+# groups. The premise is the group count.
+q "DROP TABLE IF EXISTS sic_groups; CREATE TABLE sic_groups (id int PRIMARY KEY, v int) USING pgcolumnar;
+   SELECT pgcolumnar.set_options('sic_groups', stripe_row_limit => 1000);
+   INSERT INTO sic_groups SELECT g, 0 FROM generate_series(1, 100000) g;" >/dev/null
+groups="$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('sic_groups')")"
+scans="$(q "BEGIN; SET LOCAL enable_seqscan = off; SET LOCAL pgcolumnar.enable_custom_scan = off;
+            UPDATE sic_groups SET v = 1 WHERE id = 500;
+            SELECT pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass); COMMIT;" | grep -E '^[0-9]+$' | tail -n 1)"
+echo "-- delete record index scans for a one-row UPDATE of $groups groups: $scans"
+check "a one-row UPDATE of a table with 100 row groups scans the delete record index fewer than 20 times" \
+	"$groups|$(q "SELECT count(*) FROM sic_groups WHERE v = 1")|$([ -n "$scans" ] && [ "$scans" -gt 0 ] && [ "$scans" -lt 20 ] && echo under || echo "scans: ${scans:-none}")" "100|1|under"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

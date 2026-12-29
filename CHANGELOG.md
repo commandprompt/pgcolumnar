@@ -885,6 +885,10 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- A one-row `UPDATE` or `DELETE` no longer reads the delete record of every row group
+  in the table (#2599). Each one-row `UPDATE` adds a row group, so a run of them got
+  slower and slower. After 2,400 of them through the primary key, the next 800 took
+  6.1 s and now take 3.3 s.
 - Bulk `UPDATE` and `DELETE` statements that run at the same time no longer hold
   each other back (#2597). With 16 sessions, each writing 100,000 rows of its own
   table, the deletes took 11.8 s and now take 0.33 s. The updates took 16.0 s and now

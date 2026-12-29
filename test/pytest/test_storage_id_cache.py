@@ -143,6 +143,19 @@ def sic(pgc_cluster):
                 a.execute("UPDATE sicp_pk SET v = 1 WHERE id <= 1000")
                 r["scans"] = _one(a, scans) - before
             r["updated"] = _one(a, "SELECT count(*) FROM sicp_pk WHERE v = 1")
+            a.execute("CREATE TABLE sicp_groups (id int PRIMARY KEY, v int) USING pgcolumnar")
+            a.execute("SELECT pgcolumnar.set_options('sicp_groups', stripe_row_limit => 1000)")
+            a.execute("INSERT INTO sicp_groups SELECT g, 0 FROM generate_series(1, 100000) g")
+            r["groups"] = _one(a, "SELECT count(*) FROM pgcolumnar.row_group "
+                                  "WHERE storage_id = pgcolumnar.get_storage_id('sicp_groups')")
+            with a.transaction():
+                a.execute("SET LOCAL enable_seqscan = off")
+                a.execute("SET LOCAL pgcolumnar.enable_custom_scan = off")
+                marks = "SELECT pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass)"
+                before = _one(a, marks)
+                a.execute("UPDATE sicp_groups SET v = 1 WHERE id = 500")
+                r["one_scans"] = _one(a, marks) - before
+            r["one_updated"] = _one(a, "SELECT count(*) FROM sicp_groups WHERE v = 1")
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -222,6 +235,14 @@ def test_pk_update_reads_no_catalog_per_row(sic, expect):
     under = "under" if scans is not None and 0 < scans < 100 else f"scans: {scans}"
     expect.text(f"{sic['updated']}|{under}", "1000|under",
                 "a 1000-row UPDATE of a table with a primary key scans the row-group and delete record indexes fewer than 100 times")
+
+
+def test_one_row_update_reads_one_groups_marks(sic, expect):
+    scans = sic["one_scans"]
+    print(f"-- delete record index scans for a one-row UPDATE of {sic['groups']} groups: {scans}")
+    under = "under" if scans is not None and 0 < scans < 20 else f"scans: {scans}"
+    expect.text(f"{sic['groups']}|{sic['one_updated']}|{under}", "100|1|under",
+                "a one-row UPDATE of a table with 100 row groups scans the delete record index fewer than 20 times")
 
 
 def test_storage_id_cache_no_crash(sic, expect):
