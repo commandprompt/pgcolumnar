@@ -449,7 +449,9 @@ role calls it. A superuser may call it on any table. See
 ### pgcolumnar.row_lock_mark_usage() and pgcolumnar.row_lock_holder_usage()
 
 Report how full the two shared tables of row locks are. `row_lock_mark_usage` returns
-`entries_in_use` and `overflow_flushes`, against `pgcolumnar.row_lock_marks`.
+`entries_in_use` and `overflow_flushes`, against `pgcolumnar.row_lock_marks`. A session that
+is writing takes places in the table in batches, so `entries_in_use` can count up to
+64 more for each such session.
 `row_lock_holder_usage` returns `relations_counted`, `overflow`, `fast_writes` and
 `prepared_entries`, against `pgcolumnar.row_lock_count_entries`. If `overflow_flushes`
 or `overflow` rises, raise that setting and restart the server.

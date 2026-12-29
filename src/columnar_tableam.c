@@ -4005,6 +4005,43 @@ static struct
 	MemoryContext cx;
 }			write_live_memo;
 
+/* snapshots pgcolumnar_write_live took in this backend, for the tests (#2597) */
+static uint64 write_live_snapshots = 0;
+
+uint64
+PgColumnarWriteLiveSnapshots(void)
+{
+	return write_live_snapshots;
+}
+
+/*
+ * pgcolumnar_completion_count
+ *		How many transactions with an xid have ended, as GetLatestSnapshot would
+ *		report it, without taking ProcArrayLock: writers ask once or twice per
+ *		row, and the shared lock alone held concurrent writers back (#2597).
+ *
+ *		The count moves under that lock, held exclusively, before the ended
+ *		transaction's callbacks run and its locks go. So whoever saw its mark or
+ *		its lock gone reads the new count here. One read before the count moves is
+ *		a snapshot taken before that transaction ended. The barrier keeps the read
+ *		after the caller's own publish. A 32-bit machine could read half of the
+ *		count, so it asks for the snapshot.
+ */
+static inline uint64
+pgcolumnar_completion_count(void)
+{
+#if SIZEOF_VOID_P < 8
+	return GetLatestSnapshot()->snapXactCompletionCount;
+#else
+	pg_memory_barrier();
+#if PG_VERSION_NUM >= 170000
+	return *((volatile uint64 *) &TransamVariables->xactCompletionCount);
+#else
+	return *((volatile uint64 *) &ShmemVariableCache->xactCompletionCount);
+#endif
+#endif
+}
+
 /*
  * pgcolumnar_write_live
  *		Is row live at the latest snapshot, for a writer about to change it?
@@ -4013,8 +4050,8 @@ static struct
 static bool
 pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 {
-	Snapshot	latest = GetLatestSnapshot();
-	uint64		completions = latest->snapXactCompletionCount;
+	Snapshot	latest;
+	uint64		completions = pgcolumnar_completion_count();
 	uint64		rewritePins = PgColumnarRowMarkRewritePinCount();
 	NativeRowGroupMetadata *rg;
 	Snapshot	catalog;
@@ -4035,6 +4072,8 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 							   row - write_live_memo.firstRow);
 
 	/* E2: the pin first, then the read (step 5's order, D2) */
+	write_live_snapshots++;
+	latest = GetLatestSnapshot();
 	PushActiveSnapshot(latest);
 	rg = PgColumnarLookupRowGroup(storageId,
 								  PgColumnarCatalogSnapshot(GetActiveSnapshot()), row);

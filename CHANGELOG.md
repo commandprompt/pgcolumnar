@@ -893,6 +893,13 @@ true until the next version shipped.
   group. It is dropped at an abort, and when a TRUNCATE in the same transaction
   empties the table, but not at a rolled-back savepoint. `0` restores the old
   behaviour.
+- Bulk `UPDATE` and `DELETE` statements that run at the same time no longer hold
+  each other back (#2597). With 16 sessions, each writing 100,000 rows of its own
+  table, the deletes took 11.8 s and now take 0.33 s. The updates took 16.0 s and now
+  take 0.54 s. This came with row locks in `1.0-alpha6`: every written row took one
+  lock that all writers share. That lock is now split into 128, and the counts all
+  writers share change in batches. A full mark table is swept at most once a second.
+  A writer no longer takes a snapshot for every row.
 - Loading a text or numeric column is 17% to 27% faster (#2591). At every byte, the
   FSST encoder looked for a symbol of each length from 8 bytes down to 1. It now looks
   only for the lengths that symbols with the same first two bytes have. The stored

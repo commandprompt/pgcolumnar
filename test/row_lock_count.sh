@@ -384,6 +384,31 @@ racepointer() {
 check "a FOR KEY SHARE taken between a non-key UPDATE's publish and its forward pointer is carried to the new version, so a DELETE of it waits" \
 	"$(racepointer)" "hold:yes fast:1 a:none|ok:0 del:55P03"
 
+# ---- what a writer costs the other writers (#2597) -------------------------------------
+# Every written row publishes a mark in shared memory. Under one lock, with counters that
+# change per row and a snapshot per row, 16 bulk writers of 16 tables took 60 times
+# alpha4's time. These arms count the shared work, because a timing would depend on the
+# machine. The usage function reads this backend's own counts, so each statement and its
+# reading share a session.
+psql_run "CREATE FUNCTION debug_row_mark_cost() RETURNS text AS 'pgcolumnar', 'pgcolumnar_debug_row_mark_cost' LANGUAGE C;" >/dev/null 2>&1
+fresh mc pgcolumnar
+# cost FIELD SQL -> how far that field of the cost moved while SQL ran
+cost() {
+	q "SELECT set_config('mc.b', split_part(debug_row_mark_cost(), '|', $1), false);
+$2;
+SELECT split_part(debug_row_mark_cost(), '|', $1)::bigint - current_setting('mc.b')::bigint;" | tail -n 1
+}
+# below N LIMIT -> yes, or the number that was not
+below() { if [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -lt "$2" ]; then echo yes; else echo "no: ${1:-nothing}"; fi; }
+mclocks="$(q "SELECT split_part(debug_row_mark_cost(), '|', 1)")"
+check "the marks of 1000 rows lie under more than 100 different locks" \
+	"$(if [[ "$mclocks" =~ ^[0-9]+$ ]] && [ "$mclocks" -gt 100 ]; then echo yes; else echo "no: ${mclocks:-nothing}"; fi)" "yes"
+check "a DELETE of 2000 rows changes the counters all writers share fewer than 100 times" \
+	"$(below "$(cost 2 "DELETE FROM mc WHERE id <= 2000")" 100)" "yes"
+fresh mc pgcolumnar
+check "a DELETE of 2000 rows takes fewer than 20 snapshots to test its rows for liveness" \
+	"$(below "$(cost 3 "DELETE FROM mc WHERE id <= 2000")" 20)" "yes"
+
 # ---- a prepared locker after a restart -------------------------------------------------
 # A prepared transaction's FOR KEY SHARE holds its tag again after a restart, but the count
 # starts empty. The first writer counts the recovered holder, so a DELETE of its row waits
