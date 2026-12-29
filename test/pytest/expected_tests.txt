@@ -3366,4 +3366,5 @@ guard_tests 979
 # restated by jdatcmd onto 965a3b2b: 11818 + 10 (this branch's tests) = 11828.
 # restated by jdatcmd onto ef669e76: 11828 + 0 (this branch's tests) = 11828.
 # restated by jdatcmd onto 66e3a85e: 11828 + 0 (this branch's tests) = 11828.
-cluster_tests 11828
+# #2618 (jdatcmd): 11828 + 3 (test_iceberg_fdw.py: SubPlan, non-leakproof quals, and IN/PARAM_EXTERN controls) = 11831.
+cluster_tests 11831

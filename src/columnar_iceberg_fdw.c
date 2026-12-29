@@ -25,6 +25,7 @@
 #include "access/stratnum.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_foreign_table.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
 #include "common/int.h"		/* pg_add_s64_overflow */
@@ -40,6 +41,8 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/clauses.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
@@ -49,6 +52,7 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
+#include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/timestamp.h"	/* timestamp2tm */
 #include "utils/tuplestore.h"
@@ -92,6 +96,7 @@ typedef struct IceFdwState
 	int32		specid;			/* current spec; a file with another spec is read */
 	List	   *partQuals;		/* compiled quals over identity-partition columns */
 	TupleTableSlot *partSlot;
+	ExprContext *partEcontext;	/* private per-file ExprContext (#2618) */
 	List	   *metricQuals;	/* IceMetricQual*, min/max prune on int/bool cols */
 	List	   *bucketQuals;	/* IceBucketQual*, equality prune on bucket parts */
 	List	   *truncQuals;		/* IceTruncQual*, range prune on truncate[W] parts */
@@ -474,8 +479,131 @@ icefdwGetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 /* ------------------------------------------------------------------- pruning */
 
 /*
- * Compile the scan quals that reference ONLY identity-partition columns and hold
- * no volatile function -- the ones a file's partition value alone can decide.
+ * Is `funcid` safe to execute per manifest data file during partition pruning
+ * before row-level filters and Iceberg deletes run (#2618)? It must be neither
+ * volatile nor non-leakproof, so it cannot raise input-dependent errors or
+ * produce side effects on files whose rows are dropped by another qual or by
+ * delete files.
+ */
+static bool
+ice_fdw_func_is_safe(Oid funcid)
+{
+	if (!OidIsValid(funcid))
+		return false;
+	if (func_volatile(funcid) == PROVOLATILE_VOLATILE)
+		return false;
+	if (!get_func_leakproof(funcid))
+		return false;
+	return true;
+}
+
+/*
+ * Return true if `node` contains anything unsafe to compile and evaluate per
+ * manifest file in ice_fdw_file_excludes() (#2618):
+ *   - SubPlans / AlternativeSubPlans / SubLinks: ExecInitQual would register
+ *     duplicate SubPlanState entries on node->ss.ps.subPlan and run the subplan
+ *     both during pruning and in ExecScan (wrong rows when volatile, since
+ *     contain_volatile_functions does not descend into SubPlan->plan);
+ *   - PARAM_EXEC parameters, which may lazily trigger an InitPlan during file
+ *     pruning before row-level filters run (PARAM_EXTERN bind parameters are
+ *     already evaluated and remain prunable);
+ *   - any volatile, set-returning, or non-leakproof function/operator (even on
+ *     constants or inside CASE / OR branches, which contain_leaked_vars allows);
+ *   - any expression node outside the small pure/leakproof subset below
+ *     (CoerceViaIO, ArrayCoerceExpr, CoerceToDomain, multidimensional
+ *     ArrayExpr, etc.).
+ */
+static bool
+ice_fdw_qual_unsafe_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	switch (nodeTag(node))
+	{
+		case T_Var:
+		case T_Const:
+		case T_RelabelType:
+		case T_CollateExpr:
+		case T_BoolExpr:
+		case T_BooleanTest:
+		case T_NullTest:
+		case T_CaseExpr:
+		case T_CaseWhen:
+		case T_CaseTestExpr:
+		case T_CoalesceExpr:
+		case T_RowExpr:
+		case T_List:
+			break;
+
+		case T_Param:
+			if (((Param *) node)->paramkind != PARAM_EXTERN)
+				return true;
+			break;
+
+		case T_ArrayExpr:
+			if (((ArrayExpr *) node)->multidims)
+				return true;
+			break;
+
+		case T_FuncExpr:
+			{
+				FuncExpr   *expr = (FuncExpr *) node;
+
+				if (expr->funcretset || !ice_fdw_func_is_safe(expr->funcid))
+					return true;
+			}
+			break;
+
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+			{
+				OpExpr	   *expr = (OpExpr *) node;
+				Oid			opfuncid = OidIsValid(expr->opfuncid)
+				? expr->opfuncid : get_opcode(expr->opno);
+
+				if (expr->opretset || !ice_fdw_func_is_safe(opfuncid))
+					return true;
+			}
+			break;
+
+		case T_ScalarArrayOpExpr:
+			{
+				ScalarArrayOpExpr *expr = (ScalarArrayOpExpr *) node;
+				Oid			opfuncid = OidIsValid(expr->opfuncid)
+				? expr->opfuncid : get_opcode(expr->opno);
+
+				if (!ice_fdw_func_is_safe(opfuncid))
+					return true;
+			}
+			break;
+
+		case T_RowCompareExpr:
+			{
+				RowCompareExpr *expr = (RowCompareExpr *) node;
+				ListCell   *op_lc;
+
+				foreach(op_lc, expr->opnos)
+				{
+					if (!ice_fdw_func_is_safe(get_opcode(lfirst_oid(op_lc))))
+						return true;
+				}
+			}
+			break;
+
+		default:
+			return true;
+	}
+
+	return expression_tree_walker(node, ice_fdw_qual_unsafe_walker, context);
+}
+
+/*
+ * Compile the scan quals that reference ONLY identity-partition columns and are
+ * pure/leakproof (no volatile functions, no SubPlans, no error-raising casts or
+ * operators) -- the ones a file's partition value alone can safely decide
+ * (#2618).
  */
 static List *
 ice_fdw_partition_quals(ForeignScanState *node, TupleDesc tupdesc,
@@ -494,7 +622,10 @@ ice_fdw_partition_quals(ForeignScanState *node, TupleDesc tupdesc,
 
 		pull_varattnos(clause, fs->scan.scanrelid, &attrs);
 		if (bms_is_empty(attrs))
+		{
+			bms_free(attrs);
 			continue;
+		}
 		while ((x = bms_next_member(attrs, x)) >= 0)
 		{
 			int			attno = x + FirstLowInvalidHeapAttributeNumber;
@@ -505,9 +636,12 @@ ice_fdw_partition_quals(ForeignScanState *node, TupleDesc tupdesc,
 				break;
 			}
 		}
+		bms_free(attrs);
 		if (!partitionOnly)
 			continue;
-		if (contain_volatile_functions(clause))
+		if (contain_volatile_functions(clause) ||
+			contain_subplans(clause) ||
+			ice_fdw_qual_unsafe_walker(clause, NULL))
 			continue;
 		compiled = lappend(compiled, ExecInitQual(list_make1(clause),
 												  (PlanState *) node));
@@ -1504,54 +1638,79 @@ ice_fdw_file_excludes(void *arg, const PgColumnarIceFileMeta *meta)
 		meta->ncells != st->npart)
 		return false;
 
-	econtext = st->node->ss.ps.ps_ExprContext;
+	econtext = st->partEcontext;
+	ResetExprContext(econtext);
 	ExecClearTuple(st->partSlot);
 	for (i = 0; i < tupdesc->natts; i++)
 	{
 		st->partSlot->tts_values[i] = (Datum) 0;
 		st->partSlot->tts_isnull[i] = true;
 	}
-	for (k = 0; k < st->npart; k++)
 	{
-		int			a = st->partAttno[k];
-		Oid			typid;
-		bool		ok;
-		Datum		d;
+		MemoryContext oldcxt = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+		bool		all_ok = true;
 
-		if (a <= 0 || a > tupdesc->natts)
-			continue;
-		if (meta->cells[k].isnull)
+		for (k = 0; k < st->npart; k++)
 		{
-			st->partSlot->tts_isnull[a - 1] = true;	/* a real NULL: prunable */
-			continue;
+			int			a = st->partAttno[k];
+			Oid			typid;
+			bool		ok;
+			Datum		d;
+
+			if (a <= 0 || a > tupdesc->natts)
+				continue;
+			if (meta->cells[k].isnull)
+			{
+				st->partSlot->tts_isnull[a - 1] = true;	/* a real NULL: prunable */
+				continue;
+			}
+			typid = TupleDescAttr(tupdesc, a - 1)->atttypid;
+			d = ice_fdw_cell_datum(&meta->cells[k], typid, &ok);
+			if (!ok)
+			{
+				/*
+				 * A present value we cannot convert (a type mismatch or an
+				 * incomparable cell) is UNKNOWN, not null. Leaving it null
+				 * would let a qual like "col = X" evaluate NULL -> false and
+				 * prune a file that may well match: dropped rows. So do not
+				 * prune this file at all -- it is read and its rows are
+				 * re-filtered by the recheckable qual. (The compile-time type
+				 * filter already keeps unsupported-type columns out of the
+				 * mask; this covers a per-file mismatch.)
+				 */
+				all_ok = false;
+				break;
+			}
+			st->partSlot->tts_values[a - 1] = d;
+			st->partSlot->tts_isnull[a - 1] = false;
 		}
-		typid = TupleDescAttr(tupdesc, a - 1)->atttypid;
-		d = ice_fdw_cell_datum(&meta->cells[k], typid, &ok);
-		if (!ok)
+		MemoryContextSwitchTo(oldcxt);
+		if (!all_ok)
 		{
-			/*
-			 * A present value we cannot convert (a type mismatch or an
-			 * incomparable cell) is UNKNOWN, not null. Leaving it null would let
-			 * a qual like "col = X" evaluate NULL -> false and prune a file that
-			 * may well match: dropped rows. So do not prune this file at all --
-			 * it is read and its rows are re-filtered by the recheckable qual.
-			 * (The compile-time type filter already keeps unsupported-type
-			 * columns out of the mask; this covers a per-file mismatch.)
-			 */
+			ExecClearTuple(st->partSlot);
+			ResetExprContext(econtext);
 			return false;
 		}
-		st->partSlot->tts_values[a - 1] = d;
-		st->partSlot->tts_isnull[a - 1] = false;
 	}
 	ExecStoreVirtualTuple(st->partSlot);
 
 	econtext->ecxt_scantuple = st->partSlot;
-	foreach(lc, st->partQuals)
 	{
-		if (!ExecQual((ExprState *) lfirst(lc), econtext))
-			return true;		/* this file's partition value excludes a qual */
+		bool		excluded = false;
+
+		foreach(lc, st->partQuals)
+		{
+			if (!ExecQual((ExprState *) lfirst(lc), econtext))
+			{
+				excluded = true;	/* this file's partition value excludes a qual */
+				break;
+			}
+		}
+		ExecClearTuple(st->partSlot);
+		econtext->ecxt_scantuple = NULL;
+		ResetExprContext(econtext);
+		return excluded;
 	}
-	return false;
 }
 
 /* --------------------------------------------------------------- executor */
@@ -1661,7 +1820,11 @@ icefdwBeginForeignScan(ForeignScanState *node, int eflags)
 	if (any)
 	{
 		st->partQuals = ice_fdw_partition_quals(node, tupdesc, partMask);
-		st->partSlot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+		if (st->partQuals != NIL)
+		{
+			st->partSlot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+			st->partEcontext = CreateExprContext(node->ss.ps.state);
+		}
 	}
 
 	/* metrics pruning: min/max over int/bool columns, keyed by field id */
@@ -1812,6 +1975,8 @@ icefdwEndForeignScan(ForeignScanState *node)
 		ExecDropSingleTupleTableSlot(st->readslot);
 	if (st->partSlot != NULL)
 		ExecDropSingleTupleTableSlot(st->partSlot);
+	if (st->partEcontext != NULL)
+		FreeExprContext(st->partEcontext, true);
 }
 
 static void

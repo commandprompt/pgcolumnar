@@ -896,6 +896,83 @@ q "CREATE FOREIGN TABLE byv (k varchar)
 check "filter refusal: a full scan of an Iceberg int declared varchar is refused up front (42804)" \
 	"$(fr_state "SELECT * FROM byv" byv k "character varying" int integer)" "42804"
 
+# ---- partition pruning skips SubPlans and non-leakproof quals (#2618) -------
+# ice_fdw_partition_quals() compiles quals referencing only identity-partition
+# columns and evaluates them per manifest file before row-level filters and
+# Iceberg deletes run. Compiling a SubPlan attaches a duplicate SubPlanState
+# and runs it during pruning and again in ExecScan (wrong rows when volatile,
+# since contain_volatile_functions does not descend into SubPlan->plan).
+# Compiling a non-leakproof cast/operator/function raises spurious runtime
+# errors on files whose rows are eliminated by another qual.
+pq_rows() {
+	local out st
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -qtA 2>&1 <<SQLEOF
+\\set VERBOSITY verbose
+$1;
+SQLEOF
+)"
+	st="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): .*/\1/p' <<<"$out" | head -1)"
+	if [ -n "$st" ]; then echo "error $st"
+	else echo "$out"
+	fi
+}
+
+q "CREATE SEQUENCE ice_fdw_subplan_seq" >/dev/null
+q "SELECT setval('ice_fdw_subplan_seq', 1, false)" >/dev/null
+PQ_SUB_FDW="$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none')
+	FROM ev
+	WHERE EXISTS (
+		SELECT 1 FROM (VALUES ('eu')) v(r)
+		WHERE v.r = ev.region AND nextval('ice_fdw_subplan_seq') = 1
+	)")"
+q "SELECT setval('ice_fdw_subplan_seq', 1, false)" >/dev/null
+PQ_SUB_SCAN="$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none')
+	FROM pgcolumnar.iceberg_scan('$MD') AS t(id bigint, region text, amount int)
+	WHERE EXISTS (
+		SELECT 1 FROM (VALUES ('eu')) v(r)
+		WHERE v.r = t.region AND nextval('ice_fdw_subplan_seq') = 1
+	)")"
+check "partition qual: correlated volatile SubPlan returns id 1 (#2618)" \
+	"$PQ_SUB_FDW" "1"
+check_text "partition qual: correlated volatile SubPlan matches iceberg_scan (same oracle) (#2618)" \
+	"$PQ_SUB_FDW" "$PQ_SUB_SCAN"
+q "SELECT setval('ice_fdw_subplan_seq', 1, false)" >/dev/null
+check "partition qual: correlated volatile SubPlan prunes no file (Files Pruned: 0) (#2618)" \
+	"$(fp "SELECT * FROM ev WHERE EXISTS (SELECT 1 FROM (VALUES ('eu')) v(r) WHERE v.r = ev.region AND nextval('ice_fdw_subplan_seq') = 1)")" "0"
+
+check "partition qual: guarded non-leakproof text::int cast returns no rows without error (#2618)" \
+	"$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM ev WHERE id % 2 = 9 AND region::int = 42")" "none"
+check "partition qual: guarded non-leakproof text::int cast prunes no file (Files Pruned: 0) (#2618)" \
+	"$(fp "SELECT * FROM ev WHERE id % 2 = 9 AND region::int = 42")" "0"
+check "partition qual: guarded division by zero on partition value returns no rows without error (#2618)" \
+	"$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM ev WHERE id % 2 = 9 AND 10 / (CASE WHEN region = 'eu' THEN 0 ELSE 1 END) > 0")" "none"
+check "partition qual: guarded CASE with non-leakproof current_setting returns no rows without error (#2618)" \
+	"$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM ev WHERE id % 2 = 9 AND CASE WHEN region = 'eu' THEN current_setting('pgcolumnar.no_such_guc') = 'x' ELSE true END")" "none"
+
+check "partition qual: control: region IN ('eu', 'zz') still prunes the us file (Files Pruned: 1) (#2618)" \
+	"$(fp "SELECT * FROM ev WHERE region IN ('eu', 'zz')")" "1"
+check "partition qual: control: region IN ('eu', 'zz') returns ids 1 and 2 (#2618)" \
+	"$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM ev WHERE region IN ('eu', 'zz')")" "1,2"
+PQ_PARAM_FP="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+	-d "$PGC_DB" -At 2>/dev/null <<'SQLEOF' | grep -oE 'Files Pruned: [0-9]+' | grep -oE '[0-9]+' | head -1
+SET plan_cache_mode = force_generic_plan;
+PREPARE ice_fdw_part_p(text) AS SELECT * FROM ev WHERE region = $1;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ice_fdw_part_p('eu');
+SQLEOF
+)"
+PQ_PARAM_ROWS="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+	-d "$PGC_DB" -qtA 2>/dev/null <<'SQLEOF'
+SET plan_cache_mode = force_generic_plan;
+PREPARE ice_fdw_part_r(text) AS SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM ev WHERE region = $1;
+EXECUTE ice_fdw_part_r('eu');
+SQLEOF
+)"
+check "partition qual: control: generic-plan bound parameter still prunes the us file (Files Pruned: 1) (#2618)" \
+	"$PQ_PARAM_FP" "1"
+check "partition qual: control: generic-plan bound parameter returns ids 1 and 2 (#2618)" \
+	"$PQ_PARAM_ROWS" "1,2"
+
 # ---- an invalid option is rejected by the validator -------------------------
 check "an unknown table option is refused (FDW_INVALID_OPTION_NAME)" \
 	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA 2>&1 <<SQLEOF | sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\).*/\1/p' | head -1

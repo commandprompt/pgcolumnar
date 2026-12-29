@@ -1435,6 +1435,91 @@ def test_a_column_type_the_reader_accepts_still_prunes(ice, expect, alias, sql, 
     expect.num(_pruned_or_refused(conn, sql), files, name)
 
 
+# ----------------------------- partition quals skip SubPlans and non-leakproof exprs (#2618)
+#
+# ice_fdw_partition_quals() compiles quals over identity-partition columns and evaluates
+# them per manifest file before row-level filters and Iceberg deletes run. Compiling a
+# SubPlan registers a duplicate SubPlanState and executes it during pruning and again in
+# ExecScan (wrong rows when volatile, since contain_volatile_functions does not descend
+# into SubPlan->plan). Compiling a non-leakproof cast/operator/function (including inside
+# CASE branches, which contain_leaked_vars misses) raises spurious runtime errors on
+# files whose rows are eliminated by another qual.
+
+def test_a_correlated_volatile_subplan_is_not_compiled_for_partition_pruning(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "ev"):
+        return
+    with conn.cursor() as cur:
+        cur.execute("CREATE SEQUENCE IF NOT EXISTS ice_fdw_subplan_seq")
+        cur.execute("SELECT setval('ice_fdw_subplan_seq', 1, false)")
+    where = ("EXISTS (SELECT 1 FROM (VALUES ('eu')) v(r) "
+             "WHERE v.r = {alias}.region AND nextval('ice_fdw_subplan_seq') = 1)")
+    fdw = _rows(conn, f"ev WHERE {where.format(alias='ev')}", "id::text")
+    with conn.cursor() as cur:
+        cur.execute("SELECT setval('ice_fdw_subplan_seq', 1, false)")
+    scan = _scan_ids(conn, meta["ev"], "id bigint, region text, amount int",
+                     where.format(alias="t")) or "none"
+    expect.text(fdw, "1",
+                "partition qual: correlated volatile SubPlan returns id 1 (#2618)")
+    expect.text(fdw, scan,
+                "partition qual: correlated volatile SubPlan matches iceberg_scan (same oracle) (#2618)")
+    with conn.cursor() as cur:
+        cur.execute("SELECT setval('ice_fdw_subplan_seq', 1, false)")
+    expect.num(_pruned_or_refused(conn, f"SELECT * FROM ev WHERE {where.format(alias='ev')}"), 0,
+               "partition qual: correlated volatile SubPlan prunes no file (Files Pruned: 0) (#2618)")
+
+
+def test_guarded_non_leakproof_partition_quals_do_not_error_during_pruning(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "ev"):
+        return
+    expect.text(_rows(conn, "ev WHERE id % 2 = 9 AND region::int = 42", "id::text"), "none",
+                "partition qual: guarded non-leakproof text::int cast returns no rows without error (#2618)")
+    expect.num(_pruned_or_refused(conn, "SELECT * FROM ev WHERE id % 2 = 9 AND region::int = 42"), 0,
+               "partition qual: guarded non-leakproof text::int cast prunes no file (Files Pruned: 0) (#2618)")
+    expect.text(
+        _rows(conn, "ev WHERE id % 2 = 9 AND 10 / (CASE WHEN region = 'eu' THEN 0 ELSE 1 END) > 0",
+              "id::text"),
+        "none",
+        "partition qual: guarded division by zero on partition value returns no rows without error (#2618)")
+    expect.text(
+        _rows(conn, "ev WHERE id % 2 = 9 AND CASE WHEN region = 'eu' THEN "
+                    "current_setting('pgcolumnar.no_such_guc') = 'x' ELSE true END",
+              "id::text"),
+        "none",
+        "partition qual: guarded CASE with non-leakproof current_setting returns no rows without error (#2618)")
+
+
+def test_leakproof_in_list_and_generic_plan_param_still_partition_prune(ice, expect):
+    """Controls proving the safety gate keeps pruning on leakproof IN lists and
+    prepared-statement PARAM_EXTERN parameters."""
+    conn, meta = ice
+    if not _need(expect, meta, "ev"):
+        return
+    expect.num(_pruned_or_refused(conn, "SELECT * FROM ev WHERE region IN ('eu', 'zz')"), 1,
+               "partition qual: control: region IN ('eu', 'zz') still prunes the us file (Files Pruned: 1) (#2618)")
+    expect.text(_rows(conn, "ev WHERE region IN ('eu', 'zz')", "id::text"), "1,2",
+                "partition qual: control: region IN ('eu', 'zz') returns ids 1 and 2 (#2618)")
+    with conn.cursor() as cur:
+        cur.execute("SET plan_cache_mode = force_generic_plan")
+        cur.execute("PREPARE ice_fdw_part_p(text) AS SELECT * FROM ev WHERE region = $1")
+        cur.execute("PREPARE ice_fdw_part_r(text) AS "
+                    "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') "
+                    "FROM ev WHERE region = $1")
+    try:
+        pruned = _pruned_or_refused(conn, "EXECUTE ice_fdw_part_p('eu')")
+        rows = _one(conn, "EXECUTE ice_fdw_part_r('eu')")
+    finally:
+        with conn.cursor() as cur:
+            cur.execute("DEALLOCATE ice_fdw_part_p")
+            cur.execute("DEALLOCATE ice_fdw_part_r")
+            cur.execute("RESET plan_cache_mode")
+    expect.num(pruned, 1,
+               "partition qual: control: generic-plan bound parameter still prunes the us file (Files Pruned: 1) (#2618)")
+    expect.text(rows, "1,2",
+                "partition qual: control: generic-plan bound parameter returns ids 1 and 2 (#2618)")
+
+
 # ------------------------------------------------------------------- option validation
 
 def test_an_unknown_table_option_is_refused(ice, expect):
