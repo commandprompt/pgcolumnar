@@ -518,6 +518,7 @@ behaviour, the source of that number is named.
 - [470. test_publication_all_tables.py: under a FOR ALL TABLES publication every option write, maintenance verb and catalog write still works](#470-test_publication_all_tablespy-under-a-for-all-tables-publication-every-option-write-maintenance-verb-and-catalog-write-still-works)
 - [471. test_ci_ledger_prior.py: every job that runs the ledger gate has a prior commit](#471-test_ci_ledger_priorpy-every-job-that-runs-the-ledger-gate-has-a-prior-commit)
 - [472. test_fetch_cache_keep.py: an index fetch keeps the groups it decoded past the statement, and never returns a stale row](#472-test_fetch_cache_keeppy-an-index-fetch-keeps-the-groups-it-decoded-past-the-statement-and-never-returns-a-stale-row)
+- [473. test_own_marks_snapshot.py: a transaction's own DELETE or UPDATE does not change which other transactions' deletes it sees](#473-test_own_marks_snapshotpy-a-transactions-own-delete-or-update-does-not-change-which-other-transactions-deletes-it-sees)
 
 ## 1. How to read a test in here
 
@@ -21254,3 +21255,40 @@ A mutant that does not compare the storage id of the slot tried first stays gree
 | `test_the_groups_used_last_are_held` | after a visit to each of the 24 groups in turn, reading the last four reads fewer of the table's buffers than with nothing held |
 | `test_four_groups_are_always_held` | four groups that take more than 128 MB together are all held, as before #2611 |
 | `test_fetch_cache_keep_no_crash` | no backend was terminated by a signal |
+
+## 473. test_own_marks_snapshot.py: a transaction's own DELETE or UPDATE does not change which other transactions' deletes it sees
+
+A row group's delete marks are one `delete_vector` row (#2609). A flush ORs the marks already stored into its own, and writes the result as the transaction's version of the row. The stored marks can be those of a transaction that committed after this one's snapshot. At REPEATABLE READ and SERIALIZABLE, the transaction then saw that transaction's deletes. When the group already had a committed delete, its snapshot saw two versions of the row, and an index scan returned the older one, so it no longer saw its own delete. After COMMIT the stored marks were right; only the transaction's own reads were wrong.
+
+Connection `a` begins at the level and takes its snapshot. Connection `b` deletes or updates a row of the table's one row group and commits. Then `a` deletes or updates another row of it, and reads which of rows 205, 206, 207, 300, 476 and 900 it sees. Each arm runs on heap too, and heap's answer is the one expected. The READ COMMITTED arm holds the other side: a later statement must still count the marks of the version its transaction's own version was built on.
+
+Removal proof: on the source before the fix, the five REPEATABLE READ and SERIALIZABLE arms fail on columnar, with `got [300=300,900]` where heap gives `205,206,207,300=300,900`. A mutant that drops the built-on version for a snapshot that sees its writer fails the READ COMMITTED arm. The `compact_rewrite` arm holds the count that goes with the marks: 400 of 4000 rows are deleted and committed, the transaction deletes 200 more, and that must read as 15%. Without the recount it reads as 25%.
+
+The two write-skew arms hold what a SERIALIZABLE read owes other transactions. Connection `a` takes its snapshot. Connection `b` reads `oms`, deletes from `oms2` and commits. Then `a` reads `oms2` and deletes from `oms`, so each read what the other changed and `a` must fail with 40001. A read of the marks that is not a snapshot read misses the conflict, and `a` commits. The planner and an aggregate make snapshot reads of their own, which would hide that, so `a` runs a prepared, already planned read of one row. A third arm does the same in one table, where `a`'s own write is an INSERT.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_own_marks[rr]` | at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks[ser]` | at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks[pre]` | at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete |
+| `test_own_marks[update]` | at REPEATABLE READ a transaction's own UPDATE does not show it a delete committed after its snapshot |
+| `test_own_marks[other_update]` | at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot |
+| `test_own_marks[rc]` | at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it |
+| `test_own_marks[after]` | after COMMIT another session sees both transactions' deletes |
+| `test_own_marks[skew]` | at SERIALIZABLE a write skew over two tables fails with 40001 |
+| `test_own_marks[skew_marked]` | at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete |
+| `test_own_marks[insert_skew]` | at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot |
+| `test_own_marks_heap[rr]` | heap control: at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks_heap[ser]` | heap control: at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks_heap[pre]` | heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete |
+| `test_own_marks_heap[update]` | heap control: at REPEATABLE READ a transaction's own UPDATE does not show it a delete committed after its snapshot |
+| `test_own_marks_heap[other_update]` | heap control: at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot |
+| `test_own_marks_heap[rc]` | heap control: at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it |
+| `test_own_marks_heap[after]` | heap control: after COMMIT another session sees both transactions' deletes |
+| `test_own_marks_heap[skew]` | heap control: at SERIALIZABLE a write skew over two tables fails with 40001 |
+| `test_own_marks_heap[skew_marked]` | heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete |
+| `test_own_marks_heap[insert_skew]` | heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot |
+| `test_own_marks_compact_rewrite_count` | compact_rewrite counts the committed deletes and the transaction's own once each |
+| `test_own_marks_no_crash` | no backend was terminated by a signal |

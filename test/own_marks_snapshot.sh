@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+#
+# A transaction's own DELETE or UPDATE does not change which other transactions'
+# deletes it sees (#2609).
+#
+# A row group's delete marks are one delete_vector row. A flush writes this
+# transaction's version of it, with the marks already stored ORed in, and those
+# can be marks of a transaction that committed after this one's snapshot. Before
+# #2609, at REPEATABLE READ and SERIALIZABLE, the transaction then saw that other
+# transaction's deletes. Or, when the group already had a committed delete, it saw
+# the older version and no longer its own delete.
+#
+# Session A is a psql held open on a fifo; session B is q, which autocommits. In
+# each arm:
+#   A: BEGIN ISOLATION LEVEL ...; a read that takes the snapshot
+#   B: deletes or updates a row of the group, and commits
+#   A: deletes or updates another row of the same group
+#   A: which of rows 205, 206, 207, 300, 476 and 900 it sees, and row 300's value
+# The table has one row group, so every write is in the same group. Each arm runs
+# on a heap table too, and heap's answer is the one expected.
+#
+# Usage:  test/own_marks_snapshot.sh [PG_CONFIG]
+# Written fresh for pgColumnar.
+
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+pgc_setup "${1:-/usr/lib/postgresql/18/bin/pg_config}"
+
+q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+crashes() { local n; n="$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null | head -1)"; echo "${n:-0}"; }
+CRASHES_BEFORE="$(crashes)"
+
+W="$PGC_WORKDIR/oms"
+mkdir -p "$W" && chmod 777 "$W"
+mkfifo "$W/a.in"
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+	-qAtX -v VERBOSITY=sqlstate <"$W/a.in" >"$W/a.out" 2>&1 &
+APID=$!
+exec {AFD}>"$W/a.in"
+send() { printf '%s\n' "$1" >&"$AFD"; }
+send "SET application_name = 'oms_a'; SET statement_timeout = '60s';"
+sync() {	# sync: echo a new mark, MARK, and wait until A has answered up to it. Each
+	# arm runs in a subshell, so a counter would repeat: the mark is made unique.
+	local i
+	MARK="${BASHPID}_${RANDOM}${RANDOM}"
+	send "\\echo <<$MARK>>"
+	for i in $(seq 1 600); do
+		grep -q "^<<$MARK>>\$" "$W/a.out" 2>/dev/null && return 0
+		sleep 0.1
+	done
+	echo "timeout waiting for session A" >&2
+	return 1
+}
+since() {	# since MARK -> A's output after <<MARK>>, up to the next mark
+	sed -n "/^<<$1>>\$/,\$p" "$W/a.out" | sed '1d' | sed '/^<<[0-9_]*>>$/,$d'
+}
+
+SEEN="SELECT coalesce(string_agg(id || CASE WHEN id = 300 THEN '=' || v ELSE '' END, ',' ORDER BY id), 'none')
+      FROM oms WHERE id IN (205, 206, 207, 300, 476, 900);"
+
+# arm AM ISO PRE B_SQL A_SQL [SECOND] -> what A sees after its own write, and, with
+# SECOND, what a further statement of A sees, after "|"
+arm() {
+	local am=$1 iso=$2 pre=$3 bsql=$4 asql=$5 second=${6:-} m out
+	q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int, v int) USING $am;
+	   INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g; $pre" >/dev/null
+	send "BEGIN ISOLATION LEVEL $iso; SELECT count(*) > 0 FROM pg_class \\g /dev/null"
+	sync || return
+	m=$MARK
+	q "$bsql" >/dev/null
+	send "$asql;"
+	send "$SEEN"
+	[ -n "$second" ] && send "$SEEN"
+	send "COMMIT;"
+	sync || return
+	out="$(since "$m" | grep -v '^$' | grep -vE '^(BEGIN|COMMIT|DELETE|UPDATE)' | tr '\n' '|' | sed 's/|$//')"
+	echo "$out"
+}
+
+B_DEL="DELETE FROM oms WHERE id BETWEEN 205 AND 207"
+A_DEL="DELETE FROM oms WHERE id = 476"
+
+declare -A R
+for am in heap pgcolumnar; do
+	# 1. B deletes rows 205-207 and commits after A's snapshot; A deletes row 476
+	R[rr $am]="$(arm $am "REPEATABLE READ" "" "$B_DEL" "$A_DEL")"
+	R[ser $am]="$(arm $am SERIALIZABLE "" "$B_DEL" "$A_DEL")"
+	# 2. row 900 was deleted before A began: the group has a committed delete_vector row
+	R[pre $am]="$(arm $am "REPEATABLE READ" "DELETE FROM oms WHERE id = 900" "$B_DEL" "$A_DEL")"
+	# 3. A's own write is an UPDATE
+	R[update $am]="$(arm $am "REPEATABLE READ" "" "$B_DEL" "UPDATE oms SET v = v + 1 WHERE id = 476")"
+	# 4. B updates row 300: A keeps seeing the version its snapshot has
+	R[other $am]="$(arm $am "REPEATABLE READ" "" "UPDATE oms SET v = v + 1000 WHERE id = 300" "$A_DEL")"
+	# 5. READ COMMITTED: B commits before A's DELETE, so A's DELETE and its next
+	#    statement see B's deletes. A's version is built on B's, and a later
+	#    statement must still count B's marks in it
+	R[rc $am]="$(arm $am "READ COMMITTED" "DELETE FROM oms WHERE id = 900" "$B_DEL" "$A_DEL" second)"
+	# 6. after COMMIT, every delete is stored
+	R[after $am]="$(arm $am "REPEATABLE READ" "" "$B_DEL" "$A_DEL" >/dev/null; q "$SEEN")"
+done
+
+check "heap control: at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot" \
+	"${R[rr heap]}" "205,206,207,300=300,900"
+check "at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot" \
+	"${R[rr pgcolumnar]}" "205,206,207,300=300,900"
+check "heap control: at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot" \
+	"${R[ser heap]}" "205,206,207,300=300,900"
+check "at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot" \
+	"${R[ser pgcolumnar]}" "205,206,207,300=300,900"
+check "heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete" \
+	"${R[pre heap]}" "205,206,207,300=300"
+check "at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete" \
+	"${R[pre pgcolumnar]}" "205,206,207,300=300"
+check "heap control: at REPEATABLE READ a transaction's own UPDATE does not show it a delete committed after its snapshot" \
+	"${R[update heap]}" "205,206,207,300=300,476,900"
+check "at REPEATABLE READ a transaction's own UPDATE does not show it a delete committed after its snapshot" \
+	"${R[update pgcolumnar]}" "205,206,207,300=300,476,900"
+check "heap control: at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot" \
+	"${R[other heap]}" "205,206,207,300=300,900"
+check "at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot" \
+	"${R[other pgcolumnar]}" "205,206,207,300=300,900"
+check "heap control: at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it" \
+	"${R[rc heap]}" "300=300|300=300"
+check "at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it" \
+	"${R[rc pgcolumnar]}" "300=300|300=300"
+check "heap control: after COMMIT another session sees both transactions' deletes" \
+	"${R[after heap]}" "300=300,900"
+check "after COMMIT another session sees both transactions' deletes" \
+	"${R[after pgcolumnar]}" "300=300,900"
+
+# 7. compact_rewrite adds up the marks a group has. 400 of its 4000 rows are deleted
+#    and committed, and this transaction deletes 200 more: 15% of the group. Counting
+#    the committed marks a second time, in this transaction's version, gives 25%.
+check "compact_rewrite counts the committed deletes and the transaction's own once each" \
+	"$(q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int, v int) USING pgcolumnar;
+	INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g; DELETE FROM oms WHERE id <= 400;" >/dev/null
+	q "BEGIN; DELETE FROM oms WHERE id BETWEEN 401 AND 600;
+	SELECT 'at 20%: ' || pgcolumnar.compact_rewrite('oms', 0.20);
+	SELECT 'at 12%: ' || pgcolumnar.compact_rewrite('oms', 0.12); COMMIT;" | grep '^at' | tr '\n' '|')" \
+	"at 20%: 0|at 12%: 1|"
+
+# 8. SERIALIZABLE write skew. A takes its snapshot. B reads oms, deletes from oms2
+#    and commits. A then reads oms2 and deletes from oms. Each read what the other
+#    changed, so A must fail. Its read of oms2 has to notice that B wrote marks it
+#    does not see. Three other reads would notice that and hide one that does not:
+#    the planner's, so A's statements are prepared and already planned; an
+#    aggregate's, so A reads a row; and one made before A has a transaction id, so A
+#    takes its id first.
+skew() {	# skew AM PRE -> what became of A: "40001", or "committed"
+	local m
+	q "DROP TABLE IF EXISTS oms, oms2; CREATE TABLE oms (id int, v int) USING $1; CREATE TABLE oms2 (id int, v int) USING $1;
+	   INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g; INSERT INTO oms2 SELECT g, g FROM generate_series(1, 4000) g; $2" >/dev/null
+	send "SET plan_cache_mode = force_generic_plan; PREPARE d(int) AS DELETE FROM oms WHERE id = \$1;"
+	send "PREPARE r AS SELECT id FROM oms2 WHERE v = 300; EXECUTE d(-1); EXECUTE r;"
+	send "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT pg_current_xact_id() \\g /dev/null"
+	sync || return
+	q "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT id FROM oms WHERE v = 476; DELETE FROM oms2 WHERE id = 300; COMMIT;" >/dev/null
+	m=$MARK
+	send "EXECUTE r; EXECUTE d(476); COMMIT; DEALLOCATE d; DEALLOCATE r;"
+	sync || return
+	since "$m" | grep -o 40001 || echo committed
+}
+# 9. The same in one table, where A's own write is an INSERT. B counts the rows,
+#    deletes one and commits. A inserts a row, which B did not count, and reads a
+#    range that B's delete is in.
+insert_skew() {	# insert_skew AM -> what became of A: "40001", or "committed"
+	local m
+	q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int, v int) USING $1; INSERT INTO oms SELECT g, 1 FROM generate_series(1, 4000) g;" >/dev/null
+	send "PREPARE r AS SELECT sum(v) FROM oms WHERE id BETWEEN 1 AND 50; EXECUTE r;"
+	send "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) > 0 FROM pg_class \\g /dev/null"
+	sync || return
+	q "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM oms; DELETE FROM oms WHERE id = 5; COMMIT;" >/dev/null
+	m=$MARK
+	send "INSERT INTO oms VALUES (9999, 1); EXECUTE r; COMMIT; DEALLOCATE r;"
+	sync || return
+	since "$m" | grep -o 40001 || echo committed
+}
+check "heap control: at SERIALIZABLE a write skew over two tables fails with 40001" \
+	"$(skew heap "")" "40001"
+check "heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete" \
+	"$(skew heap "DELETE FROM oms2 WHERE id = 900")" "40001"
+check "heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot" \
+	"$(insert_skew heap)" "40001"
+check "at SERIALIZABLE a write skew over two tables fails with 40001" \
+	"$(skew pgcolumnar "")" "40001"
+check "at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete" \
+	"$(skew pgcolumnar "DELETE FROM oms2 WHERE id = 900")" "40001"
+check "at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot" \
+	"$(insert_skew pgcolumnar)" "40001"
+
+send "\\q"
+exec {AFD}>&-
+wait "$APID" 2>/dev/null
+
+check "no backend was terminated by a signal" "$(( $(crashes) - CRASHES_BEFORE ))" "0"
+pgc_summary
