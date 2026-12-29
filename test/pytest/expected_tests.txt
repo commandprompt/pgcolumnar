@@ -3363,4 +3363,5 @@ guard_tests 978
 # restated by jdatcmd onto de9fe829: 11813 + 1 (this branch's tests) = 11814.
 # #2597 (jdatcmd): 11814 + 4 (three in test_row_lock_count.py, one in test_row_locking_conc.py) = 11818.
 # #2599 (jdatcmd): 11818 + 1 (test_storage_id_cache.py: one group's delete record per one-row UPDATE) = 11819.
-cluster_tests 11819
+# #2599 (jdatcmd): 11819 + 1 (test_index_fetch_penalty_crossover.py: a table smaller than a row group) = 11820.
+cluster_tests 11820

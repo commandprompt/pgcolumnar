@@ -5294,6 +5294,7 @@ fixture, own observations. Assertion names match the shell suite.
 | test | what it asserts |
 | --- | --- |
 | `test_index_fetch_penalty_crossover` | a 50,000-row correlated range uses the custom scan; a point lookup still uses the index; both paths agree on the aggregate; a clustered ORDER BY stays on the index |
+| `test_a_table_smaller_than_a_row_group` | #2599: in a table of 20,000 rows, a point lookup uses the index and a 2,000-row range uses the custom scan. After 400 one-row updates the lookup still uses the index. The penalty charged a fetch for a full group of 150,000 rows, and for every page of the table |
 
 ## 48. test_parallel_scan_cost.py: a parallel custom scan must not divide I/O
 

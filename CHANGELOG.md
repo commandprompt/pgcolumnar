@@ -889,6 +889,14 @@ true until the next version shipped.
   in the table (#2599). Each one-row `UPDATE` adds a row group, so a run of them got
   slower and slower. After 2,400 of them through the primary key, the next 800 took
   6.1 s and now take 3.3 s.
+- The planner uses the index for a lookup in a small columnar table (#2599). It
+  charged each fetch for a full row group of 150,000 rows, however few the table
+  held, so a table smaller than that was scanned. A one-row `SELECT` by primary key
+  on 20,000 rows takes about half the time. After many one-row updates it also
+  charged each fetch for every page. After 2,400 one-row `UPDATE`s of that table,
+  the next 800 took 13.7 s and now take 4.2 s. That time includes the change above.
+  A fetched row now costs more, so an index range of thousands of rows loses to a
+  scan sooner.
 - Bulk `UPDATE` and `DELETE` statements that run at the same time no longer hold
   each other back (#2597). With 16 sessions, each writing 100,000 rows of its own
   table, the deletes took 11.8 s and now take 0.33 s. The updates took 16.0 s and now

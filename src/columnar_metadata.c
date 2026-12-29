@@ -6053,6 +6053,28 @@ pgcolumnar_effective_stripe_row_limit(Oid relid)
 }
 
 /*
+ * PgColumnarGroupsWritten
+ *		How many row groups were ever written to this relation's storage, for the
+ *		planner (#2599). It is one block to read, where counting the live groups is
+ *		a scan of them. It is never below the live count, and it is above it once a
+ *		group was rolled back, or was merged by an online rewrite. 0 for a relation
+ *		that is not columnar.
+ */
+uint64
+PgColumnarGroupsWritten(Oid relid)
+{
+	Relation	rel;
+	PgColumnarMetapage meta;
+
+	if (!PgColumnarIsColumnarRelation(relid))
+		return 0;
+	rel = table_open(relid, AccessShareLock);
+	PgColumnarReadMetapage(rel, &meta);
+	table_close(rel, AccessShareLock);
+	return (meta.reservedStripeId > 0) ? meta.reservedStripeId - 1 : 0;
+}
+
+/*
  * pgcolumnar_written_stripe_row_limit
  *		The row-group limit the table was actually WRITTEN with, read back from
  *		pgcolumnar.storage.row_group_limit (#806).
