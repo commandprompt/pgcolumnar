@@ -1464,6 +1464,8 @@ decode_dict(const char *enc, uint32 encLen, Form_pg_attribute att, uint32 n,
 								 * codes) at negligible amortized cost. */
 #define FSST_MIN_RAWLEN 64		/* below this, table overhead cannot pay off */
 #define FSST_COUNT_SLOTS (1u << 17)	/* candidate-counting hash capacity */
+#define FSST_PAIR_BITS 12
+#define FSST_PAIR_SLOTS (1 << FSST_PAIR_BITS)	/* first-two-bytes index of the matcher */
 #define FSST_DECODE_SLACK 8		/* headroom so a symbol is one 8-byte store (#768) */
 
 typedef struct FsstTable
@@ -1480,7 +1482,17 @@ typedef struct FsstLookup
 	uint8	   *keyLen;
 	int32	   *code;			/* -1 when the slot is empty */
 	uint32		mask;
+	int16		code1[256];		/* the 1-byte symbol of a byte, or -1 */
+	uint8		pairLens[FSST_PAIR_SLOTS];	/* bit L-1: a symbol of L bytes, 2
+											 * or more, starts with this pair */
 } FsstLookup;
+
+/* the pairLens slot of a symbol's first two bytes; two pairs may share one */
+static inline uint32
+fsst_pair_slot(const unsigned char *p)
+{
+	return (((uint32) p[0] | ((uint32) p[1] << 8)) * 0x9E3779B1U) >> (32 - FSST_PAIR_BITS);
+}
 
 /* candidate counter cell for the build rounds */
 typedef struct FsstCount
@@ -1524,16 +1536,24 @@ fsst_lookup_build(FsstLookup *lk, const FsstTable *t)
 	lk->code = palloc(sizeof(int32) * cap);
 	for (i = 0; i < cap; i++)
 		lk->code[i] = -1;
+	memset(lk->code1, -1, sizeof(lk->code1));
+	memset(lk->pairLens, 0, sizeof(lk->pairLens));
 
 	for (s = 0; s < t->nSym; s++)
 	{
 		uint32		slot = fsst_hash(t->symVal[s], t->symLen[s]) & lk->mask;
+		const unsigned char *sym;
 
 		while (lk->code[slot] != -1)
 			slot = (slot + 1) & lk->mask;
 		lk->code[slot] = s;
 		lk->keyVal[slot] = t->symVal[s];
 		lk->keyLen[slot] = t->symLen[s];
+		sym = (const unsigned char *) &t->symVal[s];	/* memcpy'd in, first byte first */
+		if (t->symLen[s] == 1)
+			lk->code1[sym[0]] = (int16) s;
+		else
+			lk->pairLens[fsst_pair_slot(sym)] |= (uint8) (1 << (t->symLen[s] - 1));
 	}
 }
 
@@ -1559,16 +1579,27 @@ fsst_lookup_find(const FsstLookup *lk, uint64 val, uint8 len)
 	return -1;
 }
 
-/* longest table symbol matching the prefix at p; -1 if none (byte is escaped) */
+/*
+ * Longest table symbol matching the prefix at p; -1 if none (byte is escaped).
+ *
+ * Every byte of a load goes through here, in the table's training and in the
+ * encoding, so a probe that cannot succeed is what costs. pairLens says which
+ * lengths some symbol with these first two bytes has, and only those are probed
+ * (#2591). Two pairs may share a slot: that adds a probe, never a match. The
+ * answer is the one the loop over all eight lengths gave, so the stored bytes
+ * are the same; the encoding self-test holds the two against each other.
+ */
 static inline int
 fsst_longest_match(const FsstLookup *lk, const unsigned char *p,
 				   uint32 remaining, int *matchLen)
 {
 	int			maxL = remaining < FSST_MAX_SYMLEN ? (int) remaining : FSST_MAX_SYMLEN;
-	int			L;
+	uint32		lens;
 
-	for (L = maxL; L >= 1; L--)
+	lens = maxL >= 2 ? lk->pairLens[fsst_pair_slot(p)] & ((1U << maxL) - 1) : 0;
+	while (lens != 0)
 	{
+		int			L = pg_leftmost_one_pos32(lens) + 1;
 		uint64		v = 0;
 		int			c;
 
@@ -1579,6 +1610,12 @@ fsst_longest_match(const FsstLookup *lk, const unsigned char *p,
 			*matchLen = L;
 			return c;
 		}
+		lens &= ~(1U << (L - 1));
+	}
+	if (lk->code1[p[0]] >= 0)
+	{
+		*matchLen = 1;
+		return lk->code1[p[0]];
 	}
 	return -1;
 }
@@ -2794,6 +2831,30 @@ ref_ctz_in(uint64 x)
 	return n;
 }
 
+/* Reference longest match: the pre-#2591 loop, which probes every length. */
+static int
+ref_fsst_longest_match(const FsstLookup *lk, const unsigned char *p,
+					   uint32 remaining, int *matchLen)
+{
+	int			maxL = remaining < FSST_MAX_SYMLEN ? (int) remaining : FSST_MAX_SYMLEN;
+	int			L;
+
+	for (L = maxL; L >= 1; L--)
+	{
+		uint64		v = 0;
+		int			c;
+
+		memcpy(&v, p, L);
+		c = fsst_lookup_find(lk, v, (uint8) L);
+		if (c >= 0)
+		{
+			*matchLen = L;
+			return c;
+		}
+	}
+	return -1;
+}
+
 /* Deterministic values (splitmix64), so a failure is reproducible. */
 static inline uint64
 selftest_rand(uint64 *state)
@@ -3029,6 +3090,83 @@ pgcolumnar_debug_encoding_selftest(PG_FUNCTION_ARGS)
 								  (unsigned long long) x, got, want);
 			}
 		}
+	}
+
+	/*
+	 * 4. fsst_longest_match against the loop that probes every length (#2591),
+	 * at every position of a corpus, its last bytes included. A wrong answer
+	 * still decodes, so a round trip cannot see it: it only stores other bytes.
+	 * Symbols are cut from the corpus, so most positions have several matches.
+	 * The alphabets run from 2 byte values, zero among them, to all 256. More
+	 * bytes of the same kind follow the corpus, so a match that ran past its end
+	 * is found every time, whatever the stack holds.
+	 */
+	{
+		static const int alphabets[] = {2, 3, 16, 256};
+		static const int sizes[] = {1, 8, 64, FSST_MAX_SYMBOLS};
+		uint64		state = UINT64CONST(0x2591);
+		uint32		lenSeen = 0;	/* bit L: a match of L bytes was compared */
+		uint32		ai;
+		uint32		zi;
+
+		for (ai = 0; ai < lengthof(alphabets); ai++)
+			for (zi = 0; zi <= lengthof(sizes); zi++)
+			{
+				unsigned char corpus[2048 + FSST_MAX_SYMLEN];
+				const uint32 corpusLen = 2048;
+				FsstTable	tab;
+				FsstLookup	lk;
+				uint32		pos;
+				uint32		k;
+
+				for (k = 0; k < sizeof(corpus); k++)
+					corpus[k] = (unsigned char) (selftest_rand(&state) % alphabets[ai]);
+				memset(&tab, 0, sizeof(tab));
+				if (zi == lengthof(sizes))
+					build_fsst_table((char *) corpus, corpusLen, &tab);	/* a trained one */
+				else
+					for (k = 0; k < 4096 && tab.nSym < sizes[zi]; k++)
+					{
+						int			len = (int) (selftest_rand(&state) % FSST_MAX_SYMLEN) + 1;
+						uint64		v = 0;
+						int			s;
+
+						memcpy(&v, corpus + selftest_rand(&state) % (sizeof(corpus) - len), len);
+						for (s = 0; s < tab.nSym; s++)
+							if (tab.symVal[s] == v && tab.symLen[s] == len)
+								break;
+						if (s < tab.nSym)
+							continue;	/* a table holds each symbol once */
+						tab.symVal[tab.nSym] = v;
+						tab.symLen[tab.nSym++] = (uint8) len;
+					}
+
+				fsst_lookup_build(&lk, &tab);
+				for (pos = 0; pos < corpusLen; pos++)
+				{
+					int			gotLen = 0;
+					int			wantLen = 0;
+					int			got = fsst_longest_match(&lk, corpus + pos,
+														 corpusLen - pos, &gotLen);
+					int			want = ref_fsst_longest_match(&lk, corpus + pos,
+															  corpusLen - pos, &wantLen);
+
+					cases++;
+					if (want >= 0)
+						lenSeen |= 1U << wantLen;
+					if (got != want || gotLen != wantLen)
+					{
+						SELFTEST_FAIL("fsst_longest_match alphabet=%d symbols=%d pos=%u: "
+									  "code %d of %d bytes, reference %d of %d",
+									  alphabets[ai], tab.nSym, pos, got, gotLen, want, wantLen);
+						break;
+					}
+				}
+				fsst_lookup_free(&lk);
+			}
+		/* a run that never matched some length would not test that length */
+		if (lenSeen != 0x1FE)
+			SELFTEST_FAIL("fsst_longest_match: match lengths compared 0x%x, want 0x1fe", lenSeen);
 	}
 
 	/* How many comparisons ran, so a suite can refuse a pass that came from

@@ -885,6 +885,10 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- Loading a text or numeric column is 17% to 27% faster (#2591). At every byte, the
+  FSST encoder looked for a symbol of each length from 8 bytes down to 1. It now looks
+  only for the lengths that symbols with the same first two bytes have. The stored
+  bytes are the same.
 - A bulk `DELETE` is about 24% faster (#2587). When a statement wrote out its
   deleted rows, it sorted them all and asked the lock manager once per row for at
   most `pgcolumnar.row_lock_buckets` locks. It now asks once per lock, and does
