@@ -163,3 +163,33 @@ def test_index_fetch_penalty_crossover(pgc_conn, expect):
         "Index Scan",
         "the fetch penalty leaves a clustered ORDER BY on its index",
     )
+
+
+def test_a_table_smaller_than_a_row_group(pgc_conn, expect):
+    """#2599: the penalty charged a fetch for a whole group of 150,000 rows, however few
+    the table held. The two plans bound the fix: a lookup takes the index, and a range
+    the index serves in about ten times the scan's time does not."""
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE ifc_s (id int, a int, b int, c text) USING pgcolumnar")
+        cur.execute("INSERT INTO ifc_s SELECT g, g % 10, g % 100, md5(g::text) FROM generate_series(1, 20000) g")
+        cur.execute("CREATE INDEX ifc_s_id ON ifc_s(id)")
+        cur.execute("ANALYZE ifc_s")
+        cur.execute("SELECT count(*) FROM pgcolumnar.row_group "
+                    "WHERE storage_id = pgcolumnar.get_storage_id('ifc_s'::regclass)")
+        expect.num(cur.fetchone()[0], 1, "premise: the small table is one row group")
+    expect.text(_scan_node(_plan(pgc_conn, "SELECT sum(a) FROM ifc_s WHERE id = 7")), "Index Scan",
+                "a point lookup in a table smaller than a row group uses the index")
+    expect.text(_scan_node(_plan(pgc_conn, "SELECT sum(a) FROM ifc_s WHERE id <= 2000")), "Custom Scan",
+                "a 2000-row range of that table uses the custom scan")
+
+    # Each one-row UPDATE adds a row group. The planner took the table for one group and
+    # charged each fetch for every page of the file.
+    with pgc_conn.cursor() as cur:
+        for i in range(1, 401):
+            cur.execute(f"UPDATE ifc_s SET b = b + 1 WHERE id = {i * 40}")
+        cur.execute("ANALYZE ifc_s")
+        cur.execute("SELECT count(*) FROM pgcolumnar.row_group "
+                    "WHERE storage_id = pgcolumnar.get_storage_id('ifc_s'::regclass)")
+        expect.num(cur.fetchone()[0], 401, "premise: 400 one-row updates leave 401 row groups")
+    expect.text(_scan_node(_plan(pgc_conn, "SELECT sum(a) FROM ifc_s WHERE id = 7")), "Index Scan",
+                "a point lookup still uses the index after 400 one-row updates")

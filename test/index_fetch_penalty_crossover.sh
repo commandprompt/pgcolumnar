@@ -162,4 +162,33 @@ check "the fetch penalty leaves a clustered ORDER BY on its index" \
 		|| echo "no ($(printf '%s' "$PLAN_ORD" | grep -m1 -E 'Scan|Sort'))")" \
 	"yes"
 
+# A TABLE SMALLER THAN A GROUP (#2599). The penalty charged a fetch for decoding
+# stripe_row_limit rows, 150,000, whatever the table held, so every lookup in a small
+# table took the scan at about twice the index's time. The two arms bound the fix on
+# both sides: the lookup takes the index, and a range that the index serves in about
+# ten times the scan's time does not. ANALYZE samples 30,000 rows, so it reads all
+# 20,000 and the estimates are not a draw (#1168).
+N_SMALL=20000
+psql_run "CREATE TABLE ifc_s (id int, a int, b int, c text) USING pgcolumnar;"
+psql_run "INSERT INTO ifc_s SELECT g, g % 10, g % 100, md5(g::text) FROM generate_series(1,$N_SMALL) g;"
+psql_run "CREATE INDEX ifc_s_id ON ifc_s(id);"
+psql_run "ANALYZE ifc_s;"
+check "premise: the small table is one row group" \
+	"$(q1 "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('ifc_s'::regclass)")" "1"
+check "a point lookup in a table smaller than a row group uses the index" \
+	"$(top_node "$(plan_of "EXPLAIN (COSTS OFF) SELECT sum(a) FROM ifc_s WHERE id = 7")")" "Index Scan"
+check "a 2000-row range of that table uses the custom scan" \
+	"$(top_node "$(plan_of "EXPLAIN (COSTS OFF) SELECT sum(a) FROM ifc_s WHERE id <= 2000")")" "Custom Scan"
+
+# AND AFTER MANY SMALL WRITES (#2599). Each one-row UPDATE adds a row group of its own
+# page. The planner took the table for one group, so it charged each fetch for every
+# page, and after a few hundred updates the lookup went back to the scan.
+for i in $(seq 1 400); do echo "UPDATE ifc_s SET b = b + 1 WHERE id = $((i * 40));"; done > "$PGC_WORKDIR/upd.sql"
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Xq -f "$PGC_WORKDIR/upd.sql"
+psql_run "ANALYZE ifc_s;"
+check "premise: 400 one-row updates leave 401 row groups" \
+	"$(q1 "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('ifc_s'::regclass)")" "401"
+check "a point lookup still uses the index after 400 one-row updates" \
+	"$(top_node "$(plan_of "EXPLAIN (COSTS OFF) SELECT sum(a) FROM ifc_s WHERE id = 7")")" "Index Scan"
+
 pgc_summary

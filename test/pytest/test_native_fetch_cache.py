@@ -51,10 +51,19 @@ def _row_fetch(c, sql):
 
 
 def _ms(c, sql, sets=FETCH_PATH):
-    with _Sets(c, sets):
+    """How long `sql` takes, in ms, when it has to decode the groups it reads.
+
+    Every timing here is of one connection, and a statement leaves up to
+    pgcolumnar.fetch_cache_keep of its decoded groups to the next (#2595). At the
+    default a repeat decoded nothing, and the best of three was a time without the
+    decode the arms are about. It is not rounded to whole ms either: a fast machine
+    then read 0, which _ratio refuses. The shell twin starts a session for each
+    timing, so it needs neither.
+    """
+    with _Sets(c, (*sets, "pgcolumnar.fetch_cache_keep=0")):
         t0 = time.monotonic()
         c.execute(sql)
-        return int((time.monotonic() - t0) * 1000)
+        return round((time.monotonic() - t0) * 1000, 2)
 
 
 def _ratio(a, b, bound):

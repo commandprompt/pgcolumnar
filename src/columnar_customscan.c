@@ -2313,22 +2313,30 @@ pgcolumnar_scan_decode_shape(RelOptInfo *rel, Index rti, Oid relid,
  * cache, each row still pays tuple reconstruction and group location that a heap
  * fetch does not. Without a per-row term the clustered penalty is independent of
  * how many rows are fetched, so a 50,000-row correlated range stays on the index
- * while doing about 27x the work of the custom scan (#913). cpu_tuple_cost is the
- * same unit core already uses for a heap tuple; decodeUnits is the projection in
- * #503's 4-byte-column units. Do not scale this from heap instructions-per-cost:
- * #766 showed that conversion predicts the wrong winner.
+ * while doing about 27x the work of the custom scan (#913).
  *
- * Cap the per-row term at half a group. Uncapped it grows with the whole table
+ * COLUMNAR_FETCH_ROW_TUPLES is that per-row cost, in heap tuples (#2599). A row
+ * fetched from a cached group takes about 1.2 us, and a scan passes about thirty
+ * rows in that time, whatever columns either reads. The term was one tuple a
+ * column. The price of a whole group hid that on a small table until the group
+ * was capped at the table's rows: then a 2,000-row range of 20,000 rows took the
+ * index, at 12 ms against the scan's 1.3 ms.
+ *
+ * Cap the per-row term at half a full group. Uncapped it grows with the whole table
  * and costs a clustered ORDER BY off its index, which #355 must not do. Half a
  * group is enough to move the 50,000-row range and small enough to leave the
  * ordered scan on the index.
  */
+#define COLUMNAR_FETCH_ROW_TUPLES	30.0
+
 static Cost
 pgcolumnar_index_fetch_penalty(RelOptInfo *rel, Oid relid, double rows, double rho,
 							 double decodeUnits, double decodedWidth, bool tid_ordered)
 {
 	double		R = (double) pgcolumnar_written_stripe_row_limit(relid);
 	double		N = (rel->tuples > 0) ? rel->tuples : rows;
+	double		groupRows;
+	double		groups_written;
 	double		n_groups,
 				pages_per_stripe,
 				decode_per_group;
@@ -2341,14 +2349,32 @@ pgcolumnar_index_fetch_penalty(RelOptInfo *rel, Oid relid, double rows, double r
 	if (rows <= 0 || R < 1)
 		return 0.0;
 
+	/*
+	 * No group holds more rows than the table (#2599). At the limit's 150,000, a
+	 * fetch from a table of 20,000 rows was charged for decoding all 150,000, so
+	 * a small table's index lost to a scan that takes about twice its time.
+	 */
+	groupRows = (N >= 1.0 && R > N) ? N : R;
+
 	n_groups = ceil(N / R);
 	if (n_groups < 1)
 		n_groups = 1;
 	pages_per_stripe = ceil((double) rel->pages / n_groups);
+	/*
+	 * Every other group holds a page at least, so no group holds more than what
+	 * they leave (#2599). A run of one-row UPDATEs adds a group a statement: after
+	 * 800 of them on a table of one group, each fetch was charged all 847 pages.
+	 * The count can be too high, because a rolled-back or rewritten group stays in
+	 * it. A count that leaves no page is wrong, and is not used.
+	 */
+	groups_written = (double) PgColumnarGroupsWritten(relid);
+	if (groups_written > 1 && groups_written <= (double) rel->pages)
+		pages_per_stripe = Min(pages_per_stripe,
+							   (double) rel->pages - (groups_written - 1));
 	if (pages_per_stripe < 1)
 		pages_per_stripe = 1;
 	decode_per_group = seq_page_cost * pages_per_stripe
-		+ cpu_operator_cost * R * decodeUnits;
+		+ cpu_operator_cost * groupRows * decodeUnits;
 
 	groups_min = ceil(rows / R);
 	groups_max = rows;
@@ -2373,7 +2399,7 @@ pgcolumnar_index_fetch_penalty(RelOptInfo *rel, Oid relid, double rows, double r
 	 * it the same way: blend between decoding each group once and decoding one
 	 * per fetch, by how much of the decoded group does not fit.
 	 */
-	decoded_width = decodedWidth * R;
+	decoded_width = decodedWidth * groupRows;
 	if (decoded_width > (double) COLUMNAR_FETCH_CACHE_MAX_BYTES)
 	{
 		double		resident = (double) COLUMNAR_FETCH_CACHE_MAX_BYTES /
@@ -2393,8 +2419,9 @@ pgcolumnar_index_fetch_penalty(RelOptInfo *rel, Oid relid, double rows, double r
 	 * (#355).
 	 */
 	{
-		Cost		per_row = cpu_tuple_cost * rows * decodeUnits;
-		Cost		half_group = 0.5 * decode_per_group;
+		Cost		per_row = COLUMNAR_FETCH_ROW_TUPLES * cpu_tuple_cost * rows;
+		Cost		half_group = 0.5 * (seq_page_cost * pages_per_stripe
+										+ cpu_operator_cost * R * decodeUnits);
 
 		if (per_row > half_group)
 			per_row = half_group;
