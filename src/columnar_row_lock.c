@@ -376,6 +376,9 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 	 *
 	 * The order does not matter, because nothing here waits for a bucket: the
 	 * batch is not sorted, and `seen` asks the lock manager for each bucket once.
+	 * A bucket another transaction holds is skipped, and not asked for again at
+	 * its next row, so a flush can hold fewer buckets than its rows have. The
+	 * chunk-group lock and the committed read below cover those rows (#2588).
 	 * A bulk DELETE has far more rows than there are buckets, and the sort and a
 	 * lock call per row were a quarter of its time (#2587).
 	 */
