@@ -1955,6 +1955,22 @@ true until the next version shipped.
   its own write. Or, when that group already had a committed delete, it stopped
   seeing its own delete. The stored result after COMMIT was right; only the
   transaction's own reads were wrong.
+- The Parquet foreign-data wrapper no longer compiles SubPlans or non-leakproof
+  expressions for partition-column file pruning (#2625). `pqfdw_partition_quals()`
+  checked only `contain_volatile_functions()`, which does not descend into a
+  `SubPlan`, so a correlated `EXISTS` containing a volatile function such as
+  `nextval()` registered a duplicate `SubPlanState`, ran during file pruning
+  and again per row, and returned wrong results. Non-leakproof casts, division
+  operators and functions (including inside `CASE` branches) also ran against
+  partition values before files were opened or row-level filters ran, raising
+  spurious runtime errors on queries that `read_parquet` answered with no error.
+  Partition pruning now accepts only a pure, leakproof expression subset
+  (keeping equality, range, `IN` lists, `SQLValueFunction` values such as
+  `CURRENT_USER` and `CURRENT_DATE`, and prepared-statement bind parameters
+  prunable), and `pqfdw_partition_excludes_file()` evaluates each file in a
+  private per-scan `ExprContext` reset per file rather than accumulating
+  expression temporaries across pruned files. `test/native_parquet_partition.sh`
+  and `test_native_parquet_partition.py`.
 - The docs name `v1.0-alpha6` as the latest published pre-release and PostgreSQL
   19.0 as the version 19 is validated against (#2585). They still named
   `v1.0-alpha4` and 19beta4. The pull request build compiles against 19.0 too, and

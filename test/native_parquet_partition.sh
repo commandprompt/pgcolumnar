@@ -193,6 +193,86 @@ check "a volatile clause keeps every matching partition row" \
 check "a stable clause still prunes" \
 	"$(pruned_for "dt = (DATE '2026-01-02' + 0)")" "2"
 
+# ---- partition pruning skips SubPlans and non-leakproof quals (#2625) ------
+# pqfdw_partition_quals() compiles partition-only quals and runs them per file
+# before opening files or running row-level filters. Compiling a SubPlan
+# attaches a duplicate SubPlanState and executes it during pruning and again in
+# ExecScan (wrong rows when volatile, since contain_volatile_functions does not
+# descend into SubPlan->plan). Compiling a non-leakproof cast/operator/function
+# (including inside CASE branches, which contain_leaked_vars misses) raises
+# spurious runtime errors on files whose rows are eliminated by another qual.
+pq_rows() {
+	local out st
+	wait_up
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -qtA 2>&1 <<SQLEOF
+\\set VERBOSITY verbose
+$1;
+SQLEOF
+)"
+	st="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): .*/\1/p' <<<"$out" | head -1)"
+	if [ -n "$st" ]; then echo "error $st"
+	else echo "$out"
+	fi
+}
+
+psql_run "CREATE SEQUENCE pq_subplan_seq;"
+q "SELECT setval('pq_subplan_seq', 1, false);" >/dev/null
+PQ_SUB_FDW="$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none')
+	FROM ev
+	WHERE EXISTS (
+		SELECT 1 FROM (VALUES ('eu')) v(r)
+		WHERE v.r = ev.region AND nextval('pq_subplan_seq') = 1
+	)")"
+q "SELECT setval('pq_subplan_seq', 1, false);" >/dev/null
+PQ_SUB_SCAN="$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none')
+	FROM pgcolumnar.read_parquet('$ROOT', hive_partitioning => true)
+		AS t(id int, v text, dt date, region text)
+	WHERE EXISTS (
+		SELECT 1 FROM (VALUES ('eu')) v(r)
+		WHERE v.r = t.region AND nextval('pq_subplan_seq') = 1
+	)")"
+check "partition qual: correlated volatile SubPlan returns id 0 (#2625)" \
+	"$PQ_SUB_FDW" "0"
+check_text "partition qual: correlated volatile SubPlan matches read_parquet (same oracle) (#2625)" \
+	"$PQ_SUB_FDW" "$PQ_SUB_SCAN"
+q "SELECT setval('pq_subplan_seq', 1, false);" >/dev/null
+check "partition qual: correlated volatile SubPlan prunes no file (#2625)" \
+	"$(pruned_for "EXISTS (SELECT 1 FROM (VALUES ('eu')) v(r) WHERE v.r = ev.region AND nextval('pq_subplan_seq') = 1)")" "0"
+
+check "partition qual: guarded non-leakproof text::int cast returns no rows without error (#2625)" \
+	"$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM ev WHERE id % 2 = 9 AND region::int = 42")" "none"
+check "partition qual: guarded non-leakproof text::int cast prunes no file (#2625)" \
+	"$(pruned_for "id % 2 = 9 AND region::int = 42")" "0"
+check "partition qual: guarded division by zero on partition value returns no rows without error (#2625)" \
+	"$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM ev WHERE id % 2 = 9 AND 10 / (CASE WHEN region = 'eu' THEN 0 ELSE 1 END) > 0")" "none"
+check "partition qual: guarded CASE with non-leakproof current_setting returns no rows without error (#2625)" \
+	"$(pq_rows "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM ev WHERE id % 2 = 9 AND CASE WHEN region = 'eu' THEN current_setting('pgcolumnar.no_such_guc') = 'x' ELSE true END")" "none"
+
+check "partition qual: control: SQLValueFunction CURRENT_USER still prunes all four files (#2625)" \
+	"$(pruned_for "region = CURRENT_USER")" "4"
+PQ_PARAM_OUT="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+	-d "$PGC_DB" -At 2>/dev/null <<'SQLEOF'
+SET plan_cache_mode = force_generic_plan;
+PREPARE pq_part_p(text) AS SELECT count(*) FROM ev WHERE region = $1;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE pq_part_p('eu');
+SQLEOF
+)"
+PQ_PARAM_PRUNED="$(grep -qE '^\s*Files:' <<<"$PQ_PARAM_OUT" \
+	&& { n="$(grep 'Files Pruned' <<<"$PQ_PARAM_OUT" | grep -oE '[0-9]+' | head -1)"; echo "${n:-0}"; } \
+	|| echo "no reading (no Files line)")"
+PQ_PARAM_ROWS="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+	-d "$PGC_DB" -qtA 2>/dev/null <<'SQLEOF'
+SET plan_cache_mode = force_generic_plan;
+PREPARE pq_part_r(text) AS SELECT count(*) FROM ev WHERE region = $1;
+EXECUTE pq_part_r('eu');
+SQLEOF
+)"
+check "partition qual: control: generic-plan bound parameter still prunes two files (#2625)" \
+	"$PQ_PARAM_PRUNED" "2"
+check "partition qual: control: generic-plan bound parameter returns 2000 rows (#2625)" \
+	"$PQ_PARAM_ROWS" "2000"
+
 # ---- a tree that does not match the declaration fails loudly ---------------
 mkdir -p "$ROOT/dt=2026-01-03"
 cp "$ROOT/dt=2026-01-01/region=eu/part.parquet" "$ROOT/dt=2026-01-03/loose.parquet"

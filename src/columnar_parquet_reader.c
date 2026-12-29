@@ -47,6 +47,7 @@
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "catalog/pg_foreign_table.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
 #if PG_VERSION_NUM >= 180000
@@ -67,6 +68,8 @@
 #include "miscadmin.h"
 #include "utils/acl.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/planmain.h"
@@ -8653,6 +8656,7 @@ typedef struct PqFdwScanState
 	int			nPart;
 	List	   *partQuals;
 	TupleTableSlot *partSlot;
+	ExprContext *partEcontext;	/* private per-file ExprContext (#2625) */
 
 	/* the streaming cursor */
 	int			fileIdx;		/* next file to open (0..nfiles) */
@@ -9405,25 +9409,133 @@ pq_read_file_partitioned(const char *file, const char *root, TupleDesc tupdesc,
 }
 
 /*
- * Compile the quals that a file's partition values alone can decide.
+ * Is `funcid` safe to execute per file during Parquet partition pruning before
+ * opening files or running row-level filters (#2625)? It must be neither
+ * volatile nor non-leakproof, so it cannot raise input-dependent errors or
+ * produce side effects on files whose rows are dropped by another qual.
+ */
+static bool
+pqfdw_func_is_safe(Oid funcid)
+{
+	if (!OidIsValid(funcid))
+		return false;
+	if (func_volatile(funcid) == PROVOLATILE_VOLATILE)
+		return false;
+	if (!get_func_leakproof(funcid))
+		return false;
+	return true;
+}
+
+/*
+ * Return true if `node` contains anything unsafe to compile and evaluate per
+ * file in pqfdw_partition_excludes_file() (#2625):
+ *   - SubPlans / AlternativeSubPlans / SubLinks: ExecInitQual would register
+ *     duplicate SubPlanState entries on node->ss.ps.subPlan and run the subplan
+ *     both during pruning and in ExecScan (wrong rows when volatile, since
+ *     contain_volatile_functions does not descend into SubPlan->plan);
+ *   - PARAM_EXEC parameters, which may lazily trigger an InitPlan during file
+ *     pruning before row-level filters run (PARAM_EXTERN bind parameters are
+ *     already evaluated and remain prunable);
+ *   - any volatile, set-returning, or non-leakproof function/operator (even on
+ *     constants or inside CASE / OR branches, which contain_leaked_vars allows);
+ *   - any expression node outside the small pure/leakproof subset below
+ *     (CoerceViaIO, ArrayCoerceExpr, CoerceToDomain, multidimensional
+ *     ArrayExpr, etc.).
+ */
+static bool
+pqfdw_qual_unsafe_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	switch (nodeTag(node))
+	{
+		case T_Var:
+		case T_Const:
+		case T_SQLValueFunction:
+		case T_RelabelType:
+		case T_CollateExpr:
+		case T_BoolExpr:
+		case T_BooleanTest:
+		case T_NullTest:
+		case T_CaseExpr:
+		case T_CaseWhen:
+		case T_CaseTestExpr:
+		case T_CoalesceExpr:
+		case T_RowExpr:
+		case T_List:
+			break;
+
+		case T_Param:
+			if (((Param *) node)->paramkind != PARAM_EXTERN)
+				return true;
+			break;
+
+		case T_ArrayExpr:
+			if (((ArrayExpr *) node)->multidims)
+				return true;
+			break;
+
+		case T_FuncExpr:
+			{
+				FuncExpr   *expr = (FuncExpr *) node;
+
+				if (expr->funcretset || !pqfdw_func_is_safe(expr->funcid))
+					return true;
+			}
+			break;
+
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+			{
+				OpExpr	   *expr = (OpExpr *) node;
+				Oid			opfuncid = OidIsValid(expr->opfuncid)
+				? expr->opfuncid : get_opcode(expr->opno);
+
+				if (expr->opretset || !pqfdw_func_is_safe(opfuncid))
+					return true;
+			}
+			break;
+
+		case T_ScalarArrayOpExpr:
+			{
+				ScalarArrayOpExpr *expr = (ScalarArrayOpExpr *) node;
+				Oid			opfuncid = OidIsValid(expr->opfuncid)
+				? expr->opfuncid : get_opcode(expr->opno);
+
+				if (!pqfdw_func_is_safe(opfuncid))
+					return true;
+			}
+			break;
+
+		case T_RowCompareExpr:
+			{
+				RowCompareExpr *expr = (RowCompareExpr *) node;
+				ListCell   *op_lc;
+
+				foreach(op_lc, expr->opnos)
+				{
+					if (!pqfdw_func_is_safe(get_opcode(lfirst_oid(op_lc))))
+						return true;
+				}
+			}
+			break;
+
+		default:
+			return true;
+	}
+
+	return expression_tree_walker(node, pqfdw_qual_unsafe_walker, context);
+}
+
+/*
+ * Compile the quals that a file's partition values alone can safely decide
+ * (#2625).
  *
- * Done once for the scan, not once per file, for two reasons. It is the same
- * expression every time, so recompiling per file is pure waste on a tree with
- * many partitions. And ExecInitQual on a clause containing a SubPlan appends a
- * SubPlanState to node->ss.ps.subPlan, which ExecEndNode walks at the end of the
- * scan: compiled inside the per-file context, that list cell is freed by the
- * reset at the bottom of the same iteration and read again much later. A
- * partition-only clause can contain a SubPlan (`dt IN (SELECT ...)` leaves
- * `dt = ANY (SubPlan 1)`, whose only Var is dt), so this is reachable, not
- * theoretical.
- *
- * A clause qualifies when every Var it reads is a partition column AND it holds
- * no volatile function. The Var test alone is not enough: pull_varattnos says
- * nothing about volatility, so `dt = X OR random() < 0.5` would qualify, and
- * deciding it once for a whole file is not the same as deciding it per row. One
- * draw would then keep or drop every row of the file, silently returning fewer
- * rows than the query asks for. Stable and immutable stay eligible; stable is
- * constant within a statement, which is exactly the guarantee this needs.
+ * A clause qualifies only when every Var it reads is a partition column AND it
+ * holds no volatile function, no SubPlan, no PARAM_EXEC, and no non-leakproof
+ * or error-raising expression. Anything else stays in ExecScan.
  */
 static List *
 pqfdw_partition_quals(ForeignScanState *node, TupleDesc tupdesc,
@@ -9442,7 +9554,10 @@ pqfdw_partition_quals(ForeignScanState *node, TupleDesc tupdesc,
 
 		pull_varattnos(clause, fs->scan.scanrelid, &attrs);
 		if (bms_is_empty(attrs))
+		{
+			bms_free(attrs);
 			continue;			/* no columns at all: not ours to decide */
+		}
 		while ((x = bms_next_member(attrs, x)) >= 0)
 		{
 			int			attno = x + FirstLowInvalidHeapAttributeNumber;
@@ -9454,10 +9569,13 @@ pqfdw_partition_quals(ForeignScanState *node, TupleDesc tupdesc,
 				break;
 			}
 		}
+		bms_free(attrs);
 		if (!partitionOnly)
 			continue;
-		if (contain_volatile_functions(clause))
-			continue;			/* not decidable once per file */
+		if (contain_volatile_functions(clause) ||
+			contain_subplans(clause) ||
+			pqfdw_qual_unsafe_walker(clause, NULL))
+			continue;			/* not safely decidable once per file */
 
 		compiled = lappend(compiled, ExecInitQual(list_make1(clause),
 												 (PlanState *) node));
@@ -9469,26 +9587,24 @@ pqfdw_partition_quals(ForeignScanState *node, TupleDesc tupdesc,
  * Whether the compiled partition quals exclude this file outright.
  *
  * Pruning happens before the file is opened, so a pruned file costs no I/O at
- * all, and its row groups never reach the EXPLAIN counters.
- *
- * Params are not a hazard here, though ExecQual would happily read one: the
- * wrapper advertises no parameterized path (see pqfdwGetForeignPaths), so a
- * rescan cannot arrive with different parameter values, which is the same
- * assumption pqfdw_compute_skip already documents for the row-group skip mask.
- * If a parameterized path is ever added, both become recompute-per-rescan.
+ * all, and its row groups never reach the EXPLAIN counters. Evaluation runs in
+ * a private per-scan ExprContext reset on every file so expression temporaries
+ * do not accumulate across large partition trees and ExecScan's per-tuple
+ * context is never disturbed (#2625).
  */
 static bool
-pqfdw_partition_excludes_file(ForeignScanState *node, TupleTableSlot *slot,
+pqfdw_partition_excludes_file(ExprContext *econtext, TupleTableSlot *slot,
 							  List *partQuals, TupleDesc tupdesc,
 							  Datum *vals, bool *have, const bool *isnull)
 {
-	ExprContext *econtext = node->ss.ps.ps_ExprContext;
 	ListCell   *lc;
 	int			i;
+	bool		excluded = false;
 
 	if (partQuals == NIL)
 		return false;
 
+	ResetExprContext(econtext);
 	ExecClearTuple(slot);
 	for (i = 0; i < tupdesc->natts; i++)
 	{
@@ -9501,9 +9617,15 @@ pqfdw_partition_excludes_file(ForeignScanState *node, TupleTableSlot *slot,
 	foreach(lc, partQuals)
 	{
 		if (!ExecQual((ExprState *) lfirst(lc), econtext))
-			return true;
+		{
+			excluded = true;
+			break;
+		}
 	}
-	return false;
+	ExecClearTuple(slot);
+	econtext->ecxt_scantuple = NULL;
+	ResetExprContext(econtext);
+	return excluded;
 }
 
 static void
@@ -11187,8 +11309,9 @@ pqfdw_open_next_file(PqFdwScanState *st)
 			pqfdw_partition_values(st->partRoot, file, st->tupdesc, st->partMask,
 								   st->partVals, st->partHas, st->partNull,
 								   st->partInferred);
-			if (pqfdw_partition_excludes_file(st->node, st->partSlot, st->partQuals,
-											  st->tupdesc, st->partVals, st->partHas,
+			if (pqfdw_partition_excludes_file(st->partEcontext, st->partSlot,
+											  st->partQuals, st->tupdesc,
+											  st->partVals, st->partHas,
 											  st->partNull))
 			{
 				st->filesPruned++;
@@ -11367,7 +11490,11 @@ pqfdwBeginForeignScan(ForeignScanState *node, int eflags)
 	{
 		/* compiled once, in the scan's own context, and reused for every file */
 		st->partQuals = pqfdw_partition_quals(node, tupdesc, partMask);
-		st->partSlot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+		if (st->partQuals != NIL)
+		{
+			st->partSlot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+			st->partEcontext = CreateExprContext(node->ss.ps.state);
+		}
 	}
 
 	/*
@@ -11507,6 +11634,11 @@ pqfdwEndForeignScan(ForeignScanState *node)
 	{
 		ExecDropSingleTupleTableSlot(st->partSlot);
 		st->partSlot = NULL;
+	}
+	if (st->partEcontext != NULL)
+	{
+		FreeExprContext(st->partEcontext, true);
+		st->partEcontext = NULL;
 	}
 	if (st->tupstore != NULL)
 	{
