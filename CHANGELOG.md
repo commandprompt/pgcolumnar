@@ -893,6 +893,10 @@ true until the next version shipped.
   group. It is dropped at an abort, and when a TRUNCATE in the same transaction
   empties the table, but not at a rolled-back savepoint. `0` restores the old
   behaviour.
+- Loading a text or numeric column is 17% to 27% faster (#2591). At every byte, the
+  FSST encoder looked for a symbol of each length from 8 bytes down to 1. It now looks
+  only for the lengths that symbols with the same first two bytes have. The stored
+  bytes are the same.
 - A bulk `UPDATE` that leaves the primary key or unique key as it is takes about
   half the time (#2589): 1,055 ms against 2,108 ms for 100,000 rows of a
   300,000-row table. It read the catalog three times for every row, twice in the

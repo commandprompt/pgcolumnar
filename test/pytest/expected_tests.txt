@@ -3361,7 +3361,5 @@ guard_tests 978
 # restated by jdatcmd onto c72032ee: 11813 + 0 (this branch's tests) = 11813.
 # restated by jdatcmd onto ff1e1266: 11813 + 0 (this branch's tests) = 11813.
 # restated by jdatcmd onto de9fe829: 11813 + 1 (this branch's tests) = 11814.
-# cluster_tests 11814 -> 11824 for #2595: 10 in test_fetch_cache_keep.py (24 checks: decoded groups
-# kept past the statement, the cases that change a table's bytes under a kept key, a rolled-back
-# savepoint, a function that catches an error per row, and the bound).
+# restated by jdatcmd onto 5fe93e59: 11814 + 10 (this branch's tests) = 11824.
 cluster_tests 11824
