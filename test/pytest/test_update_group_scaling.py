@@ -14,7 +14,9 @@ statement read, from this transaction's own statistics
 (pg_stat_get_xact_tuples_returned), at two table sizes with the same group size. LARGE
 has 4 times the rows and the groups of SMALL, so linear work reads about 4 times as many
 tuples and rows x groups work about 16 times. The bound is 6, as check_ratio applies it
-(rounded to two places). Each arm gets a fresh pair of tables, because an UPDATE appends
+(rounded to two places). Both sizes are past the few groups a
+statement looks up one at a time before it reads the list (PGCOLUMNAR_FIND_GROUPS_MAX,
+#2599). Each arm gets a fresh pair of tables, because an UPDATE appends
 its new versions as new groups. Last, an UPDATE through two columnar partitions whose
 row numbers coincide, in groups of different sizes, keeps every row's own values.
 """
@@ -22,8 +24,8 @@ import psycopg
 import pytest
 
 GROUP = 1000
-SMALL = 4000
-LARGE = 16000
+SMALL = 16000
+LARGE = 64000
 BOUND = 6
 
 WORK = """SELECT sum(pg_stat_get_xact_tuples_returned(x.r))
@@ -104,6 +106,82 @@ def _ratio(a, b, bound):
     return "within" if r <= bound else f"{r:.2f}x exceeds the {bound}x bound (a={a} b={b})"
 
 
+INDEX_ONLY = f"""SET enable_seqscan = off; SET enable_bitmapscan = off;
+    SET pgcolumnar.enable_custom_scan = off; SET plan_cache_mode = force_generic_plan;
+    SET pgcolumnar.stripe_row_limit = {GROUP}; SET pgcolumnar.chunk_group_row_limit = {GROUP}"""
+
+
+def _one_row(dsn, table, statement):
+    """-> the row_group tuples one prepared statement reads, its plan warm (#2599).
+    Planning reads the list, so the plan is generic and made before the count."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(INDEX_ONLY)
+        conn.execute(f"PREPARE u(int) AS UPDATE {table} SET v = v + 1 WHERE id = $1")
+        conn.execute(f"PREPARE s(int) AS SELECT v FROM {table} WHERE id = $1")
+        for warm in ("EXECUTE s(8)", "EXECUTE u(9)", "EXECUTE u(7)"):
+            conn.execute(warm)
+        with conn.transaction():
+            before = conn.execute(WORK).fetchone()[0]
+            conn.execute(statement)
+            return int(conn.execute(WORK).fetchone()[0] - before)
+
+
+def _same_work(small, large):
+    return "same" if small > 0 and small == large else f"16 groups: {small}, 64 groups: {large}"
+
+
+def _old_cursor(dsn, am):
+    """-> (rows a lookup found, ids an older cursor returned). The cursor's scan starts
+    after the lookup has read the range of the group the other session wrote."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(INDEX_ONLY)
+        conn.execute(f"CREATE TABLE ugs_cur_{am} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO ugs_cur_{am} SELECT g, g FROM generate_series(1, 3000) g")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(INDEX_ONLY)
+        with conn.transaction(), psycopg.connect(dsn, autocommit=True) as other:
+            conn.execute(f"DECLARE c CURSOR FOR SELECT id FROM ugs_cur_{am} WHERE id >= 2999 ORDER BY id")
+            other.execute(f"INSERT INTO ugs_cur_{am} SELECT g, g FROM generate_series(3001, 3005) g")
+            found = conn.execute(f"SELECT count(*) FROM ugs_cur_{am} WHERE id = 3003").fetchone()[0]
+            ids = [r[0] for r in conn.execute("FETCH ALL c").fetchall()]
+        conn.execute(f"DROP TABLE ugs_cur_{am}")
+    return f"{found}|{ids}"
+
+
+def _reused_storage_id(dsn):
+    """DROP and CREATE EXTENSION start the storage ids again, so the session's ranges for
+    the first table have the second table's id. Its groups are other sizes, and another
+    session fills them, so nothing makes this one read the new list first."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("CREATE DATABASE ugs_reuse_py")
+    ids = []
+    with psycopg.connect(dsn, dbname="ugs_reuse_py", autocommit=True) as conn:
+        conn.execute(INDEX_ONLY)
+        conn.execute("CREATE EXTENSION pgcolumnar")
+        conn.execute("CREATE TABLE a (id int PRIMARY KEY, v int) USING pgcolumnar")
+        conn.execute("INSERT INTO a SELECT g, g FROM generate_series(1, 3000) g")
+        conn.execute("SELECT v FROM a WHERE id = 1500")
+        ids.append(conn.execute("SELECT pgcolumnar.get_storage_id('a')").fetchone()[0])
+        conn.execute("DROP EXTENSION pgcolumnar CASCADE")
+        conn.execute("CREATE EXTENSION pgcolumnar")
+        conn.execute("CREATE TABLE b (id int PRIMARY KEY, v int) USING pgcolumnar")
+        conn.execute("PREPARE s(int) AS SELECT v FROM b WHERE id = $1")
+        conn.execute("EXECUTE s(60)")
+        with psycopg.connect(dsn, dbname="ugs_reuse_py", autocommit=True) as other:
+            other.execute("INSERT INTO b SELECT g, -g FROM generate_series(1, 50) g")
+            other.execute("INSERT INTO b SELECT g, -g FROM generate_series(51, 3000) g")
+        got = []
+        for i in (60, 1500):
+            try:
+                got.append(conn.execute(f"EXECUTE s({i})").fetchall())
+            except psycopg.Error as exc:
+                got.append(exc.sqlstate)
+        ids.append(conn.execute("SELECT pgcolumnar.get_storage_id('b')").fetchone()[0])
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("DROP DATABASE ugs_reuse_py")
+    return f"{'same id' if ids[0] == ids[1] else 'other id'}|{got}"
+
+
 def _logcount(pgc_cluster, needle):
     return (pgc_cluster.datadir / "server.log").read_text(errors="replace").count(needle)
 
@@ -151,6 +229,18 @@ def ugs(pgc_cluster):
         except psycopg.Error as exc:
             r["part_error"] = exc.sqlstate
         r["part_after"] = conn.execute(PART_ROWS).fetchone()[0]
+    for size, rows in (("s", SMALL), ("l", LARGE)):
+        t = f"ugs_hint_{size}"
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(INDEX_ONLY)
+            conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
+            conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, {rows}) g")
+            conn.execute(f"ANALYZE {t}")
+        r[("hint_update", size)] = _one_row(dsn, t, "EXECUTE u(2500)")
+        r[("hint_select", size)] = _one_row(dsn, t, "EXECUTE s(7)")
+    for am in ("heap", "pgcolumnar"):
+        r[f"cursor {am}"] = _old_cursor(dsn, am)
+    r["reuse"] = _reused_storage_id(dsn)
     r["crashes"] = _logcount(pgc_cluster, "terminated by signal") - crashes
     yield r
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -158,12 +248,12 @@ def ugs(pgc_cluster):
             for size in ("s", "l"):
                 conn.execute(f"DROP TABLE IF EXISTS ugs_{name}_{size}")
         conn.execute("DROP FUNCTION IF EXISTS ugs_noop()")
-        conn.execute("DROP TABLE IF EXISTS ugs_part")
+        conn.execute("DROP TABLE IF EXISTS ugs_part, ugs_hint_s, ugs_hint_l")
 
 
 def test_the_fixture_has_the_intended_row_groups(ugs, expect):
     expect.text(ugs["groups"], f"{SMALL // GROUP}|{LARGE // GROUP}",
-                "premise: the small table has 4 row groups and the large one 16")
+                "premise: the small table has 16 row groups and the large one 64")
 
 
 def test_update_reads_the_row_group_catalog_linearly(ugs, expect):
@@ -212,6 +302,31 @@ def test_the_partitions_number_their_rows_alike(ugs, expect):
 def test_update_across_two_partitions_keeps_each_rows_values(ugs, expect):
     expect.text(ugs["part_after"], ugs["part_before"].split("|")[0] + "|6000",
                 "UPDATE across two columnar partitions keeps every row's id, tag and partition")
+
+
+def test_one_row_update_does_not_read_the_list(ugs, expect):
+    expect.text(_same_work(ugs[("hint_update", "s")], ugs[("hint_update", "l")]), "same",
+                "a prepared one-row UPDATE by key reads as many row-group catalog rows with 64 groups as with 16")
+
+
+def test_one_row_select_of_a_moved_row_does_not_read_the_list(ugs, expect):
+    expect.text(_same_work(ugs[("hint_select", "s")], ugs[("hint_select", "l")]), "same",
+                "a prepared one-row SELECT of a row this session just moved reads as many row-group catalog rows with 64 groups as with 16")
+
+
+def test_an_older_cursor_heap(ugs, expect):
+    expect.text(ugs["cursor heap"], "1|[2999, 3000]",
+                "heap control: a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group")
+
+
+def test_an_older_cursor_does_not_see_the_new_group(ugs, expect):
+    expect.text(ugs["cursor pgcolumnar"], "1|[2999, 3000]",
+                "a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group")
+
+
+def test_a_storage_id_given_out_again(ugs, expect):
+    expect.text(ugs["reuse"], "same id|[[(-60,)], [(-1500,)]]",
+                "a new table with a dropped table's storage id is read by its own row groups")
 
 
 def test_no_backend_crashed_in_the_scaling_scenarios(ugs, expect):

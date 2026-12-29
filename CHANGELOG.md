@@ -885,6 +885,27 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- A one-row statement finds its row's group with one catalog row, and no longer reads
+  the table's whole list of row groups (#2599). Each backend keeps the row ranges of the
+  last list it read, for up to four tables, and checks a range against the catalog each
+  time. The ranges take at most 1.5 MB a table. On a 20,000-row table after 2,400
+  one-row `UPDATE`s, the next 800 took 2.8 s and now take 1.05 s. Planning still reads
+  the list, and a prepared statement avoids that.
+- A one-row `UPDATE` or `DELETE` no longer reads the delete record of every row group
+  in the table (#2599). Each one-row `UPDATE` adds a row group, so a run of them got
+  slower and slower. After 2,400 of them through the primary key, the next 800 took
+  6.1 s and now take 3.3 s.
+- An index scan reads a row group's delete record once, and not twice for every row
+  it fetches (#2602). Fetching 20,000 rows through an index took 94 ms and now takes
+  32 ms. The planner's charge for a fetched row went down to match.
+- The planner uses the index for a lookup in a small columnar table (#2599). It
+  charged each fetch for a full row group of 150,000 rows, however few the table
+  held, so a table smaller than that was scanned. A one-row `SELECT` by primary key
+  on 20,000 rows takes about half the time. After many one-row updates it also
+  charged each fetch for every page. After 2,400 one-row `UPDATE`s of that table,
+  the next 800 took 13.7 s and now take 4.2 s. That time includes the change above.
+  A fetched row now costs more, so an index range of thousands of rows loses to a
+  scan sooner.
 - An index fetch keeps the row groups it decoded after its statement ends, up to
   the new `pgcolumnar.fetch_cache_keep` (4 MB per backend by default) (#2595).
   Before, the decoded group was dropped at the end of every statement, so a run of

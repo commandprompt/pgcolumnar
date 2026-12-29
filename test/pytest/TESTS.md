@@ -5295,6 +5295,7 @@ fixture, own observations. Assertion names match the shell suite.
 | test | what it asserts |
 | --- | --- |
 | `test_index_fetch_penalty_crossover` | a 50,000-row correlated range uses the custom scan; a point lookup still uses the index; both paths agree on the aggregate; a clustered ORDER BY stays on the index |
+| `test_a_table_smaller_than_a_row_group` | #2599: in a table of 20,000 rows, a point lookup uses the index and a 2,000-row range uses the custom scan. After 400 one-row updates the lookup still uses the index. The penalty charged a fetch for a full group of 150,000 rows, and for every page of the table |
 
 ## 48. test_parallel_scan_cost.py: a parallel custom scan must not divide I/O
 
@@ -18658,15 +18659,19 @@ Removal proof on PG 18, the same names red in both harnesses: main 946ff4bf, 4 (
 
 ## 419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list
 
-The twin of `test/update_group_scaling.sh`, with the same 12 check names (#2374). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 4,000 rows in 4 groups and 16,000 rows in 16, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
+The twin of `test/update_group_scaling.sh`, with the same 17 check names (#2374, #2599). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 16,000 rows in 16 groups and 64,000 rows in 64, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
+
+The row group hint (#2599) lets a one-row statement find its group with one catalog row. Two prepared statements must read the same number of `row_group` tuples with 64 groups as with 16. Their plans are generic and already made, because planning reads the list. Two more arms hold that a hint is never an answer: an older cursor must not return the rows of a group a later lookup learned, and a table that got a dropped table's storage id must be read by its own groups.
 
 Removal proof, in both harnesses on PG 18, with the same names red in each: main's source reddens the three re-fetch arms (UPDATE 17.08x, 376,096 against 22,024 tuples; DELETE ... RETURNING 15.99x; UPDATE under the trigger 16.44x), and the DELETE control stays green at 4.00x. The fixed source reads 112 against 28. A SnapshotAny slot that does not refresh on a miss reddens the trigger arm and its answer check (the AFTER trigger's fetch of NEW finds no group, XX000). A SnapshotAny slot that answers for any storage reddens the partition arm: the rows of the second partition come back with the first one's values.
+
+For #2599, on PG 18 in both harnesses: the base reads 74 and 266 tuples in the `UPDATE` arm. Making the memo, the delete buffer or the flush read the list again reddens that arm. Not adding the groups this backend writes reddens the `SELECT` arm. Reading the hinted group under SnapshotSelf reddens the cursor arm, and not checking its range reddens the storage id arm. The removal proof above was recorded with 4 and 16 groups; with 16 and 64, the old bug still reads about 16 times as many tuples.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_the_fixture_has_the_intended_row_groups` | premise: the small table has 4 row groups and the large one 16 |
+| `test_the_fixture_has_the_intended_row_groups` | premise: the small table has 16 row groups and the large one 64 |
 | `test_update_reads_the_row_group_catalog_linearly` | UPDATE reads the row-group catalog in proportion to its rows, not rows times groups |
 | `test_delete_returning_reads_the_row_group_catalog_linearly` | DELETE ... RETURNING reads the row-group catalog in proportion to its rows |
 | `test_update_under_a_row_trigger_reads_the_row_group_catalog_linearly` | UPDATE under an AFTER ROW trigger reads the row-group catalog in proportion to its rows |
@@ -18677,6 +18682,11 @@ Removal proof, in both harnesses on PG 18, with the same names red in each: main
 | `test_update_kept_the_original_ids` | after UPDATE, the ids are the original ones |
 | `test_the_partitions_number_their_rows_alike` | premise: the two partitions number their rows alike, in 3 and 2 groups |
 | `test_update_across_two_partitions_keeps_each_rows_values` | UPDATE across two columnar partitions keeps every row's id, tag and partition |
+| `test_one_row_update_does_not_read_the_list` | a prepared one-row UPDATE by key reads as many row-group catalog rows with 64 groups as with 16 |
+| `test_one_row_select_of_a_moved_row_does_not_read_the_list` | a prepared one-row SELECT of a row this session just moved reads as many row-group catalog rows with 64 groups as with 16 |
+| `test_an_older_cursor_heap` | heap control for the next test |
+| `test_an_older_cursor_does_not_see_the_new_group` | a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group |
+| `test_a_storage_id_given_out_again` | a new table with a dropped table's storage id is read by its own row groups |
 | `test_no_backend_crashed_in_the_scaling_scenarios` | no backend terminated by signal during the scenarios |
 
 ## 420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row
@@ -20788,7 +20798,7 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 
 ## 463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage
 
-The twin of `test/storage_id_cache.sh`, with the same 15 check names (#2518, two from the #2521 review, and one from #2589). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
+The twin of `test/storage_id_cache.sh`, with the same 16 check names (#2518, two from the #2521 review, one from #2589 and one from #2599). `PgColumnarStorageId` read the table's metapage through the buffer manager on every call, and a `DELETE` called it several times for each row. Each session now keeps the id in the table's relcache entry (`rd_amcache`), with the table's file it was read from. A relcache invalidation frees that entry, and every change of a table's file sends one. An unlogged table is never cached, because crash recovery changes its storage id in place.
 
 Each arm holds one session open with a warm cache while the table gets a new storage. The three ways: VACUUM FULL in the same session, VACUUM FULL in another session, and a `TRUNCATE` rolled back to a savepoint. Its next `DELETE` must delete the row from the storage the table has now. A fourth arm reads after another session's `TRUNCATE` and `INSERT`. Each arm runs on a heap table as the control. The last arm shows the cache itself: `pg_stat_get_xact_blocks_fetched` counts a 1000-row `DELETE`'s buffer reads of the table. The arm for a reset unlogged table is in `test_unlogged.py` (section 379), which already stops the server.
 
@@ -20820,6 +20830,10 @@ Mutants of the cache, PG 18, both harnesses with the same names:
 | `test_bulk_delete_deleted` | premise: the 1000-row `DELETE` deleted 1000 rows |
 | `test_bulk_delete_reads_few_buffers` | a 1000-row `DELETE` reads the table's buffers fewer than 200 times |
 | `test_pk_update_reads_no_catalog_per_row` | a 1000-row UPDATE of a table with a primary key scans the row-group and delete record indexes fewer than 100 times (#2589). About 3000 on main. With only the liveness memo, about 2000: the unique check read both for the old version of each row |
+| `test_one_row_update_reads_one_groups_marks` | a one-row UPDATE of a table with 100 row groups scans the delete record index fewer than 20 times (#2599). Before, 105: the flush read the record of every group. Now 5 |
+| `test_index_range_reads_a_groups_marks_once` | #2602: a 1,000-row index range in one row group scans the delete record index fewer than 20 times, and leaves out the 100 rows deleted before it |
+| `test_own_delete_lookup_heap` | heap control for the next test |
+| `test_own_delete_lookup` | a `DELETE` calls a function per row; the call for row 6 does not find row 5, which the same `DELETE` already removed, though an earlier call kept the group's delete record |
 | `test_storage_id_cache_no_crash` | no backend was terminated by a signal |
 
 ## 464. test_ci_pyarrow_pinned.py: every pip install in the workflows names a version

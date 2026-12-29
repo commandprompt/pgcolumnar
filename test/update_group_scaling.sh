@@ -20,6 +20,9 @@
 # size. LARGE has 4 times the rows and so 4 times the groups of SMALL. Linear
 # work reads about 4 times as many tuples; work proportional to rows x groups
 # reads about 16 times as many. The bound is 6.
+# Both sizes are past the few groups a statement looks up one at a time before it
+# reads the list (PGCOLUMNAR_FIND_GROUPS_MAX, #2599): below it the small side is cheaper
+# and the ratio says nothing about growth.
 #
 # Each arm gets a fresh pair of tables, because the measured statement changes
 # the geometry it measures: an UPDATE appends its new versions as new groups.
@@ -39,8 +42,8 @@ set -uo pipefail
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
 GROUP=1000
-SMALL=4000
-LARGE=16000
+SMALL=16000
+LARGE=64000
 BOUND=6
 
 logcount() {
@@ -87,7 +90,7 @@ arm() {
 
 build ugs_p_s $SMALL
 build ugs_p_l $LARGE
-check "premise: the small table has 4 row groups and the large one 16" \
+check "premise: the small table has 16 row groups and the large one 64" \
 	"$(groups_of ugs_p_s)|$(groups_of ugs_p_l)" "$((SMALL / GROUP))|$((LARGE / GROUP))"
 
 psql_run "CREATE OR REPLACE FUNCTION ugs_noop() RETURNS trigger LANGUAGE plpgsql
@@ -145,6 +148,79 @@ part_before="$(part_rows)"
 psql_run "SET pgcolumnar.stripe_row_limit = 1000; UPDATE ugs_part SET s = 'z';" >/dev/null 2>&1
 check "UPDATE across two columnar partitions keeps every row's id, tag and partition" \
 	"$(part_rows)" "${part_before%%|*}|6000"
+
+# ---- the row-group hint (#2599) -------------------------------------------------------
+# A one-row statement finds its row's group through the ranges this backend read before,
+# with one catalog row, and does not read the storage's list. The plans are generic, so
+# the counts hold the execution alone: planning reads the list.
+IDX="SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;
+     SET plan_cache_mode = force_generic_plan; SET pgcolumnar.stripe_row_limit = $GROUP;
+     SET pgcolumnar.chunk_group_row_limit = $GROUP;"
+OTHER="env PATH=$PGC_BINDIR:$PATH psql -h 127.0.0.1 -p $PGC_PORT -U postgres -qAtX"
+script() {	# script DB: run the SQL on stdin in one session, where \\! can be another session
+	$OTHER -d "$1" 2>&1 || true
+}
+READS="(SELECT sum(pg_stat_get_xact_tuples_returned(x.r)) FROM (SELECT 'pgcolumnar.row_group'::regclass::oid
+        UNION ALL SELECT indexrelid FROM pg_index WHERE indrelid = 'pgcolumnar.row_group'::regclass) x(r))"
+one_row() {	# one_row TABLE STATEMENT -> the row_group tuples it reads, its plan warm
+	q "$IDX PREPARE u(int) AS UPDATE $1 SET v = v + 1 WHERE id = \$1;
+	   PREPARE s(int) AS SELECT v FROM $1 WHERE id = \$1;
+	   EXECUTE s(8); EXECUTE u(9); EXECUTE u(7);
+	   BEGIN; SELECT 'before ' || $READS; $2; SELECT 'after ' || $READS; COMMIT;" |
+		awk '$1 == "before" {b = $2} $1 == "after" {print $2 - b}'
+}
+for t in s l; do
+	[ $t = s ] && n=$SMALL || n=$LARGE
+	q "$IDX CREATE TABLE ugs_hint_$t (id int PRIMARY KEY, v int) USING pgcolumnar;
+	   INSERT INTO ugs_hint_$t SELECT g, g FROM generate_series(1, $n) g; ANALYZE ugs_hint_$t;" >/dev/null
+	eval "hu_$t=\"\$(one_row ugs_hint_$t 'EXECUTE u(2500)')\"; hs_$t=\"\$(one_row ugs_hint_$t 'EXECUTE s(7)')\""
+done
+same_work() { if [ "${1:-0}" -gt 0 ] && [ "$1" = "$2" ]; then echo same; else echo "16 groups: ${1:-none}, 64 groups: ${2:-none}"; fi; }
+check "a prepared one-row UPDATE by key reads as many row-group catalog rows with 64 groups as with 16" "$(same_work "$hu_s" "$hu_l")" "same"
+check "a prepared one-row SELECT of a row this session just moved reads as many row-group catalog rows with 64 groups as with 16" "$(same_work "$hs_s" "$hs_l")" "same"
+
+# The hint is not an answer: the caller's snapshot is. The cursor's snapshot is older
+# than the other session's INSERT, and its scan starts after the lookup has read the new
+# group's range.
+old_cursor() {	# old_cursor AM -> rows the lookup found|ids the cursor returned
+	q "$IDX DROP TABLE IF EXISTS ugs_cur; CREATE TABLE ugs_cur (id int PRIMARY KEY, v int) USING $1;
+	   INSERT INTO ugs_cur SELECT g, g FROM generate_series(1, 3000) g;" >/dev/null
+	script "$PGC_DB" <<-SQL | awk '$1 == "lookup" {l = $2} $1 == "cursor" {c = c " " $2} END {print l "|" c}'
+		$IDX
+		BEGIN; DECLARE c CURSOR FOR SELECT 'cursor ' || id FROM ugs_cur WHERE id >= 2999 ORDER BY id;
+		\\! $OTHER -d $PGC_DB -c "INSERT INTO ugs_cur SELECT g, g FROM generate_series(3001, 3005) g"
+		SELECT 'lookup ' || count(*) FROM ugs_cur WHERE id = 3003;
+		FETCH ALL c; COMMIT;
+	SQL
+}
+check "heap control: a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group" \
+	"$(old_cursor heap)" "1| 2999 3000"
+check "a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group" \
+	"$(old_cursor pgcolumnar)" "1| 2999 3000"
+
+# DROP EXTENSION and CREATE EXTENSION start the storage ids again, so this session's
+# ranges for the first table have the second table's id. Its groups are other sizes, and
+# another session fills them, so nothing makes this one read the new list first.
+psql_run "CREATE DATABASE ugs_reuse;" >/dev/null
+reuse="$(script ugs_reuse <<-SQL | awk '$1 == "id" {if (a == "") a = $2; else s = (a == $2)} $1 == "got" {g = g "|" $2} /ERROR/ {g = g "|error"} END {print (s ? "same id" : "other id") g}'
+	$IDX
+	CREATE EXTENSION pgcolumnar;
+	CREATE TABLE a (id int PRIMARY KEY, v int) USING pgcolumnar;
+	INSERT INTO a SELECT g, g FROM generate_series(1, 3000) g;
+	SELECT v FROM a WHERE id = 1500;
+	SELECT 'id ' || pgcolumnar.get_storage_id('a');
+	DROP EXTENSION pgcolumnar CASCADE;
+	CREATE EXTENSION pgcolumnar;
+	CREATE TABLE b (id int PRIMARY KEY, v int) USING pgcolumnar;
+	PREPARE s(int) AS SELECT 'got ' || v FROM b WHERE id = \$1;
+	EXECUTE s(60);
+	\\! $OTHER -d ugs_reuse -c "INSERT INTO b SELECT g, -g FROM generate_series(1, 50) g" -c "INSERT INTO b SELECT g, -g FROM generate_series(51, 3000) g"
+	EXECUTE s(60);
+	EXECUTE s(1500);
+	SELECT 'id ' || pgcolumnar.get_storage_id('b');
+SQL
+)"
+check "a new table with a dropped table's storage id is read by its own row groups" "$reuse" "same id|-60|-1500"
 
 check "no backend terminated by signal during the scenarios" \
 	"$(( $(logcount 'terminated by signal') - crashes_before ))" "0"
