@@ -395,8 +395,11 @@ STMTS=""
 for k in 1001 1002 1003 1004 1005 1006; do
 	STMTS="$STMTS SELECT $COLQ, max(length(v)) FROM stmtcap WHERE id = $k;"
 done
+# With pgcolumnar.fetch_cache_keep at 0, as before #2595, nothing is kept past a
+# statement, so the release itself is what is measured. The default keeps what fits
+# under the setting; the column past the cap is never among it, held below.
 SIXOUT="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
-	-d "$PGC_DB" -Atq -c "$FORCE_INDEX BEGIN; $STMTS
+	-d "$PGC_DB" -Atq -c "$FORCE_INDEX SET pgcolumnar.fetch_cache_keep = 0; BEGIN; $STMTS
 	SELECT 'after', count(*), coalesce(sum(total_bytes), 0) FROM pg_backend_memory_contexts
 	 WHERE name = 'columnar fetch column'; COMMIT;" 2>/dev/null)" || true
 # one column: the smallest of the six largest-column readings
@@ -414,12 +417,22 @@ check "six statements in one transaction leave at most one column past the cap a
 		else printf "%d bytes, %.2f columns of %d\n", a, a / c, c }')" "within"
 check_num "the fetch cache's memory is released when its top-level statement ends (#2179)" \
 	"${AFTERN:-x}" "0"
+PASTCAP="(SELECT count(*) FROM pg_backend_memory_contexts
+           WHERE name = 'columnar fetch column' AND total_bytes > $CAP)"
+KEPTOUT="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+	-d "$PGC_DB" -Atq -c "$FORCE_INDEX BEGIN; SELECT $PASTCAP, max(length(v)) FROM stmtcap WHERE id = 1001;
+	SELECT 'after', $PASTCAP; COMMIT;" 2>/dev/null)" || true
+echo "-- under the default, past the cap inside the statement and after it: $(echo $KEPTOUT)"
+check "premise: under the default, the fetch decoded a column past the cap" \
+	"$(awk -F'|' '$1 != "after" && $2 == 262144 { print $1 }' <<<"$KEPTOUT")" "1"
+check_num "a column past the cap is not kept past its top-level statement (#2595)" \
+	"$(awk -F'|' '$1 == "after" { print $2 }' <<<"$KEPTOUT")" "0"
 
 # A DO block is a utility statement: the queries it runs end one level down,
 # inside it, and leave the cache to it. When it returns, the cache goes. The
 # premise reads the cache inside the DO block's own fetch, as the six above do,
 # and hands it out through a setting.
-DOOUT=$(q_last "$FORCE_INDEX BEGIN;
+DOOUT=$(q_last "$FORCE_INDEX SET pgcolumnar.fetch_cache_keep = 0; BEGIN;
 	DO \$\$ DECLARE n bigint; l int;
 	BEGIN
 		SELECT $HELDQ, max(length(v)) INTO n, l FROM stmtcap WHERE id = 1001;
@@ -430,6 +443,17 @@ DOOUT=$(q_last "$FORCE_INDEX BEGIN;
 echo "-- DO block: held inside it, value length; contexts after it: ${DOOUT:-?}"
 check "premise: the DO block's fetch decoded a column past the cap" "${DOOUT%%;*}" "1,262144"
 check_num "a DO block's fetches are released when the DO block ends (#2179)" "${DOOUT#*;}" "0"
+# Under the default the DO block's narrow columns may be kept; its column past the cap is not.
+DOKEPT=$(q_last "$FORCE_INDEX BEGIN;
+	DO \$\$ DECLARE n bigint; l int;
+	BEGIN
+		SELECT $HELDQ, max(length(v)) INTO n, l FROM stmtcap WHERE id = 1001;
+		PERFORM set_config('pgc.do_held', n || ',' || l, false);
+	END \$\$;
+	SELECT current_setting('pgc.do_held') || ';' || $PASTCAP; COMMIT;")
+echo "-- DO block under the default: held inside it, value length; past the cap after it: ${DOKEPT:-?}"
+check "premise: under the default, the DO block's fetch decoded a column past the cap" "${DOKEPT%%;*}" "1,262144"
+check_num "a DO block's column past the cap is not kept past the DO block (#2595)" "${DOKEPT#*;}" "0"
 
 # ---------------------------------------------------------------------------
 # A function that runs a query per row, inside a statement that fetches past

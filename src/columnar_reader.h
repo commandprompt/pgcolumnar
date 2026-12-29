@@ -19,8 +19,8 @@
 
 #include "columnar.h"
 
-extern void PgColumnarDiscardFetchCache(void);
 extern void PgColumnarReleaseFetchCache(void);
+extern void PgColumnarKeepFetchCache(void);
 extern void PgColumnarFetchCacheInvalidate(void);
 extern void PgColumnarGroupMemoReset(bool contextsLive);
 extern void PgColumnarSelfMemoInvalidate(void);

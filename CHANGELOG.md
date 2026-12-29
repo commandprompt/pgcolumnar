@@ -885,6 +885,14 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- An index fetch keeps the row groups it decoded after its statement ends, up to
+  the new `pgcolumnar.fetch_cache_keep` (4 MB per backend by default) (#2595).
+  Before, the decoded group was dropped at the end of every statement, so a run of
+  single-row lookups or updates by key read and decoded the same group again each
+  time. A kept group is found again by the table's storage id, its file and the
+  group. It is dropped at an abort, and when a TRUNCATE in the same transaction
+  empties the table, but not at a rolled-back savepoint. `0` restores the old
+  behaviour.
 - Bulk `UPDATE` and `DELETE` statements that run at the same time no longer hold
   each other back (#2597). With 16 sessions, each writing 100,000 rows of its own
   table, the deletes took 11.8 s and now take 0.33 s. The updates took 16.0 s and now

@@ -174,9 +174,13 @@ def test_a_group_left_and_revisited(bigcap, expect):
 
 # How many fetch-cache columns are over the cap, as an InitPlan of an aggregate's
 # output: it runs after the scan has fed the aggregate every row, inside the statement.
-# The cache is released when its top-level statement ends, so a later statement reads 0.
+# The cache is released when its top-level statement ends, so a later statement reads 0
+# (with pgcolumnar.fetch_cache_keep at 0; under the default no column past the cap is kept).
 HELDQ = ("(SELECT count(*) FROM pg_backend_memory_contexts "
          f"WHERE name = 'columnar fetch column' AND total_bytes > {CAP})")
+# how many fetch-cache columns past the cap are left, read after a statement
+PASTCAP = ("(SELECT count(*) FROM pg_backend_memory_contexts "
+           f"WHERE name = 'columnar fetch column' AND total_bytes > {CAP})")
 # the largest fetch-cache column, read the same way
 COLQ = ("(SELECT coalesce(max(total_bytes), 0) FROM pg_backend_memory_contexts "
         "WHERE name = 'columnar fetch column')")
@@ -311,8 +315,9 @@ def test_the_fetch_cache_ends_with_its_statement(bigcap, expect):
     one = f"SELECT {COLQ}, max(length(v)) FROM stmtcap WHERE id = {{}}"
     expect.num(_index_scan(c, one.format(1001)), 1,
                "premise: a one-row fetch from the statement-scope fixture is an index scan")
+    # at 0, as before #2595, nothing is kept past a statement, so the release is measured
     with c.transaction():
-        with _Sets(c, FORCE_INDEX):
+        with _Sets(c, FORCE_INDEX + ("pgcolumnar.fetch_cache_keep=0",)):
             rows = [c.execute(one.format(k)).fetchone() for k in range(1001, 1007)]
             after = c.execute("SELECT count(*), coalesce(sum(total_bytes), 0)::bigint FROM pg_backend_memory_contexts "
                               "WHERE name = 'columnar fetch column'").fetchone()
@@ -324,6 +329,14 @@ def test_the_fetch_cache_ends_with_its_statement(bigcap, expect):
     expect.text(_within_one_column(after[1], onecol), "within",
                 "six statements in one transaction leave at most one column past the cap allocated (#2179)")
     expect.num(after[0], 0, "the fetch cache's memory is released when its top-level statement ends (#2179)")
+    with c.transaction():
+        with _Sets(c, FORCE_INDEX):
+            inside = c.execute(f"SELECT {PASTCAP}, max(length(v)) FROM stmtcap WHERE id = 1001").fetchone()
+            kept = _one(c, f"SELECT {PASTCAP}")
+    print(f"-- under the default, past the cap inside the statement {inside}; after it {kept}")
+    expect.text(str(inside[0]) if inside and inside[1] == 262144 else f"got {inside}", "1",
+                "premise: under the default, the fetch decoded a column past the cap")
+    expect.num(kept, 0, "a column past the cap is not kept past its top-level statement (#2595)")
 
 
 def test_a_do_block_releases_its_fetches(bigcap, expect):
@@ -332,7 +345,7 @@ def test_a_do_block_releases_its_fetches(bigcap, expect):
     c = bigcap
     _stmtcap(c)
     with c.transaction():
-        with _Sets(c, FORCE_INDEX):
+        with _Sets(c, FORCE_INDEX + ("pgcolumnar.fetch_cache_keep=0",)):
             c.execute(f"""DO $$ DECLARE n bigint; l int;
                 BEGIN
                     SELECT {HELDQ}, max(length(v)) INTO n, l FROM stmtcap WHERE id = 1001;
@@ -346,6 +359,18 @@ def test_a_do_block_releases_its_fetches(bigcap, expect):
     print(f"-- DO block: held inside it, value length {inside}; contexts after it {after}")
     expect.text(inside, "1,262144", "premise: the DO block's fetch decoded a column past the cap")
     expect.num(after, 0, "a DO block's fetches are released when the DO block ends (#2179)")
+    # under the default the DO block's narrow columns may be kept; its column past the cap is not
+    with c.transaction():
+        with _Sets(c, FORCE_INDEX):
+            c.execute(f"""DO $$ DECLARE n bigint; l int;
+                BEGIN
+                    SELECT {HELDQ}, max(length(v)) INTO n, l FROM stmtcap WHERE id = 1001;
+                    PERFORM set_config('pgc.do_held', n || ',' || l, false);
+                END $$""")
+            inside, kept = c.execute(f"SELECT current_setting('pgc.do_held'), {PASTCAP}").fetchone()
+    print(f"-- DO block under the default: held inside it, value length {inside}; past the cap after it {kept}")
+    expect.text(inside, "1,262144", "premise: under the default, the DO block's fetch decoded a column past the cap")
+    expect.num(kept, 0, "a DO block's column past the cap is not kept past the DO block (#2595)")
 
 
 def _crashes(pgc_cluster):

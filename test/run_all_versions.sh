@@ -117,6 +117,7 @@ SUITES=(
 	export_virtual_generated
 	extension_function_search_path
 	fdw_plan_privilege
+	fetch_cache_keep
 	fk_columnar_parent
 	fk_crosscheck
 	fk_referencing
