@@ -1949,6 +1949,12 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- At REPEATABLE READ and SERIALIZABLE, a transaction's own DELETE or UPDATE on a
+  columnar table no longer changes which other transactions' deletes it sees
+  (#2609). It saw deletes committed after its snapshot, in the same row group as
+  its own write. Or, when that group already had a committed delete, it stopped
+  seeing its own delete. The stored result after COMMIT was right; only the
+  transaction's own reads were wrong.
 - The docs name `v1.0-alpha6` as the latest published pre-release and PostgreSQL
   19.0 as the version 19 is validated against (#2585). They still named
   `v1.0-alpha4` and 19beta4. The pull request build compiles against 19.0 too, and
