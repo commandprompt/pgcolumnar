@@ -417,7 +417,8 @@
 # reader arms on fixtures) = 973.
 # restated by jdatcmd onto f2d9012e: 973 + 1 (this branch's guard tests) = 974.
 # restated by jdatcmd onto e49c5475: 974 + 3 (this branch's guard tests) = 977.
-guard_tests 977
+# restated by jdatcmd onto c72032ee: 977 + 1 (this branch's guard tests) = 978.
+guard_tests 978
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3358,4 +3359,5 @@ guard_tests 977
 # restated by jdatcmd onto e49c5475: 11813 + 0 (this branch's tests) = 11813.
 # restated by jdatcmd onto 61a5f5b6: 11813 + 0 (this branch's tests) = 11813.
 # restated by jdatcmd onto c72032ee: 11813 + 0 (this branch's tests) = 11813.
+# restated by jdatcmd onto ff1e1266: 11813 + 0 (this branch's tests) = 11813.
 cluster_tests 11813

@@ -1,8 +1,8 @@
 # Installation
 
 pgColumnar builds with PGXS against an installed PostgreSQL server. The supported
-versions are 15 through 18. The project validates version 19 against 19beta4. Validation
-against the final 19 release is not done yet. PostgreSQL 14 and earlier are not supported, and the extension does not build there.
+versions are 15 through 18. The project validates version 19 against 19.0.
+PostgreSQL 14 and earlier are not supported, and the extension does not build there.
 
 ## Requirements
 
@@ -228,7 +228,7 @@ columnar table with it.
 ### Upgrading to 1.0-alpha6
 
 `1.0-alpha6`, recorded in `VERSION`, is what this source tree installs. The
-latest published pre-release is `v1.0-alpha4`.
+latest published pre-release is `v1.0-alpha6`.
 `ALTER EXTENSION pgcolumnar UPDATE` (step 3 above) reaches `1.0-alpha6` from every
 previously published version: `1.0-dev`, which the `v1.0-alpha` tag installed,
 `1.0-alpha`, `1.0-alpha2`, `1.0-alpha3`, and `1.0-alpha4`. PostgreSQL applies

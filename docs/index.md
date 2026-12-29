@@ -8,7 +8,7 @@ column projections over append-mostly data. It also reads external Parquet and
 Apache Iceberg tables, from a local path or from object storage.
 
 pgColumnar builds from one source tree on PostgreSQL 15 through 18, with 19
-validated against 19beta4. It is
+validated against 19.0. It is
 licensed under the MIT License.
 
 ## Where to start
