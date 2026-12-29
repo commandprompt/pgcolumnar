@@ -16,8 +16,8 @@ them on both sides; the shell suite measured exactly that before it was fixed.
 The bounds against the exact answer are PREMISES: they state the extension's own
 documented error (hll at log2m 11, three standard errors, 6.9%; tdigest at
 compression 100, 0.1% at p99), and a change here that broke them would break the
-equalities first. hll 2.19 does not build against PostgreSQL 19, so on 19 the hll
-test is UNSUPPORTED_MAJOR, listed in expected_unrunnable.txt.
+equalities first. The hll test ran on no PostgreSQL 19 until PGDG packaged hll 2.21
+for it (#2574).
 """
 
 ROWS = 200000
@@ -90,12 +90,8 @@ def test_tdigest_over_columnar(pgc_conn, expect):
 def test_hll_over_columnar(pgc_conn, expect):
     conn = pgc_conn
     if not _available(conn, "hll"):
-        if int(_one(conn, "SHOW server_version_num")) // 10000 == 19:
-            expect.cannot_run("UNSUPPORTED_MAJOR", "hll 2.19 does not build against PostgreSQL 19",
-                              name="hll 2.19 does not build against PostgreSQL 19")
-        else:
-            expect.cannot_run("MISSING_DEPENDENCY", "hll is not installed for this major",
-                              name="hll is not installed for this major")
+        expect.cannot_run("MISSING_DEPENDENCY", "hll is not installed for this major",
+                          name="hll is not installed for this major")
         return
     _fixture(conn)
     conn.execute("CREATE EXTENSION IF NOT EXISTS hll")
