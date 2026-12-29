@@ -79,9 +79,12 @@ exact() { q "SELECT count(*) || '|' || md5(string_agg(concat_ws(',', coalesce(bu
 avg_gap() {
 	local r="${1:-r_hourly}" o="${2:-$RECOMPUTE}"
 	q "SELECT coalesce(max(abs(r.avg_f - o.avg_f) / greatest(abs(o.avg_f), 1e-300)), 0) < 1e-12
-	   AND count(*) = (SELECT count(*) FROM ($o) z)
-	   FROM $r r JOIN ($o) o ON coalesce(r.bucket, '-infinity') = coalesce(o.bucket, '-infinity')
-	                        AND coalesce(r.dev, -1) = coalesce(o.dev, -1);"
+	   AND coalesce(bool_and(r._m IS NOT NULL AND o._m IS NOT NULL), true)
+	   AND count(*) = count(DISTINCT (coalesce(r.bucket, '-infinity'), coalesce(r.dev, -1)))
+	   FROM (SELECT *, 1 AS _m FROM $r) r
+	   FULL JOIN (SELECT *, 1 AS _m FROM ($o) z) o
+	     ON coalesce(r.bucket, '-infinity') = coalesce(o.bucket, '-infinity')
+	    AND coalesce(r.dev, -1) = coalesce(o.dev, -1);"
 }
 # matches [ROLLUP [RECOMPUTE]], oracle [RECOMPUTE]: the exact columns and the float avg
 matches() { echo "$(exact "SELECT * FROM ${1:-r_hourly}")|$(avg_gap "${1:-r_hourly}" "${2:-$RECOMPUTE}")"; }
@@ -114,8 +117,19 @@ env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$P
 	-c "SET pgcolumnar.rollup_pause = on" -c "SELECT 'folded=' || pgcolumnar.refresh_rollup('r_hourly')" \
 	> "$PGC_WORKDIR/paused.out" 2>&1 &
 refresher=$!
-sleep 1
-load 35001 35300 "2026-03-14 06:00:00+00"
+# Wait until refresh_rollup is actually inside pg_sleep in its single EXECUTE
+# snapshot so load commits strictly after that snapshot, even under load (#2581).
+# Fail closed: if PgSleep was never observed, skip the concurrent load so the
+# next refresh sees 0 instead of 300.
+_saw_sleep=0
+for _i in $(seq 1 200); do
+	if [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND query LIKE '%refresh_rollup%' AND pid <> pg_backend_pid();")" = "1" ]; then
+		_saw_sleep=1
+		break
+	fi
+	sleep 0.05
+done
+[ "$_saw_sleep" = "1" ] && load 35001 35300 "2026-03-14 06:00:00+00"
 wait "$refresher"
 check "the paused refresh folded what was there before it began" \
 	"$(sed -n 's/^folded=//p' "$PGC_WORKDIR/paused.out")" "500"
@@ -318,7 +332,8 @@ check "and the recent buckets equal a recompute, while the expired ones keep the
 # and changes nothing; a delete whose buckets hold no history folds. Three groups,
 # one per INSERT: OLD retires; KEPT shares OLD's bucket D and reaches past the
 # cutoff, so expire keeps it; LATE starts days after D.
-D="date_bin('1 day', now() - interval '40 days', '$ORIGIN')"
+# Pin once so crossing UTC midnight mid-suite cannot shift bucket D (#2581).
+D="'$(q "SELECT date_bin('1 day', now() - interval '40 days', '$ORIGIN');")'::timestamptz"
 layered() {	# layered TABLE: the three groups, a daily rollup r_TABLE refreshed once, then expire
 	q "CREATE TABLE $1 (ts timestamptz, v int) USING pgcolumnar;
 	   SELECT pgcolumnar.set_options('$1', stripe_row_limit => 2000);

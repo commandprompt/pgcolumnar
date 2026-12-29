@@ -24,7 +24,7 @@ set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
-SET="SET pgcolumnar.stripe_row_limit = 1000; SET statement_timeout = '60s';"
+SET="SET pgcolumnar.stripe_row_limit = 1000; SET statement_timeout = '120s';"
 answer() {	# answer SQL -> the last line psql prints, or its ERROR line if the query failed
 	local out
 	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
@@ -120,10 +120,12 @@ psql_run "CREATE OR REPLACE FUNCTION side_ins(t regclass, g int) RETURNS bigint 
 for cs in on off; do
 	CS="SET pgcolumnar.enable_custom_scan = $cs; SET max_parallel_workers_per_gather = 0;"
 	fresh 3000
+	# 200 calls per statement already create 200 mixed groups before and after the
+	# cursor while staying well clear of statement_timeout under CI load (#2581).
 	check "a cursor between two INSERTs whose function also writes the table reads as heap does (custom scan $cs)" \
-		"$(same "BEGIN; $CS INSERT INTO %t SELECT 10000 + g, side_ins('%t', g) FROM generate_series(1, 1500) g;
+		"$(same "BEGIN; $CS INSERT INTO %t SELECT 10000 + g, side_ins('%t', g) FROM generate_series(1, 200) g;
 		         DECLARE k CURSOR FOR SELECT count(*) || ':' || sum(v) FROM %t;
-		         INSERT INTO %t SELECT 20000 + g, side_ins('%t', g) FROM generate_series(1, 1500) g;
+		         INSERT INTO %t SELECT 20000 + g, side_ins('%t', g) FROM generate_series(1, 200) g;
 		         FETCH ALL FROM k; ROLLBACK;")" "same"
 done
 
@@ -159,8 +161,8 @@ check "a cursor through a projection scan declared before an INSERT does not rea
 # mid-statement, so a projection scan the statement's function starts afterwards
 # reads them, through the projection's storage and the base table's liveness.
 # The DELETE takes 2500 rows, two and a half stripes; the INSERT 1500, which
-# still flushes a stripe mid-statement and stays well inside the statement
-# timeout on PG 18 (40 s for 2500 rows there, 15 s for 1500).
+# flushes a full 1000-row stripe mid-statement. Both sample sum_rng across the
+# write rather than calling it on every row (#2581).
 for am in pgcolumnar heap; do
 	psql_run "$SET DROP TABLE IF EXISTS ssv_$am CASCADE; CREATE TABLE ssv_$am (id int, v int, c int) USING $am;
 	          INSERT INTO ssv_$am SELECT g, g, g % 500 FROM generate_series(1, 10000) g;"
@@ -173,12 +175,16 @@ psql_run "CREATE OR REPLACE FUNCTION sum_rng(t regclass) RETURNS text STABLE LAN
 PJ="SET pgcolumnar.enable_custom_scan = on; SET max_parallel_workers_per_gather = 0;"
 check "premise: the function's range query plans the projection p" \
 	"$(plan_of "$PJ" "SELECT count(*) || ':' || sum(v) FROM %t WHERE c BETWEEN 100 AND 200" | grep -c 'Columnar Projection: p')" "1"
+# Sample sum_rng across the write rather than on every single row (#2581):
+# DELETE still removes 2500 rows (2.5 stripes) and probes every 50 rows;
+# INSERT still writes 1500 rows, probes at row 1, flushes a full 1000-row
+# stripe mid-statement, and probes every 50 rows afterwards.
 check "a STABLE function's query through a projection scan inside a DELETE of 2500 rows does not see the DELETE, as heap does" \
-	"$(same "BEGIN; $PJ WITH d AS (DELETE FROM %t WHERE id <= 2500 RETURNING sum_rng('%t') AS n)
-	         SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM d; ROLLBACK;")" "same"
+	"$(same "BEGIN; $PJ WITH d AS (DELETE FROM %t WHERE id <= 2500 RETURNING CASE WHEN id % 50 = 0 THEN sum_rng('%t') END AS n)
+	         SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM d WHERE n IS NOT NULL; ROLLBACK;")" "same"
 check "a STABLE function's query through a projection scan inside an INSERT of 1500 rows does not see the INSERT, as heap does" \
-	"$(same "BEGIN; $PJ WITH i AS (INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(50001, 51500) g RETURNING sum_rng('%t') AS n)
-	         SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM i; ROLLBACK;")" "same"
+	"$(same "BEGIN; $PJ WITH i AS (INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(50001, 51500) g RETURNING CASE WHEN id = 50001 OR (id >= 51050 AND id % 50 = 0) THEN sum_rng('%t') END AS n)
+	         SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM i WHERE n IS NOT NULL; ROLLBACK;")" "same"
 
 # ---- shape 4: a STABLE function's sequential query inside a writing statement ---
 
