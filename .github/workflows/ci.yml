@@ -10,9 +10,9 @@
 # only gate that catches the non-faulting memory-safety class the assert builds
 # miss. Per-PR stays fast; the deep coverage runs once a day and on demand.
 #
-# PostgreSQL 19 is built here from the 19beta4 source, because PGDG had no package
+# PostgreSQL 19 is built here from the 19.0 source, because PGDG had no package
 # for it when that job was written. The newest major is where header and API
-# tightening lands; see the build-beta job for what missing it cost. Its suites and
+# tightening lands; see the build-newest job for what missing it cost. Its suites and
 # pytest twins run in the nightly, from the packages PGDG now has (#2574).
 #
 # Warnings are failures here for the same reason they are in the local matrix.
@@ -609,8 +609,9 @@ jobs:
           # here is reported rather than failed on.
           [ -z "$missing" ] && echo "all resolve" || { echo "unresolved (informational):"; echo "$missing"; }
 
-  # Compile against the newest major, built from source because PGDG did not
-  # package it while it was a beta.
+  # Compile against the newest major, built from source, so a beta that PGDG does
+  # not package yet can be named here too. PG_SOURCE is any version on
+  # ftp.postgresql.org: 19.0 now, and the next major's beta when there is one.
   #
   # This exists because of a defect it would have caught. A set-returning function
   # added to the extension used tuplestore_begin_heap without including
@@ -623,12 +624,12 @@ jobs:
   # Build only, not suites. A compile is what catches this class, and it is cheap:
   # the PostgreSQL build is cached, so a hit costs about as long as compiling the
   # extension. The suites on 19 run in the nightly (#2574).
-  build-beta:
-    name: build (PG 19 beta, from source)
+  build-newest:
+    name: build (PG 19, from source)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      PG_BETA: 19beta4
+      PG_SOURCE: '19.0'
     steps:
       - uses: actions/checkout@v4
 
@@ -654,36 +655,36 @@ jobs:
             build-essential gcc-14 flex bison libreadline-dev zlib1g-dev \
             liblz4-dev libzstd-dev libbrotli-dev pkg-config
 
-      - name: Cache the PostgreSQL beta build
-        id: cache-beta
+      - name: Cache the PostgreSQL build
+        id: cache-newest
         uses: actions/cache@v4
         with:
-          path: ~/pgbeta
-          key: pgbeta-${{ env.PG_BETA }}-gcc14-${{ runner.os }}-${{ runner.arch }}
+          path: ~/pgnewest
+          key: pgnewest-${{ env.PG_SOURCE }}-gcc14-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Build PostgreSQL ${{ env.PG_BETA }} (on cache miss)
-        if: steps.cache-beta.outputs.cache-hit != 'true'
+      - name: Build PostgreSQL ${{ env.PG_SOURCE }} (on cache miss)
+        if: steps.cache-newest.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           src=$(mktemp -d)
-          # The beta tarballs live beside the release ones and are not moved when
-          # the next beta appears, so pinning the version pins the bytes.
-          curl -fsSL "https://ftp.postgresql.org/pub/source/v${PG_BETA}/postgresql-${PG_BETA}.tar.bz2" \
+          # Beta and release tarballs live side by side and are not moved when the
+          # next one appears, so pinning the version pins the bytes.
+          curl -fsSL "https://ftp.postgresql.org/pub/source/v${PG_SOURCE}/postgresql-${PG_SOURCE}.tar.bz2" \
             | tar -xj -C "$src" --strip-components=1
           cd "$src"
           # Only what PGXS needs: pg_config, the headers, and the makefiles. ICU
           # and readline are dropped to keep the dependency list to what the
           # extension itself already requires.
-          ./configure CC=gcc-14 --prefix="$HOME/pgbeta" --without-icu \
+          ./configure CC=gcc-14 --prefix="$HOME/pgnewest" --without-icu \
             --without-readline --without-zlib --enable-debug >/dev/null
           make -j"$(nproc)" -C src >/dev/null
           make -C src install >/dev/null
-          "$HOME/pgbeta/bin/pg_config" --version
+          "$HOME/pgnewest/bin/pg_config" --version
 
       - name: Build the extension, treating warnings as failures
         run: |
           set -euo pipefail
-          PG_CONFIG="$HOME/pgbeta/bin/pg_config"
+          PG_CONFIG="$HOME/pgnewest/bin/pg_config"
           "$PG_CONFIG" --version
           # Same compiler PostgreSQL was configured with, so the flags in
           # Makefile.global are ones this compiler understands.

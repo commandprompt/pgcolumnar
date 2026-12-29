@@ -183,3 +183,33 @@ def test_the_nightly_runs_the_suites_on_every_supported_major(expect):
             if arch == "x86_64"}
     expect.text(" ".join(v for v in want if v not in have) or "none", "none",
                 "the nightly's suites job runs every major the local matrix runs, on x86_64")
+
+
+# A PostgreSQL pre-release: 19beta4, 19rc1, "19 beta 4".
+PRE_RELEASE = re.compile(r"\b(\d\d) ?(?:beta|rc) ?\d+\b")
+
+
+def stale_pre_releases(text, packaged):
+    """[(line number, major)] where `text` names a pre-release of a major in `packaged`."""
+    return [(n, m.group(1)) for n, line in enumerate(text.splitlines(), 1)
+            for m in PRE_RELEASE.finditer(line) if m.group(1) in packaged]
+
+
+def test_no_page_names_a_beta_of_a_major_the_nightly_packages(expect):
+    """Once the nightly runs a major from its release packages, a page that says the
+    major is validated against a beta is out of date, and so is a pull request build
+    that compiles against one (#2585: PostgreSQL 19 was final while five pages and
+    ci.yml said 19beta4)."""
+    root = WORKFLOWS.parent.parent
+    packaged = {major for major, _ in legs((WORKFLOWS / "nightly.yml").read_text())["suites"]}
+    expect.text(str(stale_pre_releases("on 19beta4\nPG 19 rc 1\n20beta1 and 19.0\n", {"18", "19"})),
+                "[(1, '19'), (2, '19')]",
+                "premise: a beta and a release candidate of a packaged major are named, "
+                "a beta of a later major and a release are not")
+    pages = [root / "README.md", WORKFLOWS / "ci.yml", WORKFLOWS / "nightly.yml",
+             *sorted((root / "docs").glob("*.md"))]
+    expect.at_least(len(pages), 10, "premise: the README, both workflows and the docs pages were read")
+    found = [f"{p.relative_to(root)}:{n}" for p in pages
+             for n, _ in stale_pre_releases(p.read_text(), packaged)]
+    expect.text(" ".join(found) or "none", "none",
+                "no page or workflow names a beta of a major the nightly runs from release packages")

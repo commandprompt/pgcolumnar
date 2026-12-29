@@ -7,7 +7,7 @@ are written in the native on-disk format, PGCN v1. For the forward-looking plan 
 [design/ROADMAP.md](design/ROADMAP.md); for full history see the git log.
 
 The extension's `default_version` is `1.0-alpha6`.
-`v1.0-alpha4` is the latest published pre-release. Upgrade scripts from
+`v1.0-alpha6` is the latest published pre-release. Upgrade scripts from
 every previously shipped version ship with it (`1.0-dev`, which the v1.0-alpha tag
 installed, `1.0-alpha`, `1.0-alpha2`, `1.0-alpha3`, and `1.0-alpha4`), so a single
 `ALTER EXTENSION pgcolumnar UPDATE` reaches `1.0-alpha6` from any of them. Older
@@ -1889,6 +1889,11 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- The docs name `v1.0-alpha6` as the latest published pre-release and PostgreSQL
+  19.0 as the version 19 is validated against (#2585). They still named
+  `v1.0-alpha4` and 19beta4. The pull request build compiles against 19.0 too, and
+  a guard test fails when a page names a beta of a major the nightly runs from
+  release packages.
 - A `FOR ALL TABLES` publication no longer stops a table's options being set
   (#2563). The publication covers the pgcolumnar catalog tables, and core
   refuses an `UPDATE` or `DELETE` statement on a published table that has no
