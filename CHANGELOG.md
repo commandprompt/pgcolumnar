@@ -889,6 +889,9 @@ true until the next version shipped.
   in the table (#2599). Each one-row `UPDATE` adds a row group, so a run of them got
   slower and slower. After 2,400 of them through the primary key, the next 800 took
   6.1 s and now take 3.3 s.
+- An index scan reads a row group's delete record once, and not twice for every row
+  it fetches (#2602). Fetching 20,000 rows through an index took 94 ms and now takes
+  32 ms. The planner's charge for a fetched row went down to match.
 - The planner uses the index for a lookup in a small columnar table (#2599). It
   charged each fetch for a full row group of 150,000 rows, however few the table
   held, so a table smaller than that was scanned. A one-row `SELECT` by primary key

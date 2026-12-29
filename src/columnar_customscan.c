@@ -2316,8 +2316,8 @@ pgcolumnar_scan_decode_shape(RelOptInfo *rel, Index rti, Oid relid,
  * while doing about 27x the work of the custom scan (#913).
  *
  * COLUMNAR_FETCH_ROW_TUPLES is that per-row cost, in heap tuples (#2599). A row
- * fetched from a cached group takes about 5 us, and a scan passes a hundred rows
- * or more in that time, whatever columns either reads. The term was one tuple a
+ * fetched from a cached group takes about 1.2 us, and a scan passes about thirty
+ * rows in that time, whatever columns either reads. The term was one tuple a
  * column. The price of a whole group hid that on a small table until the group
  * was capped at the table's rows: then a 2,000-row range of 20,000 rows took the
  * index, at 12 ms against the scan's 1.3 ms.
@@ -2327,7 +2327,7 @@ pgcolumnar_scan_decode_shape(RelOptInfo *rel, Index rti, Oid relid,
  * group is enough to move the 50,000-row range and small enough to leave the
  * ordered scan on the index.
  */
-#define COLUMNAR_FETCH_ROW_TUPLES	100.0
+#define COLUMNAR_FETCH_ROW_TUPLES	30.0
 
 static Cost
 pgcolumnar_index_fetch_penalty(RelOptInfo *rel, Oid relid, double rows, double rho,

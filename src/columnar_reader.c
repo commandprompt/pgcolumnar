@@ -4990,6 +4990,11 @@ typedef struct PgColumnarGroupMemo
 	Snapshot	snap;			/* content copy incl. xip/subxip, in cx */
 	List	   *groups;			/* NativeRowGroupMetadata nodes, in cx */
 	NativeRowGroupMetadata *lastGroup;	/* last hit, into groups */
+	MemoryContext dvcx;			/* child of cx: the cached delete_vector rows */
+	bool		dvValid;
+	uint64		dvGroup;		/* the group dvList belongs to */
+	uint64		dvGeneration;	/* columnarSelfMemoGeneration when read */
+	List	   *dvList;			/* DeleteVectorMetadata nodes, in dvcx */
 	uint64		lastUsed;
 } PgColumnarGroupMemo;
 
@@ -5079,6 +5084,9 @@ pgcolumnar_group_memo_fill(PgColumnarGroupMemo *m, uint64 storageId,
 		pgcolumnar_snapshot_content_copy(metaSnapshot, m->cx);
 	m->groups = PgColumnarReadRowGroupList(storageId, metaSnapshot);
 	m->lastGroup = NULL;
+	m->dvcx = NULL;				/* went with the reset of cx */
+	m->dvValid = false;
+	m->dvList = NIL;
 	MemoryContextSwitchTo(oldcx);
 }
 
@@ -5449,6 +5457,59 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 	pgcolumnar_group_memo_fill(m, storageId, cid, metaSnapshot);
 	/* a fresh build IS the unmemoized read; no second attempt needed */
 	return pgcolumnar_group_memo_walk(m, rowNumber);
+}
+
+/*
+ * pgcolumnar_group_memo_marks
+ *		The delete_vector rows of group groupNumber under an MVCC metaSnapshot,
+ *		from the memo slot its row group came from. An index scan asks for them
+ *		twice a row, once for the row's liveness and once for its values, and
+ *		each time was a catalog read: 80 percent of a fetch's time.
+ *
+ *		The slot's key is the snapshot's content, so another transaction's marks
+ *		cannot change the answer. This transaction's own can, inside one command,
+ *		because metaSnapshot sees them: every write to delete_vector, and every
+ *		subtransaction abort, moves columnarSelfMemoGeneration, and the marks are
+ *		read again. A mark still in its buffer is not here;
+ *		pgcolumnar_row_visible asks the buffer for it on every call.
+ *
+ *		Only the last group's marks are kept, as the SnapshotSelf memo does.
+ */
+static List *
+pgcolumnar_group_memo_marks(uint64 storageId, uint64 groupNumber,
+							Snapshot metaSnapshot)
+{
+	CommandId	cid = GetCurrentCommandId(false);
+	PgColumnarGroupMemo *m = NULL;
+	MemoryContext oldcx;
+	int			i;
+
+	if (metaSnapshot != NULL && metaSnapshot->snapshot_type == SNAPSHOT_MVCC)
+		for (i = 0; i < COLUMNAR_GROUP_MEMO_ENTRIES && m == NULL; i++)
+			if (pgcolumnar_group_memo_matches(&columnarGroupMemo[i], storageId,
+											  cid, metaSnapshot))
+				m = &columnarGroupMemo[i];
+	if (m == NULL)
+		return PgColumnarReadDeleteVectorList(storageId, groupNumber, metaSnapshot);
+
+	if (m->dvValid && m->dvGroup == groupNumber &&
+		m->dvGeneration == columnarSelfMemoGeneration)
+		return m->dvList;
+
+	m->dvValid = false;
+	m->dvList = NIL;
+	if (m->dvcx == NULL)
+		m->dvcx = AllocSetContextCreate(m->cx, "columnar group memo marks",
+										ALLOCSET_SMALL_SIZES);
+	else
+		MemoryContextReset(m->dvcx);
+	m->dvGeneration = columnarSelfMemoGeneration;
+	oldcx = MemoryContextSwitchTo(m->dvcx);
+	m->dvList = PgColumnarReadDeleteVectorList(storageId, groupNumber, metaSnapshot);
+	MemoryContextSwitchTo(oldcx);
+	m->dvGroup = groupNumber;
+	m->dvValid = true;
+	return m->dvList;
 }
 
 /*
@@ -5824,8 +5885,8 @@ pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
 		if (metaSnapshot != NULL && metaSnapshot->snapshot_type == SNAPSHOT_SELF)
 			*maskList = pgcolumnar_self_memo_marks(storageId, rg->groupNumber);
 		else
-			*maskList = PgColumnarReadDeleteVectorList(storageId, rg->groupNumber,
-													   metaSnapshot);
+			*maskList = pgcolumnar_group_memo_marks(storageId, rg->groupNumber,
+													metaSnapshot);
 		*masksRead = true;
 	}
 

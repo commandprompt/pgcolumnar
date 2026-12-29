@@ -195,6 +195,20 @@ echo "-- delete record index scans for a one-row UPDATE of $groups groups: $scan
 check "a one-row UPDATE of a table with 100 row groups scans the delete record index fewer than 20 times" \
 	"$groups|$(q "SELECT count(*) FROM sic_groups WHERE v = 1")|$([ -n "$scans" ] && [ "$scans" -gt 0 ] && [ "$scans" -lt 20 ] && echo under || echo "scans: ${scans:-none}")" "100|1|under"
 
+# ---- 8. an index scan reads a group's delete record once, not twice a row -------------
+# Every row an index scan fetched read its group's record for the row's liveness and again
+# for its values. The rows deleted first give the record something to hide.
+q "DROP TABLE IF EXISTS sic_range; CREATE TABLE sic_range (id int PRIMARY KEY, v int) USING pgcolumnar;
+   INSERT INTO sic_range SELECT g, 1 FROM generate_series(1, 5000) g; DELETE FROM sic_range WHERE id <= 100;" >/dev/null
+range="$(q "BEGIN; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL pgcolumnar.enable_custom_scan = off;
+            SELECT 'sum ' || sum(v) FROM sic_range WHERE id <= 1000;
+            SELECT pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass);
+            SELECT 'fetched ' || pg_stat_get_xact_numscans('sic_range_pkey'::regclass); COMMIT;")"
+scans="$(grep -E '^[0-9]+$' <<<"$range" | tail -n 1)"
+echo "-- delete record index scans for a 1000-row index range: $scans"
+check "a 1000-row index range in one row group scans the delete record index fewer than 20 times" \
+	"$(grep -oE 'sum [0-9]+' <<<"$range")|$(grep -oE 'fetched [0-9]+' <<<"$range")|$([ -n "$scans" ] && [ "$scans" -gt 0 ] && [ "$scans" -lt 20 ] && echo under || echo "scans: ${scans:-none}")" "sum 900|fetched 1|under"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

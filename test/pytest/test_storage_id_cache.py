@@ -156,6 +156,16 @@ def sic(pgc_cluster):
                 a.execute("UPDATE sicp_groups SET v = 1 WHERE id = 500")
                 r["one_scans"] = _one(a, marks) - before
             r["one_updated"] = _one(a, "SELECT count(*) FROM sicp_groups WHERE v = 1")
+            a.execute("CREATE TABLE sicp_range (id int PRIMARY KEY, v int) USING pgcolumnar")
+            a.execute("INSERT INTO sicp_range SELECT g, 1 FROM generate_series(1, 5000) g")
+            a.execute("DELETE FROM sicp_range WHERE id <= 100")
+            with a.transaction():
+                for off in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+                    a.execute(f"SET LOCAL {off} = off")
+                before = _one(a, marks)
+                r["range_sum"] = _one(a, "SELECT sum(v) FROM sicp_range WHERE id <= 1000")
+                r["range_scans"] = _one(a, marks) - before
+                r["range_fetched"] = _one(a, "SELECT pg_stat_get_xact_numscans('sicp_range_pkey'::regclass)")
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -243,6 +253,14 @@ def test_one_row_update_reads_one_groups_marks(sic, expect):
     under = "under" if scans is not None and 0 < scans < 20 else f"scans: {scans}"
     expect.text(f"{sic['groups']}|{sic['one_updated']}|{under}", "100|1|under",
                 "a one-row UPDATE of a table with 100 row groups scans the delete record index fewer than 20 times")
+
+
+def test_index_range_reads_a_groups_marks_once(sic, expect):
+    scans = sic["range_scans"]
+    print(f"-- delete record index scans for a 1000-row index range: {scans}")
+    under = "under" if scans is not None and 0 < scans < 20 else f"scans: {scans}"
+    expect.text(f"sum {sic['range_sum']}|fetched {sic['range_fetched']}|{under}", "sum 900|fetched 1|under",
+                "a 1000-row index range in one row group scans the delete record index fewer than 20 times")
 
 
 def test_storage_id_cache_no_crash(sic, expect):
