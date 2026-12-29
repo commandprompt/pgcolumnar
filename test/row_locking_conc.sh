@@ -424,6 +424,59 @@ swept="$(awk -F'|' -v a="$SW0" 'BEGIN { split(a, x, "|") } NF == 2 { o = $1 - x[
 check "a DELETE of 1000 rows that fills the mark table 50 times or more sweeps it fewer than 10 times" \
 	"${swept:-no: not measured}" "yes"
 
+# parts: one statement writes 100 rows of each of 4 tables through the 16 places. A writer
+# that finds no place frees the places of all its tables, so it finds none about once in 17
+# rows. If it freed only the current table's, the others would keep their places, and almost
+# every later row would find none (#2619).
+parts_fresh() {
+	psql_run "DROP TABLE IF EXISTS $1; CREATE TABLE $1 (id int, v int) PARTITION BY RANGE (id);
+	          CREATE TABLE $1_1 PARTITION OF $1 FOR VALUES FROM (1) TO (101) USING $2;
+	          CREATE TABLE $1_2 PARTITION OF $1 FOR VALUES FROM (101) TO (201) USING $2;
+	          CREATE TABLE $1_3 PARTITION OF $1 FOR VALUES FROM (201) TO (301) USING $2;
+	          CREATE TABLE $1_4 PARTITION OF $1 FOR VALUES FROM (301) TO (401) USING $2;
+	          INSERT INTO $1 SELECT g, 0 FROM generate_series(1, 400) g;" >/dev/null
+}
+parts_run() {
+	local o0 o1
+	o0="$(q "$OVQ")"
+	q "$1" >/dev/null
+	o1="$(q "$OVQ")"
+	awk -v a="${o0:-x}" -v b="${o1:-x}" 'BEGIN { d = b - a; if (a == "x" || b == "x") print "not measured"; else if (d >= 10 && d <= 40) print "10 to 40"; else print d }'
+}
+parts_fresh pt_p pgcolumnar
+check "an UPDATE of 400 rows in 4 partitions, through 16 places, finds no place 10 to 40 times" \
+	"$(parts_run "UPDATE pt_p SET v = 1")" "10 to 40"
+check "that UPDATE changed each of the 400 rows once" \
+	"$(q "SELECT count(*) || ' ' || count(DISTINCT id) || ' ' || sum(v) FROM pt_p")" "400 400 400"
+check "a DELETE of 400 rows in 4 partitions, through 16 places, finds no place 10 to 40 times" \
+	"$(parts_run "DELETE FROM pt_p")" "10 to 40"
+check "that DELETE left no row" "$(q "SELECT count(*) FROM pt_p")" "0"
+
+# partsub: the block that finds no place frees the places of the statement around it too,
+# then fails. The outer statement's marks went to the catalog under the block, so its rollback
+# takes them out there: they must stay buffered, and be written again.
+for am in heap pgcolumnar; do
+	t="ps_${am:0:1}"
+	parts_fresh "$t" "$am"
+	psql_run "DROP TABLE IF EXISTS ${t}_in; CREATE TABLE ${t}_in (id int, v int) USING $am;
+	          INSERT INTO ${t}_in SELECT g, 0 FROM generate_series(1, 100) g;
+	          CREATE OR REPLACE FUNCTION ${t}_f(i int) RETURNS bool LANGUAGE plpgsql AS \$\$
+	          BEGIN
+	            IF i = 210 THEN
+	              BEGIN
+	                DELETE FROM ${t}_in;
+	                RAISE EXCEPTION 'undo';
+	              EXCEPTION WHEN raise_exception THEN NULL;
+	              END;
+	            END IF;
+	            RETURN true;
+	          END \$\$;" >/dev/null
+	psgot="$(q "DELETE FROM $t WHERE id <= 300 AND ${t}_f(id)" >/dev/null; q "SELECT count(*) || ' ' || min(id) || ' in=' || (SELECT count(*) FROM ${t}_in) FROM $t")"
+	pre=""; [ "$am" = heap ] && pre="heap control: "
+	check "${pre}a DELETE over partitions keeps every mark when a block inside it fills the mark table and fails" \
+		"${psgot:-nothing}" "100 301 in=100"
+done
+
 # reclaim: W1 updates 10 rows in a sleeping statement and is terminated; then W2
 # updates 10 rows in one. W1's entries must be gone, not overflowed. A terminated
 # backend runs its abort, so this pins the abort's cleanup, not a sweep: a backend
