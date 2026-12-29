@@ -5449,6 +5449,35 @@ PgColumnarSelfMemoInvalidate(void)
 }
 
 /*
+ * One storage's row groups, and one group's marks, under a non-vacuumable
+ * snapshot (#2622). The planner takes such a snapshot to look up an indexed
+ * column's real minimum or maximum (get_actual_variable_range), and steps over
+ * the dead rows at that end one at a time. Each asked the catalog for the group
+ * list and the marks again, and got every version of the marks that this
+ * transaction had made. The marks are kept as one bitmap, with every version's
+ * bits.
+ *
+ * Kept for one statement and command, and for as long as this backend changes no
+ * group and no mark. Another transaction's commit in between is not seen. Only an
+ * estimate depends on the answer.
+ */
+static struct
+{
+	MemoryContext cx;			/* NULL = empty; child of TopTransactionContext */
+	uint64		storageId;
+	uint64		generation;		/* columnarSelfMemoGeneration when filled */
+	CommandId	cid;
+	TimestampTz statement;		/* the statement it was filled in */
+	struct GlobalVisState *vistest; /* the snapshot's horizon */
+	List	   *groups;			/* NativeRowGroupMetadata nodes, in cx */
+	NativeRowGroupMetadata *lastGroup;	/* last hit, into groups */
+	MemoryContext dvcx;			/* child of cx: dvList */
+	bool		dvValid;
+	uint64		dvGroup;		/* the group dvList belongs to */
+	List	   *dvList;			/* at most one DeleteVectorMetadata */
+}			columnarEndpointMemo;
+
+/*
  * PgColumnarSelfMemoReset
  *		Forget every slot. contextsLive as for PgColumnarGroupMemoReset.
  */
@@ -5464,6 +5493,9 @@ PgColumnarSelfMemoReset(bool contextsLive)
 		memset(&columnarSelfMemo[i], 0, sizeof(columnarSelfMemo[i]));
 	}
 	columnarSelfMemoClock = 0;
+	if (contextsLive && columnarEndpointMemo.cx != NULL)
+		MemoryContextDelete(columnarEndpointMemo.cx);
+	memset(&columnarEndpointMemo, 0, sizeof(columnarEndpointMemo));
 }
 
 /* the storage's slot, filled at the current generation */
@@ -5560,6 +5592,95 @@ pgcolumnar_self_memo_marks(uint64 storageId, uint64 groupNumber)
 }
 
 /*
+ * pgcolumnar_endpoint_memo_fill
+ *		Make columnarEndpointMemo answer for storageId under snapshot, a
+ *		non-vacuumable one. Keeps it when nothing it depends on has changed.
+ */
+static void
+pgcolumnar_endpoint_memo_fill(uint64 storageId, Snapshot snapshot)
+{
+	CommandId	cid = GetCurrentCommandId(false);
+	TimestampTz statement = GetCurrentStatementStartTimestamp();
+	MemoryContext oldcx;
+
+	if (columnarEndpointMemo.cx != NULL &&
+		columnarEndpointMemo.storageId == storageId &&
+		columnarEndpointMemo.generation == columnarSelfMemoGeneration &&
+		columnarEndpointMemo.cid == cid &&
+		columnarEndpointMemo.statement == statement &&
+		columnarEndpointMemo.vistest == snapshot->vistest)
+		return;
+
+	if (columnarEndpointMemo.cx != NULL)
+		MemoryContextDelete(columnarEndpointMemo.cx);
+	memset(&columnarEndpointMemo, 0, sizeof(columnarEndpointMemo));
+	columnarEndpointMemo.cx = AllocSetContextCreate(TopTransactionContext,
+													"columnar endpoint memo",
+													ALLOCSET_DEFAULT_SIZES);
+	columnarEndpointMemo.dvcx = AllocSetContextCreate(columnarEndpointMemo.cx,
+													  "columnar endpoint marks",
+													  ALLOCSET_SMALL_SIZES);
+	columnarEndpointMemo.storageId = storageId;
+	columnarEndpointMemo.generation = columnarSelfMemoGeneration;
+	columnarEndpointMemo.cid = cid;
+	columnarEndpointMemo.statement = statement;
+	columnarEndpointMemo.vistest = snapshot->vistest;
+	oldcx = MemoryContextSwitchTo(columnarEndpointMemo.cx);
+	columnarEndpointMemo.groups = PgColumnarReadRowGroupList(storageId, snapshot);
+	MemoryContextSwitchTo(oldcx);
+}
+
+/*
+ * pgcolumnar_endpoint_memo_marks
+ *		One group's marks under snapshot, a non-vacuumable one: every version's
+ *		bits in one bitmap, which is what pgcolumnar_row_visible makes of the
+ *		versions one by one.
+ */
+static List *
+pgcolumnar_endpoint_memo_marks(uint64 storageId, uint64 groupNumber,
+							   Snapshot snapshot)
+{
+	List	   *versions;
+	ListCell   *lc;
+	uint32		len = 0;
+
+	pgcolumnar_endpoint_memo_fill(storageId, snapshot);
+	if (columnarEndpointMemo.dvValid && columnarEndpointMemo.dvGroup == groupNumber)
+		return columnarEndpointMemo.dvList;
+
+	MemoryContextReset(columnarEndpointMemo.dvcx);
+	columnarEndpointMemo.dvValid = false;
+	columnarEndpointMemo.dvList = NIL;
+
+	/* in the caller's scratch context: there can be many versions */
+	versions = PgColumnarReadDeleteVectorList(storageId, groupNumber, snapshot);
+	foreach(lc, versions)
+		len = Max(len, (uint32) ((DeleteVectorMetadata *) lfirst(lc))->bitmapLen);
+	if (len > 0)
+	{
+		MemoryContext oldcx = MemoryContextSwitchTo(columnarEndpointMemo.dvcx);
+		DeleteVectorMetadata *all = palloc0(sizeof(DeleteVectorMetadata));
+
+		all->groupNumber = groupNumber;
+		all->bitmap = palloc0(len);
+		all->bitmapLen = len;
+		foreach(lc, versions)
+		{
+			DeleteVectorMetadata *v = (DeleteVectorMetadata *) lfirst(lc);
+			uint32		i;
+
+			for (i = 0; i < (uint32) v->bitmapLen; i++)
+				all->bitmap[i] |= v->bitmap[i];
+		}
+		columnarEndpointMemo.dvList = list_make1(all);
+		MemoryContextSwitchTo(oldcx);
+	}
+	columnarEndpointMemo.dvGroup = groupNumber;
+	columnarEndpointMemo.dvValid = true;
+	return columnarEndpointMemo.dvList;
+}
+
+/*
  * pgcolumnar_lookup_row_group
  *		The row group covering rowNumber under metaSnapshot, memoized for MVCC
  *		snapshots and SnapshotAny (#2374), or NULL. The uncached read
@@ -5588,6 +5709,15 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 		PgColumnarSelfMemo *s = pgcolumnar_self_memo(storageId);
 
 		return pgcolumnar_groups_walk(s->groups, &s->lastGroup, rowNumber);
+	}
+
+	/* the planner's lookup of an index's end (#2622) */
+	if (metaSnapshot != NULL &&
+		metaSnapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE)
+	{
+		pgcolumnar_endpoint_memo_fill(storageId, metaSnapshot);
+		return pgcolumnar_groups_walk(columnarEndpointMemo.groups,
+									  &columnarEndpointMemo.lastGroup, rowNumber);
 	}
 
 	/* MVCC and SnapshotAny are memoized; SnapshotAny since #2374 */
@@ -6157,6 +6287,10 @@ pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
 		/* under SnapshotSelf, from the memo the group came from (#2168) */
 		if (metaSnapshot != NULL && metaSnapshot->snapshot_type == SNAPSHOT_SELF)
 			*maskList = pgcolumnar_self_memo_marks(storageId, rg->groupNumber);
+		else if (metaSnapshot != NULL &&
+				 metaSnapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE)
+			*maskList = pgcolumnar_endpoint_memo_marks(storageId, rg->groupNumber,
+													   metaSnapshot);
 		else
 			*maskList = pgcolumnar_group_memo_marks(storageId, rg->groupNumber,
 													metaSnapshot);
