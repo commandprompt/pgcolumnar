@@ -230,9 +230,16 @@ def walk(n):
     for c in n.get("Plans", []): walk(c)
 walk(json.load(sys.stdin)[0]["Plan"])'
 }
+# bufs3 SAMPLE-CLAUSE -> the lowest of three runs. About one run in 200 also looks up
+# a system catalog row inside the scan, which adds 2 or 3 buffers (#2594). The
+# table's own blocks are the same in every run.
+bufs3() {
+	local i
+	for i in 1 2 3; do bufs "$1"; done | sort -n | head -n 1
+}
 bufs "SYSTEM (1) REPEATABLE (4)" >/dev/null	# warm the caches the first run fills
-BUF_LO1="$(bufs "SYSTEM (1) REPEATABLE (4)")"
-BUF_LO2="$(bufs "SYSTEM (1) REPEATABLE (4)")"
+BUF_LO1="$(bufs3 "SYSTEM (1) REPEATABLE (4)")"
+BUF_LO2="$(bufs3 "SYSTEM (1) REPEATABLE (4)")"
 BUF_FULL="$(bufs "SYSTEM (100)")"
 echo "-- buffers: SYSTEM (1) $BUF_LO1 then $BUF_LO2, SYSTEM (100) $BUF_FULL"
 check_num "SYSTEM (1) reads the same number of buffers on every run" "$BUF_LO2" "$BUF_LO1"
