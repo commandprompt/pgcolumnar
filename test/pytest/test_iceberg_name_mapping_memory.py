@@ -27,6 +27,9 @@ from pgc_vacuity import query_error
 DB = "pgc_iceberg_name_mapping_memory"
 WHN = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "iceberg" / "warehouse_nm"
 SMALL, LARGE = 200000, 800000
+# kB a scan peak may read below core's floor and still be a measurement (#2601); the
+# shell's JITTER says why it is a size: it moves the slope 9 bytes an entry at most
+JITTER = 5000
 COLS = "AS t(id bigint, region text, amount int)"
 
 
@@ -130,9 +133,10 @@ def nm(pgc_cluster, server_dir):
 def _below_floor(nm, expect, name):
     """The shell's LOW: a scan peak below core's parse floor is not a measurement
     (#2199). The scan parses the same bytes core's arm does, and more, so its peak
-    cannot be lower. -> True, with `name` declared unrunnable, when either arm read so;
-    the checks that compare readings are then neither failed nor passed."""
-    low = [k for k in ("small", "large") if nm[k] is not None and nm[k][1] < nm[k][0]]
+    cannot be lower by more than JITTER. -> True, with `name` declared unrunnable, when
+    either arm read so; the checks that compare readings are then neither failed nor
+    passed."""
+    low = [k for k in ("small", "large") if nm[k] is not None and nm[k][1] + JITTER < nm[k][0]]
     if not low:
         return False
     expect.cannot_run("UNMET_PRECONDITION",
