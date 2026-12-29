@@ -228,6 +228,16 @@ SELECT count(*)::text FROM tt"
 # The same on pgcolumnar alone, counting the table's catalog rows: inside each
 # transaction (a premise: the count can see them), after each commit (none may
 # be left), and every pgcolumnar catalog row before and after.
+#
+# The session before this one may still be exiting: its backend drops its temp
+# tables after the client has gone, and until then the first count would include
+# their catalog rows (#2620). A backend leaves pg_stat_activity after that drop, so
+# wait, bounded, until no other client is in the database.
+for _ in $(seq 300); do
+	[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+	        AND backend_type = 'client backend' AND pid <> pg_backend_pid()")" = 0 ] && break
+	sleep 0.1
+done
 SID="pgcolumnar.get_storage_id('tt')"
 META="$(sess pgcolumnar "
 SET pgcolumnar.stripe_row_limit = 1000

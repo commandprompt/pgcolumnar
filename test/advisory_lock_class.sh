@@ -348,9 +348,13 @@ env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$P
 	-c "$rl_grab SET application_name = 'rl_user'; SELECT pg_sleep(30); COMMIT;" >/dev/null 2>&1 &
 rl_bg=$!
 rl_pid="$(rl_wait_for rl_user)"
+# The SQL form keeps two of a tag's three fields, and two of these locks can differ in
+# the class alone (row bucket 1 and row group 1 of one storage, about one table in
+# 1,024), so count the pairs, not the tags (#2624).
+RL_KEYS="$(printf '%s\n' "$RL_TAGS" | awk 'NF >= 3 {print $1, $2}' | sort -u | grep -c '[0-9]')"
 check "premise: the other session holds every one of those tags through the SQL functions" \
 	"$(q "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 2
-	         AND pid = ${rl_pid:-0}")" "$RL_N"
+	         AND pid = ${rl_pid:-0}")" "$RL_KEYS"
 rl_upd="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At \
 	-c "SET statement_timeout = '10s';" -c "UPDATE rl SET v = v + 1 WHERE id = 7;" 2>&1)"
 case "$rl_upd" in
