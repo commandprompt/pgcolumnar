@@ -197,6 +197,102 @@ PgColumnarCompressValueStream(const char *raw, uint32 rawLen,
 }
 
 /*
+ * PgColumnarCompressValueStreamBelow
+ *		Compress only to learn whether the codec gets rawLen bytes below limit.
+ *		When it does, return true and exactly what PgColumnarCompressValueStream
+ *		returns. When it does not, return false and no buffer. *outLen is then 0
+ *		if the codec was stopped early, or the length it reached.
+ *
+ *		zstd and LZ4 stop when the output buffer is full, so a buffer a little
+ *		larger than limit is all this needs. The margin keeps the answer and the
+ *		bytes the same. With too little room, zstd gives up on a result that would
+ *		fit, and it can store a block raw that it would otherwise compress. It
+ *		rules out both only when a block's worst case fits, so that is its
+ *		margin. LZ4 needs a few bytes at most.
+ */
+#define COLUMNAR_LZ4_LIMIT_MARGIN	64
+
+bool
+PgColumnarCompressValueStreamBelow(const char *raw, uint32 rawLen,
+								   int requestedType, int level, uint32 limit,
+								   char **outData, uint32 *outLen,
+								   int *usedType, int *usedLevel)
+{
+	char	   *dest = NULL;
+	int32		clen = -1;
+
+	*outData = NULL;
+	*outLen = 0;
+	*usedType = COLUMNAR_COMPRESSION_NONE;
+	*usedLevel = 0;
+
+	if (rawLen == 0 || limit == 0)
+		return false;
+
+	switch (requestedType)
+	{
+#ifdef PGC_HAVE_LZ4
+		case COLUMNAR_COMPRESSION_LZ4:
+			{
+				int			bound = LZ4_compressBound((int) rawLen);
+
+				if (bound > 0)
+				{
+					size_t		cap = Min((size_t) bound,
+										  (size_t) limit + COLUMNAR_LZ4_LIMIT_MARGIN);
+
+					dest = palloc(cap);
+					clen = try_lz4(raw, rawLen, dest, (int) cap);
+				}
+				break;
+			}
+#endif
+#ifdef PGC_HAVE_ZSTD
+		case COLUMNAR_COMPRESSION_ZSTD:
+			{
+				size_t		bound = ZSTD_compressBound((size_t) rawLen);
+
+				if (!ZSTD_isError(bound))
+				{
+					size_t		cap = Min(bound, (size_t) limit +
+										  ZSTD_compressBound(ZSTD_BLOCKSIZE_MAX));
+
+					dest = palloc(cap);
+					clen = try_zstd(raw, rawLen, dest, cap, level);
+				}
+				break;
+			}
+#endif
+		default:
+			{
+				uint32		len;
+
+				PgColumnarCompressValueStream(raw, rawLen, requestedType, level,
+											  &dest, &len, usedType, usedLevel);
+				if (*usedType != COLUMNAR_COMPRESSION_NONE)
+					clen = (int32) len;
+				break;
+			}
+	}
+
+	if (clen >= 0 && (uint32) clen < limit)
+	{
+		*outData = dest;
+		*outLen = (uint32) clen;
+		*usedType = requestedType;
+		*usedLevel = (requestedType == COLUMNAR_COMPRESSION_ZSTD) ? level : 0;
+		return true;
+	}
+
+	if (dest != NULL)
+		pfree(dest);
+	*outLen = clen >= 0 ? (uint32) clen : 0;
+	*usedType = COLUMNAR_COMPRESSION_NONE;
+	*usedLevel = 0;
+	return false;
+}
+
+/*
  * PgColumnarDecompressValueStream
  *		Decompress compLen bytes at comp of the given codec into a fresh buffer
  *		of rawLen bytes allocated in targetContext, and return it. For type
