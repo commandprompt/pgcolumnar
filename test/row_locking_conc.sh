@@ -483,14 +483,15 @@ done
 # partheld: the block commits instead. Its flush wrote the marks of the statement around it, which
 # stayed buffered until the commit, and their places must go when the buffer does (#2626 review).
 # Else they are held to the end of the transaction, and every later write flushes row by row.
-# ph_ran tells that the block ran.
+# The block runs at the first row of the third partition: a later flush of the second's marks
+# would free them, and none comes. ph_ran tells that the block ran.
 partheld() { # inner statement -> places in use after the DELETE, before its commit, then the rows
 	parts_fresh ph_p pgcolumnar
 	psql_run "DROP TABLE IF EXISTS ph_in, ph_ran; CREATE TABLE ph_in (id int, v int) USING pgcolumnar;
 	          INSERT INTO ph_in SELECT g, 0 FROM generate_series(1, 100) g; CREATE TABLE ph_ran (i int);
 	          CREATE OR REPLACE FUNCTION ph_f(i int) RETURNS bool LANGUAGE plpgsql AS \$\$
 	          BEGIN
-	            IF i = 210 THEN
+	            IF i = 201 THEN
 	              BEGIN
 	                $1;
 	                INSERT INTO ph_ran VALUES (i);

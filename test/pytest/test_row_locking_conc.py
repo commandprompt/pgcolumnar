@@ -1038,7 +1038,7 @@ def _partsub(dsn, t, am):
 
 
 def _partheld(dsn, inner):
-    """a block inside a DELETE over partitions commits (#2626 review)
+    """a block at the third partition's first row commits (#2626 review)
     -> the places in use after the DELETE, before its commit, then the rows"""
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
@@ -1049,7 +1049,7 @@ def _partheld(dsn, inner):
             conn.execute("CREATE TABLE ph_ran (i int)")
             conn.execute(f"""CREATE OR REPLACE FUNCTION ph_f(i int) RETURNS bool LANGUAGE plpgsql AS $$
                 BEGIN
-                  IF i = 210 THEN
+                  IF i = 201 THEN
                     BEGIN
                       {inner};
                       INSERT INTO ph_ran VALUES (i);
