@@ -412,6 +412,18 @@ check "the full table's DELETE and key UPDATE of a carried row each found it ful
 	"delete:$(cat "$W/fc_usage_delete" 2>/dev/null || echo 'not measured') key:$(cat "$W/fc_usage_key" 2>/dev/null || echo 'not measured')" \
 	"delete:overflows=1 key:overflows=1"
 
+# sweeps: a writer that fills the 16 places again and again flushes its marks each time. The
+# sweep for dead entries stops every writer, so it runs at most once a second (#2597).
+psql_run "CREATE FUNCTION debug_row_mark_cost() RETURNS text AS 'pgcolumnar', 'pgcolumnar_debug_row_mark_cost' LANGUAGE C;" >/dev/null 2>&1
+fresh rc_sw pgcolumnar
+SWQ="SELECT overflow_flushes || '|' || split_part(debug_row_mark_cost(), '|', 4) FROM pgcolumnar.row_lock_mark_usage()"
+SW0="$(q "$SWQ")"
+q "DELETE FROM rc_sw WHERE id <= 1000" >/dev/null
+SW1="$(q "$SWQ")"
+swept="$(awk -F'|' -v a="$SW0" 'BEGIN { split(a, x, "|") } NF == 2 { o = $1 - x[1]; s = $2 - x[2]; if (o >= 50 && s < 10) print "yes"; else print "no: " o " overflows, " s " sweeps" }' <<<"$SW1")"
+check "a DELETE of 1000 rows that fills the mark table 50 times or more sweeps it fewer than 10 times" \
+	"${swept:-no: not measured}" "yes"
+
 # reclaim: W1 updates 10 rows in a sleeping statement and is terminated; then W2
 # updates 10 rows in one. W1's entries must be gone, not overflowed. A terminated
 # backend runs its abort, so this pins the abort's cleanup, not a sweep: a backend
