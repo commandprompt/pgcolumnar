@@ -21211,7 +21211,7 @@ A row group's delete marks are one `delete_vector` row (#2609). A flush ORs the 
 
 Connection `a` begins at the level and takes its snapshot. Connection `b` deletes or updates a row of the table's one row group and commits. Then `a` deletes or updates another row of it, and reads which of rows 205, 206, 207, 300, 476 and 900 it sees. Each arm runs on heap too, and heap's answer is the one expected. The READ COMMITTED arm holds the other side: a later statement must still count the marks of the version its transaction's own version was built on.
 
-Removal proof: on the source before the fix, the five REPEATABLE READ and SERIALIZABLE arms fail on columnar, with `got [300=300,900]` where heap gives `205,206,207,300=300,900`. A mutant that drops the built-on version for a snapshot that sees its writer fails the READ COMMITTED arm.
+Removal proof: on the source before the fix, the five REPEATABLE READ and SERIALIZABLE arms fail on columnar, with `got [300=300,900]` where heap gives `205,206,207,300=300,900`. A mutant that drops the built-on version for a snapshot that sees its writer fails the READ COMMITTED arm. The `compact_rewrite` arm holds the count that goes with the marks: 400 of 4000 rows are deleted and committed, the transaction deletes 200 more, and that must read as 15%. Without the recount it reads as 25%.
 
 ### Every test
 
@@ -21231,4 +21231,5 @@ Removal proof: on the source before the fix, the five REPEATABLE READ and SERIAL
 | `test_own_marks_heap[other_update]` | heap control: at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot |
 | `test_own_marks_heap[rc]` | heap control: at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it |
 | `test_own_marks_heap[after]` | heap control: after COMMIT another session sees both transactions' deletes |
+| `test_own_marks_compact_rewrite_count` | compact_rewrite counts the committed deletes and the transaction's own once each |
 | `test_own_marks_no_crash` | no backend was terminated by a signal |

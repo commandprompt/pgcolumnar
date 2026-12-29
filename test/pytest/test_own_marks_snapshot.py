@@ -82,6 +82,17 @@ def oms(pgc_cluster):
                                      "DELETE FROM oms WHERE id = 900", B_DEL, A_DEL, second=True)
                 _arm(a, b, am, "REPEATABLE READ", None, B_DEL, A_DEL)
                 r[f"after {am}"] = _one(b, SEEN)
+            # 400 of 4000 rows deleted and committed, 200 more by this transaction: 15%.
+            # Counting the committed marks again in its own version would give 25%.
+            a.execute("DROP TABLE oms")
+            a.execute("CREATE TABLE oms (id int, v int) USING pgcolumnar")
+            a.execute("INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g")
+            a.execute("DELETE FROM oms WHERE id <= 400")
+            a.execute("BEGIN")
+            a.execute("DELETE FROM oms WHERE id BETWEEN 401 AND 600")
+            r["rewritten"] = tuple(_one(a, f"SELECT pgcolumnar.compact_rewrite('oms', {f})")
+                                   for f in (0.20, 0.12))
+            a.execute("COMMIT")
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -132,6 +143,11 @@ def test_own_marks_heap(oms, expect, key, want, name):
 @pytest.mark.parametrize("key,want,name", CASES, ids=[c[0].replace(" ", "_") for c in CASES])
 def test_own_marks(oms, expect, key, want, name):
     expect.text(oms[f"{key} pgcolumnar"], want, name)
+
+
+def test_own_marks_compact_rewrite_count(oms, expect):
+    expect.text("at 20%: {}|at 12%: {}|".format(*oms["rewritten"]), "at 20%: 0|at 12%: 1|",
+                "compact_rewrite counts the committed deletes and the transaction's own once each")
 
 
 def test_own_marks_no_crash(oms, expect):

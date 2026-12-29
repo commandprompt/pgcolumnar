@@ -19,7 +19,7 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
-#include "access/tableam.h"
+#include "access/heapam.h"
 #include "executor/tuptable.h"
 #include "access/transam.h"
 #include "access/xact.h"
@@ -1885,6 +1885,7 @@ dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
 	List	   *result = NIL;
 	DeleteVectorMetadata *own = NULL;
 	DeleteVectorMetadata *base = NULL;
+	bool		ownMerged = false;
 
 	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
@@ -1896,9 +1897,12 @@ dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
 		bool		baseSeen = false;
 		TransactionId xmin;
 
-		visible = table_tuple_satisfies_snapshot(rel, scan->slot, snapshot);
-
+		/*
+		 * One lock for both questions. A transaction that writes the row many
+		 * times leaves a version each time, and every read visits all of them.
+		 */
 		LockBuffer(bslot->buffer, BUFFER_LOCK_SHARE);
+		visible = HeapTupleSatisfiesVisibility(tuple, snapshot, bslot->buffer);
 		xmin = HeapTupleHeaderGetXmin(tuple->t_data);
 		ownXmin = TransactionIdIsCurrentTransactionId(xmin);
 		if (!ownXmin &&
@@ -1922,7 +1926,10 @@ dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
 				if (own == NULL)
 					own = rm;
 				else
+				{
 					dv_bits_or(own, rm);
+					ownMerged = true;
+				}
 			}
 			continue;
 		}
@@ -1944,17 +1951,16 @@ dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
 
 	if (own != NULL)
 	{
-		uint32		i;
-		int			bit;
-
 		if (base != NULL)
+		{
+			uint32		i;
+
 			for (i = 0; i < Min(own->bitmapLen, base->bitmapLen); i++)
 				own->bitmap[i] &= ~base->bitmap[i];
-		own->deletedCount = 0;
-		for (i = 0; i < own->bitmapLen; i++)
-			for (bit = 0; bit < 8; bit++)
-				if (own->bitmap[i] & (1 << bit))
-					own->deletedCount++;
+		}
+		/* the stored count is right unless bits were taken out or ORed in */
+		if (base != NULL || ownMerged)
+			own->deletedCount = (int) pg_popcount(own->bitmap, (int) own->bitmapLen);
 		result = lappend(result, own);
 	}
 	return result;

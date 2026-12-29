@@ -3367,4 +3367,5 @@ guard_tests 979
 # restated by jdatcmd onto ef669e76: 11828 + 0 (this branch's tests) = 11828.
 # restated by jdatcmd onto 66e3a85e: 11828 + 0 (this branch's tests) = 11828.
 # #2609 (OffgridwithJD): 11828 + 15 (test_own_marks_snapshot.py: seven arms and their heap controls, and no crash) = 11843.
-cluster_tests 11843
+# #2609 (OffgridwithJD): 11843 + 1 (test_own_marks_compact_rewrite_count) = 11844.
+cluster_tests 11844

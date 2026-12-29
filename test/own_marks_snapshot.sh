@@ -128,6 +128,17 @@ check "heap control: after COMMIT another session sees both transactions' delete
 check "after COMMIT another session sees both transactions' deletes" \
 	"${R[after pgcolumnar]}" "300=300,900"
 
+# 7. compact_rewrite adds up the marks a group has. 400 of its 4000 rows are deleted
+#    and committed, and this transaction deletes 200 more: 15% of the group. Counting
+#    the committed marks a second time, in this transaction's version, gives 25%.
+NAME="compact_rewrite counts the committed deletes and the transaction's own once each"
+check "$NAME" "$(q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int, v int) USING pgcolumnar;
+	INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g; DELETE FROM oms WHERE id <= 400;" >/dev/null
+	q "BEGIN; DELETE FROM oms WHERE id BETWEEN 401 AND 600;
+	SELECT 'at 20%: ' || pgcolumnar.compact_rewrite('oms', 0.20);
+	SELECT 'at 12%: ' || pgcolumnar.compact_rewrite('oms', 0.12); COMMIT;" | grep '^at' | tr '\n' '|')" \
+	"at 20%: 0|at 12%: 1|"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null
