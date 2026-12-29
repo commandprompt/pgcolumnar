@@ -75,6 +75,27 @@ def _usage(dsn, col):
         return rl1._err(exc)
 
 
+def _mark_cost(dsn):
+    """what a writer costs the other writers (#2597) -> its locks, counter changes and snapshots"""
+    out = []
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE FUNCTION debug_row_mark_cost() RETURNS text AS 'pgcolumnar', 'pgcolumnar_debug_row_mark_cost' LANGUAGE C")
+
+            def cost():
+                return [int(v) for v in conn.execute("SELECT debug_row_mark_cost()").fetchone()[0].split("|")]
+
+            out.append(cost()[0])
+            for field in (1, 2):
+                _fresh(dsn, "mc", "pgcolumnar")
+                before = cost()[field]
+                conn.execute("DELETE FROM mc WHERE id <= 2000")
+                out.append(cost()[field] - before)
+    except psycopg.Error as exc:
+        out += [rl1._err(exc)] * (3 - len(out))
+    return out
+
+
 def _fastpath(dsn):
     t = "fp"
     _fresh(dsn, t, "pgcolumnar")
@@ -351,6 +372,7 @@ def rc(pgc_cluster):
         r["racelocker"] = _race_locker(dsn)
         r["racepublish"] = _race_publish(dsn)
         r["racepointer"] = _race_pointer(dsn)
+        r["locks"], r["counters"], r["snapshots"] = _mark_cost(dsn)
         _fresh(dsn, "rv", "pgcolumnar")
         rl1._quiet(dsn, "BEGIN; SELECT v FROM rv WHERE id = 1 FOR KEY SHARE; PREPARE TRANSACTION 'rc_rv';")
         cluster.stop()
@@ -443,6 +465,24 @@ def test_race_publish(rc, expect):
 def test_race_pointer(rc, expect):
     expect.text(rc["racepointer"], "hold:yes fast:1 a:none|ok:0 del:55P03",
                 "a FOR KEY SHARE taken between a non-key UPDATE's publish and its forward pointer is carried to the new version, so a DELETE of it waits")
+
+
+def test_marks_lie_under_many_locks(rc, expect):
+    n = rc["locks"]
+    expect.text("yes" if isinstance(n, int) and n > 100 else f"no: {n}", "yes",
+                "the marks of 1000 rows lie under more than 100 different locks")
+
+
+def test_a_delete_seldom_changes_the_shared_counters(rc, expect):
+    n = rc["counters"]
+    expect.text("yes" if isinstance(n, int) and n < 100 else f"no: {n}", "yes",
+                "a DELETE of 2000 rows changes the counters all writers share fewer than 100 times")
+
+
+def test_a_delete_takes_few_snapshots(rc, expect):
+    n = rc["snapshots"]
+    expect.text("yes" if isinstance(n, int) and n < 20 else f"no: {n}", "yes",
+                "a DELETE of 2000 rows takes fewer than 20 snapshots to test its rows for liveness")
 
 
 def test_recovered(rc, expect):

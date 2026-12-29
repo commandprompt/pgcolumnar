@@ -20111,7 +20111,7 @@ Removal proof, PG 18, both harnesses with the same names and the same values. On
 
 ## 456. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
-The twin of `test/row_locking_conc.sh`, with the same 114 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
+The twin of `test/row_locking_conc.sh`, with the same 115 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
 The arms cover P: a locker waits for a running statement's marks, and with the table full, where the overflow count must rise. Another writer's 16 marks fill the table while a second writer, on another table, updates one row. The table must read 16 entries in use, and the second writer's mark must overflow it once. A FOR KEY SHARE inside a running statement leaves no orphan. A READ COMMITTED locker whose snapshot predates the writer's commit gets 40001, not the old row. A row updated in a rolled-back block of a running statement is not locked. The nested UPDATE fails itself, so its mark is never flushed to the catalog and stays in the table. A terminated writer's entries are gone. The terminated backend runs its abort, so this pins the abort's cleanup, not a sweep.
 
@@ -20154,6 +20154,7 @@ The #2471 review, FULLDEADNORET, PG 18 with assertions, both harnesses with the 
 | `test_full_carry_usage` | each of the two found the table full and flushed one mark to the catalog |
 | `test_esc_rewrite_heap_control` | a rewrite waits for an escalated locker of 1490 rows, on heap |
 | `test_esc_rewrite` | compact_rewrite skips the escalated locker's storage |
+| `test_a_full_table_is_seldom_swept` | a writer that overflows the mark table 50 times sweeps it fewer than 10 times (#2597) |
 | `test_reclaim` | a terminated writer's entries are reclaimed: no overflow flush for the next writer |
 | `test_wide_heap_control` | FOR UPDATE over 64 partitions of 20 groups within 1500 lock-table entries, on heap |
 | `test_wide` | the same on pgcolumnar |
@@ -20260,7 +20261,7 @@ Step 6 G4 (#2095), PG 18 and later: a remote UPDATE of a row the subscriber chan
 
 ## 458. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock
 
-The twin of `test/row_lock_count.sh`, with the same 19 check names (#2095 step 4d and its review). A writer of a table that no transaction holds a row lock on skips the tag test, the wait for carried holders and the capture. It still writes its forward pointer and its `row_forward` rows. The count must never read 0 while a holder exists, and these arms pin each way it could. It runs on a private cluster with `pgcolumnar.row_lock_count_entries = 4` and prepared transactions, and restarts the server once.
+The twin of `test/row_lock_count.sh`, with the same 22 check names (#2095 step 4d and its review, and #2597). A writer of a table that no transaction holds a row lock on skips the tag test, the wait for carried holders and the capture. It still writes its forward pointer and its `row_forward` rows. The count must never read 0 while a holder exists, and these arms pin each way it could. It runs on a private cluster with `pgcolumnar.row_lock_count_entries = 4` and prepared transactions, and restarts the server once.
 
 The fast-path arms read `fast_writes` from `pgcolumnar.row_lock_holder_usage()` around one statement. A writer of an unlocked table writes every row on the fast path. While a FOR KEY SHARE is held on another row it writes none, and once that ends, every row again. A second UPDATE in the same transaction is fast too, because writers never raise the count. Two writers of one table cannot both be open: the delete vector's lock serializes them, on main too. The parity arm is OffgridwithJD's E1. A FOR KEY SHARE of a row an open transaction updated without changing its key neither waits nor fails, as on heap. Once the writer commits, a DELETE of the row waits for the locker, because the lock reached the new version.
 
@@ -20286,6 +20287,18 @@ Mutants, on `d78f0b87`, the PG 18 cassert build, both harnesses with the same na
 | EARLYDECCOMMIT | a savepoint's release lowers the whole count | 1 |
 | NOPREPSWEEP | PREPARE gives up when every slot is used, without a sweep | 1 |
 
+The #2597 arms count the work a writer shares with every other writer, because a timing would depend on the machine. They bind `pgcolumnar_debug_row_mark_cost()`, which no SQL script ships. Mutants on PG 18, both harnesses with the same names. Each turns red the one arm named:
+
+| mutant | what it breaks | arm |
+| --- | --- | --- |
+| ONELOCK | every mark lies under one lock | the locks arm |
+| NOBATCH | each mark takes its place in the table alone | the counters arm |
+| FASTEACH | each fast write is reported alone | the counters arm |
+| SNAPEACH | each row takes a snapshot | the snapshots arm |
+| SWEEPEACH | a full table is swept at every overflow | the sweep arm, in `row_locking_conc` |
+
+Six more break results, not cost, and the older arms catch five. PLACELEAK does not give places back: 9 red in `row_locking_conc`. KEEPPLACE keeps the place of a mark taken back: 1. MAYHOLDNOTE clears the flag while a relation is counted: 8 here. OVERFLOWNOTE clears it while the count has overflowed: 1 here. STALECOUNT keeps a liveness answer after another transaction ended: 4 in `row_locking_conc`. SCANNOTE survives because it changes no result: a writer scans for recovered transactions before it reads the flag.
+
 NOROWS first survived, because the parity arm stopped once the locker returned. It now checks that a DELETE waits once the writer commits. OffgridwithJD's review found two more survivors. NOREREAD survived because the pointer arm's table had a primary key. The UPDATE then paused in step 4's serialize, before it published, and never reached the window. The arm now uses a table with no index. A premise checks that the writer wrote its row on the fast path before the locker starts. EARLYDECCOMMIT survived because no arm released a savepoint. The review also found that prepared lockers with no writer between them filled the slots, and a count stayed raised until a restart. PREPARE now sweeps the ended slots when it finds none free. LISTSUBCTX is red on the cassert build, which overwrites freed memory. PREPINPROGRESS, from the design, changes only how long the LWLock is held, so no arm can see it.
 
 ### Every test
@@ -20308,6 +20321,9 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 | `test_race_locker` | a DELETE waits for a locker that holds its tag but has not read the marks |
 | `test_race_publish` | a DELETE paused before its publish hold still waits for a locker that came in between |
 | `test_race_pointer` | a locker between a non-key UPDATE's publish and pointer is carried to the new version |
+| `test_marks_lie_under_many_locks` | the marks of 1000 rows lie under more than 100 locks (#2597) |
+| `test_a_delete_seldom_changes_the_shared_counters` | a DELETE of 2000 rows changes the shared counters fewer than 100 times (#2597) |
+| `test_a_delete_takes_few_snapshots` | a DELETE of 2000 rows takes fewer than 20 snapshots for its liveness tests (#2597) |
 | `test_recovered` | a recovered prepared KEY SHARE makes a DELETE wait until ROLLBACK PREPARED |
 | `test_empty` | after every locker ended, nothing is counted and nothing overflows |
 | `test_count_no_crash` | no backend was terminated by a signal |

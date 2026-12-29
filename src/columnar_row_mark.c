@@ -40,6 +40,7 @@
 #include "access/twophase.h"
 #include "storage/lock.h"
 #include "utils/memutils.h"
+#include "utils/timestamp.h"
 #include "columnar.h"
 #include "storage/proc.h"
 
@@ -65,9 +66,10 @@ int			pgcolumnar_row_lock_count_entries = 1024;
 /*
  * The holder count (#2095 step 4d, design section 7). For each relation, how many
  * transactions have taken a row tag or gate lock on it, raised once per transaction
- * before the first one is taken and lowered only at top-level end. A writer reads it
- * in the hold that publishes its mark, under RowMarks->lock, like the raise: a count
- * of 0 there means every later locker will read the mark.
+ * before the first one is taken and lowered only at top-level end. It is kept under
+ * RowMarks->lock. A writer reads it inside the hold that publishes its mark, on the
+ * lock of the mark's partition. A locker raises it before it takes that lock to read
+ * the mark (#2597). So a count of 0 there means every later locker will read the mark.
  */
 typedef struct RowCountKey
 {
@@ -108,20 +110,47 @@ typedef struct RowMarkEntry
 	uint64		forward;		/* the new version's row number, 0 until set (#2095, 4c) */
 } RowMarkEntry;
 
+/*
+ * The marks are split into partitions by the hash of their key, each with its own
+ * lock, so that writers of different rows do not wait for each other (#2597). A
+ * power of two, below MAX_SIMUL_LWLOCKS: the sweep holds them all.
+ */
+#define ROW_MARK_PARTITIONS 128
+
+/* what every writer writes, on a cache line of its own */
+typedef union RowMarkCounter
+{
+	pg_atomic_uint64 v;
+	char		pad[PG_CACHE_LINE_SIZE];
+} RowMarkCounter;
+
 typedef struct RowMarkShared
 {
-	LWLock	   *lock;
-	int64		inUse;			/* under lock */
+	/*
+	 * Read for every row a writer writes, and changed seldom. Nothing that
+	 * changes per row may share their cache line: each change would take the
+	 * line from every other writer.
+	 */
+	LWLockPadded *partLocks;	/* [ROW_MARK_PARTITIONS]; the marks */
+	LWLock	   *lock;			/* the holder count */
+	pg_atomic_uint32 mayHold;	/* 0 when no count, overflow or unscanned prepared
+								 * transaction can say "holders exist"; written
+								 * under lock, read without it */
+	pg_atomic_uint64 flushes;	/* flushes that removed entries: see PgColumnarRowMarkFlushed */
+	pg_atomic_uint64 rewritePins;	/* group pins rewrites took: see PgColumnarRowMarkNoteRewritePin */
+	char		pad[PG_CACHE_LINE_SIZE];
+
+	RowMarkCounter places;		/* taken in the table, in batches: row_mark_take_place */
+	RowMarkCounter fastWrites;	/* rows written without the tag test, in batches */
 	pg_atomic_uint64 overflows;
+	pg_atomic_uint64 lastSweep; /* TimestampTz of the last sweep, 0 for none */
+	pg_atomic_uint64 sweeps;	/* for the tests */
 	/* the holder count, all under lock (step 4d) */
 	int64		countInUse;		/* relations with an entry */
 	int64		countOverflow;	/* holders whose entry the table refused */
 	bool		recoveredScanned;	/* recovered prepared transactions are counted */
 	int			nPrepared;		/* used slots of prepared[] */
 	int			maxPrepared;
-	pg_atomic_uint64 fastWrites;	/* rows written without the tag test */
-	pg_atomic_uint64 flushes;	/* flushes that removed entries: see PgColumnarRowMarkFlushed */
-	pg_atomic_uint64 rewritePins;	/* group pins rewrites took: see PgColumnarRowMarkNoteRewritePin */
 	RowCountPrepared prepared[FLEXIBLE_ARRAY_MEMBER];
 } RowMarkShared;
 
@@ -132,6 +161,7 @@ typedef struct LocalMark
 	uint64		rowNumber;
 	TransactionId xid;
 	SubTransactionId subid;
+	uint32		hash;			/* of the entry's key */
 } LocalMark;
 
 static RowMarkShared *RowMarks = NULL;
@@ -156,6 +186,27 @@ static bool countedOverflow = false;
 
 static bool row_count_sweep_ended(void);
 
+/* the lock over the marks whose key has this hash */
+static inline LWLock *
+row_mark_lock(uint32 hash)
+{
+	return &RowMarks->partLocks[hash % ROW_MARK_PARTITIONS].lock;
+}
+
+/*
+ * Call before releasing RowMarks->lock after a change to the holder count. No result
+ * depends on the last term: a writer scans for recovered prepared transactions
+ * before it reads the flag (PgColumnarRowCountBeforeWrite). It keeps the flag true
+ * to its comment.
+ */
+static void
+row_count_note_locked(void)
+{
+	pg_atomic_write_u32(&RowMarks->mayHold,
+						RowMarks->countInUse > 0 || RowMarks->countOverflow > 0 ||
+						!RowMarks->recoveredScanned);
+}
+
 /* the command whose writes last swept the prepared slots */
 static LocalTransactionId sweptLxid = InvalidLocalTransactionId;
 static CommandId sweptCid = InvalidCommandId;
@@ -165,6 +216,71 @@ static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static LocalMark *Locals = NULL;
 static int	nLocals = 0;
 static int	maxLocals = 0;
+
+/* places this backend took in the table and has not used, and its unreported fast writes */
+static int	freePlaces = 0;
+static uint64 localFastWrites = 0;
+static uint64 fastWriteBatch = 1;
+
+/* how often this backend changed a shared counter, for the tests (#2597) */
+static uint64 sharedUpdates = 0;
+
+/*
+ * How many places to take at once: one per 1024 the table holds, and at most 64, so
+ * that a writer touches the shared count seldom and a small table keeps its limit.
+ */
+static int
+row_mark_place_batch(void)
+{
+	return Max(1, Min(64, pgcolumnar_row_lock_marks / 1024));
+}
+
+/* a place in the table for a new entry; false when it is full */
+static bool
+row_mark_take_place(void)
+{
+	int			n = row_mark_place_batch();
+
+	if (freePlaces == 0)
+	{
+		sharedUpdates++;
+		if (pg_atomic_fetch_add_u64(&RowMarks->places.v, n) + n >
+			(uint64) pgcolumnar_row_lock_marks)
+		{
+			pg_atomic_fetch_sub_u64(&RowMarks->places.v, n);
+			return false;
+		}
+		freePlaces = n;
+	}
+	freePlaces--;
+	return true;
+}
+
+static void
+row_mark_report_fast_writes(void)
+{
+	if (localFastWrites == 0)
+		return;
+	sharedUpdates++;
+	pg_atomic_fetch_add_u64(&RowMarks->fastWrites.v, localFastWrites);
+	localFastWrites = 0;
+}
+
+/* give back the places this backend holds and does not use, and report its fast writes */
+static void
+row_mark_report(void)
+{
+	if (RowMarks == NULL)
+		return;
+	if (freePlaces > 0)
+	{
+		sharedUpdates++;
+		pg_atomic_fetch_sub_u64(&RowMarks->places.v, freePlaces);
+	}
+	freePlaces = 0;
+	row_mark_report_fast_writes();
+	fastWriteBatch = 1;
+}
 
 /* room for every prepared transaction twice: ended ones wait for a sweep */
 static int
@@ -197,7 +313,7 @@ row_mark_shmem_request(void)
 	if (prev_shmem_request_hook)
 		prev_shmem_request_hook();
 	RequestAddinShmemSpace(row_mark_size());
-	RequestNamedLWLockTranche("pgcolumnar row marks", 1);
+	RequestNamedLWLockTranche("pgcolumnar row marks", ROW_MARK_PARTITIONS + 1);
 }
 
 static void
@@ -213,15 +329,19 @@ row_mark_shmem_startup(void)
 	RowMarks = ShmemInitStruct("pgcolumnar row marks", row_mark_shared_size(), &found);
 	if (!found)
 	{
-		RowMarks->lock = &(GetNamedLWLockTranche("pgcolumnar row marks"))->lock;
-		RowMarks->inUse = 0;
+		RowMarks->partLocks = GetNamedLWLockTranche("pgcolumnar row marks");
+		RowMarks->lock = &RowMarks->partLocks[ROW_MARK_PARTITIONS].lock;
+		pg_atomic_init_u64(&RowMarks->places.v, 0);
+		pg_atomic_init_u64(&RowMarks->lastSweep, 0);
+		pg_atomic_init_u64(&RowMarks->sweeps, 0);
+		pg_atomic_init_u32(&RowMarks->mayHold, 1);	/* not scanned yet */
 		pg_atomic_init_u64(&RowMarks->overflows, 0);
 		RowMarks->countInUse = 0;
 		RowMarks->countOverflow = 0;
 		RowMarks->recoveredScanned = false;
 		RowMarks->nPrepared = 0;
 		RowMarks->maxPrepared = row_count_max_prepared();
-		pg_atomic_init_u64(&RowMarks->fastWrites, 0);
+		pg_atomic_init_u64(&RowMarks->fastWrites.v, 0);
 		pg_atomic_init_u64(&RowMarks->flushes, 0);
 		pg_atomic_init_u64(&RowMarks->rewritePins, 0);
 		memset(RowMarks->prepared, 0,
@@ -230,16 +350,17 @@ row_mark_shmem_startup(void)
 	memset(&info, 0, sizeof(info));
 	info.keysize = sizeof(RowMarkKey);
 	info.entrysize = sizeof(RowMarkEntry);
+	info.num_partitions = ROW_MARK_PARTITIONS;
 #if PG_VERSION_NUM >= 190000
 	/* 19 takes one size: the table is fixed at its maximum anyway */
 	RowMarkTable = ShmemInitHash("pgcolumnar row mark table",
 								 pgcolumnar_row_lock_marks,
-								 &info, HASH_ELEM | HASH_BLOBS);
+								 &info, HASH_ELEM | HASH_BLOBS | HASH_PARTITION);
 #else
 	RowMarkTable = ShmemInitHash("pgcolumnar row mark table",
 								 pgcolumnar_row_lock_marks,
 								 pgcolumnar_row_lock_marks,
-								 &info, HASH_ELEM | HASH_BLOBS);
+								 &info, HASH_ELEM | HASH_BLOBS | HASH_PARTITION);
 #endif
 	memset(&info, 0, sizeof(info));
 	info.keysize = sizeof(RowCountKey);
@@ -266,38 +387,64 @@ row_mark_key(RowMarkKey *key, uint64 storageId, uint64 rowNumber)
 	key->rowNumber = rowNumber;
 }
 
-/* remove one entry if it is still the given transaction's; under the lock */
+/* remove one entry if it is still the given transaction's */
 static void
-row_mark_remove_locked(uint64 storageId, uint64 rowNumber, TransactionId xid)
+row_mark_remove(uint64 storageId, uint64 rowNumber, uint32 hash,
+					   TransactionId xid)
 {
 	RowMarkKey	key;
 	RowMarkEntry *e;
 
 	row_mark_key(&key, storageId, rowNumber);
-	e = (RowMarkEntry *) hash_search(RowMarkTable, &key, HASH_FIND, NULL);
+	LWLockAcquire(row_mark_lock(hash), LW_EXCLUSIVE);
+	e = (RowMarkEntry *) hash_search_with_hash_value(RowMarkTable, &key, hash,
+													 HASH_FIND, NULL);
 	if (e != NULL && TransactionIdEquals(e->xid, xid))
 	{
-		(void) hash_search(RowMarkTable, &key, HASH_REMOVE, NULL);
-		RowMarks->inUse--;
+		(void) hash_search_with_hash_value(RowMarkTable, &key, hash,
+										   HASH_REMOVE, NULL);
+		freePlaces++;
 	}
+	LWLockRelease(row_mark_lock(hash));
 }
 
-/* remove the entries of transactions that are no longer running; under the lock */
-static void
-row_mark_sweep_locked(void)
+/*
+ * Remove the entries of transactions that are no longer running. A scan of the
+ * table needs every partition; the caller holds none. False when it did not run.
+ */
+static bool
+row_mark_sweep(void)
 {
 	HASH_SEQ_STATUS status;
 	RowMarkEntry *e;
+	int			i;
+	TimestampTz now = GetCurrentTimestamp();
+	uint64		last = pg_atomic_read_u64(&RowMarks->lastSweep);
 
+	/*
+	 * Only a transaction that ended without its callbacks leaves such an entry, and
+	 * the sweep stops every writer. When live writers fill the table, one sweep a
+	 * second is enough: a writer that finds no place flushes its own marks.
+	 */
+	if ((last != 0 && now >= (TimestampTz) last && now < (TimestampTz) last + USECS_PER_SEC) ||
+		!pg_atomic_compare_exchange_u64(&RowMarks->lastSweep, &last, (uint64) now))
+		return false;
+
+	pg_atomic_fetch_add_u64(&RowMarks->sweeps, 1);
+	for (i = 0; i < ROW_MARK_PARTITIONS; i++)
+		LWLockAcquire(&RowMarks->partLocks[i].lock, LW_EXCLUSIVE);
 	hash_seq_init(&status, RowMarkTable);
 	while ((e = (RowMarkEntry *) hash_seq_search(&status)) != NULL)
 	{
 		if (!TransactionIdIsInProgress(e->xid))
 		{
 			(void) hash_search(RowMarkTable, &e->key, HASH_REMOVE, NULL);
-			RowMarks->inUse--;
+			pg_atomic_fetch_sub_u64(&RowMarks->places.v, 1);
 		}
 	}
+	for (i = ROW_MARK_PARTITIONS; --i >= 0;)
+		LWLockRelease(&RowMarks->partLocks[i].lock);
+	return true;
 }
 
 /*
@@ -312,9 +459,10 @@ row_mark_forget(bool byStorage, uint64 storageId, bool bySubid,
 	int			kept = 0;
 
 	if (nLocals == 0)
+	{
+		row_mark_report();
 		return;
-	if (RowMarks != NULL)
-		LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	}
 	for (i = 0; i < nLocals; i++)
 	{
 		LocalMark  *m = &Locals[i];
@@ -326,11 +474,10 @@ row_mark_forget(bool byStorage, uint64 storageId, bool bySubid,
 			continue;
 		}
 		if (RowMarks != NULL)
-			row_mark_remove_locked(m->storageId, m->rowNumber, m->xid);
+			row_mark_remove(m->storageId, m->rowNumber, m->hash, m->xid);
 	}
-	if (RowMarks != NULL)
-		LWLockRelease(RowMarks->lock);
 	nLocals = kept;
+	row_mark_report();
 }
 
 
@@ -347,18 +494,32 @@ row_count_key(RowCountKey *key, Oid dbid, Oid relid)
 	key->relid = relid;
 }
 
-/* may a transaction hold a row tag or gate lock on relid? Under the lock. */
+/*
+ * May a transaction hold a row tag or gate lock on relid? The caller holds the
+ * partition of the mark it publishes, and reads this inside that hold. A locker
+ * raises the count, takes its tag, and then reads the mark under the same partition
+ * lock. If it read before this hold, its raise is visible here. If it reads after,
+ * it finds the mark. So false means that every later locker will read the mark.
+ */
 static bool
-row_count_holders_locked(Oid relid)
+row_count_holders(Oid relid)
 {
 	RowCountKey key;
 	RowCountEntry *e;
+	bool		holders;
 
-	if (RowMarks->countOverflow > 0 || !RowMarks->recoveredScanned)
-		return true;
+	if (pg_atomic_read_u32(&RowMarks->mayHold) == 0)
+		return false;			/* none on any relation */
 	row_count_key(&key, MyDatabaseId, relid);
-	e = (RowCountEntry *) hash_search(RowCountTable, &key, HASH_FIND, NULL);
-	return e != NULL && e->count > 0;
+	LWLockAcquire(RowMarks->lock, LW_SHARED);
+	holders = RowMarks->countOverflow > 0 || !RowMarks->recoveredScanned;
+	if (!holders)
+	{
+		e = (RowCountEntry *) hash_search(RowCountTable, &key, HASH_FIND, NULL);
+		holders = e != NULL && e->count > 0;
+	}
+	LWLockRelease(RowMarks->lock);
+	return holders;
 }
 
 /* lower relid's count by one, removing the entry at 0 (NOREMOVEZERO). Under the lock. */
@@ -443,6 +604,7 @@ PgColumnarRowCountRaise(Oid relid)
 		RowMarks->countOverflow++;
 		countedOverflow = true;
 	}
+	row_count_note_locked();
 	LWLockRelease(RowMarks->lock);
 }
 
@@ -466,6 +628,7 @@ row_count_xact_end(void)
 		row_count_lower_locked(MyDatabaseId, countedRels[i]);
 	if (countedOverflow)
 		RowMarks->countOverflow--;
+	row_count_note_locked();
 	LWLockRelease(RowMarks->lock);
 	row_count_forget_local();
 }
@@ -515,6 +678,7 @@ row_count_prepare(void)
 		 * Every slot holds a prepared transaction not swept yet. Keep the counts
 		 * raised for good, which only costs the fast path, and say so.
 		 */
+		row_count_note_locked();
 		LWLockRelease(RowMarks->lock);
 		ereport(WARNING,
 				(errmsg("columnar: no slot to record a prepared transaction's row-lock count"),
@@ -541,6 +705,7 @@ row_count_prepare(void)
 		}
 	}
 	RowMarks->nPrepared++;
+	row_count_note_locked();
 	LWLockRelease(RowMarks->lock);
 	row_count_forget_local();
 }
@@ -629,6 +794,7 @@ row_count_recovered_scan(void)
 		}
 		RowMarks->recoveredScanned = true;
 	}
+	row_count_note_locked();
 	LWLockRelease(RowMarks->lock);
 	pfree(xids);
 }
@@ -724,16 +890,23 @@ row_count_sweep_ended(void)
 				break;
 			}
 	}
+	row_count_note_locked();
 	LWLockRelease(RowMarks->lock);
 	return nfreed > 0;
 }
 
-/* a writer wrote a row without the tag test */
+/*
+ * A writer wrote a row without the tag test. The first is reported at once, so that
+ * pgcolumnar.row_lock_holder_usage() shows a single write while it is open. Then
+ * they go in batches that double, up to 64.
+ */
 void
 PgColumnarRowCountFastWrite(void)
 {
-	if (RowMarks != NULL)
-		pg_atomic_fetch_add_u64(&RowMarks->fastWrites, 1);
+	if (RowMarks == NULL || ++localFastWrites < fastWriteBatch)
+		return;
+	row_mark_report_fast_writes();
+	fastWriteBatch = Min(fastWriteBatch * 2, 64);
 }
 
 static void
@@ -839,7 +1012,9 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
 	TransactionId xid;
 	RowMarkKey	key;
 	RowMarkEntry *e;
+	uint32		hash;
 	bool		found;
+	bool		swept = false;
 
 	*owner = InvalidTransactionId;
 	*holders = true;
@@ -848,6 +1023,7 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
 
 	xid = GetCurrentTransactionId();
 	row_mark_key(&key, storageId, rowNumber);
+	hash = get_hash_value(RowMarkTable, &key);	/* before the lock */
 
 	/* room first, so a failed append publishes nothing */
 	if (nLocals == maxLocals)
@@ -861,27 +1037,29 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
 	}
 
 	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PUBLISH);
-	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
-	/* the count, read in the hold that publishes (COUNTBEFOREPUB) */
-	*holders = row_count_holders_locked(relid);
-	e = (RowMarkEntry *) hash_search(RowMarkTable, &key, HASH_FIND, NULL);
-	if (e == NULL)
+	for (;;)
 	{
-		if (RowMarks->inUse >= pgcolumnar_row_lock_marks)
-			row_mark_sweep_locked();
-		if (RowMarks->inUse >= pgcolumnar_row_lock_marks)
-		{
-			LWLockRelease(RowMarks->lock);
+		/* a place in the table first, kept for the next row if this one has an entry */
+		bool		room = row_mark_take_place();
+
+		LWLockAcquire(row_mark_lock(hash), LW_EXCLUSIVE);
+		found = true;
+		e = (RowMarkEntry *) hash_search_with_hash_value(RowMarkTable, &key, hash,
+														 room ? HASH_ENTER_NULL : HASH_FIND,
+														 &found);
+		if (room && (e == NULL || found))
+			freePlaces++;
+		if (e != NULL)
+			break;
+		LWLockRelease(row_mark_lock(hash));
+		if (swept || !row_mark_sweep())
 			return false;
-		}
-		e = (RowMarkEntry *) hash_search(RowMarkTable, &key, HASH_ENTER_NULL, &found);
-		if (e == NULL)
-		{
-			LWLockRelease(RowMarks->lock);
-			return false;
-		}
-		RowMarks->inUse++;
+		swept = true;
 	}
+	/* the count, read in the hold that publishes (COUNTBEFOREPUB) */
+	*holders = row_count_holders(relid);
+	if (!found)
+		;						/* a new entry */
 	else if (!TransactionIdIsCurrentTransactionId(e->xid) &&
 			 !(TransactionIdIsValid(takeover) && TransactionIdEquals(e->xid, takeover)) &&
 			 TransactionIdIsInProgress(e->xid))
@@ -893,17 +1071,18 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
 		 * The caller waits on the owner instead, as heap's writer does.
 		 */
 		*owner = e->xid;
-		LWLockRelease(RowMarks->lock);
+		LWLockRelease(row_mark_lock(hash));
 		return false;
 	}
 	e->xid = xid;
 	e->kind = kind;
 	e->forward = 0;
-	LWLockRelease(RowMarks->lock);
+	LWLockRelease(row_mark_lock(hash));
 
 	Locals[nLocals].storageId = storageId;
 	Locals[nLocals].rowNumber = rowNumber;
 	Locals[nLocals].xid = xid;
+	Locals[nLocals].hash = hash;
 	Locals[nLocals].subid = GetCurrentSubTransactionId();
 	nLocals++;
 	return true;
@@ -1004,13 +1183,16 @@ PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
 {
 	RowMarkKey	key;
 	RowMarkEntry *e;
+	uint32		hash;
 	bool		found = false;
 
 	if (RowMarks == NULL)
 		return false;
 	row_mark_key(&key, storageId, rowNumber);
-	LWLockAcquire(RowMarks->lock, LW_SHARED);
-	e = (RowMarkEntry *) hash_search(RowMarkTable, &key, HASH_FIND, NULL);
+	hash = get_hash_value(RowMarkTable, &key);	/* before the lock */
+	LWLockAcquire(row_mark_lock(hash), LW_SHARED);
+	e = (RowMarkEntry *) hash_search_with_hash_value(RowMarkTable, &key, hash,
+													 HASH_FIND, NULL);
 	if (e != NULL)
 	{
 		*xid = e->xid;
@@ -1019,7 +1201,7 @@ PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
 			*forward = e->forward;
 		found = true;
 	}
-	LWLockRelease(RowMarks->lock);
+	LWLockRelease(row_mark_lock(hash));
 	return found;
 }
 
@@ -1043,12 +1225,12 @@ PgColumnarRowMarkWithdraw(uint64 storageId, uint64 rowNumber)
 			continue;
 		if (RowMarks != NULL)
 		{
-			LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
-			row_mark_remove_locked(storageId, rowNumber, xid);
-			LWLockRelease(RowMarks->lock);
+			row_mark_remove(storageId, rowNumber, Locals[i].hash, xid);
 		}
 		Locals[i] = Locals[nLocals - 1];
 		nLocals--;
+		/* the caller may wait next: leave its places to the others */
+		row_mark_report();
 		return;
 	}
 }
@@ -1086,22 +1268,25 @@ PgColumnarRowMarkSetForward(uint64 storageId, uint64 rowNumber, uint64 forward,
 {
 	RowMarkKey	key;
 	RowMarkEntry *e;
+	uint32		hash;
 	bool		found = false;
 
 	*holders = true;
 	if (RowMarks == NULL)
 		return false;
 	row_mark_key(&key, storageId, rowNumber);
-	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	hash = get_hash_value(RowMarkTable, &key);	/* before the lock */
+	LWLockAcquire(row_mark_lock(hash), LW_EXCLUSIVE);
 	/* read again with the pointer: a locker that raised since gets captured (NOREREAD) */
-	*holders = row_count_holders_locked(relid);
-	e = (RowMarkEntry *) hash_search(RowMarkTable, &key, HASH_FIND, NULL);
+	*holders = row_count_holders(relid);
+	e = (RowMarkEntry *) hash_search_with_hash_value(RowMarkTable, &key, hash,
+													 HASH_FIND, NULL);
 	if (e != NULL && TransactionIdEquals(e->xid, GetCurrentTransactionIdIfAny()))
 	{
 		e->forward = forward;
 		found = true;
 	}
-	LWLockRelease(RowMarks->lock);
+	LWLockRelease(row_mark_lock(hash));
 	return found;
 }
 
@@ -1131,7 +1316,8 @@ pgcolumnar_row_lock_holder_usage(PG_FUNCTION_ARGS)
 	values[1] = Int64GetDatum(RowMarks->countOverflow);
 	values[3] = Int64GetDatum((int64) RowMarks->nPrepared);
 	LWLockRelease(RowMarks->lock);
-	values[2] = Int64GetDatum((int64) pg_atomic_read_u64(&RowMarks->fastWrites));
+	row_mark_report();
+	values[2] = Int64GetDatum((int64) pg_atomic_read_u64(&RowMarks->fastWrites.v));
 
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
@@ -1154,10 +1340,45 @@ pgcolumnar_row_lock_mark_usage(PG_FUNCTION_ARGS)
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "return type must be a row type");
 
-	LWLockAcquire(RowMarks->lock, LW_SHARED);
-	values[0] = Int64GetDatum(RowMarks->inUse);
-	LWLockRelease(RowMarks->lock);
+	row_mark_report();
+	values[0] = Int64GetDatum((int64) pg_atomic_read_u64(&RowMarks->places.v));
 	values[1] = Int64GetDatum((int64) pg_atomic_read_u64(&RowMarks->overflows));
 
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_debug_row_mark_cost);
+
+/*
+ * What a writer's marks cost the others (#2597), for the tests, which bind this
+ * themselves: how many different locks cover rows 1 to 1000 of one storage, how often
+ * this backend changed a shared counter, how many snapshots it took to test rows for
+ * liveness, and how many sweeps the server ran. A timing would show the same and fail
+ * on a busy machine.
+ */
+Datum
+pgcolumnar_debug_row_mark_cost(PG_FUNCTION_ARGS)
+{
+	bool		seen[ROW_MARK_PARTITIONS] = {false};
+	int			locks = 0;
+	uint64		row;
+
+	if (RowMarks == NULL)
+		PG_RETURN_NULL();
+	for (row = 1; row <= 1000; row++)
+	{
+		RowMarkKey	key;
+		int			part;
+
+		row_mark_key(&key, 1, row);
+		part = (int) ((LWLockPadded *) row_mark_lock(get_hash_value(RowMarkTable, &key)) -
+					  RowMarks->partLocks);
+		if (!seen[part])
+			locks++;
+		seen[part] = true;
+	}
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%d|" UINT64_FORMAT "|" UINT64_FORMAT "|" UINT64_FORMAT,
+											  locks, sharedUpdates,
+											  PgColumnarWriteLiveSnapshots(),
+											  pg_atomic_read_u64(&RowMarks->sweeps))));
 }
