@@ -363,6 +363,40 @@ committedgroup_cmp(const void *a, const void *b)
 }
 
 /*
+ * The groups the flushed rows are in: by hint, one catalog row each, when they are
+ * few (#2599), and otherwise the storage's whole list. A row the hint cannot place
+ * takes the list too, since only the list can say that no group holds it.
+ */
+static List *
+flush_row_groups(uint64 storageId, Snapshot meta, const uint64 *rows, int nrows)
+{
+	List	   *found = NIL;
+	int			i;
+
+	for (i = 0; i < nrows; i++)
+	{
+		NativeRowGroupMetadata *g = NULL;
+		ListCell   *lc;
+
+		foreach(lc, found)
+		{
+			g = (NativeRowGroupMetadata *) lfirst(lc);
+			if (rows[i] >= g->firstRowNumber &&
+				rows[i] - g->firstRowNumber < g->rowCount)
+				break;
+			g = NULL;
+		}
+		if (g != NULL)
+			continue;
+		if (list_length(found) >= PGCOLUMNAR_FIND_GROUPS_MAX ||
+			(g = PgColumnarFindRowGroup(storageId, rows[i], meta)) == NULL)
+			return PgColumnarReadRowGroupList(storageId, meta);
+		found = lappend(found, g);
+	}
+	return found;
+}
+
+/*
  * PgColumnarSerializeFlushRows
  *		Serialize the rows about to be flushed as deleted (the delete half of every
  *		UPDATE and every DELETE in this flush) against concurrent writers of the
@@ -454,7 +488,7 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 	 */
 	PushActiveSnapshot(GetLatestSnapshot());
 	meta = PgColumnarCatalogSnapshot(GetActiveSnapshot());
-	rgList = PgColumnarReadRowGroupList(storageId, meta);
+	rgList = flush_row_groups(storageId, meta, rows, nrows);
 	ngroups = list_length(rgList);
 	groups = (CommittedGroup *) palloc0(sizeof(CommittedGroup) * Max(ngroups, 1));
 

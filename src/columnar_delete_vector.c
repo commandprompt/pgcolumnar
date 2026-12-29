@@ -92,6 +92,7 @@ typedef struct DeleteVectorBuffer
 	List	   *otherCids;
 	List	   *chunks;			/* list of DeleteVectorChunkBuffer* */
 	List	   *rowGroupCache;	/* cached NativeRowGroupMetadata* for resolution */
+	int			foundGroups;	/* how many of them came by hint, one at a time (#2599) */
 
 	/*
 	 * Last lookup results. A delete arrives in row-number order, so the previous
@@ -191,6 +192,7 @@ delete_vector_get_buffer(Relation rel, uint64 storageId)
 	buf->subid = subid;
 	buf->chunks = NIL;
 	buf->rowGroupCache = NIL;
+	buf->foundGroups = 0;
 	buf->lastChunk = NULL;
 	buf->lastGroup = NULL;
 	PgColumnarDeleteVectorBuffers = lappend(PgColumnarDeleteVectorBuffers, buf);
@@ -246,6 +248,20 @@ delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 			if (attempt == 1)
 				PushActiveSnapshot(GetLatestSnapshot());
 			snap = PgColumnarCatalogSnapshot(GetActiveSnapshot());
+			if (attempt == 0 && buf->foundGroups < PGCOLUMNAR_FIND_GROUPS_MAX)
+			{
+				NativeRowGroupMetadata *g =
+					PgColumnarFindRowGroup(buf->storageId, rowNumber, snap);
+
+				if (g != NULL)
+				{
+					buf->foundGroups++;
+					buf->rowGroupCache = lappend(buf->rowGroupCache, g);
+					buf->lastGroup = g;
+					MemoryContextSwitchTo(oldContext);
+					return g;
+				}
+			}
 			list_free_deep(buf->rowGroupCache);
 			buf->rowGroupCache = PgColumnarReadRowGroupList(buf->storageId, snap);
 			buf->lastGroup = NULL;	/* points into the list just replaced */
@@ -654,6 +670,7 @@ delete_vector_reset_buffer(DeleteVectorBuffer *buf)
 	buf->chunks = NIL;
 	buf->otherCids = NIL;
 	buf->rowGroupCache = NIL;
+	buf->foundGroups = 0;
 	buf->lastChunk = NULL;
 	buf->lastGroup = NULL;
 }

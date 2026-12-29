@@ -726,6 +726,14 @@ extern uint64 PgColumnarNextStorageId(void);
 
 extern void PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName);
 extern List *PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot);
+
+/*
+ * How many groups one caller takes one at a time through PgColumnarFindRowGroup
+ * before it reads the storage's whole list instead (#2599).
+ */
+#define PGCOLUMNAR_FIND_GROUPS_MAX 8
+extern NativeRowGroupMetadata *PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber,
+													  Snapshot snapshot);
 extern TransactionId PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber);
 /* #2101: a visible row group's row range, and the xmin its rows report */
 typedef struct PgColumnarGroupXmin
