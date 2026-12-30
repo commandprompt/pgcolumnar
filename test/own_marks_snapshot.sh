@@ -234,6 +234,57 @@ check "heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE doe
 	"$(undone heap)" "205,206,207,300=300,900"
 check "after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot" \
 	"$(undone pgcolumnar)" "205,206,207,300=300,900"
+# 12. In the transaction that created a table, TRUNCATE empties it in place: the storage
+#     stays, and its row numbers start again (#2659). The transaction's marks of the old
+#     rows must not count for the new ones. Each write has a transaction of its own.
+refilled() {	# refilled AM -> how many rows each write of row 5 found, or its error
+	local w name sql got out=""
+	for w in "update:UPDATE omt SET v = v + 1 WHERE id = 5" "delete:DELETE FROM omt WHERE id = 5" \
+		"upsert:INSERT INTO omt VALUES (5, 1) ON CONFLICT (id) DO UPDATE SET v = 99" "lock:SELECT id FROM omt WHERE id = 5 FOR UPDATE"; do
+		name=${w%%:*} sql=${w#*:}
+		case $name in lock) ;; *) sql="$sql RETURNING id" ;; esac
+		got="$(q "BEGIN; CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1; INSERT INTO omt SELECT g, 0 FROM generate_series(1, 20) g;
+			UPDATE omt SET v = 1 WHERE id = 4; DELETE FROM omt WHERE id = 5; TRUNCATE omt;
+			INSERT INTO omt SELECT g, 7 FROM generate_series(1, 20) g; $sql; ROLLBACK;" 2>&1)"
+		out="$out${out:+, }$name $(grep -cx 5 <<<"$got")"
+	done
+	echo "$out"
+}
+check "heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked" \
+	"$(refilled heap)" "update 1, delete 1, upsert 1, lock 1"
+check "after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked" \
+	"$(refilled pgcolumnar)" "update 1, delete 1, upsert 1, lock 1"
+# What TRUNCATE forgets is one table's. A cursor on another table was opened before that
+# table's rows were deleted, or others inserted, and still needs to know which.
+other_table() {	# other_table AM -> the rows the cursor sees, for each change
+	local change out=""
+	for change in "DELETE FROM omu WHERE id <= 5" "INSERT INTO omu SELECT g, 0 FROM generate_series(21, 40) g"; do
+		out="$out${out:+ }$(q "BEGIN; CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1; CREATE TABLE omu (id int PRIMARY KEY, v int) USING $1;
+			INSERT INTO omt SELECT g, 0 FROM generate_series(1, 20) g; INSERT INTO omu SELECT g, 0 FROM generate_series(1, 20) g;
+			DECLARE omc CURSOR FOR SELECT id FROM omu; $change; TRUNCATE omt; FETCH ALL FROM omc; ROLLBACK;" 2>&1 | grep -cxE '[0-9]+')"
+	done
+	echo "$out"
+}
+# The rows that the transaction inserted before the TRUNCATE must be forgotten too. The
+# upsert has to meet a row that its own command has flushed, so the row groups are small.
+twice() {	# twice AM -> the error, or "none"
+	local got
+	# not q, which drops the errors
+	got="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XAt -v VERBOSITY=sqlstate \
+		-c "SET pgcolumnar.stripe_row_limit = 1000; BEGIN; CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1;
+			INSERT INTO omt SELECT g, 0 FROM generate_series(1, 6000) g; TRUNCATE omt;
+			INSERT INTO omt SELECT 1 + (g - 1) % 2500, g FROM generate_series(1, 5000) g ON CONFLICT (id) DO UPDATE SET v = excluded.v; ROLLBACK;" 2>&1 |
+		sed -n 's/^ERROR: *//p')"
+	echo "${got:-none}"
+}
+check "heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others" \
+	"$(other_table heap)" "20 20"
+check "after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others" \
+	"$(other_table pgcolumnar)" "20 20"
+check "heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000" \
+	"$(twice heap)" "21000"
+check "after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000" \
+	"$(twice pgcolumnar)" "21000"
 
 send "\\q"
 exec {AFD}>&-

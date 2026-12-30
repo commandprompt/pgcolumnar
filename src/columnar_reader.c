@@ -1370,9 +1370,16 @@ pgcolumnar_read_start(PgColumnarReadState *readState)
 		 */
 		MemoryContext oldContext = MemoryContextSwitchTo(readState->groupListContext);
 
-		readState->rowGroupList =
-			PgColumnarReadRowGroupList(readState->storageId,
-									 readState->metaSnapshot);
+		/* ANALYZE and VACUUM start a reader for each group (#2661) */
+		if (readState->restrictGroups != NULL && readState->numRestrictGroups == 1)
+			readState->rowGroupList =
+				PgColumnarReadOneRowGroup(readState->storageId,
+										  readState->restrictGroups[0],
+										  readState->metaSnapshot);
+		else
+			readState->rowGroupList =
+				PgColumnarReadRowGroupList(readState->storageId,
+										 readState->metaSnapshot);
 		readState->rowGroupIndex = 0;
 		MemoryContextSwitchTo(oldContext);
 	}
@@ -5328,7 +5335,7 @@ pgcolumnar_group_memo_find(PgColumnarGroupMemo *m, uint64 rowNumber,
 	rg = PgColumnarFindRowGroup(m->storageId, rowNumber, metaSnapshot);
 	if (rg != NULL)
 	{
-		m->groups = lappend(m->groups, rg);
+		m->groups = PgColumnarRowGroupAdd(m->groups, rg);
 		m->lastGroup = rg;
 	}
 	MemoryContextSwitchTo(oldcx);
@@ -5378,25 +5385,17 @@ static NativeRowGroupMetadata *
 pgcolumnar_groups_walk(List *groups, NativeRowGroupMetadata **last,
 					   uint64 rowNumber)
 {
-	ListCell   *lc;
+	NativeRowGroupMetadata *g;
 
 	if (*last != NULL &&
 		rowNumber >= (*last)->firstRowNumber &&
 		rowNumber < (*last)->firstRowNumber + (*last)->rowCount)
 		return *last;
 
-	foreach(lc, groups)
-	{
-		NativeRowGroupMetadata *g = (NativeRowGroupMetadata *) lfirst(lc);
-
-		if (rowNumber >= g->firstRowNumber &&
-			rowNumber < g->firstRowNumber + g->rowCount)
-		{
-			*last = g;
-			return g;
-		}
-	}
-	return NULL;
+	g = PgColumnarRowGroupAmong(groups, rowNumber);
+	if (g != NULL)
+		*last = g;
+	return g;
 }
 
 /* the covering group in this memo, or NULL */
@@ -6403,6 +6402,7 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	static struct PgColumnarDeadMarks
 	{
 		uint64		storageId;
+		RelFileLocator locator;	/* DROP EXTENSION starts the ids again (#2668) */
 		uint64		firstRowNumber;
 		uint64		rowCount;	/* 0: nothing kept */
 		TransactionId recentXmin;
@@ -6432,6 +6432,7 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	for (i = 0; i < lengthof(slots); i++)
 	{
 		if (slots[i].rowCount == 0 || slots[i].storageId != storageId ||
+			!COLUMNAR_LOCATOR_EQUALS(slots[i].locator, COLUMNAR_REL_LOCATOR(rel)) ||
 			rowNumber < slots[i].firstRowNumber ||
 			rowNumber - slots[i].firstRowNumber >= slots[i].rowCount)
 			continue;
@@ -6507,6 +6508,7 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 			kept->maskLen = maskLen;
 		}
 		kept->storageId = storageId;
+		kept->locator = COLUMNAR_REL_LOCATOR(rel);
 		kept->firstRowNumber = rg->firstRowNumber;
 		kept->recentXmin = RecentXmin;
 		kept->useful = false;

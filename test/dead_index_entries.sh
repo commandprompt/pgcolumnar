@@ -395,6 +395,52 @@ check "heap control: after a TRUNCATE in the transaction that created a table, i
 
 check "heap control: a lookup in a temporary table leaves another session's uncommitted rows alone" "$R_temp" "temporary table 0, 190 rows"
 
+# The delete marks that a session keeps belong to one table. DROP and CREATE EXTENSION
+# start the storage ids again, so a new table gets the id of the dropped one (#2668). The
+# session looks for rows that another transaction has not committed yet. If the old
+# table's marks call them dead, their index entries are lost for good.
+reused() {	# reused AM -> "ID the same or not, rows found by a new session"
+	local db="die_reuse_$1" drop="DROP TABLE t;" id="SELECT 'id=0';" ext="" out
+	if [ "$1" = pgcolumnar ]; then
+		ext="CREATE EXTENSION pgcolumnar;"
+		drop="DROP EXTENSION pgcolumnar CASCADE; CREATE EXTENSION pgcolumnar;"
+		id="SELECT 'id=' || pgcolumnar.get_storage_id('t');"
+	fi
+	psql_run "CREATE DATABASE $db" >/dev/null
+	local other="env PATH=$PGC_BINDIR:$PATH psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $db -qAtX"
+	out="$($other 2>&1 <<SQL
+SET client_min_messages = warning;
+$ext
+$VIA
+CREATE TABLE t (id int PRIMARY KEY, v int) USING $1;
+$id
+INSERT INTO t SELECT g, 0 FROM generate_series(1, 2000) g;
+DELETE FROM t WHERE id <= 1000;
+\\! $other -c "CREATE TABLE bump (x int)"
+SELECT 'x' || v FROM t WHERE id = 1;
+SELECT 'x' || v FROM t WHERE id = 2;
+$drop
+CREATE TABLE t (id int PRIMARY KEY, v int) USING $1;
+$id
+SELECT pg_advisory_lock(2668);
+\\! $other -c "BEGIN" -c "INSERT INTO t SELECT g, g FROM generate_series(1, 2000) g" -c "SELECT pg_advisory_xact_lock(2668)" -c "COMMIT" >/dev/null 2>&1 &
+DO \$\$ BEGIN FOR i IN 1..300 LOOP
+	EXIT WHEN EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 2668 AND NOT granted);
+	PERFORM pg_sleep(0.1); END LOOP; END \$\$;
+SELECT 'early=' || count(l.v) FROM generate_series(1, 20) g, LATERAL (SELECT v FROM t WHERE id = g OFFSET 0) l;
+SELECT pg_advisory_unlock(2668);
+SELECT pg_advisory_lock(2668);
+SQL
+)"
+	out="$(grep -oE '^(id|early)=[0-9]+' <<<"$out" | tr '\n' ' ')"
+	set -- $out
+	echo "$([ "${1:-a}" = "${2:-b}" ] && echo "same id" || echo "other id"), ${3:-no answer}, $($other -c "$VIA" \
+		-c "SELECT 'found ' || count(l.v) FROM generate_series(1, 20) g, LATERAL (SELECT v FROM t WHERE id = g OFFSET 0) l" 2>&1 | tail -1)"
+	psql_run "DROP DATABASE $db WITH (FORCE)" >/dev/null
+}
+check "heap control: rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id" "$(reused heap)" "same id, early=0, found 20"
+check "rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id" "$(reused pgcolumnar)" "same id, early=0, found 20"
+
 # A SERIALIZABLE transaction looks for a row deleted since an older snapshot. Core's
 # conflict checks assert that a snapshot is the transaction's own. Last, because a crash
 # ends every session, and columnar after heap.

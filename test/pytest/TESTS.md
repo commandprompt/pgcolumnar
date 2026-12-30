@@ -7469,6 +7469,7 @@ THE MATERIAL'S NODE ID. `set_plan_references` numbers the main tree and then the
 | `test_a_ctid_range_reads_only_its_row_groups` | the table has its rows and many groups; a ctid range plans a TID range scan; eleven ranges, including offsets 0, 291, 500 and 65535, return what the per-row filter returns; a rescanned scan does too; a SCROLL cursor and a plain cursor fetch backward correctly, and so does a SCROLL cursor whose query has a subplan; rows inserted earlier in the transaction are in the range; the tail range reads at least one block and under a fifth of the table; deleted rows stay deleted; after compaction moves rows, ranges over the old and new addresses return what the filter returns |
 | `test_a_parallel_tid_range_scan_returns_what_the_filter_returns` | PostgreSQL 19+: the range runs as a parallel TID range scan with two workers launched, and returns what the filter returns. Below 19, `UNSUPPORTED_MAJOR` |
 | `test_a_tid_scan_of_a_ctid_no_row_has_reaches_no_row` | the row after offset 291 sits at `(1,1)`; `(0,291)` returns its row, and `(1,4)` and `(0,5)` return theirs while `(0,295)` beside them adds none; for `(0,0)`, `(2,0)`, `(0,295)` and `(2,600)`, a SELECT, an `= ANY` array, an UPDATE and a DELETE reach the rows heap reaches (none) and leave the rows heap leaves (#2058) |
+| `test_tid_range_of_an_older_snapshot` | a range inside one row group, read by a REPEATABLE READ snapshot after `compact_rewrite` replaced the group, returns its 20 rows (#2661). A mutant that looks the group up under `SnapshotSelf` returns none |
 
 ## 93. test_partition_lifecycle.py: partition_create_ahead keeps a time-partitioned parent ahead of now
 
@@ -9158,6 +9159,8 @@ A module fixture builds `bfe_old` (50,000 rows before `ADD COLUMN v`, 10,000 aft
 
 The pytest twin of `test/zonemap_cost.sh` (ported for #1341), every check by the shell's name. The cost model used to quote a full columnar scan whatever the zone maps excluded, so an index scan priced at its best case won a plan it ran 11.6 times slower (#434). One 200,000-row table holds three keys over the same values: `seq` ascends with physical order and prunes 16 of 20 row groups; `scat` is scattered and prunes none, the control a blanket discount would fail; `saw` is uncorrelated globally but tight inside each group, so it prunes as hard as `seq` while its correlation says otherwise (#461). Pruning is measured from EXPLAIN ANALYZE's chunk-groups-removed counter before any price is compared (#477). Plans and cost relations only, never wall clock. On a private database, because `pg_stats` is read by table name.
 
+A second table holds 1,200 rows in 120 row groups, one for each small INSERT (#2656). The metadata answers an aggregate with one entry for each group, and the cost took the groups to be full. So `max()` of an indexed column read all 120 where one index lookup answers. Core offers its own answer for `min()` and `max()` when an index gives the order, and then the metadata answer is not offered. The source before the fix fails the index arm. A mutant that never offers the metadata answer fails the three arms where the index cannot help. With parallel workers allowed, core keeps its path over a disabled index in the list, and the planner will not pick it. OffgridwithJD's review found that the first version took that path for an answer, so `max()` read the whole table. On PG 17 to 19 one arm holds that.
+
 ### Every test
 
 Each check is its own test over a module fixture that runs every step in the shell's order, each reading's SETs on the connection that runs it. A failed query is a `query_error()`, refused on either side by name.
@@ -9178,6 +9181,13 @@ Each check is its own test over a module fixture that runs every step in the she
 | `test_a_demonstrably_pruning_restriction_is_discounted` | `saw` costs under 0.8 of `scat` |
 | `test_it_is_priced_close_to_the_correlated_arm` | and under 1.5 times `seq` |
 | `test_the_planner_picks_the_columnar_scan_for_it` | the plan for `saw` is the columnar scan |
+| `test_small_inserts_made_a_group_each` | premise: 120 small inserts made 120 row groups |
+| `test_max_over_small_groups_uses_the_index` | `max()` of the indexed column over them uses the index (#2656) |
+| `test_max_over_small_groups_returns_the_largest` | and it returns the largest value |
+| `test_count_over_small_groups_reads_the_metadata` | `count(*)` over the same groups is answered from the metadata |
+| `test_max_with_no_index_reads_the_metadata` | so is `max()` of a column with no index |
+| `test_max_with_index_scans_off_reads_the_metadata` | and so is `max()` of the indexed column with index scans off |
+| `test_max_with_index_scans_off_and_workers_reads_the_metadata` | and so it is with parallel workers allowed, where core keeps its path over the disabled index |
 | `test_the_correlated_query_returns_the_same_rows_either_way` | the grouped counts agree with the custom scan on and off |
 | `test_the_correlated_query_returns_the_right_count` | 40,000 rows match `seq` |
 
@@ -9558,6 +9568,8 @@ For #717 the twin samples `pg_log_backend_memory_contexts()` from a second conne
 
 The pytest twin of `test/analyze_stats.sh` (ported for #1341), every check by the shell's name. The sampler maps each block core chooses to the slice of its row group that the block stands for, and offers that slice's live rows (#154). The statistics are compared with a heap table on identical data; reltuples discriminates against cluster sampling; correlation needs the sampled tuples' item pointers. The fetch-penalty (#355, #362, #376), decode-prefix (#363) and all-visible (#507) checks read plans and costs built from those statistics, and the ANALYZE time cap is checked as a function and on a wide table.
 
+A second table holds 240 rows in 60 row groups, one for each small INSERT (#2661). The sampler starts a reader for each group, and each reader read the metadata of all 60. The check counts the entries read from the index of `pgcolumnar.row_group`, not the time. The source before the fix reads 3,660 and fails.
+
 ### Every test
 
 A module fixture on a private database builds every table in the shell's order, each statement on a connection of its own; each test asserts one reading. A missing reading never agrees with another: survival also reads the server log's count of killed backends, a statistic ANALYZE did not record is a failed query, and each negative plan check first requires a plan of the table it names.
@@ -9606,6 +9618,9 @@ A module fixture on a private database builds every table in the shell's order, 
 | `test_both_all_visible_estimates_were_taken` | premise: both estimates were taken (#507) |
 | `test_the_all_visible_pages_buy_the_index_only_scan_a_saving` | the all-visible pages buy the index-only scan a saving (#507) -- the index scan's cost minus the index-only scan's is positive after VACUUM (a fraction hardcoded to zero, which still gets the index-only plan here, no longer passes) |
 | `test_growth_without_vacuum_does_not_inflate_the_saving` | growth without vacuum does not inflate the all-visible saving (#507) -- both estimates were taken (a missing grown estimate no longer passes) |
+| `test_sixty_small_inserts_made_sixty_groups` | premise: 60 small inserts made 60 row groups (#2661) |
+| `test_analyze_of_small_groups_reads_each_once` | ANALYZE of them reads fewer than 600 entries of the row group index (#2661) |
+| `test_analyze_of_small_groups_counts_everything` | and it counts every row and every value of a column (#2661) |
 
 ## 202. test_vacuum_stripe_count.py: pgcolumnar.vacuum refuses a stripe_count bound rather than ignoring it
 
@@ -18727,13 +18742,17 @@ Removal proof on PG 18, the same names red in both harnesses: main 946ff4bf, 4 (
 
 ## 419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list
 
-The twin of `test/update_group_scaling.sh`, with the same 19 check names (#2374, #2599, #2634). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 16,000 rows in 16 groups and 64,000 rows in 64, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
+The twin of `test/update_group_scaling.sh`, with the same 22 check names (#2374, #2599, #2634, #2664). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 16,000 rows in 16 groups and 64,000 rows in 64, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
 
 The row group hint (#2599) lets a one-row statement find its group with one catalog row. Two prepared statements must read the same number of `row_group` tuples with 64 groups as with 16. Their plans are generic and already made, because planning reads the list. Two more arms hold that a hint is never an answer: an older cursor must not return the rows of a group a later lookup learned, and a table that got a dropped table's storage id must be read by its own groups.
 
 Removal proof, in both harnesses on PG 18, with the same names red in each: main's source reddens the three re-fetch arms (UPDATE 17.08x, 376,096 against 22,024 tuples; DELETE ... RETURNING 15.99x; UPDATE under the trigger 16.44x), and the DELETE control stays green at 4.00x. The fixed source reads 112 against 28. A SnapshotAny slot that does not refresh on a miss reddens the trigger arm and its answer check (the AFTER trigger's fetch of NEW finds no group, XX000). A SnapshotAny slot that answers for any storage reddens the partition arm: the rows of the second partition come back with the first one's values.
 
 For #2599, on PG 18 in both harnesses: the base reads 74 and 266 tuples in the `UPDATE` arm. Making the memo, the delete buffer or the flush read the list again reddens that arm. Not adding the groups this backend writes reddens the `SELECT` arm. Reading the hinted group under SnapshotSelf reddens the cursor arm, and not checking its range reddens the storage id arm. For #2634, one row is updated 82 times in one transaction. One more UPDATE reads 55 `row_group` tuples after 21 of them and 175 after 80. Main `adae021a` reads 496 and 6,736, which reddens that arm in both harnesses. The removal proof above was recorded with 4 and 16 groups; with 16 and 64, the old bug still reads about 16 times as many tuples.
+
+Three arms hold how a writer finds a row's group and its marks in memory (#2664). Both were walks over a list with an entry for each group, so a `DELETE` over many small groups cost rows times groups. The writer counts the steps of these lookups and logs them at DEBUG2 when it writes the marks. For 256 groups of 4 rows a `DELETE` takes 10,210 steps, and for 1,024 groups 53,194. The lists are searched now, so they must stay in the order of the rows. An `UPDATE` meets the rows of six groups from the last to the first, and then all of them again.
+
+Removal proof for these, in both harnesses on PG 18. A linear search of the groups takes 14.95 times as many steps, and one of the marks 15.72 times, against the bound of 6. Adding a group's marks at the end of their list, not in their place, reddens the reverse arm. So does adding a found group at the end of its list, on an assertion build. The source before #2664 has no such line in its log, so the step arm is red there for that reason only.
 
 ### Every test
 
@@ -18757,6 +18776,9 @@ For #2599, on PG 18 in both harnesses: the base reads 74 and 266 tuples in the `
 | `test_an_older_cursor_heap` | heap control for the next test |
 | `test_an_older_cursor_does_not_see_the_new_group` | a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group |
 | `test_a_storage_id_given_out_again` | a new table with a dropped table's storage id is read by its own row groups |
+| `test_a_delete_over_many_small_groups` | a DELETE over 1024 small row groups finds its rows' groups in steps proportional to the rows, not rows times groups |
+| `test_rows_met_in_reverse_order_heap` | heap control: an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once |
+| `test_rows_met_in_reverse_order` | an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once |
 | `test_no_backend_crashed_in_the_scaling_scenarios` | no backend terminated by signal during the scenarios |
 
 ## 420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row
@@ -21342,6 +21364,10 @@ The two write-skew arms hold what a SERIALIZABLE read owes other transactions. C
 
 Three arms hold what a transaction with many one-row DELETEs does (#2651). Each DELETE writes a new version of the group's `delete_vector` row, and a search of its index passes over all of them. The transaction remembers where its newest version is. So the last 100 of 300 DELETEs may search that index fewer than 100 times: the source before the fix does 301 searches, and the fixed one does 1. The marks themselves must stay right. After the 300 DELETEs, the transaction sees all of them, and a cursor opened before them sees none. In the last arm, `a` deletes under a savepoint and rolls it back, `b` deletes and commits, and `a` deletes again. Its new version is built on `b`'s, which its snapshot does not see. A mutant that keeps the memory over the rollback shows `b`'s deletes there.
 
+The `refilled` arm is a transaction that creates a table, changes rows, truncates the table and fills it again (#2659). Such a `TRUNCATE` works in place: the storage keeps its id, and its row numbers start again. The transaction's marks of the old rows counted for the new ones, so each of the four writes found no row, or failed.
+
+Two more arms come from jdatcmd's review of #2662. They hold what that forgetting must cover, and no more. In `other table`, a cursor on a second table is older than a `DELETE` or an `INSERT` there. If the `TRUNCATE` drops the marks of every table, the cursor loses 5 rows. If it drops the inserted runs of every table, the cursor sees 20 more. In `twice`, one upsert proposes a key twice. If the runs from before the `TRUNCATE` are kept, it updates the row instead of failing with 21000.
+
 ### Every test
 
 | test | what it holds |
@@ -21356,6 +21382,9 @@ Three arms hold what a transaction with many one-row DELETEs does (#2651). Each 
 | `test_own_marks[skew]` | at SERIALIZABLE a write skew over two tables fails with 40001 |
 | `test_own_marks[skew_marked]` | at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete |
 | `test_own_marks[insert_skew]` | at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot |
+| `test_own_marks[refilled]` | after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked |
+| `test_own_marks[other_table]` | after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others |
+| `test_own_marks[twice]` | after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000 |
 | `test_own_marks_heap[rr]` | heap control: at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[ser]` | heap control: at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[pre]` | heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete |
@@ -21371,12 +21400,15 @@ Three arms hold what a transaction with many one-row DELETEs does (#2651). Each 
 | `test_own_marks_heap[many]` | heap control: after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none |
 | `test_own_marks_heap[undone]` | heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot |
 | `test_many_own_deletes_search` | the last 100 of 300 one-row DELETEs in a transaction search the index of the delete marks fewer than 100 times |
+| `test_own_marks_heap[refilled]` | heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked |
+| `test_own_marks_heap[other_table]` | heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others |
+| `test_own_marks_heap[twice]` | heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000 |
 | `test_own_marks_compact_rewrite_count` | compact_rewrite counts the committed deletes and the transaction's own once each |
 | `test_own_marks_no_crash` | no backend was terminated by a signal |
 
 ## 474. test_dead_index_entries.py: an index entry of a row that is dead to every transaction is marked
 
-The twin of `test/dead_index_entries.sh`, with the same 44 check names (#2645, #2647, #2658). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
+The twin of `test/dead_index_entries.sh`, with the same 46 check names (#2645, #2647, #2658, #2668). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
 
 The first arm updates one row in 800 transactions and compares the buffers of a lookup of its key with those of another key. nbtree removes marked entries from the page for good, so the other arms hold the ways in which that could lose a row. A repeatable read snapshot that is older than the updates looks for the first version. A `DELETE` looks for its own row and rolls back. One session looks for a row that another has inserted and not committed. The removal's WAL record must carry a conflict horizon as new as the newest version it removes, or a standby query with an older snapshot could lose the row. This is read from `pg_waldump`: on a real standby, the catalog's own pruning writes conflict records that hide a missing one. Two arms hold the cost of the marks that a session keeps for each row group. One goes through 20 groups in turn, more than a session keeps. Main reads 8,537 buffers there, and a session that replaces marks freely 17,538.
 
@@ -21387,6 +21419,8 @@ In the last arms one transaction updates its own row (#2647). The old versions a
 One more arm comes from OffgridwithJD's review of #2655. In the transaction that created a table, `TRUNCATE` empties it in place, and columnar starts its row numbers again at 1. The marks of the old rows then answered for the new rows. The index missed them, and a duplicate of a primary key was accepted.
 
 Six arms hold rows that have no row group (#2658). A rolled-back version has none, and its entry stayed for good. The base of the fix reads 2,011 buffers after 400 undone updates, and the fix 12. The live row shares a posting list with many of the undone versions. The index can never mark such a list, on heap either, so the session remembers which rows are gone. But the row of a running transaction has no row group yet either. So a session keeps the highest row number it met in the index, with the next transaction id, and waits until the horizon has passed that id. One arm keeps looking for a row while its transaction runs. One looks for a row whose number was reserved before and given back. One runs overlapping transactions all the time, where the limit must still be reached. In one, an in-place `TRUNCATE` starts the row numbers again, and the old limit must not cover a new row. The last has 66,000 row groups. A session keeps no hints for so many, and a missing hint is no proof that a row has no group. Two more came from the review. `DROP EXTENSION` and `CREATE EXTENSION` start the storage ids again, and what the session knew of the dropped table answered for the new one: 60 of 60 lookups missed their row, and a duplicate key was accepted. With 66,000 row groups the ranges were too many to keep, and a lookup after 400 undone rows read 668,583 buffers. It now reads 2,021, as any lookup in that table does.
+
+Another arm drops and creates the extension, which starts the storage ids again (#2668). The new table gets the id of the dropped one. The session still had delete marks for that id. It called another transaction's uncommitted rows dead, and their index entries were lost for good. The arm needs a database of its own. Its control on heap drops and creates the table.
 
 Another session's snapshot, such as the one autovacuum's `ANALYZE` holds, delays the marks. So the arms that need a mark ask again, for a limited time.
 
@@ -21418,6 +21452,7 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | keep the limit over an in-place `TRUNCATE` | the row numbers that start again |
 | keep what the session knows by storage id alone | the reused storage id |
 | do not keep a list of more than 16,384 ranges | the cost with many row groups |
+| keep a group's marks by storage id alone | the storage id that came back |
 
 ### Every test
 
@@ -21466,4 +21501,6 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | `test_the_storage_id_is_reused` | premise: after DROP and CREATE EXTENSION a new table has the storage id of a dropped one |
 | `test_reused_storage_id` | after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused |
 | `test_heap_reused_storage_id` | heap control: after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused |
+| `test_a_storage_id_that_came_back` | rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id |
+| `test_heap_a_table_made_again` | heap control: rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id |
 | `test_dead_index_entries_no_crash` | no backend was terminated by a signal |

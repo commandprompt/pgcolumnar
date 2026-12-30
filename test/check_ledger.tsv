@@ -487,6 +487,7 @@ analyze_function	analyze_function	so the bottom bound is the smallest non-most-c
 analyze_function	analyze_function	the histogram honours the column's statistics target, not the global default	18;19	never	-
 analyze_function	analyze_function	the two routes agree which storage a WITH DATA matview owns	18;19	never	-
 analyze_stats	analyze_stats	ANALYZE now collects statistics at all	15;16;17;18;19	2026-10-20	columnar_tableam.c: the ANALYZE sampler maps no block to a slice of its row group, so nothing is offered
+analyze_stats	analyze_stats	ANALYZE of 60 small row groups reads fewer than 600 entries of the row group index (#2661)	15;16;17;18;19	2026-12-30	the source before #2661, whose sampler reads the metadata of every group for each group it samples
 analyze_stats	analyze_stats	ANALYZE on a wide table completes well inside its derived cap	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	a fast machine still gets the floor, not a bound that shrinks with it	15;16;17;18;19	2026-09-24	the cap loses its absolute floor, so the bound shrinks with the machine it runs on;the floor moved by one, so the boundary where floor and derived bound meet is off by one
 analyze_stats	analyze_stats	a late column's wide decode prefix costs it off the index (#363)	15;16;17;18;19	2026-10-20	columnar_customscan.c: the decode sized from the last referenced column alone, not the attribute prefix (#363)
@@ -499,6 +500,7 @@ analyze_stats	analyze_stats	a vacuumed columnar table can reach an index-only sc
 analyze_stats	analyze_stats	an early column's short decode prefix leaves it on the index (#363)	15;16;17;18;19	2026-10-20	columnar_tableam.c: the slot's heap copy drops the item pointer (tuple->t_self), so ANALYZE sorts an unordered sample
 analyze_stats	analyze_stats	and a slow one gets a budget proportional to its own insert	15;16;17;18;19	2026-09-24	the cap stops scaling with the run, so a slow machine gets the same budget as a fast one
 analyze_stats	analyze_stats	and an insert time past int64 yields the floor rather than a cap that cannot fail	15;16;17;18;19	2026-09-24	the input guard removed, so anything bash will not read as an int64 reaches `$(( ))`: a partially numeric token raises an arithmetic error and an overflowing one wraps to a cap that can never fail
+analyze_stats	analyze_stats	and it counts every row and every value of a column (#2661)	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	and one millisecond past it the derived bound takes over	15;16;17;18;19	2026-09-24	the cap stops scaling with the run, so a slow machine gets the same budget as a fast one
 analyze_stats	analyze_stats	correlation on an ascending column is near 1	15;16;17;18;19	2026-10-20	columnar_tableam.c: the slot's heap copy drops the item pointer (tuple->t_self), so ANALYZE sorts an unordered sample
 analyze_stats	analyze_stats	growth without vacuum does not inflate the all-visible saving (#507)	15;16;17;18;19	2026-10-20	columnar_tableam.c: the all-visible fraction divided by the catalog relpages, not the live block count (#507)
@@ -510,6 +512,7 @@ analyze_stats	analyze_stats	n_distinct on status matches heap	15;16;17;18;19	202
 analyze_stats	analyze_stats	n_distinct on v matches heap	15;16;17;18;19	2026-10-20	columnar_tableam.c: the ANALYZE sampler maps no block to a slice of its row group, so nothing is offered
 analyze_stats	analyze_stats	no row is offered to the sampler twice	15;16;17;18;19	2026-10-20	columnar_tableam.c: the ANALYZE sampler maps no block to a slice of its row group, so nothing is offered
 analyze_stats	analyze_stats	null_frac matches heap within 0.02	15;16;17;18;19	2026-10-20	columnar_tableam.c: the ANALYZE sampler offers every NULL as a value
+analyze_stats	analyze_stats	premise: 60 small inserts made 60 row groups (#2661)	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	premise: VACUUM recorded all-visible pages to price with (#507)	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	premise: both estimates were taken (#507)	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	premise: the cap is exposed as a function, not written inline	15;16;17;18;19	never	-
@@ -2442,12 +2445,14 @@ dead_index_entries	dead_index_entries	heap control: after a TRUNCATE in the tran
 dead_index_entries	dead_index_entries	heap control: after a transaction that updated a row 400 times rolled back, a lookup of its key reads about as many buffers as a lookup of another key	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: in a table of 66000 row groups, a lookup of a key with 400 rolled-back rows reads about as many buffers as a lookup of another key	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: while there is always a transaction running, the entries of rolled-back versions are still marked	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	in a table of 66000 row groups, a lookup of a key with 400 rolled-back rows reads about as many buffers as a lookup of another key	15;16;17;18;19	2026-12-30	a session does not keep the row ranges of a table of many row groups
 dead_index_entries	dead_index_entries	no backend was terminated by a signal	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll reads the catalog at SERIALIZABLE (an assertion build)
 dead_index_entries	dead_index_entries	premise: after DROP and CREATE EXTENSION a new table has the storage id of a dropped one	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	premise: the lookup goes through the index	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id	15;16;17;18;19	2026-12-30	the source before #2668, which keeps delete marks by storage id alone
 dead_index_entries	dead_index_entries	the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes	15;16;17;18;19	2026-12-30	pgcolumnar_index_delete_tuples returns no conflict horizon for marked entries
 dead_index_entries	dead_index_entries	while there is always a transaction running, the entries of rolled-back versions are still marked	15;16;17;18;19	2026-12-30	the waiting limit takes in newer row numbers, and its transaction id moves on
 debug_hook_privilege	debug_hook_privilege	and that refusal is the owner gate too	15;16;17;18;19	2026-10-14	the debug set-metapage-version hook without its owner check
@@ -10511,6 +10516,9 @@ on_commit_delete_rows	on_commit_delete_rows	with a unique index: a COMMIT emptie
 own_marks_snapshot	own_marks_snapshot	after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	after COMMIT another session sees both transactions' deletes	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot	15;16;17;18;19	2026-12-30	mutant NOFORGET: the version a rolled-back DELETE was built on is still remembered (#2651)
+own_marks_snapshot	own_marks_snapshot	after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others	15;16;17;18;19	2026-12-30	an in-place TRUNCATE drops the delete marks, or the inserted runs, of every storage
+own_marks_snapshot	own_marks_snapshot	after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000	15;16;17;18;19	2026-12-30	an in-place TRUNCATE keeps the storage's inserted runs
+own_marks_snapshot	own_marks_snapshot	after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked	15;16;17;18;19	2026-12-30	an in-place TRUNCATE leaves the storage's rows in the registry of own delete marks
 own_marks_snapshot	own_marks_snapshot	at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it	15;16;17;18;19	2026-12-29	mutant NOBASESEEN: the version the transaction built on is not counted when its writer is visible (#2609)
 own_marks_snapshot	own_marks_snapshot	at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete	15;16;17;18;19	2026-12-29	the source before #2609, whose flush ORs marks committed after the snapshot into the transaction's own version
 own_marks_snapshot	own_marks_snapshot	at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot	15;16;17;18;19	2026-12-29	the source before #2609, whose flush ORs marks committed after the snapshot into the transaction's own version
@@ -10524,6 +10532,9 @@ own_marks_snapshot	own_marks_snapshot	compact_rewrite counts the committed delet
 own_marks_snapshot	own_marks_snapshot	heap control: after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: after COMMIT another session sees both transactions' deletes	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot	15;16;17;18;19	never	-
+own_marks_snapshot	own_marks_snapshot	heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others	15;16;17;18;19	never	-
+own_marks_snapshot	own_marks_snapshot	heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000	15;16;17;18;19	never	-
+own_marks_snapshot	own_marks_snapshot	heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: at READ COMMITTED a statement after a transaction's own DELETE sees a delete committed before it	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: at REPEATABLE READ a transaction's own DELETE does not hide a row another transaction updated after its snapshot	15;16;17;18;19	never	-
@@ -15744,6 +15755,7 @@ tid_range_scan	tid_range_scan	UPDATE ... WHERE ctid = '(1,0)' changes no row, an
 tid_range_scan	tid_range_scan	UPDATE ... WHERE ctid = '(1,400)' changes no row, and every row is unchanged	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)
 tid_range_scan	tid_range_scan	a SCROLL cursor over a ctid range fetches backward as the filter's plan does	15;16;17;18;19	2026-10-12	no planner hook: a cursor over a TID range scan gets no Material
 tid_range_scan	tid_range_scan	a SCROLL cursor whose query has a subplan fetches backward as the filter's plan does	15;16;17;18;19	2026-10-12	the Material's node id from the main tree's largest, not above the subplans'
+tid_range_scan	tid_range_scan	a TID range scan over one row group finds its rows for a snapshot older than the rewrite that replaced the group (#2661)	15;16;17;18;19	2026-12-30	mutant SELFSNAP: the one group is looked up under SnapshotSelf, not the reader's snapshot (#2661)
 tid_range_scan	tid_range_scan	a TID range scan rescanned with new bounds returns what the filter returns	15;16;17;18;19	2026-10-12	getnextslot_tidrange without the boundary-row filter;scan_set_tidrange keeping the reader of the previous range
 tid_range_scan	tid_range_scan	a TID scan of ctid '(0,0)' in an array returns no row, as on heap	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)
 tid_range_scan	tid_range_scan	a TID scan of ctid '(0,0)', which no row has, returns no row, as on heap	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)
@@ -16619,13 +16631,16 @@ update_group_scaling	update_group_scaling	UPDATE changed every row and kept the 
 update_group_scaling	update_group_scaling	UPDATE reads the row-group catalog in proportion to its rows, not rows times groups	15;16;17;18;19	2026-12-04	main 5c7b5a23 before the fix: SnapshotAny row-group lookups not memoized (columnar_reader.c)
 update_group_scaling	update_group_scaling	UPDATE under an AFTER ROW trigger reads the row-group catalog in proportion to its rows	15;16;17;18;19	2026-12-04	columnar_reader.c: the SnapshotAny memo slot does not refresh on a miss;main 5c7b5a23 before the fix: SnapshotAny row-group lookups not memoized (columnar_reader.c)
 update_group_scaling	update_group_scaling	UPDATE under the trigger changed every row and kept the row count	15;16;17;18;19	2026-12-04	columnar_reader.c: the SnapshotAny memo slot does not refresh on a miss
+update_group_scaling	update_group_scaling	a DELETE over 1024 small row groups finds its rows' groups in steps proportional to the rows, not rows times groups	15;16;17;18;19	2026-12-30	a linear search of the row group list or of the delete marks (#2664)
 update_group_scaling	update_group_scaling	a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group	15;16;17;18;19	2026-12-29	mutant HSNAP: the hinted group is read under SnapshotSelf, not the caller's snapshot (#2599)
 update_group_scaling	update_group_scaling	a new table with a dropped table's storage id is read by its own row groups	15;16;17;18;19	2026-12-29	mutant HRANGE: the hinted group's own row range is not checked (#2599)
 update_group_scaling	update_group_scaling	a prepared one-row SELECT of a row this session just moved reads as many row-group catalog rows with 64 groups as with 16	15;16;17;18;19	2026-12-29	mutant HNOADD: a group this backend writes is not added to the known ranges (#2599)
 update_group_scaling	update_group_scaling	a prepared one-row UPDATE by key reads as many row-group catalog rows with 64 groups as with 16	15;16;17;18;19	2026-12-29	mutants HMEMO, HDELV, HFLUSH: the group memo, the delete buffer or the flush reads the whole list again (#2599)
 update_group_scaling	update_group_scaling	after UPDATE, the ids are the original ones	15;16;17;18;19	never	-
+update_group_scaling	update_group_scaling	an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once	15;16;17;18;19	2026-12-30	a new group's delete marks go to the end of the list, not to their place in row order (#2664)
 update_group_scaling	update_group_scaling	control: DELETE reads the row-group catalog in proportion to its rows	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group	15;16;17;18;19	never	-
+update_group_scaling	update_group_scaling	heap control: an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	no backend terminated by signal during the scenarios	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	one more UPDATE of a row updated 80 times reads row-group catalog rows in proportion to the old versions	15;16;17;18;19	2026-12-30	main adae021a, before #2634: 6736 row_group tuples against 496, 13.58x
 update_group_scaling	update_group_scaling	premise: the small table has 16 row groups and the large one 64	15;16;17;18;19	never	-
@@ -17213,8 +17228,14 @@ zonemap_cost	zonemap_cost	a correlated restriction picks the columnar scan (#434
 zonemap_cost	zonemap_cost	a demonstrably pruning restriction is discounted whatever its correlation (#461)	15;16;17;18;19	2026-10-19	a blanket discount: every restriction's survival is 0.2;the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
 zonemap_cost	zonemap_cost	an uncorrelated restriction gets no pruning discount (#434)	15;16;17;18;19	2026-10-19	a blanket discount: every restriction's survival is 0.2;the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
 zonemap_cost	zonemap_cost	and it is priced below the index scan it used to lose to (#434)	15;16;17;18;19	2026-10-19	the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
+zonemap_cost	zonemap_cost	and it returns the largest value	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	and priced close to the correlated arm it matches physically (#461)	15;16;17;18;19	never	-
+zonemap_cost	zonemap_cost	and so it is with parallel workers allowed, where core keeps its path over the disabled index	15;16;17;18;19	2026-12-30	the source at 028a3e34, where a MinMaxAggPath over a disabled index counts as an answer from core (#2656)
 zonemap_cost	zonemap_cost	and the planner picks the columnar scan for it	15;16;17;18;19	never	-
+zonemap_cost	zonemap_cost	count(*) over the same groups is still answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
+zonemap_cost	zonemap_cost	max() of a column with no index over the same groups is still answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
+zonemap_cost	zonemap_cost	max() of an indexed column over 120 small row groups uses the index (#2656)	15;16;17;18;19	2026-12-30	the source before #2656, which costs 120 small row groups as one and reads the metadata of each
+zonemap_cost	zonemap_cost	premise: 120 small inserts made 120 row groups	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	premise: and it prunes as hard as the correlated column, measured	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	premise: and the scattered arm removes none, so the two differ physically	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	premise: every row loaded	15;16;17;18;19	never	-
@@ -17228,6 +17249,7 @@ zonemap_cost	zonemap_cost	premise: the scattered key really is not	15;16;17;18;1
 zonemap_cost	zonemap_cost	the correlated arm actually removes chunk groups (#477)	15;16;17;18;19	2026-10-19	the reader skips a cross-type scan key again (#477)
 zonemap_cost	zonemap_cost	the correlated query returns the right count	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	the correlated query returns the same rows either way	15;16;17;18;19	never	-
+zonemap_cost	zonemap_cost	with index scans off, max() of an indexed column is answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
 zonemap_estimate_sample	zonemap_estimate_sample	CENSUS: planning reads one column across all 10 groups (n)	15;16;17;18;19	2026-10-19	the estimator fetches the whole group's zone-map rows per sampled group;the estimator's sample size ignores ngroups (nsample = sampleTarget);the estimator's sample stride is zero-based again (g = i*ngroups/nsample)
 zonemap_estimate_sample	zonemap_estimate_sample	CENSUS: planning reads one column across all 10 groups (w)	15;16;17;18;19	2026-10-19	the estimator fetches the whole group's zone-map rows per sampled group;the estimator's sample size ignores ngroups (nsample = sampleTarget);the estimator's sample stride is zero-based again (g = i*ngroups/nsample)
 zonemap_estimate_sample	zonemap_estimate_sample	MIRROR: the six newest groups cost what the six oldest cost	15;16;17;18;19	2026-10-19	the estimator's sample size ignores ngroups (nsample = sampleTarget);the estimator's sample stride is zero-based again (g = i*ngroups/nsample)

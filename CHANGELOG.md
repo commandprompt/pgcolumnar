@@ -891,6 +891,18 @@ true until the next version shipped.
   later scans skip it. After 3,000 updates of one row, an update took 25 ms and now
   takes 0.4 ms. A read of the row by its key took 19 ms and now takes 0.2 ms. A btree
   index also reuses the space of the marked entries.
+- `min()` and `max()` of an indexed column use the index again when a table has many
+  small row groups (#2656). The planner took the groups to be full, and read the
+  metadata of every one. A table filled by 3,000 one-row `INSERT`s took 25 ms for a
+  `max()` and now takes less than 0.1 ms.
+- `ANALYZE` of a table with many small row groups no longer takes time that grows with
+  the square of their number (#2661). For each group it sampled, it read the metadata of
+  every group. With 4,000 groups of 4 rows it took 7.6 s and now takes 0.2 s.
+  Autovacuum runs the same `ANALYZE`.
+- One `DELETE` or `UPDATE` over many small row groups no longer takes time that grows with
+  the square of their number (#2664). For each row, it walked a list of every row group to
+  find the row's group, and another to find its delete marks. In a table of 12,000 groups
+  of 4 rows, a `DELETE` of every row took 3 s and now takes about 0.5 s.
 - Many one-row `DELETE` or `UPDATE` statements in one transaction no longer get slower
   with each one (#2651). Each passed over every version of the row group's delete marks
   that the transaction had written, and over the whole mask, several times. 8,000
@@ -1993,6 +2005,11 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- A transaction that creates a table, updates or deletes rows, truncates the table and
+  fills it again can now change the new rows (#2659). `UPDATE` and `DELETE` of some of
+  them failed with "tuple to be updated was already modified by an operation triggered by
+  the current command", an upsert failed with "unexpected self-updated tuple", and
+  `SELECT ... FOR UPDATE` left them out. No stored data was wrong.
 - A `text` value, or any other value stored by reference, that a query reads through a
   hash index is now always the stored one (#2648). The index makes the executor check
   each row again, and the value was freed after that check while the row still used it.
