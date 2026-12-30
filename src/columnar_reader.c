@@ -1370,9 +1370,16 @@ pgcolumnar_read_start(PgColumnarReadState *readState)
 		 */
 		MemoryContext oldContext = MemoryContextSwitchTo(readState->groupListContext);
 
-		readState->rowGroupList =
-			PgColumnarReadRowGroupList(readState->storageId,
-									 readState->metaSnapshot);
+		/* ANALYZE and VACUUM start a reader for each group (#2661) */
+		if (readState->restrictGroups != NULL && readState->numRestrictGroups == 1)
+			readState->rowGroupList =
+				PgColumnarReadOneRowGroup(readState->storageId,
+										  readState->restrictGroups[0],
+										  readState->metaSnapshot);
+		else
+			readState->rowGroupList =
+				PgColumnarReadRowGroupList(readState->storageId,
+										 readState->metaSnapshot);
 		readState->rowGroupIndex = 0;
 		MemoryContextSwitchTo(oldContext);
 	}

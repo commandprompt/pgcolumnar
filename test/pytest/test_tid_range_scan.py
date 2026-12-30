@@ -332,3 +332,26 @@ def test_a_tid_scan_of_a_ctid_no_row_has_reaches_no_row(pgc_conn, expect):
         got, want = both(f"WITH d AS (DELETE FROM {{tab}} WHERE ctid = '{t}' RETURNING 1)"
                          " SELECT count(*) FROM d", left)
         expect.text(got, want, f"DELETE ... WHERE ctid = '{t}' deletes no row, and every row is still there")
+
+
+def test_tid_range_of_an_older_snapshot(pgc_own_db, expect):
+    """A reader of one group looks up that group alone (#2661), and must do it under its
+    own snapshot: the latest one no longer sees a group that a rewrite replaced."""
+    b = pgc_own_db
+    b.execute("CREATE TABLE tidold (k int, w int) USING pgcolumnar")
+    for i in range(3):
+        b.execute(f"INSERT INTO tidold SELECT {i * 100} + g, g FROM generate_series(1, 100) g")
+    b.execute("DELETE FROM tidold WHERE k BETWEEN 101 AND 180")
+    lo, hi = b.execute("SELECT min(ctid)::text, max(ctid)::text FROM tidold WHERE k BETWEEN 181 AND 200").fetchone()
+    where = f"WHERE ctid >= '{lo}' AND ctid <= '{hi}'"
+    with psycopg.connect(b.info.dsn) as a:
+        a.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        before = _one(a, "SELECT count(*) FROM tidold")
+        b.execute("SELECT pgcolumnar.compact_rewrite('tidold')")
+        plan = "Tid Range Scan" if "Tid Range Scan" in _plan(a, f"SELECT k FROM tidold {where}") else "another plan"
+        got = _one(a, f"SELECT 'rows ' || count(*) || ' sum ' || coalesce(sum(w), 0) FROM tidold {where}")
+    groups = _one(b, "SELECT string_agg(group_number::text, ',' ORDER BY group_number) FROM pgcolumnar.row_group "
+                     "WHERE storage_id = pgcolumnar.get_storage_id('tidold')")
+    expect.text(f"before {before} {plan} {got} groups {groups}",
+                "before 220 Tid Range Scan rows 20 sum 1810 groups 1,3,4",
+                "a TID range scan over one row group finds its rows for a snapshot older than the rewrite that replaced the group (#2661)")

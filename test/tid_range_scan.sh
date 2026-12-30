@@ -187,6 +187,26 @@ for pred in "ctid >= '$LAST'" "ctid >= '$MOVED'" "ctid >= '$MID_A' AND ctid <= '
 		"$(hash "$pred" on)" "$(hash "$pred" off)"
 done
 
+# A range inside one row group, read by a snapshot older than the rewrite that replaced
+# the group (#2661). A reader of one group looks up that group alone, and must do it
+# under its own snapshot: the latest one no longer sees the group, and loses its rows.
+q "CREATE TABLE tidold (id int, v int) USING pgcolumnar;" >/dev/null
+for i in 0 1 2; do q "INSERT INTO tidold SELECT $((i * 100)) + g, g FROM generate_series(1, 100) g;" >/dev/null; done
+q "DELETE FROM tidold WHERE id BETWEEN 101 AND 180;" >/dev/null
+TIDOLD="$(q "SELECT 'ctid >= ''' || min(ctid)::text || ''' AND ctid <= ''' || max(ctid)::text || '''' FROM tidold WHERE id BETWEEN 181 AND 200")"
+OLDSNAP="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -AtqX 2>&1 <<SQL
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT 'before ' || count(*) FROM tidold;
+\\! psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -AtqX -c "SELECT pgcolumnar.compact_rewrite('tidold')" >/dev/null 2>&1
+EXPLAIN (COSTS OFF) SELECT id FROM tidold WHERE $TIDOLD;
+SELECT 'rows ' || count(*) || ' sum ' || coalesce(sum(v), 0) FROM tidold WHERE $TIDOLD;
+COMMIT;
+SQL
+)"
+check "a TID range scan over one row group finds its rows for a snapshot older than the rewrite that replaced the group (#2661)" \
+	"$(grep -oE 'before [0-9]+|Tid Range Scan|rows [0-9]+ sum [0-9]+|ERROR.*' <<<"$OLDSNAP" | tr '\n' ' ')groups $(q "SELECT string_agg(group_number::text, ',' ORDER BY group_number) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('tidold')")" \
+	"before 220 Tid Range Scan rows 20 sum 1810 groups 1,3,4"
+
 # A single ctid that no row can have (#2058). A TID scan asks the access method
 # whether each listed ctid is valid before it fetches. Offset 0 is never a valid
 # ctid, and no columnar row has an offset past the 291 a block holds. Accepting

@@ -526,3 +526,44 @@ def test_growth_without_vacuum_does_not_inflate_the_saving(ans, expect):
         tol = round(a * 1.05, 2)
         got = "yes" if b <= tol else f"no (grown {b} above vacuumed {a}, tolerance {tol})"
     expect.text(got, "yes", "growth without vacuum does not inflate the all-visible saving (#507)")
+
+
+# ---- #2661: a sample of many small row groups ---------------------------------
+
+@pytest.fixture(scope="module")
+def smallg(pgc_cluster):
+    """-> the table's row groups, the index entries its ANALYZE read, and what it stored.
+
+    The sampler starts a reader for each row group it visits. Each one read the metadata
+    of every group of the table, so 60 groups took 3,600 reads, and 4,000 took seconds."""
+    reads = "SELECT pg_stat_get_xact_tuples_returned('pgcolumnar.row_group_pkey'::regclass)"
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as c:
+        c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        c.execute("DROP TABLE IF EXISTS smallg")
+        c.execute("CREATE TABLE smallg (id int, v int) USING pgcolumnar")
+        c.execute("DO $$ BEGIN FOR i IN 0..59 LOOP INSERT INTO smallg "
+                  "SELECT i * 4 + k, k FROM generate_series(1, 4) k; END LOOP; END $$")
+        with c.transaction():
+            before = c.execute(reads).fetchone()[0]
+            c.execute("ANALYZE smallg")
+            read = c.execute(reads).fetchone()[0] - before
+        groups = c.execute("SELECT count(*) FROM pgcolumnar.row_group "
+                           "WHERE storage_id = pgcolumnar.get_storage_id('smallg')").fetchone()[0]
+        rows = c.execute("SELECT reltuples::int FROM pg_class WHERE relname = 'smallg'").fetchone()[0]
+        nd = dict(c.execute("SELECT attname, n_distinct::int FROM pg_stats WHERE tablename = 'smallg'").fetchall())
+        yield {"groups": groups, "read": read, "stats": f"{rows} rows, id {nd.get('id')}, v {nd.get('v')}"}
+        c.execute("DROP TABLE smallg")
+
+
+def test_sixty_small_inserts_made_sixty_groups(smallg, expect):
+    expect.num(smallg["groups"], 60, "premise: 60 small inserts made 60 row groups (#2661)")
+
+
+def test_analyze_of_small_groups_reads_each_once(smallg, expect):
+    n = smallg["read"]
+    expect.text("yes" if 0 < n < 600 else f"no ({n})", "yes",
+                "ANALYZE of 60 small row groups reads fewer than 600 entries of the row group index (#2661)")
+
+
+def test_analyze_of_small_groups_counts_everything(smallg, expect):
+    expect.text(smallg["stats"], "240 rows, id -1, v 4", "and it counts every row and every value of a column (#2661)")
