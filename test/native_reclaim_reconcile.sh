@@ -78,7 +78,7 @@ legit() { q "SELECT count(*) || '|' || coalesce(sum(byte_length), 0) FROM pgcolu
 inject
 legit_before="$(legit)"
 # Not a premise: the ranges exist only because compact_rewrite recorded them, and a
-# record_free_space that drops its insert (one line) leaks them all and reddens this.
+# PgColumnarRecordFreedRanges that drops its insert (one line) leaks them all and reddens this.
 check "compact_rewrite recorded the free ranges it left" \
 	"$(case "$legit_before" in ''|0\|*) echo "no ($legit_before)" ;; *) echo yes ;; esac)" "yes"
 psql_run "SELECT pgcolumnar.compact('n');"

@@ -5912,10 +5912,22 @@ session that holds a snapshot` holds a snapshot in a second session, runs a wait
 cannot reach its count (`SELECT 0`, 2 calls), and checks that what the wait printed
 names the holder's pid.
 
+One command records the ranges of all its row groups at once (#2665). Before, each
+retired group deleted the joined `free_space` row and inserted a longer one, and each
+search for a neighbour read those dead versions. The rows that `compact_rewrite` writes
+are counted, not the time: 1 for 600 groups, where the source before the fix writes 600.
+A second `compact_rewrite` in the same transaction must join its ranges with the first
+one's, on both sides. With coalescing off, each group keeps a range of its own. After
+each run no byte is without an owner. Removal proof, in both harnesses on PG 18: the old
+source reddens the first two checks. A command that passes over the transaction's earlier
+rows, or does not delete them, reddens the second. One that does not join reddens the
+first two, and one that loses a range reddens all three.
+
 ### Every arm
 
 | test | what it holds |
 | --- | --- |
+| `test_one_command_records_its_ranges_once` | `compact_rewrite of many row groups writes their joined range once`; `it joins its ranges with those that the same transaction freed before, on both sides`; `coalesce off: compact_rewrite records a range for each row group` |
 | `test_native_reclaim_frag` | every arm: the row counts per mode before and after the block delete, `coalesce on: parity with heap`, `coalesce off: parity with heap`, `coalesce on: compact retired every dead group`, `coalesce off: compact retired every dead group`, `coalesce off: compact leaves more than one free_space row`, `coalesce merges adjacent frees (fewer free_space rows)`, `coalesce never larger than whole-range reuse`, `coalesce on: reuse splits an oversized freed range, so no byte between ranges is lost`, and `the horizon report names a session that holds a snapshot` |
 
 ## 63. test_native_vacuum_race.py: compaction must not drop a concurrent commit
