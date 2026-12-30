@@ -466,6 +466,238 @@ PgColumnarNewestDeadHorizon(void)
 	return XidFromFullTransactionId(FullTransactionIdFromU64(have));
 }
 
+/*
+ * What a session knows of row numbers that no row group holds (#2658).
+ *
+ * An index can hold an entry for such a number: the row was rolled back, or its
+ * group was removed, or its writer still runs with the row in its buffer.
+ *
+ * A writer has a transaction id before it reserves row numbers, and numbers are
+ * handed out in ascending order. So when a session sees number n in an index,
+ * the writer of every number up to n has an id below the next one to be given
+ * out. Once the horizon has reached that id, they have all ended. The limit is a
+ * number seen in an index, and not the metapage's next row number: a writer gives
+ * back the numbers it reserved and did not use (PgColumnarGiveBackRowNumbers), and
+ * a later transaction reserves them again.
+ *
+ * A session keeps one settled limit for a table, one that waits for the horizon,
+ * and one that collects higher numbers meanwhile. If the waiting limit took them
+ * in, its transaction id would move too, and on a busy table it would never be
+ * reached. The horizon can go back, so the settled limit keeps its id as well.
+ *
+ * A number up to the settled limit that no group holds is gone for good, because
+ * no writer is left that could add its group. The groups are read once and their
+ * ranges kept, so the next such number needs no catalog read. An index cannot
+ * always drop the entry: a posting list is marked only when all its rows are dead.
+ *
+ * The table's file is in the key, because DROP EXTENSION and CREATE EXTENSION start
+ * the storage ids again and a new table can get the id of a dropped one (#2595).
+ */
+typedef struct RowLimit
+{
+	uint64		rowNumber;		/* 0: none */
+	FullTransactionId xid;		/* every writer up to there precedes it */
+} RowLimit;
+
+typedef struct RowRange
+{
+	uint64		first;
+	uint64		end;			/* the number after the last */
+} RowRange;
+
+typedef struct GoneRows
+{
+	uint64		storageId;		/* 0: free */
+	RelFileLocator locator;		/* the table's file */
+	RowLimit	settled;
+	RowLimit	waiting;
+	RowLimit	later;
+	uint64		knownTo;		/* the settled limit when held was read; 0: not read */
+	FullTransactionId readAt;	/* and the horizon */
+	RowRange   *held;			/* what the groups hold, ascending and disjoint */
+	int			nheld;
+} GoneRows;
+
+/* a longer list is not kept: 16 MB, for a million row groups with gaps between them */
+#define GONE_ROWS_MAX_RANGES	(16 * 1024 * 1024 / (int) sizeof(RowRange))
+
+static GoneRows goneRows[16];
+
+static GoneRows *
+gone_rows_find(Relation rel)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	int			i;
+
+	for (i = 0; i < lengthof(goneRows); i++)
+		if (goneRows[i].storageId == storageId &&
+			COLUMNAR_LOCATOR_EQUALS(goneRows[i].locator, COLUMNAR_REL_LOCATOR(rel)))
+			return &goneRows[i];
+	return NULL;
+}
+
+static void
+gone_rows_reset(GoneRows *g)
+{
+	if (g->held != NULL)
+		pfree(g->held);
+	memset(g, 0, sizeof(*g));
+}
+
+/* does one of the ranges hold the number? */
+static bool
+row_ranges_hold(const RowRange *r, int n, uint64 rowNumber)
+{
+	int			lo = 0;
+	int			hi = n;
+
+	while (lo < hi)				/* the first range that ends after rowNumber */
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (r[mid].end <= rowNumber)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo < n && r[lo].first <= rowNumber;
+}
+
+static int
+row_range_cmp(const void *a, const void *b)
+{
+	uint64		fa = ((const RowRange *) a)->first;
+	uint64		fb = ((const RowRange *) b)->first;
+
+	return fa < fb ? -1 : fa > fb ? 1 : 0;
+}
+
+/*
+ * PgColumnarRowKnownGone
+ *		Has this session already proved that the row is gone for every snapshot?
+ */
+bool
+PgColumnarRowKnownGone(Relation rel, uint64 rowNumber)
+{
+	GoneRows   *g = gone_rows_find(rel);
+
+	return g != NULL && rowNumber <= g->knownTo &&
+		!row_ranges_hold(g->held, g->nheld, rowNumber);
+}
+
+/*
+ * PgColumnarRowGone
+ *		Is the row, whose number the caller found in an index, gone for every
+ *		snapshot? False also means "not known yet". `horizon` is a snapshot at the
+ *		oldest xmin that can read the table.
+ *
+ * The groups come from the full list, as the horizon sees it and as it is now:
+ * PgColumnarFindRowGroup finds no group when it has no hint, which proves nothing.
+ * The caller's memory context takes the lists.
+ */
+bool
+PgColumnarRowGone(Relation rel, uint64 rowNumber, Snapshot horizon)
+{
+	static int	nextGoneRows = 0;
+	uint64		storageId = PgColumnarStorageId(rel);
+	FullTransactionId reached = pgcolumnar_widen_snapshot_xmin(horizon->xmin);
+	FullTransactionId next = ReadNextFullTransactionId();
+	GoneRows   *g = gone_rows_find(rel);
+	List	   *lists[2];
+	RowRange   *r;
+	int			n = 0;
+	int			kept = 0;
+	int			i;
+	ListCell   *lc;
+
+	if (g == NULL)
+	{
+		g = &goneRows[nextGoneRows];
+		nextGoneRows = (nextGoneRows + 1) % lengthof(goneRows);
+		gone_rows_reset(g);
+		g->storageId = storageId;
+		g->locator = COLUMNAR_REL_LOCATOR(rel);
+	}
+	while (g->waiting.rowNumber > 0 &&
+		   FullTransactionIdPrecedesOrEquals(g->waiting.xid, reached))
+	{
+		g->settled = g->waiting;
+		g->waiting = g->later;
+		g->later.rowNumber = 0;
+	}
+	if (rowNumber > g->settled.rowNumber)
+	{
+		if (g->waiting.rowNumber == 0 ||
+			FullTransactionIdEquals(g->waiting.xid, next))
+		{
+			g->waiting.rowNumber = Max(g->waiting.rowNumber, rowNumber);
+			g->waiting.xid = next;
+		}
+		else if (rowNumber > g->waiting.rowNumber)
+		{
+			g->later.rowNumber = Max(g->later.rowNumber, rowNumber);
+			g->later.xid = next;
+		}
+		return false;
+	}
+	if (!FullTransactionIdPrecedesOrEquals(g->settled.xid, reached))
+		return false;
+	/* the lists are read again only at a new horizon or for a higher limit */
+	if (g->knownTo == g->settled.rowNumber && FullTransactionIdEquals(g->readAt, reached))
+		return !row_ranges_hold(g->held, g->nheld, rowNumber);
+
+	lists[0] = PgColumnarReadRowGroupList(storageId, horizon);
+	lists[1] = PgColumnarReadRowGroupList(storageId, SnapshotSelf);
+	r = MemoryContextAllocHuge(CurrentMemoryContext, sizeof(RowRange) *
+							   Max(list_length(lists[0]) + list_length(lists[1]), 1));
+	for (i = 0; i < lengthof(lists); i++)
+		foreach(lc, lists[i])
+		{
+			NativeRowGroupMetadata *rg = (NativeRowGroupMetadata *) lfirst(lc);
+
+			r[n].first = rg->firstRowNumber;
+			r[n++].end = rg->firstRowNumber + rg->rowCount;
+		}
+	qsort(r, n, sizeof(RowRange), row_range_cmp);
+	for (i = 0; i < n; i++)		/* join those that touch or overlap */
+	{
+		if (kept > 0 && r[i].first <= r[kept - 1].end)
+			r[kept - 1].end = Max(r[kept - 1].end, r[i].end);
+		else
+			r[kept++] = r[i];
+	}
+
+	g->knownTo = 0;
+	g->nheld = 0;
+	if (g->held != NULL)
+		pfree(g->held);
+	g->held = NULL;
+	if (kept <= GONE_ROWS_MAX_RANGES)
+	{
+		g->held = MemoryContextAlloc(TopMemoryContext, sizeof(RowRange) * Max(kept, 1));
+		memcpy(g->held, r, sizeof(RowRange) * kept);
+		g->nheld = kept;
+		g->readAt = reached;
+		g->knownTo = g->settled.rowNumber;
+	}
+	return !row_ranges_hold(r, kept, rowNumber);
+}
+
+/*
+ * PgColumnarForgetGoneRows
+ *		The storage was emptied in place, and its row numbers start again: a limit
+ *		would cover rows of transactions that have not begun yet. Only the
+ *		transaction that made the storage does this, so no other session knows it.
+ */
+void
+PgColumnarForgetGoneRows(Relation rel)
+{
+	GoneRows   *g = gone_rows_find(rel);
+
+	if (g != NULL)
+		gone_rows_reset(g);
+}
+
 /* the refusal of PgColumnarStorageIdForSnapshot, for a caller that has the id */
 void
 PgColumnarCheckRewriteSnapshot(Relation rel, Snapshot snapshot)
@@ -603,6 +835,9 @@ PgColumnarReserveRowNumbers(Relation rel, uint64 rowCount,
 	Page		page;
 	PgColumnarMetapage *meta;
 	uint64		end;
+
+	/* a reader takes a writer to have an id by now: PgColumnarRowGone */
+	(void) GetTopTransactionId();
 
 	buffer = ReadBuffer(rel, COLUMNAR_METAPAGE_BLOCKNO);
 	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);

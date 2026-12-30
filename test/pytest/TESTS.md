@@ -21426,7 +21426,7 @@ The last arms drop and create the extension in the transaction, which starts the
 
 ## 474. test_dead_index_entries.py: an index entry of a row that is dead to every transaction is marked
 
-The twin of `test/dead_index_entries.sh`, with the same 29 check names (#2645, #2647, #2668). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
+The twin of `test/dead_index_entries.sh`, with the same 48 check names (#2645, #2647, #2658, #2668). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
 
 The first arm updates one row in 800 transactions and compares the buffers of a lookup of its key with those of another key. nbtree removes marked entries from the page for good, so the other arms hold the ways in which that could lose a row. A repeatable read snapshot that is older than the updates looks for the first version. A `DELETE` looks for its own row and rolls back. One session looks for a row that another has inserted and not committed. The removal's WAL record must carry a conflict horizon as new as the newest version it removes, or a standby query with an older snapshot could lose the row. This is read from `pg_waldump`: on a real standby, the catalog's own pruning writes conflict records that hide a missing one. Two arms hold the cost of the marks that a session keeps for each row group. One goes through 20 groups in turn, more than a session keeps. Main reads 8,537 buffers there, and a session that replaces marks freely 17,538.
 
@@ -21436,9 +21436,11 @@ In the last arms one transaction updates its own row (#2647). The old versions a
 
 One more arm comes from OffgridwithJD's review of #2655. In the transaction that created a table, `TRUNCATE` empties it in place, and columnar starts its row numbers again at 1. The marks of the old rows then answered for the new rows. The index missed them, and a duplicate of a primary key was accepted.
 
-The last arm drops and creates the extension, which starts the storage ids again (#2668). The new table gets the id of the dropped one. The session still had delete marks for that id. It called another transaction's uncommitted rows dead, and their index entries were lost for good. The arm needs a database of its own. Its control on heap drops and creates the table.
+Six arms hold rows that have no row group (#2658). A rolled-back version has none, and its entry stayed for good. The base of the fix reads 2,011 buffers after 400 undone updates, and the fix 12. The live row shares a posting list with many of the undone versions. The index can never mark such a list, on heap either, so the session remembers which rows are gone. But the row of a running transaction has no row group yet either. So a session keeps the highest row number it met in the index, with the next transaction id, and waits until the horizon has passed that id. One arm keeps looking for a row while its transaction runs. One looks for a row whose number was reserved before and given back. One runs overlapping transactions all the time, where the limit must still be reached. In one, an in-place `TRUNCATE` starts the row numbers again, and the old limit must not cover a new row. The last has 66,000 row groups. A session keeps no hints for so many, and a missing hint is no proof that a row has no group. Three more came from the review. `DROP EXTENSION` and `CREATE EXTENSION` start the storage ids again, and what the session knew of the dropped table answered for the new one: 60 of 60 lookups missed their row, and a duplicate key was accepted. With 66,000 row groups the ranges were too many to keep, and a lookup after 400 undone rows read 668,583 buffers. It now reads 2,021, as any lookup in that table does. A third holds the list at the horizon: a rewrite retires a row group that an older snapshot still sees, and without that list the snapshot missed 100 of 100 rows.
 
-Another session's snapshot, such as the one autovacuum's `ANALYZE` holds, delays the marks. So the two arms that need a mark ask again, for a limited time.
+Another arm drops and creates the extension, which starts the storage ids again (#2668). The new table gets the id of the dropped one. The session still had delete marks for that id. It called another transaction's uncommitted rows dead, and their index entries were lost for good. The arm needs a database of its own. Its control on heap drops and creates the table.
+
+Another session's snapshot, such as the one autovacuum's `ANALYZE` holds, delays the marks. So the arms that need a mark ask again, for a limited time.
 
 Removal proof, on PG 18, with the same names red in both harnesses:
 
@@ -21459,6 +21461,16 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | hide a row from every snapshot once it is marked | the cursor |
 | keep the marks of an aborted subtransaction | the rollback to a savepoint |
 | keep the marks over an in-place `TRUNCATE` | the new rows after `TRUNCATE` |
+| the base of the #2658 fix | the lookup after a rollback, and the busy table |
+| do not remember which rows are gone | the lookup after a rollback |
+| take a missing hint as proof that a row is gone | the older snapshot of a table of many row groups |
+| do not wait for the horizon before such a mark | the row of a running transaction |
+| take the metapage's next row number as the limit | the row with a given-back number |
+| let the waiting limit take in newer numbers | the busy table |
+| keep the limit over an in-place `TRUNCATE` | the row numbers that start again |
+| read the row groups only as they are now, and not at the horizon | the older snapshot after a rewrite |
+| keep what the session knows by storage id alone | the reused storage id |
+| do not keep a list of more than 16,384 ranges | the cost with many row groups |
 | keep a group's marks by storage id alone | the storage id that came back |
 
 ### Every test
@@ -21491,6 +21503,25 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | `test_heap_cursor_older_than_own_updates` | heap control: a cursor opened before a transaction updated the row still finds the first version through the index |
 | `test_heap_own_updates_rolled_back` | heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index |
 | `test_heap_new_rows_after_truncate_in_place` | heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused |
+| `test_lookup_after_a_rollback` | after a transaction that updated a row 400 times rolled back, a lookup of its key reads about as many buffers as a lookup of another key |
+| `test_old_snapshot_and_many_row_groups` | a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it |
+| `test_row_of_a_running_transaction` | a row that another session kept looking for while its transaction ran is found after the commit |
+| `test_row_with_a_given_back_number` | a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit |
+| `test_marks_on_a_busy_table` | while there is always a transaction running, the entries of rolled-back versions are still marked |
+| `test_row_numbers_that_start_again` | after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit |
+| `test_heap_lookup_after_a_rollback` | heap control: after a transaction that updated a row 400 times rolled back, a lookup of its key reads about as many buffers as a lookup of another key |
+| `test_heap_old_snapshot_and_many_row_groups` | heap control: a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it |
+| `test_heap_row_of_a_running_transaction` | heap control: a row that another session kept looking for while its transaction ran is found after the commit |
+| `test_heap_row_with_a_given_back_number` | heap control: a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit |
+| `test_heap_marks_on_a_busy_table` | heap control: while there is always a transaction running, the entries of rolled-back versions are still marked |
+| `test_heap_row_numbers_that_start_again` | heap control: after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit |
+| `test_cost_with_many_row_groups` | in a table of 66000 row groups, a lookup of a key with 400 rolled-back rows reads about as many buffers as a lookup of another key |
+| `test_heap_cost_with_many_row_groups` | heap control: in a table of 66000 row groups, a lookup of a key with 400 rolled-back rows reads about as many buffers as a lookup of another key |
+| `test_the_storage_id_is_reused` | premise: after DROP and CREATE EXTENSION a new table has the storage id of a dropped one |
+| `test_reused_storage_id` | after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused |
+| `test_heap_reused_storage_id` | heap control: after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused |
 | `test_a_storage_id_that_came_back` | rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id |
 | `test_heap_a_table_made_again` | heap control: rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id |
+| `test_rows_of_a_retired_group` | after another session retired a row group, an older snapshot finds its rows through the index, in a session that knows of rolled-back rows |
+| `test_heap_rows_of_a_retired_group` | heap control: after another session retired a row group, an older snapshot finds its rows through the index, in a session that knows of rolled-back rows |
 | `test_dead_index_entries_no_crash` | no backend was terminated by a signal |

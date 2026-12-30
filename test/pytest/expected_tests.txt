@@ -3393,4 +3393,5 @@ guard_tests 980
 # #2664, jdatcmd: 11966 + 3 (test_update_group_scaling.py: many small groups, and rows in reverse order with heap's control) = 11969.
 # #2665, jdatcmd: 11969 + 1 (test_native_reclaim_frag.py: one command records its ranges once) = 11970.
 # #2669, jdatcmd: 11970 + 4 (test_own_marks_snapshot.py: a storage id that starts again in the transaction, on heap and columnar) = 11974.
-cluster_tests 11974
+# restated by jdatcmd onto 244c20cd: 11974 + 19 (this branch's tests) = 11993.
+cluster_tests 11993

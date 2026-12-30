@@ -1420,8 +1420,11 @@ therefore still be cheaper as a scan.
 
 - An index scan marks the entry of a deleted or updated row once no transaction can
   see the row, as on heap (#2645). Later scans skip a marked entry, and a full btree
-  page drops its marked entries. `VACUUM` does not remove entries. An entry whose row
-  group `VACUUM` has already removed cannot be marked, and stays until `REINDEX`.
+  page drops its marked entries. `VACUUM` does not remove entries.
+  The entry of a row that was rolled back, or whose row group `VACUUM` has removed, takes
+  two looks (#2658). A session that meets such entries passes over them cheaply, and marks
+  them, at a later scan. That is once every transaction that was running at the first scan
+  has ended. A session that scans only once gains nothing.
   A `SERIALIZABLE` transaction skips marked entries but marks none itself. When the
   primary removes marked entries, it can cancel an older query on a standby. The query's
   snapshot is compared with the newest deletion marked in any table, not in this one.

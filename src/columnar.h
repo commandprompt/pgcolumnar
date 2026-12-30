@@ -1185,6 +1185,9 @@ extern bool PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber);
 extern void PgColumnarNoteDeadHorizon(TransactionId horizon);
 extern TransactionId PgColumnarNewestDeadHorizon(void);
 extern void PgColumnarDeadHorizonShmemRegister(void);
+extern void PgColumnarForgetGoneRows(Relation rel);
+extern bool PgColumnarRowKnownGone(Relation rel, uint64 rowNumber);
+extern bool PgColumnarRowGone(Relation rel, uint64 rowNumber, Snapshot horizon);
 extern void PgColumnarRowsLive(Relation rel, Snapshot snapshot, uint64 storageId,
 							   const uint64 *rows, int nrows, bool *live,
 							   PgColumnarGroupMarks *memo);

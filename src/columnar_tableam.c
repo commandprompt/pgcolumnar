@@ -2231,6 +2231,7 @@ pgcolumnar_relation_nontransactional_truncate(Relation rel)
 
 	/* the old rows' marks must not answer for the new rows of the same numbers (#2647, #2659) */
 	PgColumnarCidRegistryDiscardStorage(storageId);
+	PgColumnarForgetGoneRows(rel);
 
 	/*
 	 * The same stale-write-state hazard as the rewrite path above, reached the
@@ -3007,6 +3008,19 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	 */
 	if (PgColumnarCidMarkSeen(PgColumnarStorageId(rel), rowNumber, snapshot))
 		return false;
+
+	/*
+	 * No snapshot sees the row, and this session has proved it before (#2658). A
+	 * SERIALIZABLE read does not learn such rows (PgColumnarRowDeadToAll) and does
+	 * not use what the session learned either, so it always reads the same.
+	 */
+	if (!IsolationIsSerializable() &&
+		PgColumnarRowKnownGone(rel, rowNumber))
+	{
+		if (all_dead != NULL)
+			*all_dead = true;
+		return false;
+	}
 
 	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
 	{
