@@ -1549,8 +1549,22 @@ pgcolumnar_core_answers_minmax(RelOptInfo *output_rel)
 	ListCell   *lc;
 
 	foreach(lc, output_rel->pathlist)
-		if (IsA(lfirst(lc), MinMaxAggPath))
+	{
+		Path	   *path = (Path *) lfirst(lc);
+
+		/*
+		 * With parallel workers allowed, the list also keeps one over a disabled
+		 * index. The planner will not pick it, so it is no answer.
+		 */
+		if (IsA(path, MinMaxAggPath) &&
+#if PG_VERSION_NUM >= 180000
+			path->disabled_nodes == 0
+#else
+			path->total_cost < disable_cost
+#endif
+			)
 			return true;
+	}
 	return false;
 }
 
