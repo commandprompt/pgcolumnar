@@ -195,7 +195,7 @@ psql_run "ALTER DATABASE $PGC_DB SET pgcolumnar.enable_index_only_scan = on;"
 psql_run "ALTER DATABASE $PGC_DB SET pgcolumnar.enable_custom_scan = off;"
 psql_run "ALTER DATABASE $PGC_DB SET enable_seqscan = off;"
 psql_run "ALTER DATABASE $PGC_DB SET enable_bitmapscan = off;"
-psql_run "VACUUM ttl_ios;"
+pgc_vacuum_settled ttl_ios
 psql_run "SELECT pgcolumnar.set_options('ttl_ios', ttl_column => 'ts',
                                         ttl_interval => '3 days');"
 ios_plan_before="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" \

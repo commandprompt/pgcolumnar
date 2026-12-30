@@ -8976,12 +8976,16 @@ The pytest twin of `test/sorted_projection.sh` (ported for #1341), every check b
 
 The pytest twin of `test/native_ios.sh` (ported for #1341), every check by the shell's name. Once VACUUM has marked a native table's all-visible row groups in the visibility map, an index-only scan over an all-visible range skips the fetch (Heap Fetches: 0) and returns a heap mirror's rows. VACUUM also records the all-visible pages in `pg_class` (#507). They must be in pages, not the VM's synthetic blocks, because core prices an index-only scan by `relallvisible / relpages`. A delete clears the VM bit, so the scan falls back to the fetch there and never returns a deleted row.
 
+VACUUM marks a row group only when no snapshot in the database is older than the load, so an autoanalyze left the pages unmarked and the checks red (#2688). `native_ios`, `analyze_stats`, `ttl_expire` and `index_only` now call it through one shared helper in both harnesses, `pgc_vacuum_settled` and `vacuum_settled`, which first waits up to 60 s for such snapshots to end. The wait also covers a transaction in another database, since every snapshot taken here while it runs is as old as it is. It takes no transaction ID itself: a transaction that only takes one commits without a flush, and core's VACUUM of the new heap mirror then marked no page. Removal proof, PG 19: with no wait, the settled VACUUM marks nothing, in both harnesses. When the wait looks at this database only, the transaction in the other one is still open after it, in both harnesses. When the wait takes a transaction ID, pytest's premise about the heap mirror fails; the shell suite is slow enough to pass. `native_reclaim_frag` uses the same wait before `merge_small_groups`, which retires no group that an open snapshot does not see.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_an_all_visible_range_needs_no_fetch_and_vacuum_records_it` | the index-only scan is chosen, fetches nothing, matches the heap, and VACUUM records a page count no larger than the relation and most of it, as the heap's is |
 | `test_a_delete_clears_the_bit_and_is_never_returned` | after a delete the scan matches the heap and fetches where the bit was cleared |
+| `test_a_settled_vacuum_waits_for_an_older_snapshot` | with an older snapshot open a plain VACUUM marks no page, and a settled one waits for its end and marks them (#2688) |
+| `test_the_wait_covers_a_transaction_in_another_database` | an older transaction in database `postgres` is open before the wait and gone after it (#2688) |
 
 ## 176. test_native_truncate.py: end-truncation shrinks the file and loses no row
 
@@ -10122,6 +10126,8 @@ The pytest twin of `test/autovacuum.sh` (ported for #1341), every check by the s
 ## 215. test_autovacuum_yield.py: the maintenance daemon yields its lock to a waiting session
 
 The pytest twin of `test/autovacuum_yield.sh` (ported for #1341), every check by the shell's name. With the daemon holding ShareUpdateExclusiveLock for a 30s maintenance hold, an ACCESS EXCLUSIVE request is granted within seconds, because the worker marks itself autovacuum and core cancels it, and the daemon logs the cancellation.
+
+The hold is set for the test's own database, not for the server (#2689). The daemon takes one database at a time and holds each table it works on, so with a server-wide hold another test's table kept it for 30 s, and the test waits 20 s for its own. The fixture makes such a table in another database first. Removal proof, PG 19: with the hold set by `ALTER SYSTEM`, the two checks that the daemon held the table and logged the cancel fail.
 
 ### Every test
 

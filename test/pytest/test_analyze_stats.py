@@ -26,6 +26,7 @@ import time
 import psycopg
 import pytest
 
+from pgc_horizon import vacuum_settled
 from pgc_vacuity import QUERY_ERROR, query_error
 
 DB = "pgc_analyze_stats"
@@ -268,7 +269,7 @@ def ans(pgc_cluster):
                   "INSERT INTO iosc SELECT g, ((g::bigint * 48271) % 1000000)::int, "
                   f"repeat(md5(g::text), 4) FROM generate_series(1, {IOSC_ROWS}) g; "
                   "CREATE INDEX iosc_k ON iosc (k); ANALYZE iosc;")
-        _run(dsn, "VACUUM iosc;")
+        vacuum_settled(dsn, "iosc")
         r["allvisible"] = _value(dsn, "SELECT (relallvisible > 0)::text FROM pg_class WHERE relname = 'iosc'")
         r["range rows"] = _value(dsn, "SELECT count(*) FROM iosc WHERE k BETWEEN 0 AND 200000")
         r["ios plan"] = _plan(dsn, "EXPLAIN (COSTS off) SELECT k FROM iosc WHERE k BETWEEN 0 AND 200000")

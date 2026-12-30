@@ -218,3 +218,56 @@ def wait_older_xacts(conn, xid=None, calls=WAIT_CALLS, pause=WAIT_PAUSE):
         with psycopg.connect(conn, autocommit=True) as c:
             return run(c)
     return run(conn)
+
+
+def settle_horizon(conn, calls=WAIT_CALLS, pause=WAIT_PAUSE):
+    """Wait, at most 60 s, until no other session of this database holds a snapshot older
+    than every row committed so far, and no session of any database runs a transaction
+    that old (#2280, #2688). `conn` is an autocommit connection, a cursor of one, or a
+    DSN string. -> the number of such
+    sessions left, 0 unless it timed out; on a timeout it prints what holds the horizon.
+
+    VACUUM sets a row group's blocks all-visible only when the group's catalog row
+    precedes the database's oldest xmin. So a snapshot older than the load (an
+    autoanalyze of another table, say) leaves the bits unset, and a check that reads
+    them, or a plan that is priced with them, just after the VACUUM fails. A snapshot
+    taken after the wait cannot hold the horizon below the load: its xmin is no older
+    than the oldest running xid, in any database, and none older than the marker xid is
+    left. Not for a VACUUM that runs while a writer or an old snapshot of the test itself
+    is open.
+
+    The marker comes from a snapshot, not from txid_current(). A transaction that only
+    takes an xid commits without a flush, and for heap that also counts as unflushed the
+    commits that share its group of 32 xids: a VACUUM just after it marks no page of a
+    new heap table."""
+    import psycopg
+
+    if isinstance(conn, str):
+        with psycopg.connect(conn, autocommit=True) as c:
+            return settle_horizon(c, calls, pause)
+    x = conn.execute("SELECT txid_snapshot_xmax(txid_current_snapshot()) % 4294967296").fetchone()[0]
+    old = ("SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() "
+           f"AND ((datname = current_database() AND age(backend_xmin) > age('{x}'::xid)) "
+           f"OR age(backend_xid) > age('{x}'::xid))")
+    n = None
+    for _ in range(calls):
+        n = conn.execute(old).fetchone()[0]
+        if n == 0:
+            return 0
+        time.sleep(pause)
+    print(f"-- settle_horizon: after {calls} calls {n} session(s) still hold a snapshot or a transaction older than xid {x}:")
+    for line in horizon_holders(conn.connection if hasattr(conn, "connection") else conn):
+        print(f"--   {line}")
+    return n
+
+
+def vacuum_settled(conn, table):
+    """VACUUM `table` once no older snapshot can hold its bits back. `conn` is as for
+    `settle_horizon`."""
+    import psycopg
+
+    if isinstance(conn, str):
+        with psycopg.connect(conn, autocommit=True) as c:
+            return vacuum_settled(c, table)
+    settle_horizon(conn)
+    conn.execute(f"VACUUM {table}")

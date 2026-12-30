@@ -47,9 +47,9 @@ Identical boundaries, not merely an identical count, so the group a row lands in
 the same under both and the straddling group is the same group.
 """
 
-import time
-
 import psycopg
+
+from pgc_horizon import vacuum_settled
 
 # 1,000 rows to a group, which is `set_options`' floor for `stripe_row_limit`.
 GROUP = 1000
@@ -273,40 +273,10 @@ def test_an_index_only_scan_does_not_return_retired_rows(pgc_conn, expect):
         cur.execute("SET pgcolumnar.enable_custom_scan = off")
         cur.execute("SET enable_seqscan = off")
         cur.execute("SET enable_bitmapscan = off")
-        # VACUUM UNTIL THE BITS ARE SET, OR SAY WHY THEY ARE NOT.
-        #
-        # A page is marked all-visible only when every tuple on it is visible to
-        # ALL transactions, so ANY concurrent snapshot older than these rows
-        # suppresses the bits entirely. The shell twin never meets that: it gets a
-        # cluster to itself. This corpus shares one, so the condition the shell
-        # suite has structurally is one the port has to establish.
-        #
-        # MEASURED by @OffgridwithJD, directly on this arm's SQL:
-        #
-        #     quiet cluster                         allvisible = 2 of 3, 6 of 6
-        #     a snapshot opened before the INSERT   allvisible = 0,      3 of 3
-        #     the holder commits, VACUUM again      allvisible = 2,      3 of 3
-        #
-        # and with ordinary one-statement churn rather than a held snapshot,
-        # 7 of 20 runs read 0 without a retry and 0 of 20 with one, every recovery
-        # taking exactly two attempts. Eight attempts is about four times the worst
-        # case observed.
-        #
-        # NOT XDIST, which is what an earlier version of this comment said. The
-        # ci.yml cluster job runs serial -- no `-n` anywhere in it -- and pgc_conn
-        # is autocommit and function-scoped, so the corpus holds no second
-        # snapshot of its own. The actor is other activity on the shared cluster.
-        #
-        # A retry is the honest remedy for a transient horizon and not for a broken
-        # VACUUM, which is why the premise below still refuses if the bits never
-        # arrive: under a SUSTAINED holder the loop correctly fails to save it.
-        for _attempt in range(8):
-            cur.execute("VACUUM ttl_ios")
-            cur.execute("SELECT relallvisible FROM pg_class"
-                        " WHERE oid = 'ttl_ios'::regclass")
-            if cur.fetchone()[0] > 0:
-                break
-            time.sleep(0.25)
+        # A snapshot older than these rows, such as an autoanalyze's, holds the bits back:
+        # with one open, relallvisible read 0 in 3 of 3 runs. A retry for 2 s stood here,
+        # and a longer autoanalyze outlasts it (#2688).
+        vacuum_settled(cur, "ttl_ios")
         cur.execute(
             "SELECT pgcolumnar.set_options('ttl_ios', ttl_column => 'ts',"
             " ttl_interval => '4 days')")
