@@ -193,6 +193,7 @@ retire() {	# retire OPTIONS CALL -> "groups retired, their bytes in whole pages|
 	psql_run "DO \$\$ BEGIN FOR i IN 0..29 LOOP INSERT INTO n SELECT i * 100 + k, now() - interval '10 days' FROM generate_series(1, 100) k; END LOOP; END \$\$;" >/dev/null 2>&1
 	was="$(q "SELECT sum(ceil(byte_length / p.pg) * p.pg) FROM pgcolumnar.row_group, (SELECT current_setting('block_size')::numeric - 24 AS pg) p
 	          WHERE storage_id = pgcolumnar.get_storage_id('n');")"
+	pgc_settle_horizon	# merge_small_groups leaves a group that an open snapshot does not see
 	got="$(q "SELECT $2;")"
 	echo "$got retired, $(q "SELECT CASE WHEN sum(byte_length) = $was THEN 'all their space' ELSE coalesce(sum(byte_length), 0) || ' of $was bytes' END
 	                         FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('n');")"

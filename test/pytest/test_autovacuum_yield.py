@@ -8,7 +8,8 @@ ACCESS EXCLUSIVE request must be granted within seconds, and the daemon must log
 it cancelled its operation.
 
 THE SETTINGS ARRIVE BY ALTER SYSTEM AND A RELOAD, read back from a fresh session and
-reset at teardown, since this corpus shares one cluster per worker. THE GRANT IS READ,
+reset at teardown, since this corpus shares one cluster per worker. The hold alone is
+set for the test's own database (#2689). THE GRANT IS READ,
 NOT ASSUMED: the shell once read a psql that never connected as "granted", and its
 instant failure as "fast"; here the grant is the statement returning, and anything
 else is its failure.
@@ -21,10 +22,10 @@ import pytest
 
 from pgc_vacuity import query_error
 
-SCHEMA = "pgc_autovacuum_yield"
+DB, OTHER_DB = "pgc_ay", "pgc_ay_other"
 CG = 1000
 TOUCHED = ("pgcolumnar.autovacuum", "pgcolumnar.autovacuum_naptime",
-           "pgcolumnar.autovacuum_compact_threshold", "pgcolumnar.maintenance_hold_ms", "deadlock_timeout")
+           "pgcolumnar.autovacuum_compact_threshold", "deadlock_timeout")
 
 
 def _one(conn, sql):
@@ -36,7 +37,7 @@ def _one(conn, sql):
 
 
 def _fresh(cluster, sql):
-    with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+    with psycopg.connect(cluster.dsn(dbname=DB), autocommit=True) as c:
         return _one(c, sql)
 
 
@@ -48,17 +49,34 @@ def _log_count(cluster, pattern):
     return sum(1 for line in text.splitlines() if re.search(pattern, line))
 
 
+def _table(conn, name):
+    """A table with enough deleted rows that the daemon compacts it."""
+    conn.execute(f"CREATE TABLE {name} (id int, v int) USING pgcolumnar")
+    conn.execute(f"SELECT pgcolumnar.set_options('{name}', chunk_group_row_limit => {CG})")
+    conn.execute(f"INSERT INTO {name} SELECT g, g % 100 FROM generate_series(1, 20000) g")
+    conn.execute(f"DELETE FROM {name} WHERE (id * 2654435761)::bigint % 100 < 40")
+
+
 @pytest.fixture(scope="module")
 def ay(pgc_cluster):
-    conn = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
-    conn.execute(f'DROP SCHEMA IF EXISTS "{SCHEMA}" CASCADE')
-    conn.execute(f'CREATE SCHEMA "{SCHEMA}"')
-    conn.execute(f'SET search_path TO "{SCHEMA}", public')
+    # #2689: the daemon takes one database at a time and holds each table it works on for
+    # maintenance_hold_ms. Set for the server, another test's table takes it for 30 s, and
+    # yt's turn comes too late. So the hold is set for this test's own database, and a table
+    # that the daemon wants stands in another one, made first.
+    admin = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
+    for db in (OTHER_DB, DB):
+        admin.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+        admin.execute(f"CREATE DATABASE {db}")
+    admin.execute(f"ALTER DATABASE {DB} SET pgcolumnar.maintenance_hold_ms = 30000")
+    with psycopg.connect(pgc_cluster.dsn(dbname=OTHER_DB), autocommit=True) as other:
+        other.execute("CREATE EXTENSION pgcolumnar")
+        _table(other, "ot")
+    conn = psycopg.connect(pgc_cluster.dsn(dbname=DB), autocommit=True)
+    conn.execute("CREATE EXTENSION pgcolumnar")
     r = {}
     try:
         for k, v in (("pgcolumnar.autovacuum", "on"), ("pgcolumnar.autovacuum_naptime", 2),
-                     ("pgcolumnar.autovacuum_compact_threshold", 0.1),
-                     ("pgcolumnar.maintenance_hold_ms", 30000), ("deadlock_timeout", "'1s'")):
+                     ("pgcolumnar.autovacuum_compact_threshold", 0.1), ("deadlock_timeout", "'1s'")):
             conn.execute(f"ALTER SYSTEM SET {k} = {v}")
         conn.execute("SELECT pg_reload_conf()")
         r["launcher"] = _fresh(pgc_cluster, "SELECT count(*) FROM pg_stat_activity "
@@ -67,10 +85,7 @@ def ay(pgc_cluster):
                                             "current_setting('pgcolumnar.maintenance_hold_ms')")
         logged_before = _log_count(pgc_cluster, r"pgcolumnar autovacuum: skipped .* canceling statement")
 
-        conn.execute("CREATE TABLE yt (id int, v int) USING pgcolumnar")
-        conn.execute(f"SELECT pgcolumnar.set_options('yt', chunk_group_row_limit => {CG})")
-        conn.execute("INSERT INTO yt SELECT g, g % 100 FROM generate_series(1, 20000) g")
-        conn.execute("DELETE FROM yt WHERE (id * 2654435761)::bigint % 100 < 40")
+        _table(conn, "yt")
         conn.execute("SELECT pgcolumnar.compact('yt')")
 
         held = "no"
@@ -87,8 +102,7 @@ def ay(pgc_cluster):
 
         t0 = time.monotonic()
         try:
-            with psycopg.connect(pgc_cluster.dsn(), autocommit=False) as w:
-                w.execute(f'SET search_path TO "{SCHEMA}", public')
+            with psycopg.connect(pgc_cluster.dsn(dbname=DB), autocommit=False) as w:
                 w.execute("SET statement_timeout = '15s'")
                 w.execute("LOCK TABLE yt IN ACCESS EXCLUSIVE MODE")
                 w.commit()
@@ -108,8 +122,10 @@ def ay(pgc_cluster):
             except psycopg.Error:
                 pass
         conn.execute("SELECT pg_reload_conf()")
-        conn.execute(f'DROP SCHEMA IF EXISTS "{SCHEMA}" CASCADE')
         conn.close()
+        for db in (DB, OTHER_DB):
+            admin.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+        admin.close()
 
 
 def test_the_launcher_is_running_for_the_yield(ay, expect):

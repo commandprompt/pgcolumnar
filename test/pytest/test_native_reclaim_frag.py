@@ -35,7 +35,7 @@ import io
 
 import psycopg
 
-from pgc_horizon import retry_past_horizon
+from pgc_horizon import retry_past_horizon, settle_horizon
 
 ROWS = 30_000
 GROUP = 1_000
@@ -260,6 +260,7 @@ def _retire(conn, options, call):
     lengths = conn.execute("SELECT byte_length FROM pgcolumnar.row_group "
                            "WHERE storage_id = pgcolumnar.get_storage_id('n')").fetchall()
     was = sum(-(-int(b) // page) * page for (b,) in lengths)
+    settle_horizon(conn)  # merge_small_groups leaves a group that an open snapshot does not see
     retired = conn.execute(f"SELECT {call}").fetchone()[0]
     free = sum(int(b) for (b,) in conn.execute(
         "SELECT byte_length FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('n')"))
