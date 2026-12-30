@@ -4737,6 +4737,7 @@ harness_selftest	650-a-fixture-that-never-says-ready-stops	a fixture that never 
 harness_selftest	650-a-fixture-that-never-says-ready-stops	a fixture that says READY late is waited for	15;16;17;18;19	never	-
 harness_selftest	650-a-fixture-that-never-says-ready-stops	and the wait ends when the fixture exits, not at the limit	15;16;17;18;19	never	-
 harness_selftest	660-a-picked-port-is-reserved-until	a pick reserves its port in a file that names the picker's pid and the time	15;16;17;18;19	never	-
+harness_selftest	660-a-picked-port-is-reserved-until	a pick skips a port that another process listens on, with no reservation to tell it	15;16;17;18;19	2026-12-30	mutant NOPROBE: a pick does not ask whether the port is free (#2685)
 harness_selftest	660-a-picked-port-is-reserved-until	a pick waits while another picker holds the lock, and skips the port it reserved	15;16;17;18;19	never	-
 harness_selftest	660-a-picked-port-is-reserved-until	a port that another process takes after the pick costs a round, and the next four ports bind	15;16;17;18;19	2026-12-30	mutant ONEROUND: a failed bind is not tried again (#2685)
 harness_selftest	660-a-picked-port-is-reserved-until	a reservation 121 s old whose picker has gone does not block the pick	15;16;17;18;19	never	-
