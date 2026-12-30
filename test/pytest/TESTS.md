@@ -21380,6 +21380,8 @@ The `refilled` arm is a transaction that creates a table, changes rows, truncate
 
 Two more arms come from jdatcmd's review of #2662. They hold what that forgetting must cover, and no more. In `other table`, a cursor on a second table is older than a `DELETE` or an `INSERT` there. If the `TRUNCATE` drops the marks of every table, the cursor loses 5 rows. If it drops the inserted runs of every table, the cursor sees 20 more. In `twice`, one upsert proposes a key twice. If the runs from before the `TRUNCATE` are kept, it updates the row instead of failing with 21000.
 
+The last arms drop and create the extension in the transaction, which starts the storage ids again (#2669). In `recreated`, a new table must not get an id that the transaction has marks under. It also covers a first table with only inserted rows (`twice`), and one with only deleted rows (`filled before`). In `undropped`, `ROLLBACK TO SAVEPOINT` brings the first table back with its changes. Removal proof, in both harnesses on PG 18: the old source, a check of only the inserted rows, a check of only the marks, and a fix that forgets the marks each redden `recreated`. No mutant has reddened `undropped` yet.
+
 ### Every test
 
 | test | what it holds |
@@ -21397,6 +21399,8 @@ Two more arms come from jdatcmd's review of #2662. They hold what that forgettin
 | `test_own_marks[refilled]` | after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked |
 | `test_own_marks[other_table]` | after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others |
 | `test_own_marks[twice]` | after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000 |
+| `test_own_marks[recreated]` | after DROP and CREATE EXTENSION in a transaction that changed a table, the rows of a new table can be updated, deleted, upserted and locked |
+| `test_own_marks[undropped]` | after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes |
 | `test_own_marks_heap[rr]` | heap control: at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[ser]` | heap control: at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[pre]` | heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete |
@@ -21415,6 +21419,8 @@ Two more arms come from jdatcmd's review of #2662. They hold what that forgettin
 | `test_own_marks_heap[refilled]` | heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked |
 | `test_own_marks_heap[other_table]` | heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others |
 | `test_own_marks_heap[twice]` | heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000 |
+| `test_own_marks_heap[recreated]` | heap control: after DROP and CREATE EXTENSION in a transaction that changed a table, the rows of a new table can be updated, deleted, upserted and locked |
+| `test_own_marks_heap[undropped]` | heap control: after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes |
 | `test_own_marks_compact_rewrite_count` | compact_rewrite counts the committed deletes and the transaction's own once each |
 | `test_own_marks_no_crash` | no backend was terminated by a signal |
 

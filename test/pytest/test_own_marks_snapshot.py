@@ -221,6 +221,83 @@ def _twice(a, am):
             return e.sqlstate
 
 
+def _changed(am):
+    return [f"CREATE TABLE omt (id int PRIMARY KEY, v int) USING {am}",
+            "INSERT INTO omt SELECT g, 0 FROM generate_series(1, 3000) g",
+            "UPDATE omt SET v = 1 WHERE id = 4", "DELETE FROM omt WHERE id BETWEEN 5 AND 20"]
+
+
+def _again(am):
+    """Drop the table, and let the storage ids start again."""
+    return (["DROP TABLE IF EXISTS omt"] if am == "heap"
+            else ["DROP EXTENSION pgcolumnar CASCADE", "CREATE EXTENSION pgcolumnar"])
+
+
+def _new(am, rows):
+    return [f"CREATE TABLE omt (id int PRIMARY KEY, v int) USING {am}",
+            f"INSERT INTO omt SELECT g, 7 FROM generate_series(1, {rows}) g"]
+
+
+def _recreated(a, dsn, am):
+    """-> how many rows each write of row 5 found, or its error. DROP and CREATE EXTENSION
+    start the storage ids again (#2669). A new table must not get an id that the transaction
+    has marks under. The extension is created twice, so both tables would get the first id."""
+    out = []
+    for name, sql in (("update", "UPDATE omt SET v = v + 1 WHERE id = 5 RETURNING id"),
+                      ("delete", "DELETE FROM omt WHERE id = 5 RETURNING id"),
+                      ("upsert", "INSERT INTO omt VALUES (5, 1) ON CONFLICT (id) DO UPDATE SET v = 99 RETURNING id"),
+                      ("lock", "SELECT id FROM omt WHERE id = 5 FOR UPDATE")):
+        a.execute("BEGIN")
+        try:
+            for s in _again(am) + _changed(am) + _again(am) + _new(am, 30):
+                a.execute(s)
+            out.append(f"{name} {len(a.execute(sql).fetchall())}")
+        except psycopg.Error as exc:
+            out.append(f"{name} {exc.sqlstate}")
+        a.execute("ROLLBACK")
+    # the first table has only inserted rows, and an upsert proposes one key twice
+    a.execute("BEGIN")
+    try:
+        a.execute("SET LOCAL pgcolumnar.stripe_row_limit = 1000")
+        for s in _again(am) + _new(am, 6000) + _again(am) + _new(am, 0):
+            a.execute(s)
+        a.execute("INSERT INTO omt SELECT 1 + (g - 1) % 2500, g FROM generate_series(1, 5000) g "
+                  "ON CONFLICT (id) DO UPDATE SET v = excluded.v")
+        out.append("twice none")
+    except psycopg.Error as exc:
+        out.append(f"twice {exc.sqlstate}")
+    a.execute("ROLLBACK")
+    # the first table was filled by an earlier transaction, so this one has only deleted rows
+    a.execute("DROP DATABASE IF EXISTS omx_py WITH (FORCE)")
+    a.execute("CREATE DATABASE omx_py")
+    with psycopg.connect(dsn, dbname="omx_py", autocommit=True, prepare_threshold=None) as c:
+        for s in ["CREATE EXTENSION pgcolumnar"] + _new(am, 30) + ["BEGIN", "DELETE FROM omt WHERE id = 5"]:
+            c.execute(s)
+        try:
+            for s in _again(am) + _new(am, 30):
+                c.execute(s)
+            out.append(f"filled before {len(c.execute('UPDATE omt SET v = 1 WHERE id = 5 RETURNING id').fetchall())}")
+        except psycopg.Error as exc:
+            out.append(f"filled before {exc.sqlstate}")
+        c.execute("ROLLBACK")
+    a.execute("DROP DATABASE omx_py WITH (FORCE)")
+    return ", ".join(out)
+
+
+def _undropped(a, am):
+    """-> the rows and the changed rows of the first table, after ROLLBACK TO SAVEPOINT."""
+    a.execute("BEGIN")
+    try:
+        for s in (_again(am) + _changed(am) + ["SAVEPOINT s"] + _again(am) + _new(am, 30)
+                  + ["DELETE FROM omt WHERE id > 25", "ROLLBACK TO s"]):
+            a.execute(s)
+        return "rows={} changed={}".format(*a.execute("SELECT count(*), sum(v) FROM omt").fetchone())
+    except psycopg.Error as exc:
+        return exc.sqlstate
+    finally:
+        a.execute("ROLLBACK")
+
+
 @pytest.fixture(scope="module")
 def oms(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -254,6 +331,8 @@ def oms(pgc_cluster):
                 r[f"refilled {am}"] = _refilled(a, am)
                 r[f"other table {am}"] = _other_table(a, am)
                 r[f"twice {am}"] = _twice(a, am)
+                r[f"recreated {am}"] = _recreated(a, pgc_cluster.dsn(), am)
+                r[f"undropped {am}"] = _undropped(a, am)
             # 400 of 4000 rows deleted and committed, 200 more by this transaction: 15%.
             # Counting the committed marks again in its own version would give 25%.
             a.execute("DROP TABLE oms")
@@ -303,6 +382,10 @@ CASES = [
      "after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others"),
     ("twice", "21000",
      "after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000"),
+    ("recreated", "update 1, delete 1, upsert 1, lock 1, twice 21000, filled before 1",
+     "after DROP and CREATE EXTENSION in a transaction that changed a table, the rows of a new table can be updated, deleted, upserted and locked"),
+    ("undropped", "rows=2984 changed=1",
+     "after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes"),
 ]
 
 HEAP_CASES = [
@@ -336,6 +419,10 @@ HEAP_CASES = [
      "heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others"),
     ("twice", "21000",
      "heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000"),
+    ("recreated", "update 1, delete 1, upsert 1, lock 1, twice 21000, filled before 1",
+     "heap control: after DROP and CREATE EXTENSION in a transaction that changed a table, the rows of a new table can be updated, deleted, upserted and locked"),
+    ("undropped", "rows=2984 changed=1",
+     "heap control: after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes"),
 ]
 
 
