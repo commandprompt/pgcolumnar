@@ -1534,7 +1534,8 @@ pgcolumnar_join_fold_drain(PgColumnarAggScanState *state)
 /*
  * pgcolumnar_core_answers_minmax
  *		Has core already built its own answer for these min() and max()? It has when
- *		every aggregate is one of them and an enabled index gives the order.
+ *		every aggregate is one of them and an enabled index, or the table's own sort
+ *		order, gives the order.
  *
  *		Then the metadata path is not offered (#2656). It reads an entry for every
  *		row group, and an index lookup a few pages. They are about equal at one
