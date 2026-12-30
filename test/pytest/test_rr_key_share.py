@@ -70,6 +70,20 @@ UUR = f"{NK}; {NK}; {GONE}; SELECT rks_move('rkp', 'recluster')"
 URUR = f"{NK}; {RC}; {NK}; SELECT rks_move('rkp', 'recluster')"
 
 
+def _older_snapshots_gone(conn):
+    """merge_small_groups leaves a group that some running snapshot does not see. Another
+    session's, such as autovacuum's ANALYZE, can be older than the rows just inserted:
+    wait until none is, for at most 60 s (#2649)."""
+    x = conn.execute("SELECT pg_current_xact_id()::xid::text").fetchone()[0]
+    for _ in range(600):
+        if conn.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() "
+                f"AND greatest(age(backend_xmin), age(backend_xid)) >= age('{x}'::xid)").fetchone()[0] == 0:
+            return
+        time.sleep(0.1)
+
+
 def _fresh(conn, am, small=False):
     conn.execute("DROP TABLE IF EXISTS rkc")
     conn.execute("DROP TABLE IF EXISTS rkp")
@@ -81,6 +95,7 @@ def _fresh(conn, am, small=False):
         for lo, hi in ((1, 3), (4, 7), (8, 10)):
             conn.execute(f"INSERT INTO rkp SELECT g, g FROM generate_series({lo}, {hi}) g")
         conn.execute("VACUUM rkp")
+        _older_snapshots_gone(conn)
     else:
         conn.execute("INSERT INTO rkp SELECT g, g FROM generate_series(1, 10) g")
     conn.execute("CREATE TABLE rkc (pid int REFERENCES rkp (id))")
