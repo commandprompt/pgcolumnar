@@ -2117,6 +2117,10 @@ flush_one_column(Form_pg_attribute att, List *chunkGroups,
 			}
 			else
 			{
+				/* the measure of #472's caching: one line for each decision (#2653) */
+				if (message_level_is_interesting(DEBUG2))
+					elog(DEBUG2, "pgcolumnar: FSST decision for column %d over %d bytes",
+						 columnIndex, corpus.len);
 				helps = PgColumnarFsstHelpsCompressed(corpus.data,
 													(uint32) corpus.len,
 													fsstTable, fsstTableLen,

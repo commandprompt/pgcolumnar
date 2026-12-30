@@ -3284,13 +3284,13 @@ fsst_verdict_cache	fsst_verdict_cache	an unbounded cache really does diverge on 
 fsst_verdict_cache	fsst_verdict_cache	and it still declines fsst	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	and it still keeps fsst, rather than silently dropping it	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	and the changing column still returns its values	15;16;17;18;19	2026-10-21	FSST decode writes symbol 1's bytes for symbol 0
-fsst_verdict_cache	fsst_verdict_cache	caching the verdict makes the load measurably faster	15;16;17;18;19	2026-10-21	the FSST verdict is never reused
 fsst_verdict_cache	fsst_verdict_cache	premise: and it spans several row groups, so caching has something to reuse	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: and the md5 corpus DROPS it, so the two arms are different branches	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the md5 fixture loaded	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the prose corpus KEEPS fsst, so the HELPS branch is exercised	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the prose fixture loaded	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the three changing-column loads all produced bytes to compare	15;16;17;18;19	never	-
+fsst_verdict_cache	fsst_verdict_cache	six row groups take six FSST decisions without caching and one with it, for md5 and for prose	15;16;17;18;19	2026-12-30	columnar_write_state.c: the FSST verdict is never reused;columnar_write_state.c: a verdict that FSST hurts is not reused
 fsst_verdict_cache	fsst_verdict_cache	the cached load returns the same values as heap	15;16;17;18;19	2026-10-21	FSST decode writes symbol 1's bytes for symbol 0
 fuzz	fuzz	every iteration loaded all its rows	15;16;17;18;19	never	-
 fuzz	fuzz	every iteration's IS NULL count agrees with heap	15;16;17;18;19	never	-
@@ -6208,6 +6208,7 @@ index_am_support	index_am_support	3000 text keys looked up in turn through a has
 index_am_support	index_am_support	a text key read through a bitmap scan that checks each row again is the stored text	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
 index_am_support	index_am_support	a text key read through a hash index is the stored text	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
 index_am_support	index_am_support	a text key that INSERT ... SELECT reads through a hash index is stored unchanged	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
+index_am_support	index_am_support	after 2000 rows conflicted with an exclusion constraint, their slots hold no decoded values	15;16;17;18;19	2026-12-30	columnar_tableam.c: pgcolumnar_slot_release does not delete the slot's value context
 index_am_support	index_am_support	an index scan that has read 3000 rows holds the decoded values of one row	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory;columnar_tableam.c: pgcolumnar_slot_clear does not reset the slot's value context
 index_am_support	index_am_support	an overlap query reaches the row through a GiST index	15;16;17;18;19	2026-09-23	pgcolumnar_index_build_range_scan errors, so CREATE INDEX fails
 index_am_support	index_am_support	btree answers its operator with the same rows the scan returns	15;16;17;18;19	2026-09-23	pgcolumnar_index_build_range_scan drops two rows in three, so the index misses entries
@@ -6220,6 +6221,7 @@ index_am_support	index_am_support	hash answers its operator with the same rows t
 index_am_support	index_am_support	hash answers through the index it built	15;16;17;18;19	never	-
 index_am_support	index_am_support	hash builds an index over a columnar table	15;16;17;18;19	2026-09-23	pgcolumnar_index_build_range_scan errors, so CREATE INDEX fails
 index_am_support	index_am_support	premise: btree, which the page claims, has a probe in this suite	15;16;17;18;19	never	-
+index_am_support	index_am_support	premise: every one of the 2000 rows conflicted, so the insert wrote none	15;16;17;18;19	never	-
 index_am_support	index_am_support	premise: gist, which the page claims, has a probe in this suite	15;16;17;18;19	never	-
 index_am_support	index_am_support	premise: hash, which the page claims, has a probe in this suite	15;16;17;18;19	never	-
 index_am_support	index_am_support	premise: spgist, which the page claims, has a probe in this suite	15;16;17;18;19	never	-
