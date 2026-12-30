@@ -123,6 +123,45 @@ def _insert_skew(a, b, am):
     return got
 
 
+def _many(a, am):
+    """300 one-row DELETEs in one transaction (#2651). Each writes a new version of the
+    group's delete_vector row, and a search of its index passes over all of them. The
+    transaction knows where its newest version is, so it does not search.
+    -> (what a cursor from before and a new read see, index searches of the last 100)."""
+    a.execute("DROP TABLE IF EXISTS oms")
+    a.execute(f"CREATE TABLE oms (id int PRIMARY KEY, v int) USING {am}")
+    a.execute("INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g")
+    scans = "SELECT pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass)"
+    with a.transaction():
+        a.execute("DECLARE c CURSOR FOR SELECT id FROM oms")
+        a.execute("DO $$ BEGIN FOR i IN 1..200 LOOP DELETE FROM oms WHERE id = i; END LOOP; END $$")
+        first = _one(a, scans)
+        a.execute("DO $$ BEGIN FOR i IN 201..300 LOOP DELETE FROM oms WHERE id = i; END LOOP; END $$")
+        last = _one(a, scans)
+        old = len(a.execute("FETCH ALL FROM c").fetchall())
+        left = _one(a, "SELECT count(v) FROM oms")
+    return f"old={old} left={left}", last - first
+
+
+def _undone(a, b, am):
+    """a deletes under a savepoint and rolls it back. b then deletes and commits, so a's
+    next DELETE is built on b's version, which a's snapshot does not see.
+    -> what a sees."""
+    a.execute("DROP TABLE IF EXISTS oms")
+    a.execute(f"CREATE TABLE oms (id int, v int) USING {am}")
+    a.execute("INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g")
+    a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    a.execute("SELECT count(*) > 0 FROM pg_class")
+    a.execute("SAVEPOINT s")
+    a.execute(A_DEL)
+    a.execute("ROLLBACK TO s")
+    b.execute(B_DEL)
+    a.execute(A_DEL)
+    got = _one(a, SEEN)
+    a.execute("COMMIT")
+    return got
+
+
 @pytest.fixture(scope="module")
 def oms(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -151,6 +190,8 @@ def oms(pgc_cluster):
                 r[f"skew {am}"] = _skew(a, b, am, None)
                 r[f"skew marked {am}"] = _skew(a, b, am, "DELETE FROM oms2 WHERE id = 900")
                 r[f"insert skew {am}"] = _insert_skew(a, b, am)
+                r[f"many {am}"], r[f"scans {am}"] = _many(a, am)
+                r[f"undone {am}"] = _undone(a, b, am)
             # 400 of 4000 rows deleted and committed, 200 more by this transaction: 15%.
             # Counting the committed marks again in its own version would give 25%.
             a.execute("DROP TABLE oms")
@@ -190,6 +231,10 @@ CASES = [
      "at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
     ("insert skew", "40001",
      "at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot"),
+    ("many", "old=4000 left=3700",
+     "after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none"),
+    ("undone", "205,206,207,300=300,900",
+     "after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot"),
 ]
 
 HEAP_CASES = [
@@ -213,6 +258,10 @@ HEAP_CASES = [
      "heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
     ("insert skew", "40001",
      "heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot"),
+    ("many", "old=4000 left=3700",
+     "heap control: after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none"),
+    ("undone", "205,206,207,300=300,900",
+     "heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot"),
 ]
 
 
@@ -224,6 +273,12 @@ def test_own_marks_heap(oms, expect, key, want, name):
 @pytest.mark.parametrize("key,want,name", CASES, ids=[c[0].replace(" ", "_") for c in CASES])
 def test_own_marks(oms, expect, key, want, name):
     expect.text(oms[f"{key} pgcolumnar"], want, name)
+
+
+def test_many_own_deletes_search(oms, expect):
+    n = oms["scans pgcolumnar"]
+    expect.text("yes" if n < 100 else f"no ({n})", "yes",
+                "the last 100 of 300 one-row DELETEs in a transaction search the index of the delete marks fewer than 100 times")
 
 
 def test_own_marks_compact_rewrite_count(oms, expect):
