@@ -213,6 +213,7 @@ def _arms(cluster, dsn, am):
                             f"old {_one(a, f'SELECT count(v) FROM {g} WHERE id = 7')}")
         a.execute("COMMIT")
         b.execute(f"DROP TABLE {g}")
+        r["retired"] = _retired_group(a, b, am)
         r["reuse"] = _reused_storage_id(dsn, am)
 
         # a transaction that has inserted a row runs on while another session looks for it
@@ -339,6 +340,33 @@ def _serializable(dsn, am):
             except psycopg.Error:
                 time.sleep(0.5)
         return query_error(str(e).splitlines()[0])
+
+
+def _retired_group(a, b, am):
+    """-> how many of 100 rows a finds by key, after b deleted 50 of them and retired their
+    row group. a meets the rolled-back rows once, and reads the row groups at the next look.
+    Its snapshot is older than the rewrite, so the retired group must be in the list."""
+    undone = "SELECT count(v) FROM rg WHERE id BETWEEN 1001 AND 1100"
+    found = "SELECT count(*) FROM generate_series(101, 200) g WHERE (SELECT v FROM rg WHERE id = g) = g"
+    b.execute(f"CREATE TABLE rg (id int, v int) USING {am}")
+    b.execute("CREATE INDEX ON rg (id)")
+    for lo in (1, 101, 201):
+        b.execute(f"INSERT INTO rg SELECT g, g FROM generate_series({lo}, {lo + 99}) g")
+    with b.transaction(force_rollback=True):
+        b.execute("INSERT INTO rg SELECT g, g FROM generate_series(1001, 1100) g")
+    _one(a, undone)
+    b.execute("SELECT pg_current_xact_id()")
+    a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    _one(a, "SELECT v FROM rg WHERE id = 1")
+    b.execute("DELETE FROM rg WHERE id BETWEEN 101 AND 150")
+    if am == "pgcolumnar":
+        b.execute("SELECT pgcolumnar.compact_rewrite('rg', 0.0)")
+    _one(a, undone)
+    old = _one(a, found)
+    a.execute("COMMIT")
+    got = f"old {old}, new {_one(a, found)}"
+    b.execute("DROP TABLE rg")
+    return got
 
 
 def _reused_storage_id(dsn, am):
@@ -703,3 +731,13 @@ def test_heap_reused_storage_id(die, expect):
 def test_the_storage_id_is_reused(die, expect):
     expect.text(die["pgcolumnar"]["reuse"][0], "same",
                 "premise: after DROP and CREATE EXTENSION a new table has the storage id of a dropped one")
+
+
+def test_rows_of_a_retired_group(die, expect):
+    expect.text(die["pgcolumnar"]["retired"], "old 100, new 50",
+                "after another session retired a row group, an older snapshot finds its rows through the index, in a session that knows of rolled-back rows")
+
+
+def test_heap_rows_of_a_retired_group(die, expect):
+    expect.text(die["heap"]["retired"], "old 100, new 50",
+                "heap control: after another session retired a row group, an older snapshot finds its rows through the index, in a session that knows of rolled-back rows")

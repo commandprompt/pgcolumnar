@@ -3009,7 +3009,11 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	if (PgColumnarCidMarkSeen(PgColumnarStorageId(rel), rowNumber, snapshot))
 		return false;
 
-	/* no snapshot sees the row, and this session has proved it before (#2658) */
+	/*
+	 * No snapshot sees the row, and this session has proved it before (#2658). A
+	 * SERIALIZABLE read does not learn such rows (PgColumnarRowDeadToAll) and does
+	 * not use what the session learned either, so it always reads the same.
+	 */
 	if (!IsolationIsSerializable() &&
 		PgColumnarRowKnownGone(rel, rowNumber))
 	{

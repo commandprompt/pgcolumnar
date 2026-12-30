@@ -209,6 +209,24 @@ arms() {
 	say a "bge$t" "COMMIT;" >/dev/null
 	PSQL -c "DROP TABLE bg$t" >/dev/null
 
+	# the session meets the rolled-back rows once, and reads the row groups at the next
+	# look. Its snapshot is older than the rewrite, so the retired group must be in the list
+	PSQL -c "CREATE TABLE rg$t (id int, v int) USING $2" -c "CREATE INDEX ON rg$t (id)" \
+		-c "INSERT INTO rg$t SELECT g, g FROM generate_series(1, 100) g" \
+		-c "INSERT INTO rg$t SELECT g, g FROM generate_series(101, 200) g" \
+		-c "INSERT INTO rg$t SELECT g, g FROM generate_series(201, 300) g" \
+		-c "BEGIN" -c "INSERT INTO rg$t SELECT g, g FROM generate_series(1001, 1100) g" -c "ROLLBACK" >/dev/null
+	say a "rga$t" "SELECT count(v) FROM rg$t WHERE id BETWEEN 1001 AND 1100;" >/dev/null
+	PSQL -c "SELECT pg_current_xact_id()" >/dev/null
+	say a "rgb$t" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT v FROM rg$t WHERE id = 1;" >/dev/null
+	PSQL -c "DELETE FROM rg$t WHERE id BETWEEN 101 AND 150" >/dev/null
+	[ "$2" = heap ] || PSQL -c "SELECT pgcolumnar.compact_rewrite('rg$t', 0.0)" >/dev/null
+	say a "rgc$t" "SELECT count(v) FROM rg$t WHERE id BETWEEN 1001 AND 1100;" >/dev/null
+	R_retired="old $(say a "rgd$t" "SELECT count(*) FROM generate_series(101, 200) g WHERE (SELECT v FROM rg$t WHERE id = g) = g;")"
+	say a "rge$t" "COMMIT;" >/dev/null
+	R_retired="$R_retired, new $(say a "rgf$t" "SELECT count(*) FROM generate_series(101, 200) g WHERE (SELECT v FROM rg$t WHERE id = g) = g;")"
+	PSQL -c "DROP TABLE rg$t" >/dev/null
+
 	# DROP EXTENSION and CREATE EXTENSION start the storage ids again. What the session knows
 	# of the first table's rolled-back rows must not answer for the second table, which
 	# another session fills
@@ -364,6 +382,7 @@ check "in a table of 66000 row groups, a lookup of a key with 400 rolled-back ro
 check "premise: after DROP and CREATE EXTENSION a new table has the storage id of a dropped one" "${R_reuse%% id*}" "same"
 check "after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused" \
 	"${R_reuse#*id }" "missed 0 ERROR: 23505 "
+check "after another session retired a row group, an older snapshot finds its rows through the index, in a session that knows of rolled-back rows" "$R_retired" "old 100, new 50"
 check "while there is always a transaction running, the entries of rolled-back versions are still marked" "$(busy)" "0, yes"
 check "after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit" "$R_again" "during 0, after 2=2"
 check "after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused" "$R_trunc" "found 8 ERROR: 23505 "
@@ -389,6 +408,7 @@ check "heap control: in a table of 66000 row groups, a lookup of a key with 400 
 	"$(awk -v a="${R_bigcost:-none}" -v b="${R_bigplain:-none}" 'BEGIN { print (a + 0 > 0 && a <= b + 20) ? "yes" : "no (" a " buffers, another key " b ")" }')" "yes"
 check "heap control: after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused" \
 	"${R_reuse#*id }" "missed 0 ERROR: 23505 "
+check "heap control: after another session retired a row group, an older snapshot finds its rows through the index, in a session that knows of rolled-back rows" "$R_retired" "old 100, new 50"
 check "heap control: while there is always a transaction running, the entries of rolled-back versions are still marked" "$(busy)" "0, yes"
 check "heap control: after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit" "$R_again" "during 0, after 2=2"
 check "heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused" "$R_trunc" "found 8 ERROR: 23505 "
