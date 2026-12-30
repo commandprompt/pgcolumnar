@@ -28,7 +28,7 @@ psql_run "ALTER DATABASE $PGC_DB SET pgcolumnar.enable_custom_scan = off;"
 psql_run "ALTER DATABASE $PGC_DB SET enable_seqscan = off;"
 psql_run "ALTER DATABASE $PGC_DB SET enable_bitmapscan = off;"
 
-psql_run "VACUUM ios;"   # mark all-visible row groups in the VM fork
+pgc_vacuum_settled ios   # mark all-visible row groups in the VM fork
 
 check "row count" "$(q 'SELECT count(*) FROM ios;')" "8000"
 
@@ -56,7 +56,7 @@ check "index-only results match heap (all-visible)" \
 # The heap mirror is the oracle rather than a number written here, so this
 # asserts "the same thing core does for a heap on the same rows" rather than a
 # constant that would have to be maintained alongside the code it checks.
-psql_run "VACUUM ioh;"
+pgc_vacuum_settled ioh
 check "premise: core records all-visible pages for the heap mirror (#507 oracle)" \
 	"$(q "SELECT relallvisible > 0 FROM pg_class WHERE relname = 'ioh';")" "t"
 check "VACUUM records the all-visible pages in pg_class (#507)" \
@@ -101,5 +101,47 @@ check "index-only results match heap after delete" \
 eadel="$(q 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT id FROM ios WHERE id BETWEEN 1000 AND 5000;')"
 hf="$(printf '%s' "$eadel" | grep -oE 'Heap Fetches: [0-9]+' | grep -oE '[0-9]+' | head -1)"
 check "after delete: some heap fetches occur" "$([ "${hf:-0}" -gt 0 ] && echo yes || echo no)" "yes"
+
+# The helper the VACUUMs above go through (#2688). A session with a snapshot older than
+# the load is open: a plain VACUUM marks nothing, and pgc_vacuum_settled waits until the
+# session has gone, 2 s after the wait begins, and then marks the pages.
+env PATH="$PGC_BINDIR:$PATH" PGAPPNAME=ios_old psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+	-c "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM ioh; SELECT pg_sleep(120);" >/dev/null 2>&1 &
+ios_old=$!
+for _ in $(seq 1 100); do
+	[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'ios_old' AND backend_xmin IS NOT NULL AND query LIKE '%pg_sleep%' AND wait_event = 'PgSleep';")" = "1" ] && break
+	sleep 0.1
+done
+psql_run "CREATE TABLE ios_held (id int, v text) USING pgcolumnar;"
+psql_run "INSERT INTO ios_held $GEN;"
+psql_run "CREATE INDEX ios_held_id ON ios_held (id);"   # sets relpages, which VACUUM leaves alone
+psql_run "VACUUM ios_held;"
+check "premise: while a snapshot older than the load is open, a plain VACUUM marks no page all-visible (#2688)" \
+	"$(q "SELECT relallvisible FROM pg_class WHERE relname = 'ios_held';")" "0"
+( sleep 2; q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'ios_old';" >/dev/null ) &
+pgc_vacuum_settled ios_held
+check "a settled VACUUM waits for the older snapshot to end, and marks the pages all-visible (#2688)" \
+	"$(q "SELECT relallvisible > 0 FROM pg_class WHERE relname = 'ios_held';")" "t"
+wait "$ios_old" 2>/dev/null
+wait
+
+# A transaction in another database holds back every snapshot taken here while it runs,
+# so the wait covers it too.
+env PATH="$PGC_BINDIR:$PATH" PGAPPNAME=ios_else psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d postgres \
+	-c "BEGIN; SELECT txid_current(); SELECT pg_sleep(120);" >/dev/null 2>&1 &
+ios_else=$!
+IOS_ELSE="SELECT count(*) FROM pg_stat_activity WHERE application_name = 'ios_else' AND backend_xid IS NOT NULL"
+for _ in $(seq 1 100); do
+	[ "$(q "$IOS_ELSE AND wait_event = 'PgSleep';")" = "1" ] && break
+	sleep 0.1
+done
+psql_run "CREATE TABLE ios_after (id int);"
+ios_before="$(q "$IOS_ELSE;")"
+( sleep 2; q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'ios_else';" >/dev/null ) &
+pgc_settle_horizon
+check_text "the wait covers an older transaction in another database: open before it, and gone after (#2688)" \
+	"$ios_before then $(q "$IOS_ELSE;")" "1 then 0"
+wait "$ios_else" 2>/dev/null
+wait
 
 pgc_summary

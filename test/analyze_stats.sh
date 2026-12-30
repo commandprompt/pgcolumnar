@@ -667,7 +667,7 @@ psql_run "DROP TABLE IF EXISTS iosc;
 		repeat(md5(g::text), 4) FROM generate_series(1, $IOSC_ROWS) g;
 	CREATE INDEX iosc_k ON iosc (k);
 	ANALYZE iosc;" >/dev/null
-psql_run "VACUUM iosc;" >/dev/null
+pgc_vacuum_settled iosc >/dev/null
 
 # Premise: the pricing question below is meaningless unless VACUUM actually
 # recorded all-visible pages, and that is a different mechanism from the one

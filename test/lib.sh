@@ -2306,6 +2306,39 @@ pgc_wait_older_xacts() {
 	pgc_horizon_holders | sed 's/^/    /' >&2
 }
 
+# pgc_settle_horizon -- wait, at most 60 s, until no other session of this database holds
+# a snapshot older than every row committed so far, and no session of any database runs
+# a transaction that old (#2280, #2688).
+#
+# VACUUM sets a row group's blocks all-visible only when the group's catalog row precedes
+# the database's oldest xmin. So a snapshot older than the load -- an autoanalyze of
+# another table, say -- leaves the bits unset, and a check that reads them, or a plan
+# that is priced with them, just after the VACUUM fails. A snapshot taken after the wait
+# cannot hold the horizon below the load: its xmin is no older than the oldest running
+# xid, in any database, and none older than the marker xid is left. Not for a VACUUM that
+# runs while the suite's own writer or old snapshot is open, since that session is what
+# the wait would wait for. On a timeout it names the holders, and the check after it fails.
+#
+# The marker comes from a snapshot, not from txid_current(). A transaction that only takes
+# an xid commits without a flush, and for heap that also counts as unflushed the commits
+# that share its group of 32 xids: a VACUUM just after it marks no page of a new heap table.
+pgc_settle_horizon() {
+	local x i old
+	x="$(q "SELECT txid_snapshot_xmax(txid_current_snapshot()) % 4294967296;")"
+	old="SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+	       AND ((datname = current_database() AND age(backend_xmin) > age('$x'::xid))
+	            OR age(backend_xid) > age('$x'::xid))"
+	for i in $(seq 1 600); do
+		[ "$(q "$old;")" = "0" ] && return 0
+		sleep 0.1
+	done
+	echo "NOTE  pgc_settle_horizon: after 60 s a snapshot or a transaction older than xid $x is still open:" >&2
+	pgc_horizon_holders | sed 's/^/    /' >&2
+}
+
+# pgc_vacuum_settled TABLE -- VACUUM TABLE once no older snapshot can hold its bits back.
+pgc_vacuum_settled() { pgc_settle_horizon; psql_run "VACUUM $1;"; }
+
 # ---- summary ---------------------------------------------------------------
 
 # A dependency this suite needs is not installed.

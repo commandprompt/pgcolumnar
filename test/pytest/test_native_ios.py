@@ -10,10 +10,12 @@ fetch there and never returns a deleted row. The custom scan, seqscan and bitmap
 are off for the database, as the shell sets them.
 """
 import re
+import threading
 
 import psycopg
 import pytest
 
+from pgc_horizon import settle_horizon, vacuum_settled
 from pgc_vacuity import query_error
 
 HASH = ("SELECT coalesce(md5(string_agg(t, chr(10) ORDER BY t)), $e$EMPTY$e$) "
@@ -65,7 +67,7 @@ def ios(pgc_cluster):
             c.execute("INSERT INTO ioh SELECT g, 'r'||g FROM generate_series(1, 8000) g")
             c.execute("INSERT INTO ios SELECT g, 'r'||g FROM generate_series(1, 8000) g")
             c.execute("CREATE INDEX ios_id ON ios (id)")
-            c.execute("VACUUM ios")
+            vacuum_settled(c, "ios")
         with psycopg.connect(pgc_cluster.dsn(dbname=db), autocommit=True) as c:
             yield c
     finally:
@@ -83,7 +85,7 @@ def test_an_all_visible_range_needs_no_fetch_and_vacuum_records_it(ios, expect):
     expect.text(_hash(c, RANGE.format("ios")), _hash(c, RANGE.format("ioh")), "index-only results match heap (all-visible)")
 
     # relallvisible prices the scan; the heap mirror is the oracle, not a constant
-    c.execute("VACUUM ioh")
+    vacuum_settled(c, "ioh")
     expect.text(_flag(c, "ioh", "relallvisible > 0"), "True",
                 "premise: core records all-visible pages for the heap mirror (#507 oracle)")
     expect.text(_flag(c, "ios", "relallvisible > 0"), "True", "VACUUM records the all-visible pages in pg_class (#507)")
@@ -104,3 +106,41 @@ def test_a_delete_clears_the_bit_and_is_never_returned(ios, expect):
     expect.text(_hash(c, RANGE.format("ios")), _hash(c, RANGE.format("ioh")), "index-only results match heap after delete")
     fetched = _heap_fetches(_plan(c, RANGE.format("ios"), analyze=True)) or 0
     expect.text("yes" if fetched > 0 else "no", "yes", "after delete: some heap fetches occur")
+
+
+def test_a_settled_vacuum_waits_for_an_older_snapshot(ios, pgc_cluster, expect):
+    """The helper the VACUUMs above go through (#2688). The older snapshot ends 2 s after
+    the wait begins."""
+    c = ios
+    with psycopg.connect(pgc_cluster.dsn(dbname=c.info.dbname)) as old:
+        old.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        old.execute("SELECT count(*) FROM ioh")
+        c.execute("CREATE TABLE ios_held (id int, v text) USING pgcolumnar")
+        c.execute("INSERT INTO ios_held SELECT g, 'r'||g FROM generate_series(1, 8000) g")
+        c.execute("CREATE INDEX ios_held_id ON ios_held (id)")  # sets relpages, which VACUUM leaves alone
+        c.execute("VACUUM ios_held")
+        expect.text(_flag(c, "ios_held", "relallvisible"), "0",
+                    "premise: while a snapshot older than the load is open, a plain VACUUM marks no page all-visible (#2688)")
+        end = threading.Timer(2, old.rollback)
+        end.start()
+        vacuum_settled(c, "ios_held")
+        end.join()
+        expect.text(_flag(c, "ios_held", "relallvisible > 0"), "True",
+                    "a settled VACUUM waits for the older snapshot to end, and marks the pages all-visible (#2688)")
+
+
+def test_the_wait_covers_a_transaction_in_another_database(ios, pgc_cluster, expect):
+    """It holds back every snapshot taken here while it runs. It ends 2 s after the wait begins."""
+    c = ios
+    with psycopg.connect(pgc_cluster.dsn()) as other:
+        other.execute("SELECT txid_current()")
+        still = f"SELECT count(*) FROM pg_stat_activity WHERE pid = {other.info.backend_pid} AND backend_xid IS NOT NULL"
+        c.execute("CREATE TABLE ios_after (id int)")
+        before = _one(c, still)
+        end = threading.Timer(2, other.rollback)
+        end.start()
+        settle_horizon(c)
+        after = _one(c, still)
+        end.join()
+        expect.text(f"{before} then {after}", "1 then 0",
+                    "the wait covers an older transaction in another database: open before it, and gone after (#2688)")
