@@ -5449,7 +5449,13 @@ PgColumnarSelfMemoInvalidate(void)
 }
 
 /*
- * One storage's row groups, and one group's marks, under a non-vacuumable
+ * The planner gives up a lookup after 100 changes of heap page
+ * (VISITED_PAGES_LIMIT), so one lookup meets fewer groups than this.
+ */
+#define COLUMNAR_ENDPOINT_MARKS 128
+
+/*
+ * One storage's row groups, and the marks of those met, under a non-vacuumable
  * snapshot (#2622). The planner takes such a snapshot to look up an indexed
  * column's real minimum or maximum (get_actual_variable_range), and steps over
  * the dead rows at that end one at a time. Each asked the catalog for the group
@@ -5470,10 +5476,14 @@ static struct
 	struct GlobalVisState *vistest; /* the snapshot's horizon */
 	List	   *groups;			/* NativeRowGroupMetadata nodes, in cx */
 	NativeRowGroupMetadata *lastGroup;	/* last hit, into groups */
-	MemoryContext dvcx;			/* child of cx: dvList */
-	bool		dvValid;
-	uint64		dvGroup;		/* the group dvList belongs to */
-	List	   *dvList;			/* at most one DeleteVectorMetadata */
+	struct
+	{
+		MemoryContext cx;		/* child of the memo's cx: list */
+		bool		valid;
+		uint64		group;		/* the group list belongs to */
+		List	   *list;		/* at most one DeleteVectorMetadata */
+	}			marks[COLUMNAR_ENDPOINT_MARKS];
+	int			nextMarks;		/* the slot to replace next */
 }			columnarEndpointMemo;
 
 /*
@@ -5614,16 +5624,14 @@ pgcolumnar_endpoint_memo_fill(uint64 storageId, Snapshot snapshot)
 	columnarEndpointMemo.cx = AllocSetContextCreate(TopTransactionContext,
 													"columnar endpoint memo",
 													ALLOCSET_DEFAULT_SIZES);
-	columnarEndpointMemo.dvcx = AllocSetContextCreate(columnarEndpointMemo.cx,
-													  "columnar endpoint marks",
-													  ALLOCSET_SMALL_SIZES);
-	columnarEndpointMemo.storageId = storageId;
-	columnarEndpointMemo.generation = columnarSelfMemoGeneration;
-	columnarEndpointMemo.statement = statement;
-	columnarEndpointMemo.vistest = snapshot->vistest;
 	oldcx = MemoryContextSwitchTo(columnarEndpointMemo.cx);
 	columnarEndpointMemo.groups = PgColumnarReadRowGroupList(storageId, snapshot);
 	MemoryContextSwitchTo(oldcx);
+	/* the key last: a read that fails must not leave a memo that looks filled */
+	columnarEndpointMemo.storageId = storageId;
+	columnarEndpointMemo.generation = columnarSelfMemoGeneration;
+	columnarEndpointMemo.vistest = snapshot->vistest;
+	columnarEndpointMemo.statement = statement;
 }
 
 /*
@@ -5639,14 +5647,25 @@ pgcolumnar_endpoint_memo_marks(uint64 storageId, uint64 groupNumber,
 	List	   *versions;
 	ListCell   *lc;
 	uint32		len = 0;
+	int			slot;
 
 	pgcolumnar_endpoint_memo_fill(storageId, snapshot);
-	if (columnarEndpointMemo.dvValid && columnarEndpointMemo.dvGroup == groupNumber)
-		return columnarEndpointMemo.dvList;
+	for (slot = 0; slot < COLUMNAR_ENDPOINT_MARKS; slot++)
+		if (columnarEndpointMemo.marks[slot].valid &&
+			columnarEndpointMemo.marks[slot].group == groupNumber)
+			return columnarEndpointMemo.marks[slot].list;
 
-	MemoryContextReset(columnarEndpointMemo.dvcx);
-	columnarEndpointMemo.dvValid = false;
-	columnarEndpointMemo.dvList = NIL;
+	slot = columnarEndpointMemo.nextMarks;
+	columnarEndpointMemo.nextMarks = (slot + 1) % COLUMNAR_ENDPOINT_MARKS;
+	columnarEndpointMemo.marks[slot].valid = false;
+	columnarEndpointMemo.marks[slot].list = NIL;
+	if (columnarEndpointMemo.marks[slot].cx == NULL)
+		columnarEndpointMemo.marks[slot].cx =
+			AllocSetContextCreate(columnarEndpointMemo.cx,
+								  "columnar endpoint marks",
+								  ALLOCSET_SMALL_SIZES);
+	else
+		MemoryContextReset(columnarEndpointMemo.marks[slot].cx);
 
 	/* in the caller's scratch context: there can be many versions */
 	versions = PgColumnarReadDeleteVectorList(storageId, groupNumber, snapshot);
@@ -5654,7 +5673,7 @@ pgcolumnar_endpoint_memo_marks(uint64 storageId, uint64 groupNumber,
 		len = Max(len, (uint32) ((DeleteVectorMetadata *) lfirst(lc))->bitmapLen);
 	if (len > 0)
 	{
-		MemoryContext oldcx = MemoryContextSwitchTo(columnarEndpointMemo.dvcx);
+		MemoryContext oldcx = MemoryContextSwitchTo(columnarEndpointMemo.marks[slot].cx);
 		DeleteVectorMetadata *all = palloc0(sizeof(DeleteVectorMetadata));
 
 		all->groupNumber = groupNumber;
@@ -5668,12 +5687,12 @@ pgcolumnar_endpoint_memo_marks(uint64 storageId, uint64 groupNumber,
 			for (i = 0; i < (uint32) v->bitmapLen; i++)
 				all->bitmap[i] |= v->bitmap[i];
 		}
-		columnarEndpointMemo.dvList = list_make1(all);
+		columnarEndpointMemo.marks[slot].list = list_make1(all);
 		MemoryContextSwitchTo(oldcx);
 	}
-	columnarEndpointMemo.dvGroup = groupNumber;
-	columnarEndpointMemo.dvValid = true;
-	return columnarEndpointMemo.dvList;
+	columnarEndpointMemo.marks[slot].group = groupNumber;
+	columnarEndpointMemo.marks[slot].valid = true;
+	return columnarEndpointMemo.marks[slot].list;
 }
 
 /*
