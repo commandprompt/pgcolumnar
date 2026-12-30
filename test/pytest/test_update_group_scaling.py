@@ -398,6 +398,91 @@ def _wide_deletes(dsn, am):
     return f"{seen}/{dense}/{sparse}/{other}"
 
 
+def _block_steps(dsn, n):
+    """-> the lookup steps of n one-row DELETEs, each in an EXCEPTION block. A block is a
+    subtransaction with buffers of its own, which pass to the parent, empty. They stayed, and
+    every later row walked them all (#2690)."""
+    said, t = [], f"ugs_blk_{n}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int, v int) USING pgcolumnar")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, {n}) g")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.add_notice_handler(lambda d: said.append(d.message_primary or ""))
+        conn.execute("SET client_min_messages = debug2")
+        conn.execute(f"DO $$ BEGIN FOR i IN 1..{n} LOOP BEGIN DELETE FROM {t} WHERE id = i; "
+                     "EXCEPTION WHEN division_by_zero THEN NULL; END; END LOOP; END $$")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"DROP TABLE {t}")  # left here, the daemon of a later test in this cluster works on it first
+    got = re.findall(r"delete marks in 1 row groups, (\d+) lookup steps", "\n".join(said))
+    return sum(map(int, got)) if len(got) == n else f"{len(got)} lines"
+
+
+def _block_contexts(dsn):
+    """-> the backend's columnar memory contexts after 20 one-row INSERTs, each in a block,
+    and after 200. With a projection each block kept 2.3 MB until the transaction ended."""
+    got = []
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("CREATE TABLE ugs_blkp (id int, v int) USING pgcolumnar")
+        conn.execute("SELECT pgcolumnar.add_projection('ugs_blkp', 'p1', ARRAY['v', 'id'], ARRAY['v'])")
+        for n in (20, 200):
+            with conn.transaction():
+                conn.execute(f"DO $$ BEGIN FOR i IN 1..{n} LOOP BEGIN INSERT INTO ugs_blkp VALUES ({n} * 1000 + i, i); "
+                             "EXCEPTION WHEN division_by_zero THEN NULL; END; END LOOP; END $$")
+                got.append(conn.execute("SELECT count(*) FROM pg_backend_memory_contexts "
+                                        "WHERE name LIKE 'columnar%'").fetchone()[0])
+        conn.execute("DROP TABLE ugs_blkp")
+    return got
+
+
+def _block_rows(dsn, am):
+    """-> count, sum of ids and sum of values, and that sum by the projection's column, after
+    90 rounds of blocks that commit, fail and nest."""
+    t = f"ugs_br_{am}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        if am == "pgcolumnar":
+            conn.execute(f"SELECT pgcolumnar.add_projection('{t}', 'p1', ARRAY['v'], ARRAY['v'])")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 300) g")
+        conn.execute(f"""DO $$ BEGIN FOR i IN 1..90 LOOP
+            BEGIN
+                INSERT INTO {t} VALUES (1000 + i, i);
+                BEGIN
+                    DELETE FROM {t} WHERE id = i; INSERT INTO {t} VALUES (2000 + i, i);
+                    IF i % 3 = 0 THEN PERFORM 1 / 0; END IF;
+                EXCEPTION WHEN division_by_zero THEN NULL; END;
+                UPDATE {t} SET v = v + 1 WHERE id IN (i, 1000 + i, 2000 + i);
+                IF i % 5 = 0 THEN PERFORM 1 / 0; END IF;
+            EXCEPTION WHEN division_by_zero THEN NULL; END;
+            INSERT INTO {t} VALUES (3000 + i, i);
+        END LOOP; END $$""")
+        got = conn.execute(f"SELECT count(*), sum(id), sum(v), (SELECT sum(v) FROM {t} WHERE v > 0) FROM {t}").fetchone()
+        conn.execute(f"DROP TABLE {t}")
+    return "/".join(map(str, got))
+
+
+def _block_undo(dsn, am):
+    """-> the rows an index read sees, later in the transaction, after three DELETEs in a
+    block that committed inside a block that failed."""
+    t = f"ugs_bu_{am}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
+        for guc in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            conn.execute(f"SET {guc} = off")
+        with conn.transaction():
+            conn.execute(f"""DO $$ BEGIN
+                BEGIN
+                    BEGIN DELETE FROM {t} WHERE id = 1; DELETE FROM {t} WHERE id = 2; DELETE FROM {t} WHERE id = 3;
+                    EXCEPTION WHEN division_by_zero THEN NULL; END;
+                    PERFORM 1 / 0;
+                EXCEPTION WHEN division_by_zero THEN NULL; END;
+            END $$""")
+            got = conn.execute(f"SELECT count(*) FROM (SELECT id FROM {t} WHERE id BETWEEN 1 AND 700 "
+                               "ORDER BY id) s").fetchone()[0]
+        conn.execute(f"DROP TABLE {t}")
+    return got
+
+
 def _own_function(dsn, am):
     """The UPDATE meets row 1 first. Its function deletes rows that the UPDATE comes to
     later. -> what the UPDATE gives after each of the two DELETEs."""
@@ -496,6 +581,10 @@ def ugs(pgc_cluster):
     r["index cursor"] = {am: _index_cursor(dsn, am) for am in ("heap", "pgcolumnar")}
     r["wide"] = {am: _wide_deletes(dsn, am) for am in ("heap", "pgcolumnar")}
     r["own function"] = {am: _own_function(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["block 100"], r["block 400"] = _block_steps(dsn, 100), _block_steps(dsn, 400)
+    r["block contexts"] = _block_contexts(dsn)
+    r["block undo"] = {am: _block_undo(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["block rows"] = {am: _block_rows(dsn, am) for am in ("heap", "pgcolumnar")}
     r["crashes"] = _logcount(pgc_cluster, "terminated by signal") - crashes
     yield r
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -696,3 +785,36 @@ def test_after_row_trigger_reads_over_six_partitions(ugs, expect):
     read = ugs["after row"]["pgcolumnar"][0][2]
     expect.text("yes" if isinstance(read, int) and read < 300 else f"no ({read})", "yes",
                 "under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each")
+
+
+def test_deletes_in_exception_blocks(ugs, expect):
+    few, many = ugs["block 100"], ugs["block 400"]
+    print(f"-- 100 one-row DELETEs in EXCEPTION blocks take {few} lookup steps, 400 take {many}")
+    expect.text(_ratio(many, few, BOUND), "within",
+                "400 one-row DELETEs, each in an EXCEPTION block, look for their own earlier marks in steps proportional to their number")
+
+
+def test_inserts_in_exception_blocks(ugs, expect):
+    few, many = ugs["block contexts"]
+    expect.num(many, few,
+               "200 INSERTs, each in an EXCEPTION block, leave as many columnar memory contexts as 20 on a table with a projection")
+
+
+def test_rows_of_exception_blocks_heap(ugs, expect):
+    expect.text(ugs["block rows"]["heap"], "462/490485/9639/9639",
+                "heap control: statements in EXCEPTION blocks that commit, fail and nest leave the rows, and the projection's rows, that heap has")
+
+
+def test_rows_of_exception_blocks(ugs, expect):
+    expect.text(ugs["block rows"]["pgcolumnar"], "462/490485/9639/9639",
+                "statements in EXCEPTION blocks that commit, fail and nest leave the rows, and the projection's rows, that heap has")
+
+
+def test_a_failed_block_gives_back_the_rows_heap(ugs, expect):
+    expect.num(ugs["block undo"]["heap"], 700,
+               "heap control: a block that commits inside one that fails gives back every row its DELETEs took")
+
+
+def test_a_failed_block_gives_back_the_rows(ugs, expect):
+    expect.num(ugs["block undo"]["pgcolumnar"], 700,
+               "a block that commits inside one that fails gives back every row its DELETEs took")

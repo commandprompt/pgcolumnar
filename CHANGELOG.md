@@ -904,6 +904,11 @@ true until the next version shipped.
   number. 80,000 deletes through a cursor now take a third of the time. The same holds for
   statements that write more than 64 rows each (#2684): 8,000 `DELETE`s of 100 rows took
   16.7 s, and now take 4.9 s.
+- Many `DELETE` or `INSERT` statements in one transaction, each in its own `EXCEPTION`
+  block or savepoint, no longer walk an empty buffer for every earlier block (#2690).
+  20,000 one-row `DELETE`s took 18.5 s and now take 3.2 s. 20,000 one-row `INSERT`s took
+  7.7 s and now take 2.2 s. On a table with a projection, each such `INSERT` also kept
+  2.3 MB until the end of the transaction. 400 of them held 935 MB, and now hold 6 MB.
 - `INSERT` and `UPDATE` on a table with an `AFTER ... FOR EACH ROW` trigger no longer read
   the whole list of row groups again for each row (#2675). It happened when the trigger
   function runs no query of its own. An `INSERT` of 20,000 rows into 2,000 row groups took

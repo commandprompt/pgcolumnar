@@ -766,22 +766,32 @@ PgColumnarCidRegistryHasStorage(uint64 storageId)
 void
 PgColumnarCidRegistryPromoteSubXact(SubTransactionId subid, SubTransactionId parent)
 {
-	ListCell   *lc;
+	int			i;
 
 	cid_published_promote_subxact(subid, parent);
-	foreach(lc, CidRowRuns)
-	{
-		CidRowRun  *r = (CidRowRun *) lfirst(lc);
 
-		if (r->subid == subid)
-			r->subid = parent;
+	/*
+	 * An entry is added at the end, for the subtransaction then running. So those
+	 * of the one that ends now are the last ones. A walk of all of them for each
+	 * EXCEPTION block of a loop costs the square of their number.
+	 */
+	for (i = list_length(CidRowRuns) - 1; i >= 0; i--)
+	{
+		CidRowRun  *r = (CidRowRun *) list_nth(CidRowRuns, i);
+
+		PgColumnarRowLookupSteps++;
+		if (r->subid != subid)
+			break;
+		r->subid = parent;
 	}
-	foreach(lc, CidMarkSets)
+	for (i = list_length(CidMarkSets) - 1; i >= 0; i--)
 	{
-		CidMarkSet *m = (CidMarkSet *) lfirst(lc);
+		CidMarkSet *m = (CidMarkSet *) list_nth(CidMarkSets, i);
 
-		if (m->subid == subid)
-			m->subid = parent;
+		PgColumnarRowLookupSteps++;
+		if (m->subid != subid)
+			break;
+		m->subid = parent;
 	}
 }
 

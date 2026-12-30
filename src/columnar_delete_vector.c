@@ -178,6 +178,7 @@ delete_vector_get_buffer(Relation rel, uint64 storageId)
 	foreach(lc, PgColumnarDeleteVectorBuffers)
 	{
 		buf = (DeleteVectorBuffer *) lfirst(lc);
+		PgColumnarRowLookupSteps++;
 		if (buf->storageId == storageId && buf->subid == subid)
 			return buf;
 	}
@@ -595,6 +596,7 @@ PgColumnarDeleteVectorBufferedDeleted(Relation rel, uint64 rowNumber, Snapshot s
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
 		DeleteVectorChunkBuffer *chunk;
 
+		PgColumnarRowLookupSteps++;
 		if (buf->relid != relid)
 			continue;
 
@@ -630,6 +632,7 @@ PgColumnarDeleteVectorBufferedMarkCid(Relation rel, uint64 rowNumber, CommandId 
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
 		DeleteVectorChunkBuffer *chunk;
 
+		PgColumnarRowLookupSteps++;
 		if (buf->relid != relid)
 			continue;
 		chunk = delete_vector_chunk_of(buf, rowNumber);
@@ -1148,8 +1151,9 @@ PgColumnarDeleteVectorPromoteSubXact(SubTransactionId subid, SubTransactionId pa
 	foreach(lc, PgColumnarDeleteVectorBuffers)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+		bool		mine = buf->subid == subid;
 
-		if (buf->subid == subid)
+		if (mine)
 			buf->subid = parent;
 
 		/* kept marks now the owner's are done with; below it, they wait (#1360) */
@@ -1164,6 +1168,19 @@ PgColumnarDeleteVectorPromoteSubXact(SubTransactionId subid, SubTransactionId pa
 			}
 			else
 				buf->flushedUnder = parent;
+		}
+
+		/*
+		 * A block that wrote its marks out hands over an empty buffer. Kept, one
+		 * stays for each EXCEPTION block of a loop, and every later row walks
+		 * them all (#2690). The parent makes its own when it marks a row.
+		 */
+		if (mine && buf->chunks == NIL && buf->flushedUnder == InvalidSubTransactionId)
+		{
+			PgColumnarDeleteVectorBuffers =
+				foreach_delete_current(PgColumnarDeleteVectorBuffers, lc);
+			delete_vector_reset_buffer(buf);
+			pfree(buf);
 		}
 	}
 }

@@ -3403,4 +3403,5 @@ guard_tests 982
 # #2675, jdatcmd: 12006 + 1 (test_update_group_scaling.py: a trigger's rows in more partitions than the lookup keeps) = 12007.
 # restated by jdatcmd onto 49b4f7a5: 12007 + 3 (this branch's tests) = 12010.
 # #2688, OffgridwithJD: 12010 + 2 (test_native_ios.py: the wait before a VACUUM, for a snapshot here and a transaction in another database) = 12012.
-cluster_tests 12012
+# restated by jdatcmd onto 8a4cd5e0: 12012 + 6 (this branch's tests) = 12018.
+cluster_tests 12018
