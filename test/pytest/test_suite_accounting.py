@@ -561,3 +561,39 @@ def test_every_suite_that_moves_the_object_store_module_runs_alone(expect):
                                capture_output=True, text=True).stdout.split()
     expect.text(" ".join(not_alone) or "none", "none",
                 "every suite that moves pgcolumnar_objstore.so is in runs_alone")
+
+
+# ---- the slowest suites start first -------------------------------------------
+
+
+def test_the_slowest_suites_start_first(expect):
+    """A long suite that starts late holds the whole major up. `row_lock_pin` takes
+    nearly eight minutes and used to start about eight minutes in, so it ran on
+    alone after every other suite had ended.
+
+    Driven through the runner's own `pgc_dispatch_order`: it moves the slow suites to
+    the front and must neither lose, repeat nor invent a name.
+    """
+    names = subprocess.run(["bash", str(RUNNER), "--list-suites"],
+                           capture_output=True, text=True).stdout.split()
+    expect.at_least(len(names), 100, "premise: the registry was read")
+
+    order = _call("pgc_dispatch_order", *names)[0].split()
+    expect.text(str(sorted(order) == sorted(names)), "True",
+                "the start order holds every registered suite exactly once")
+    slow = order[:order.index(names[0])] if names[0] in order else []
+    expect.text(" ".join(slow[:2]) or "none", "row_lock_pin objstore_sts_renewal",
+                "the two slowest suites start first")
+    expect.text(" ".join(n for n in order if n not in slow),
+                " ".join(n for n in names if n not in slow),
+                "the others keep the registry's order")
+
+    # A name in the slow list that is not registered must not be started.
+    expect.text(" ".join(_call("pgc_dispatch_order", "smoke", "row_lock_pin", "audit")[0].split()),
+                "row_lock_pin smoke audit",
+                "a slow suite that is not registered is not started")
+
+    # The parallel batch must use it, or the order above is a function nobody calls.
+    batch = RUNNER.read_text().split('maxjobs="${PGC_JOBS:-6}"')[1].split("\n\twait\n")[0]
+    expect.text(str('$(pgc_dispatch_order "${SUITES[@]}")' in batch), "True",
+                "the parallel batch starts its suites in that order")
