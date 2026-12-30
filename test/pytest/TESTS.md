@@ -4980,7 +4980,7 @@ psql as the same user.
 | `test_a_collatable_sort_column_is_not_claimed` | text order is collation-dependent, so a run sorted under one collation is not sorted under another |
 | `test_a_collation_alter_changes_the_order_without_rewriting` | the mechanism: ALTER COLLATION changes the ORDER while the bytes stay put |
 | `test_a_domain_and_an_array_carry_their_base_collation` | a domain over text and a text[] inherit the collatability, and the refusal with it |
-| `test_a_composite_is_claimed_and_postgres_closes_the_hole` | a composite of two texts, and where PostgreSQL itself refuses first |
+| `test_a_composite_is_refused_because_an_attribute_can_be_dropped` | a composite is not claimed, because `DROP ATTRIBUTE` changes its order (#2631). PostgreSQL itself refuses to change a field's collation |
 | `test_an_enum_add_value_before_does_not_renumber` | `ADD VALUE ... BEFORE` inserts a sort order without renumbering, so a sorted run stays sorted |
 | `test_a_cached_ordered_plan_is_retracted` | a plan cached while ordered must be retracted by INSERT, INSERT ... SELECT and a plain append |
 | `test_a_cached_plan_is_retracted_by_copy` | the same through COPY, which takes a different write path |
@@ -9464,6 +9464,23 @@ A module fixture on a private database runs every conversion in the shell's orde
 | `test_a_by_value_row_inserted_after_text_becomes_int8_in_the_same_transaction_is_kept` | one transaction inserts a row, changes `text` to `int8` and inserts another; both rows are there, and the backend does not crash (#2067). Runs after the other crash |
 | `test_a_filtered_read_finds_a_row_inserted_after_int4_becomes_oid_in_the_same_transaction` | one transaction inserts a row, changes the first column from `int4` to `oid` (no rewrite: the relfilenode stays the same) and inserts `4294967295`; a filtered read finds it, as heap does (#2067) |
 | `test_a_filtered_read_finds_a_row_inserted_after_a_collation_change_in_the_same_transaction` | the same with the last column changed from `text COLLATE "C"` to `"und-x-icu"`; a range filter finds `B`, as heap does. Unrunnable, not passed, on a server without that ICU collation (#2067) |
+| `test_an_equality_search_finds_its_row_after_an_attribute_is_added_to_a_composite_type` | `ALTER TYPE ... ADD ATTRIBUTE` changes a record's hash. `=` finds the row, as heap does. Before, the stored Bloom filter hid it: 0 (#2631) |
+| `test_an_equality_search_finds_its_row_after_a_column_is_added_to_the_table_whose_row_type_it_is` | the same through `ALTER TABLE ... ADD COLUMN` on the table whose row type the column has |
+| `test_a_range_search_finds_its_rows_after_an_attribute_is_dropped_from_a_composite_type` | `DROP ATTRIBUTE` changes the order. `<` finds 10 rows, as heap does. Before, the zone maps left 3 |
+| `test_a_delete_finds_its_row_after_an_attribute_is_added_to_a_composite_type` | `DELETE ... WHERE c = ...` deletes its row: 5999 of 6000 are left |
+| `test_a_domain_over_a_changed_composite_type_finds_its_row` | the same rule for a domain over the type |
+| `test_a_composite_that_contains_a_changed_composite_type_finds_its_row` | and for a composite that contains it |
+| `test_an_array_of_a_changed_composite_type_finds_its_row` | and for an array of it |
+| `test_a_range_over_a_changed_composite_type_finds_its_rows` | and for a range over it, with `@>` |
+| `test_a_multirange_over_a_changed_composite_type_finds_its_row` | and for a multirange over it |
+| `test_an_any_list_finds_its_rows_after_an_attribute_is_dropped_from_a_composite_type` | `= ANY` with an array of untyped rows, which builds its key in a function of its own |
+| `test_min_and_max_are_right_after_an_attribute_is_dropped_from_a_composite_type` | `min` and `max` of an array of the type read the rows, not the zone maps. An array, because PG 15 to 17 have no `min` of a record |
+| `test_a_join_finds_its_rows_after_an_attribute_is_dropped_from_a_composite_type` | a hash join does not skip row groups by the range of the build side |
+| `test_order_by_on_a_table_sorted_before_an_attribute_was_dropped_gives_the_first_rows` | a table sorted by `vacuum_sorted` before the change does not claim the order after it |
+| `test_approx_count_distinct_does_not_count_a_value_twice_after_an_attribute_is_added_to_its_type` | sketches stored before the change are not merged with new ones: 500 values, not about 1,000 |
+| `test_column_extent_gives_no_bound_for_a_composite_column_and_still_gives_one_for_an_integer` | no row for a composite column, and the right bound for an integer one |
+| `test_a_filter_that_raises_an_error_is_not_run_early_when_no_row_reaches_it` | the operand of a filter that can build no key is not evaluated early, so its error is not raised (#2065) |
+| `test_a_filter_on_an_array_without_a_composite_is_still_pushed_down` | control: an `int[]` column still prunes |
 
 ## 200. test_vector_agg_rescan_memory.py: rescanning a columnar aggregate does not grow query memory
 

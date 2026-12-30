@@ -3370,4 +3370,5 @@ guard_tests 979
 # #2599 cause 2 (jdatcmd): 11833 + 5 (test_update_group_scaling.py: the row group hint) = 11838.
 # #2611 (jdatcmd): 11838 + 4 (test_fetch_cache_keep.py: more than four groups held) = 11842.
 # #2609 (OffgridwithJD), restated onto 911fca19: 11842 + 22 (this branch's tests) = 11864.
-cluster_tests 11864
+# #2631 (OffgridwithJD): 11864 + 17 (test_alter_column_type.py: a composite type that changes) = 11881.
+cluster_tests 11881

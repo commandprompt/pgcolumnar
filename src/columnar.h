@@ -1259,6 +1259,9 @@ extern bool PgColumnarBloomProbe(const char *bloom, uint32 bloomLen, uint32 hash
  */
 extern bool PgColumnarCollationIsDeterministic(Oid collid);
 
+/* a composite, or a type that contains one: its stored statistics go stale (#2631) */
+extern bool PgColumnarTypeHasComposite(Oid typid);
+
 /* -------------------------------------------------------------------------
  * compression-block run iterator (pgcolumnar_encoding.c, I2)
  *
