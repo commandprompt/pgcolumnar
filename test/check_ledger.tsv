@@ -16634,6 +16634,7 @@ update_conc	update_conc	uu/RR columnar value-set matches heap oracle	15;16;17;18
 update_conc	update_conc	uu/RR heap oracle: loser serialization_failure	15;16;17;18;19	never	-
 update_conc	update_conc	uu/SER columnar count matches heap oracle	15;16;17;18;19	never	-
 update_conc	update_conc	uu/SER columnar loser gets serialization_failure	15;16;17;18;19	never	-
+update_group_scaling	update_group_scaling	160 DELETEs of 100 rows in one transaction look for their own earlier marks in steps proportional to their number	15;16;17;18;19	2026-12-30	the search for the transaction's own mark walks a list of all its large writes (#2684)
 update_group_scaling	update_group_scaling	800 one-row DELETEs in one transaction look for their own earlier marks in steps proportional to their number	15;16;17;18;19	2026-12-30	the search for the transaction's own mark walks a list of all its writes (#2676)
 update_group_scaling	update_group_scaling	82 UPDATEs of one row are all counted, and the table keeps its rows	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	DELETE ... RETURNING and DELETE left no row	15;16;17;18;19	never	-
@@ -16654,6 +16655,7 @@ update_group_scaling	update_group_scaling	an UPDATE of a row that its own functi
 update_group_scaling	update_group_scaling	an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows	15;16;17;18;19	2026-12-30	mutant: the write buffer is asked for the row number alone, not the storage (#2675)
 update_group_scaling	update_group_scaling	an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once	15;16;17;18;19	2026-12-30	a new group's delete marks go to the end of the list, not to their place in row order (#2664)
 update_group_scaling	update_group_scaling	an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh	15;16;17;18;19	2026-12-30	mutant: the search leaves out the hash of small sets, or the list of large ones after a savepoint (#2676)
+update_group_scaling	update_group_scaling	an index cursor older than wide DELETEs of one table sees every row, and a DELETE of another table with the same row numbers takes all of its rows	15;16;17;18;19	2026-12-30	mutants: a wide write is found only by its first 1,024 row numbers (#2684);the search leaves out the storage (#2684)
 update_group_scaling	update_group_scaling	control: DELETE reads the row-group catalog in proportion to its rows	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote	15;16;17;18;19	never	-
@@ -16661,6 +16663,7 @@ update_group_scaling	update_group_scaling	heap control: an UPDATE of a row that 
 update_group_scaling	update_group_scaling	heap control: an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh	15;16;17;18;19	never	-
+update_group_scaling	update_group_scaling	heap control: an index cursor older than wide DELETEs of one table sees every row, and a DELETE of another table with the same row numbers takes all of its rows	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	no backend terminated by signal during the scenarios	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	one more UPDATE of a row updated 80 times reads row-group catalog rows in proportion to the old versions	15;16;17;18;19	2026-12-30	main adae021a, before #2634: 6736 row_group tuples against 496, 13.58x
 update_group_scaling	update_group_scaling	premise: a second session held an old transaction and a lock on the table while the one-row statements were counted	15;16;17;18;19	never	-

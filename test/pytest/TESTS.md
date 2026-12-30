@@ -18782,6 +18782,10 @@ The lookup asks the write buffer in two places, and each has a check of its own.
 
 Five checks hold how a write finds the transaction's own earlier marks (#2676). It walked a list with an entry for each earlier write: 200 one-row `DELETE`s took 19,900 steps and 800 took 319,600. They now take 199 and 799, because a mark of a small write is found in a hash. A write of more than 64 rows is not in the hash but in a list of its own. So the other checks use a `DELETE` of 100 rows and one of a single row. An older index cursor must still see their rows. An `UPDATE` whose function deletes a row that it comes to later must fail with 27000. Four mutants redden at least one of the five on PG 18: no search of the hash, no list for large writes, that list lost after a rolled back savepoint, and small writes put in the list too.
 
+A list of the large writes is a walk too, and #2684 took it away: a large write is found by the 1,024 row numbers around the row. The check counts steps for `DELETE`s of 100 rows: 40 of them took 78,000 steps and 160 took 1,272,000, 16.3 times as many. They now take 23,310 and 96,195, 4.1 times.
+
+`test_wide_deletes` holds the answer of that search. Removal proof, PG 19, both harnesses: when a wide write is found only by its first stretch of row numbers, the older cursor loses rows. When the search leaves out the storage, the `DELETE` of the second table fails with 27000. An undone large write that stays findable fails `test_index_cursor_older_than_the_deletes`.
+
 ### Every test
 
 | test | what it holds |
@@ -18815,8 +18819,11 @@ Five checks hold how a write finds the transaction's own earlier marks (#2676). 
 | `test_two_partitions_heap` | heap control: an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows |
 | `test_two_partitions` | an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows |
 | `test_one_row_deletes_in_one_transaction` | 800 one-row DELETEs in one transaction look for their own earlier marks in steps proportional to their number |
+| `test_large_deletes_in_one_transaction` | 160 DELETEs of 100 rows in one transaction look for their own earlier marks in steps proportional to their number |
 | `test_index_cursor_older_than_the_deletes_heap` | heap control: an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh |
 | `test_index_cursor_older_than_the_deletes` | an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh |
+| `test_wide_deletes_heap` | heap control: an index cursor older than wide DELETEs of one table sees every row, and a DELETE of another table with the same row numbers takes all of its rows |
+| `test_wide_deletes` | an index cursor older than wide DELETEs of one table sees every row, and a DELETE of another table with the same row numbers takes all of its rows |
 | `test_update_of_a_row_its_function_deleted_heap` | heap control: an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row |
 | `test_update_of_a_row_its_function_deleted` | an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row |
 | `test_after_row_trigger_reads_over_six_partitions` | under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each |
