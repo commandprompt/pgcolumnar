@@ -2231,7 +2231,7 @@ pgcolumnar_relation_nontransactional_truncate(Relation rel)
 
 	/* the old rows' marks must not answer for the new rows of the same numbers (#2647) */
 	PgColumnarCidForgetMarkSeen(storageId);
-	PgColumnarForgetGoneRows(storageId);
+	PgColumnarForgetGoneRows(rel);
 
 	/*
 	 * The same stale-write-state hazard as the rewrite path above, reached the
@@ -3011,7 +3011,7 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 
 	/* no snapshot sees the row, and this session has proved it before (#2658) */
 	if (!IsolationIsSerializable() &&
-		PgColumnarRowKnownGone(PgColumnarStorageId(rel), rowNumber))
+		PgColumnarRowKnownGone(rel, rowNumber))
 	{
 		if (all_dead != NULL)
 			*all_dead = true;

@@ -196,15 +196,52 @@ arms() {
 	# snapshot of session a still sees
 	PSQL -c "CREATE TABLE bg$t (id int, v int) USING $2" >/dev/null
 	PSQL -c "DO \$\$ BEGIN FOR i IN 1..66000 LOOP INSERT INTO bg$t VALUES (i, 0); IF i % 500 = 0 THEN COMMIT; END IF; END LOOP; END \$\$" >/dev/null
-	PSQL -c "CREATE UNIQUE INDEX ON bg$t (id)" -c "BEGIN" -c "INSERT INTO bg$t SELECT g, 0 FROM generate_series(100001, 100005) g" -c "ROLLBACK" >/dev/null
+	PSQL -c "CREATE INDEX ON bg$t (id)" -c "BEGIN" -c "INSERT INTO bg$t SELECT CASE WHEN g < 401 THEN 9 ELSE 99600 + g END, 0 FROM generate_series(1, 405) g" -c "ROLLBACK" >/dev/null
 	sess_open e
-	for i in 1 2 3; do say e "bga$i$t" "SELECT count(v) FROM bg$t WHERE id > 100000; SELECT pg_current_xact_id();" >/dev/null; done
+	for i in 1 2 3; do say e "bga$i$t" "SELECT count(v) FROM bg$t WHERE id > 100000; SELECT count(v) FROM bg$t WHERE id = 9; SELECT pg_current_xact_id();" >/dev/null; done
+	R_bigcost="$(say e "bgx$t" "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT v FROM bg$t WHERE id = 9;" | sumbufs)"
+	R_bigplain="$(say e "bgy$t" "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT v FROM bg$t WHERE id = 10;" | sumbufs)"
+	echo "-- $2: 66000 row groups, buffers of a lookup of a key with 400 rolled-back rows: ${R_bigcost:-none}, another key ${R_bigplain:-none}"
 	say a "bgb$t" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM pg_class;" >/dev/null
 	PSQL -c "DELETE FROM bg$t WHERE id = 7" >/dev/null
 	R_big="$(say e "bgc$t" "SELECT 'new ' || count(v) FROM bg$t WHERE id = 7;")"
 	R_big="$R_big, $(say a "bgd$t" "SELECT 'old ' || count(v) FROM bg$t WHERE id = 7;")"
 	say a "bge$t" "COMMIT;" >/dev/null
 	PSQL -c "DROP TABLE bg$t" >/dev/null
+
+	# DROP EXTENSION and CREATE EXTENSION start the storage ids again. What the session knows
+	# of the first table's rolled-back rows must not answer for the second table, which
+	# another session fills
+	PSQL -c "CREATE DATABASE die_reuse" >/dev/null
+	R_reuse="$(PGC_DB=die_reuse PSQL -v VERBOSITY=sqlstate -v am="$2" -v fill="env PATH='$PGC_BINDIR:$PATH' psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d die_reuse -XAtq -c 'INSERT INTO b SELECT g, g FROM generate_series(1, 3000) g'" <<-'SQL'
+		SET enable_seqscan = off; SET enable_bitmapscan = off;
+		CREATE EXTENSION pgcolumnar;
+		SET pgcolumnar.enable_custom_scan = off;
+		CREATE TABLE a (id int PRIMARY KEY, v int) USING :am;
+		INSERT INTO a SELECT g, g FROM generate_series(1, 10) g;
+		SELECT :'am' = 'pgcolumnar' AS col \gset
+		\if :col
+		SELECT pgcolumnar.get_storage_id('a') AS ida \gset
+		\endif
+		BEGIN; INSERT INTO a SELECT g, g FROM generate_series(11, 5000) g; ROLLBACK;
+		SELECT count(v) FROM a WHERE id > 10 \g /dev/null
+		SELECT pg_current_xact_id() \g /dev/null
+		SELECT count(v) FROM a WHERE id > 10 \g /dev/null
+		DROP TABLE a;
+		DROP EXTENSION pgcolumnar CASCADE;
+		CREATE EXTENSION pgcolumnar;
+		CREATE TABLE b (id int PRIMARY KEY, v int) USING :am;
+		\if :col
+		SELECT CASE WHEN pgcolumnar.get_storage_id('b') = :ida THEN 'same id' ELSE 'other id' END;
+		\endif
+		\setenv FILL :fill
+		\! eval "$FILL"
+		SELECT 'missed ' || count(*) FROM generate_series(50, 3000, 50) g WHERE (SELECT v FROM b WHERE id = g) IS NULL;
+		INSERT INTO b VALUES (50, 0);
+	SQL
+	)"
+	R_reuse="$(grep -E '^(same|other|missed|ERROR)' <<<"$R_reuse" | tr -s ' \n' ' ')"
+	PSQL -c "DROP DATABASE die_reuse" >/dev/null
 
 	# a transaction that has inserted a row runs on while another session looks for it
 	# again and again, and transactions come and go. The row is in no row group yet
@@ -322,6 +359,11 @@ check "after a transaction that updated a row 400 times rolled back, a lookup of
 check "a row that another session kept looking for while its transaction ran is found after the commit" "$R_running" "during 0, after 600=6"
 check "a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit" "$R_reused" "held, first 0, second 0, after 700=7 702=8"
 check "a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it" "$R_big" "new 0, old 1"
+check "in a table of 66000 row groups, a lookup of a key with 400 rolled-back rows reads about as many buffers as a lookup of another key" \
+	"$(awk -v a="${R_bigcost:-none}" -v b="${R_bigplain:-none}" 'BEGIN { print (a + 0 > 0 && a <= b + 20) ? "yes" : "no (" a " buffers, another key " b ")" }')" "yes"
+check "premise: after DROP and CREATE EXTENSION a new table has the storage id of a dropped one" "${R_reuse%% id*}" "same"
+check "after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused" \
+	"${R_reuse#*id }" "missed 0 ERROR: 23505 "
 check "while there is always a transaction running, the entries of rolled-back versions are still marked" "$(busy)" "0, yes"
 check "after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit" "$R_again" "during 0, after 2=2"
 check "after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused" "$R_trunc" "found 8 ERROR: 23505 "
@@ -343,6 +385,10 @@ check "heap control: after a transaction that updated a row 400 times rolled bac
 check "heap control: a row that another session kept looking for while its transaction ran is found after the commit" "$R_running" "during 0, after 600=6"
 check "heap control: a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit" "$R_reused" "held, first 0, second 0, after 700=7 702=8"
 check "heap control: a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it" "$R_big" "new 0, old 1"
+check "heap control: in a table of 66000 row groups, a lookup of a key with 400 rolled-back rows reads about as many buffers as a lookup of another key" \
+	"$(awk -v a="${R_bigcost:-none}" -v b="${R_bigplain:-none}" 'BEGIN { print (a + 0 > 0 && a <= b + 20) ? "yes" : "no (" a " buffers, another key " b ")" }')" "yes"
+check "heap control: after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused" \
+	"${R_reuse#*id }" "missed 0 ERROR: 23505 "
 check "heap control: while there is always a transaction running, the entries of rolled-back versions are still marked" "$(busy)" "0, yes"
 check "heap control: after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit" "$R_again" "during 0, after 2=2"
 check "heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused" "$R_trunc" "found 8 ERROR: 23505 "

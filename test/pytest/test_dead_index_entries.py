@@ -197,12 +197,15 @@ def _arms(cluster, dsn, am):
         b.execute(f"CREATE TABLE {g} (id int, v int) USING {am}")
         b.execute(f"DO $$ BEGIN FOR i IN 1..66000 LOOP INSERT INTO {g} VALUES (i, 0); "
                   "IF i % 500 = 0 THEN COMMIT; END IF; END LOOP; END $$")
-        b.execute(f"CREATE UNIQUE INDEX ON {g} (id)")
+        b.execute(f"CREATE INDEX ON {g} (id)")
         with b.transaction(force_rollback=True):
-            b.execute(f"INSERT INTO {g} SELECT g, 0 FROM generate_series(100001, 100005) g")
+            b.execute(f"INSERT INTO {g} SELECT CASE WHEN g < 401 THEN 9 ELSE 99600 + g END, 0 "
+                      "FROM generate_series(1, 405) g")
         for _ in range(3):
             _one(b, f"SELECT count(v) FROM {g} WHERE id > 100000")
+            _one(b, f"SELECT count(v) FROM {g} WHERE id = 9")
             b.execute("SELECT pg_current_xact_id()")
+        r["many groups cost"] = (_bufs(b, g, 9), _bufs(b, g, 10))
         a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         _one(a, "SELECT count(*) FROM pg_class")
         b.execute(f"DELETE FROM {g} WHERE id = 7")
@@ -210,6 +213,7 @@ def _arms(cluster, dsn, am):
                             f"old {_one(a, f'SELECT count(v) FROM {g} WHERE id = 7')}")
         a.execute("COMMIT")
         b.execute(f"DROP TABLE {g}")
+        r["reuse"] = _reused_storage_id(dsn, am)
 
         # a transaction that has inserted a row runs on while another session looks for it
         # again and again, and transactions come and go. The row is in no row group yet
@@ -335,6 +339,43 @@ def _serializable(dsn, am):
             except psycopg.Error:
                 time.sleep(0.5)
         return query_error(str(e).splitlines()[0])
+
+
+def _reused_storage_id(dsn, am):
+    """-> (the ids are the same, what the session finds in the second table). DROP EXTENSION
+    and CREATE EXTENSION start the storage ids again. What the session knows of the first
+    table's rolled-back rows must not answer for the second, which another session fills."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("CREATE DATABASE die_reuse_py")
+    ids = []
+    with psycopg.connect(dsn, dbname="die_reuse_py", autocommit=True) as conn:
+        for t in ("a", "b"):
+            conn.execute("DROP TABLE IF EXISTS a")
+            conn.execute("DROP EXTENSION IF EXISTS pgcolumnar CASCADE")
+            conn.execute("CREATE EXTENSION pgcolumnar")
+            for sql in VIA:
+                conn.execute(sql)
+            conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+            if am == "pgcolumnar":
+                ids.append(_one(conn, f"SELECT pgcolumnar.get_storage_id('{t}')"))
+            if t == "a":
+                conn.execute("INSERT INTO a SELECT g, g FROM generate_series(1, 10) g")
+                with conn.transaction(force_rollback=True):
+                    conn.execute("INSERT INTO a SELECT g, g FROM generate_series(11, 5000) g")
+                for _ in range(2):
+                    _one(conn, "SELECT count(v) FROM a WHERE id > 10")
+                    conn.execute("SELECT pg_current_xact_id()")
+        with psycopg.connect(dsn, dbname="die_reuse_py", autocommit=True) as other:
+            other.execute("INSERT INTO b SELECT g, g FROM generate_series(1, 3000) g")
+        got = f"missed {_one(conn, 'SELECT count(*) FROM generate_series(50, 3000, 50) g WHERE (SELECT v FROM b WHERE id = g) IS NULL')}"
+        try:
+            conn.execute("INSERT INTO b VALUES (50, 0)")
+            got += " duplicate accepted"
+        except psycopg.Error as exc:
+            got += f" ERROR: {exc.sqlstate}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("DROP DATABASE die_reuse_py")
+    return "same" if ids and ids[0] == ids[1] else "other", got
 
 
 @pytest.fixture(scope="module")
@@ -571,3 +612,30 @@ def test_old_snapshot_and_many_row_groups(die, expect):
 def test_heap_old_snapshot_and_many_row_groups(die, expect):
     expect.text(die["heap"]["many groups"], "new 0, old 1",
                 "heap control: a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it")
+
+
+def test_cost_with_many_row_groups(die, expect):
+    bufs, plain = die["pgcolumnar"]["many groups cost"]
+    expect.text("yes" if bufs <= plain + 20 else f"no ({bufs} buffers, another key {plain})", "yes",
+                "in a table of 66000 row groups, a lookup of a key with 400 rolled-back rows reads about as many buffers as a lookup of another key")
+
+
+def test_reused_storage_id(die, expect):
+    expect.text(die["pgcolumnar"]["reuse"][1], "missed 0 ERROR: 23505",
+                "after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused")
+
+
+def test_heap_cost_with_many_row_groups(die, expect):
+    bufs, plain = die["heap"]["many groups cost"]
+    expect.text("yes" if bufs <= plain + 20 else f"no ({bufs} buffers, another key {plain})", "yes",
+                "heap control: in a table of 66000 row groups, a lookup of a key with 400 rolled-back rows reads about as many buffers as a lookup of another key")
+
+
+def test_heap_reused_storage_id(die, expect):
+    expect.text(die["heap"]["reuse"][1], "missed 0 ERROR: 23505",
+                "heap control: after DROP and CREATE EXTENSION a session finds the rows of a new table through the index, and a duplicate key is refused")
+
+
+def test_the_storage_id_is_reused(die, expect):
+    expect.text(die["pgcolumnar"]["reuse"][0], "same",
+                "premise: after DROP and CREATE EXTENSION a new table has the storage id of a dropped one")

@@ -890,13 +890,11 @@ true until the next version shipped.
   transaction can see that version, an index scan now marks the entry, as on heap, and
   later scans skip it. After 3,000 updates of one row, an update took 25 ms and now
   takes 0.4 ms. A read of the row by its key took 19 ms and now takes 0.2 ms. A btree
-  index also reuses the space of the marked entries. An entry whose row group `VACUUM`
-  has already removed stays until `REINDEX`.
+  index also reuses the space of the marked entries.
 - Many one-row `DELETE` or `UPDATE` statements in one transaction no longer get slower
   with each one (#2651). Each passed over every version of the row group's delete marks
   that the transaction had written, and over the whole mask, several times. 8,000
   one-row `DELETE`s in a table of 150,000 rows took 31 s and now take about 3 s.
-  index also reuses the space of the marked entries.
 - A lookup is no longer slow for good after a transaction that updated its row many
   times rolls back (#2658). The index entries of the undone versions stayed until
   `REINDEX`, and every lookup of the key read the catalog for each one. After 800 undone

@@ -6488,7 +6488,7 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	if (!judged)
 		rg = PgColumnarFindRowGroup(storageId, rowNumber, SnapshotSelf);
 	if (rg == NULL)
-		gone = PgColumnarRowGone(storageId, rowNumber, horizon);
+		gone = PgColumnarRowGone(rel, rowNumber, horizon);
 	else
 	{
 		char	   *mask = NULL;

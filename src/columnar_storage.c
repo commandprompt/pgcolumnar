@@ -489,6 +489,9 @@ PgColumnarNewestDeadHorizon(void)
  * no writer is left that could add its group. The groups are read once and their
  * ranges kept, so the next such number needs no catalog read. An index cannot
  * always drop the entry: a posting list is marked only when all its rows are dead.
+ *
+ * The table's file is in the key, because DROP EXTENSION and CREATE EXTENSION start
+ * the storage ids again and a new table can get the id of a dropped one (#2595).
  */
 typedef struct RowLimit
 {
@@ -505,6 +508,7 @@ typedef struct RowRange
 typedef struct GoneRows
 {
 	uint64		storageId;		/* 0: free */
+	RelFileLocator locator;		/* the table's file */
 	RowLimit	settled;
 	RowLimit	waiting;
 	RowLimit	later;
@@ -514,17 +518,20 @@ typedef struct GoneRows
 	int			nheld;
 } GoneRows;
 
-#define GONE_ROWS_MAX_RANGES	16384	/* a longer list is not kept */
+/* a longer list is not kept: 16 MB, for a million row groups with gaps between them */
+#define GONE_ROWS_MAX_RANGES	(16 * 1024 * 1024 / (int) sizeof(RowRange))
 
 static GoneRows goneRows[16];
 
 static GoneRows *
-gone_rows_find(uint64 storageId)
+gone_rows_find(Relation rel)
 {
+	uint64		storageId = PgColumnarStorageId(rel);
 	int			i;
 
 	for (i = 0; i < lengthof(goneRows); i++)
-		if (goneRows[i].storageId == storageId)
+		if (goneRows[i].storageId == storageId &&
+			COLUMNAR_LOCATOR_EQUALS(goneRows[i].locator, COLUMNAR_REL_LOCATOR(rel)))
 			return &goneRows[i];
 	return NULL;
 }
@@ -570,9 +577,9 @@ row_range_cmp(const void *a, const void *b)
  *		Has this session already proved that the row is gone for every snapshot?
  */
 bool
-PgColumnarRowKnownGone(uint64 storageId, uint64 rowNumber)
+PgColumnarRowKnownGone(Relation rel, uint64 rowNumber)
 {
-	GoneRows   *g = gone_rows_find(storageId);
+	GoneRows   *g = gone_rows_find(rel);
 
 	return g != NULL && rowNumber <= g->knownTo &&
 		!row_ranges_hold(g->held, g->nheld, rowNumber);
@@ -589,12 +596,13 @@ PgColumnarRowKnownGone(uint64 storageId, uint64 rowNumber)
  * The caller's memory context takes the lists.
  */
 bool
-PgColumnarRowGone(uint64 storageId, uint64 rowNumber, Snapshot horizon)
+PgColumnarRowGone(Relation rel, uint64 rowNumber, Snapshot horizon)
 {
 	static int	nextGoneRows = 0;
+	uint64		storageId = PgColumnarStorageId(rel);
 	FullTransactionId reached = pgcolumnar_widen_snapshot_xmin(horizon->xmin);
 	FullTransactionId next = ReadNextFullTransactionId();
-	GoneRows   *g = gone_rows_find(storageId);
+	GoneRows   *g = gone_rows_find(rel);
 	List	   *lists[2];
 	RowRange   *r;
 	int			n = 0;
@@ -608,6 +616,7 @@ PgColumnarRowGone(uint64 storageId, uint64 rowNumber, Snapshot horizon)
 		nextGoneRows = (nextGoneRows + 1) % lengthof(goneRows);
 		gone_rows_reset(g);
 		g->storageId = storageId;
+		g->locator = COLUMNAR_REL_LOCATOR(rel);
 	}
 	while (g->waiting.rowNumber > 0 &&
 		   FullTransactionIdPrecedesOrEquals(g->waiting.xid, reached))
@@ -639,7 +648,8 @@ PgColumnarRowGone(uint64 storageId, uint64 rowNumber, Snapshot horizon)
 
 	lists[0] = PgColumnarReadRowGroupList(storageId, horizon);
 	lists[1] = PgColumnarReadRowGroupList(storageId, SnapshotSelf);
-	r = palloc(sizeof(RowRange) * Max(list_length(lists[0]) + list_length(lists[1]), 1));
+	r = MemoryContextAllocHuge(CurrentMemoryContext, sizeof(RowRange) *
+							   Max(list_length(lists[0]) + list_length(lists[1]), 1));
 	for (i = 0; i < lengthof(lists); i++)
 		foreach(lc, lists[i])
 		{
@@ -680,9 +690,9 @@ PgColumnarRowGone(uint64 storageId, uint64 rowNumber, Snapshot horizon)
  *		transaction that made the storage does this, so no other session knows it.
  */
 void
-PgColumnarForgetGoneRows(uint64 storageId)
+PgColumnarForgetGoneRows(Relation rel)
 {
-	GoneRows   *g = gone_rows_find(storageId);
+	GoneRows   *g = gone_rows_find(rel);
 
 	if (g != NULL)
 		gone_rows_reset(g);
