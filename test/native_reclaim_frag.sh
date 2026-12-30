@@ -183,4 +183,23 @@ check "it joins its ranges with those that the same transaction freed before, on
 check "coalesce off: compact_rewrite records a range for each row group" \
 	"$(rewrite off 300 "id % 8 = 0" "id % 8 = 4")" "150/150/150 150/150/300 0 gaps of 0 bytes, 900 rows"
 
+# EVERY COMMAND THAT RETIRES GROUPS RECORDS THEIR SPACE (#2665). Each one makes the call
+# itself, so a missed call loses the space without a word. The arms above hold compact and
+# compact_rewrite, and native_reclaim.sh holds recluster. Here, 30 groups of 100 rows:
+retire() {	# retire OPTIONS CALL -> "groups retired, their bytes in whole pages|bytes recorded"
+	local was got
+	psql_run "DROP TABLE IF EXISTS n; CREATE TABLE n (id int, ts timestamptz) USING pgcolumnar WITH (autovacuum_enabled = false);
+		SELECT pgcolumnar.set_options('n', $1);" >/dev/null 2>&1
+	psql_run "DO \$\$ BEGIN FOR i IN 0..29 LOOP INSERT INTO n SELECT i * 100 + k, now() - interval '10 days' FROM generate_series(1, 100) k; END LOOP; END \$\$;" >/dev/null 2>&1
+	was="$(q "SELECT sum(ceil(byte_length / p.pg) * p.pg) FROM pgcolumnar.row_group, (SELECT current_setting('block_size')::numeric - 24 AS pg) p
+	          WHERE storage_id = pgcolumnar.get_storage_id('n');")"
+	got="$(q "SELECT $2;")"
+	echo "$got retired, $(q "SELECT CASE WHEN sum(byte_length) = $was THEN 'all their space' ELSE coalesce(sum(byte_length), 0) || ' of $was bytes' END
+	                         FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('n');")"
+}
+check "merge_small_groups records the space of every row group it retires" \
+	"$(retire "stripe_row_limit => 1000" "pgcolumnar.merge_small_groups('n')")" "30 retired, all their space"
+check "expire records the space of every row group it retires" \
+	"$(retire "ttl_column => 'ts', ttl_interval => '1 day'" "pgcolumnar.expire('n')")" "30 retired, all their space"
+
 pgc_summary

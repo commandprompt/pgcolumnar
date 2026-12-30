@@ -1866,6 +1866,16 @@ PgColumnarBufferedRowByNumber(Relation rel, uint64 rowNumber, Snapshot snapshot,
 	return false;
 }
 
+/* rowNumber is in ws and in no row group: a kept buffer (#1360) is on disk too */
+static bool
+write_state_only_holds(PgColumnarWriteState *ws, uint64 rowNumber)
+{
+	return ws->haveReservation &&
+		ws->flushedUnder == InvalidSubTransactionId &&
+		rowNumber >= ws->stripeFirstRowNumber &&
+		rowNumber < ws->stripeFirstRowNumber + ws->stripeRowCount;
+}
+
 /*
  * PgColumnarRowIsBuffered
  *		True when rowNumber is still in an unflushed write buffer of rel, so no
@@ -1882,11 +1892,24 @@ PgColumnarRowIsBuffered(Relation rel, uint64 rowNumber)
 	{
 		PgColumnarWriteState *ws = (PgColumnarWriteState *) lfirst(lc);
 
-		if (ws->relid != relid || !ws->haveReservation ||
-			ws->flushedUnder != InvalidSubTransactionId)
-			continue;
-		if (rowNumber >= ws->stripeFirstRowNumber &&
-			rowNumber < ws->stripeFirstRowNumber + ws->stripeRowCount)
+		if (ws->relid == relid && write_state_only_holds(ws, rowNumber))
+			return true;
+	}
+
+	return false;
+}
+
+/* the same question, for a caller that knows the storage and not the relation */
+bool
+PgColumnarStorageRowIsBuffered(uint64 storageId, uint64 rowNumber)
+{
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarWriteStates)
+	{
+		PgColumnarWriteState *ws = (PgColumnarWriteState *) lfirst(lc);
+
+		if (ws->storageId == storageId && write_state_only_holds(ws, rowNumber))
 			return true;
 	}
 

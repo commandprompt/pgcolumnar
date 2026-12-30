@@ -151,6 +151,61 @@ def _one_rows(dsn, table, rows):
     return update, select, "yes" if held == 1 else "no"
 
 
+def _after_row(dsn, am):
+    """An AFTER ROW trigger gets the new row by its address when the statement ends, and no
+    row group holds it yet (#2675). -> (the row_group tuples an INSERT and an UPDATE of 300
+    rows read, how many rows the trigger got and a sum of their values). The function runs
+    no query, because the end of a query writes the buffer out."""
+    t, reads, got = f"ugs_trg_{am}", [], []
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("""CREATE OR REPLACE FUNCTION ugs_sum() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x text; BEGIN
+            x := set_config('ugs.n', (current_setting('ugs.n')::int + 1)::text, false);
+            x := set_config('ugs.v', (current_setting('ugs.v')::bigint + NEW.v
+                    + CASE WHEN TG_OP = 'UPDATE' THEN 1000 * OLD.v ELSE 0 END)::text, false);
+            RETURN NULL; END $$""")
+        conn.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
+        conn.execute(f"SET pgcolumnar.stripe_row_limit = {GROUP}")
+        conn.execute(f"INSERT INTO {t} SELECT g, 1 FROM generate_series(1, {LARGE}) g")
+        conn.execute(f"CREATE TRIGGER t AFTER INSERT OR UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION ugs_sum()")
+        for sql in (f"INSERT INTO {t} SELECT 0, g FROM generate_series(1, 300) g",
+                    f"UPDATE {t} SET v = v + 1 WHERE id = 0"):
+            conn.execute("SET ugs.n = 0")
+            conn.execute("SET ugs.v = 0")
+            with conn.transaction():
+                before = conn.execute(WORK).fetchone()[0]
+                conn.execute(sql)
+                reads.append(int(conn.execute(WORK).fetchone()[0] - before))
+            got.append("{}/{}".format(*conn.execute(
+                "SELECT current_setting('ugs.n'), current_setting('ugs.v')").fetchone()))
+        conn.execute(f"DROP TABLE {t}")
+        conn.execute("DROP FUNCTION ugs_sum()")
+    return reads, " ".join(got)
+
+
+def _two_parts(dsn, am):
+    """Every table numbers its rows from 1, and each later row group starts at a multiple of 291.
+    The first partition's new rows, from 2328, are in the write buffer while the second
+    one's old rows are fetched. A statement finds the first eight groups one at a time. It
+    needs the whole list for the ninth, which starts at row 2328 too. -> the rows
+    of each partition, and how many are changed, or the error."""
+    t = f"ugs_two_{am}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (p int, id int, v int) PARTITION BY LIST (p)")
+        for p in (1, 2):
+            conn.execute(f"CREATE TABLE {t}_{p} PARTITION OF {t} FOR VALUES IN ({p}) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT 1, g, 0 FROM generate_series(1, 2327) g")
+        for i in range(20):
+            conn.execute(f"INSERT INTO {t} SELECT 2, {i} * 10 + k, 0 FROM generate_series(1, 10) k")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        try:
+            conn.execute(f"UPDATE {t} SET v = id")
+        except psycopg.Error as exc:
+            return exc.sqlstate
+        got = conn.execute(f"SELECT count(*), count(*) FILTER (WHERE v = id) FROM {t} GROUP BY p ORDER BY p").fetchall()
+        conn.execute(f"DROP TABLE {t}")
+    return " ".join("{}/{}".format(*g) for g in got)
+
+
 def _same_work(small, large):
     return "same" if small > 0 and small == large else f"16 groups: {small}, 64 groups: {large}"
 
@@ -322,6 +377,8 @@ def ugs(pgc_cluster):
     r["reuse"] = _reused_storage_id(dsn)
     r["steps 256"], r["steps 1024"] = _steps(dsn, 256), _steps(dsn, 1024)
     r["reverse"] = {am: _reverse(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["after row"] = {am: _after_row(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["two parts"] = {am: _two_parts(dsn, am) for am in ("heap", "pgcolumnar")}
     r["crashes"] = _logcount(pgc_cluster, "terminated by signal") - crashes
     yield r
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -445,3 +502,29 @@ def test_rows_met_in_reverse_order(ugs, expect):
 
 def test_no_backend_crashed_in_the_scaling_scenarios(ugs, expect):
     expect.num(ugs["crashes"], 0, "no backend terminated by signal during the scenarios")
+
+
+def test_after_row_trigger_reads(ugs, expect):
+    ins, upd = ugs["after row"]["pgcolumnar"][0]
+    expect.text("yes" if ins < 300 and upd < 300 else f"no ({ins}, {upd})", "yes",
+                "under an AFTER ROW trigger, an INSERT and an UPDATE of 300 rows each read fewer than 300 row-group catalog rows with 64 groups")
+
+
+def test_after_row_trigger_values_heap(ugs, expect):
+    expect.text(ugs["after row"]["heap"][1], "300/45150 300/45195450",
+                "heap control: an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote")
+
+
+def test_after_row_trigger_values(ugs, expect):
+    expect.text(ugs["after row"]["pgcolumnar"][1], "300/45150 300/45195450",
+                "an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote")
+
+
+def test_two_partitions_heap(ugs, expect):
+    expect.text(ugs["two parts"]["heap"], "2327/2327 200/200",
+                "heap control: an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows")
+
+
+def test_two_partitions(ugs, expect):
+    expect.text(ugs["two parts"]["pgcolumnar"], "2327/2327 200/200",
+                "an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows")
