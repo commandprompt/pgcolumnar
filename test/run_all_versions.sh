@@ -820,6 +820,30 @@ runs_alone() {
 	esac
 }
 
+# The order in which the parallel batch STARTS the suites: the slowest first, then the
+# rest in the registry's order. Reports keep the registry's order.
+#
+# A long suite that starts late holds the whole major up. Measured on 2026-12-29 with
+# PGC_JOBS=12, PG 17 and 18: row_lock_pin took 468 s, started about 470 s in, and ran on
+# alone after every other suite had ended.
+#
+# These are the suites that took 100 s or more there, slowest first. The list only saves
+# time: a suite that is missing from it still runs, and a name that is not registered is
+# ignored. So it needs a new measurement now and then, not one for each new suite.
+pgc_dispatch_order() {	# pgc_dispatch_order SUITE... -> the same names, one per line
+	local slow="row_lock_pin objstore_sts_renewal native_rewrite_conc row_locking_conc
+		unique_lock_table parallel_copy rc_follow statement_self_visibility
+		harness_selftest objstore_sink_write vector_agg_rescan_memory index_only
+		fuzz_parquet parquet_export_codecs large_values"
+	local s
+	for s in $slow; do
+		case " $* " in *" $s "*) echo "$s" ;; esac
+	done
+	for s in "$@"; do
+		case " $(echo $slow) " in *" $s "*) ;; *) echo "$s" ;; esac
+	done
+}
+
 # How many majors were actually built and run. A matrix that ran nothing is not
 # a matrix that passed, and until #418 it said "ALL VERSIONS PASSED" and exited
 # 0 when every configured pg_config was missing. See the summary block.
@@ -944,7 +968,7 @@ pgc_stamp_log() {	# pgc_stamp_log LOGFILE FINGERPRINT
 	verfail=0
 	results=""
 	maxjobs="${PGC_JOBS:-6}"
-	for s in "${SUITES[@]}"; do
+	for s in $(pgc_dispatch_order "${SUITES[@]}"); do
 		if runs_alone "$s"; then
 			continue
 		fi

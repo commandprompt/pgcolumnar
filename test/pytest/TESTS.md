@@ -2156,6 +2156,21 @@ through the runner's own `runs_alone`. A premise requires the detector to find
 `objstore_module` and `objstore_stash_recovery`, so a detector that finds nothing
 cannot pass vacuously.
 
+### `test_the_slowest_suites_start_first`
+
+The parallel batch started its suites in the registry's order, so a long suite late in the
+alphabet held the whole major up. Measured on 2026-12-29 with `PGC_JOBS=12` on PG 17 and
+18: `row_lock_pin` took 468 seconds, started about 470 seconds in, and ran on alone after
+every other suite had ended.
+
+Drives the runner's own `pgc_dispatch_order` over what `--list-suites` prints. The order
+must hold every registered suite exactly once, start with the two slowest, leave the rest
+as registered, and not start a slow suite that is not registered. It also reads the
+parallel batch, because an order that the batch does not use changes nothing.
+
+Removal proof: on the runner without the function, it fails at the first check with
+`got 'False' want 'True'`.
+
 ## 15. test_harness_deps.py: the harness must self-test without a database
 
 `conftest.py` imported psycopg at module scope, and conftest is imported before
