@@ -2229,6 +2229,9 @@ pgcolumnar_relation_nontransactional_truncate(Relation rel)
 	}
 	list_free(projs);
 
+	/* the old rows' marks must not answer for the new rows of the same numbers (#2647) */
+	PgColumnarCidForgetMarkSeen(storageId);
+
 	/*
 	 * The same stale-write-state hazard as the rewrite path above, reached the
 	 * other way: ExecuteTruncateGuts calls heap_truncate_one_rel, and so this

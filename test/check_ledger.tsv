@@ -2416,6 +2416,7 @@ dead_index_entries	dead_index_entries	a session that has read a row group's dele
 dead_index_entries	dead_index_entries	a snapshot older than the updates still finds its version through the index	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll judges by the latest snapshot, not the oldest xmin
 dead_index_entries	dead_index_entries	after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key	15;16;17;18;19	2026-12-30	an index fetch never reports a row dead to everyone, so no entry is marked
 dead_index_entries	dead_index_entries	after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index	15;16;17;18;19	2026-12-30	an aborted subtransaction's delete marks stay in the hash of own marks
+dead_index_entries	dead_index_entries	after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused	15;16;17;18;19	2026-12-30	an in-place TRUNCATE leaves the old rows' delete marks in the hash of own marks, and they answer for the new rows (#2647)
 dead_index_entries	dead_index_entries	after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key	15;16;17;18;19	2026-12-30	an index fetch asks the catalog about a row this transaction deleted itself
 dead_index_entries	dead_index_entries	heap control: a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: a cursor opened before a transaction updated the row still finds the first version through the index	15;16;17;18;19	never	-
@@ -2426,6 +2427,7 @@ dead_index_entries	dead_index_entries	heap control: a session that has read a ro
 dead_index_entries	dead_index_entries	heap control: a snapshot older than the updates still finds its version through the index	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	no backend was terminated by a signal	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll reads the catalog at SERIALIZABLE (an assertion build)

@@ -170,6 +170,13 @@ arms() {
 	read -r R_ownold R_ownnew R_owntouched R_ownplain R_ownundone <<<"$R_own"
 	echo "-- $2: one transaction, 300 updates: $R_own"
 
+	# TRUNCATE empties a table that this transaction created in place, and columnar starts
+	# its row numbers again. The marks of the old rows must not answer for the new ones
+	R_trunc="$(PSQL -v VERBOSITY=sqlstate -c "$VIA" -c "BEGIN" -c "CREATE TABLE tr$t (id int PRIMARY KEY, v int) USING $2" \
+		-c "INSERT INTO tr$t SELECT g, 0 FROM generate_series(1, 20) g" -c "DELETE FROM tr$t WHERE id <= 5" -c "TRUNCATE tr$t" \
+		-c "INSERT INTO tr$t SELECT g, 1 FROM generate_series(1, 20) g" -c "SELECT 'found ' || count(v) FROM tr$t WHERE id BETWEEN 1 AND 8" \
+		-c "INSERT INTO tr$t VALUES (3, 9)" -c "ROLLBACK" 2>&1 | grep -oE 'found .*|ERROR: .*' | tr -s ' \n' ' ')"
+
 	# deleted rows that an older snapshot keeps: each scan asks about every one again
 	seen="SELECT count(v) FROM $t WHERE id BETWEEN 1001 AND 3000"
 	# the keys are spread over 20 row groups, more than a session keeps the marks of
@@ -213,6 +220,7 @@ check "after one transaction updated a row 300 times, its own lookup of the key 
 	"$R_ownnew, $(ownlookup)" "7=300, yes"
 check "a cursor opened before a transaction updated the row still finds the first version through the index" "$R_ownold" "7=0"
 check "after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index" "$R_ownundone" "7=300,8=0"
+check "after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused" "$R_trunc" "found 8 ERROR: 23505 "
 
 arms dh heap
 check "heap control: after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key" \
@@ -226,6 +234,7 @@ check "heap control: after one transaction updated a row 300 times, its own look
 	"$R_ownnew, $(ownlookup)" "7=300, yes"
 check "heap control: a cursor opened before a transaction updated the row still finds the first version through the index" "$R_ownold" "7=0"
 check "heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index" "$R_ownundone" "7=300,8=0"
+check "heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused" "$R_trunc" "found 8 ERROR: 23505 "
 
 check "heap control: a lookup in a temporary table leaves another session's uncommitted rows alone" "$R_temp" "temporary table 0, 190 rows"
 
