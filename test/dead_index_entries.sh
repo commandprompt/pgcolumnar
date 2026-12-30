@@ -151,6 +151,25 @@ arms() {
 	say c "tb$t" "COMMIT;" >/dev/null
 	R_temp="temporary table $(tail -1 "$W/tt.$t"), $(q "SELECT count(*) FROM $t") rows"
 
+	# one transaction updates a row many times (#2647). Its old versions are not dead to
+	# others, so no entry is marked, but the transaction knows its own delete marks
+	fresh "$t" "$2"
+	R_own="$(PSQL -c "$VIA" -c "BEGIN" -c "DECLARE c CURSOR FOR SELECT id || '=' || v FROM $t WHERE id = 7" \
+		-c "DO \$\$ BEGIN FOR i IN 1..300 LOOP UPDATE $t SET v = v + 1 WHERE id = 7; END LOOP; END \$\$" \
+		-c "SELECT 'old'" -c "FETCH ALL FROM c" \
+		-c "SELECT 'new'" -c "SELECT id || '=' || v FROM $t WHERE id = 7" \
+		-c "SELECT 'touched'" -c "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT v FROM $t WHERE id = 7" \
+		-c "SELECT 'plain'" -c "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT v FROM $t WHERE id = 8" \
+		-c "SAVEPOINT s" -c "UPDATE $t SET v = v + 1 WHERE id IN (7, 8)" -c "UPDATE $t SET v = v + 1 WHERE id IN (7, 8)" \
+		-c "SELECT count(v) FROM $t WHERE id = 7" -c "ROLLBACK TO s" \
+		-c "SELECT 'undone'" -c "SELECT id || '=' || v FROM $t WHERE id IN (7, 8) ORDER BY id" -c "ROLLBACK" \
+		| awk '/^(old|new|touched|plain|undone)/ { w = $1; sub(/[|].*/, "", w); d = 0; next }
+		       /^[0-9]+=/ { v[w] = v[w] (v[w] == "" ? "" : ",") $0 }
+		       /Buffers: shared/ && !d { n = 0; for (i = 1; i <= NF; i++) if ($i ~ /^(hit|read)=/) { split($i, a, "="); n += a[2] } v[w] = n; d = 1 }
+		       END { split("old new touched plain undone", k); for (i = 1; i <= 5; i++) printf "%s ", (v[k[i]] == "" ? "none" : v[k[i]]) }')"
+	read -r R_ownold R_ownnew R_owntouched R_ownplain R_ownundone <<<"$R_own"
+	echo "-- $2: one transaction, 300 updates: $R_own"
+
 	# deleted rows that an older snapshot keeps: each scan asks about every one again
 	seen="SELECT count(v) FROM $t WHERE id BETWEEN 1001 AND 3000"
 	# the keys are spread over 20 row groups, more than a session keeps the marks of
@@ -172,6 +191,11 @@ cheap() {
 		|| echo "no (${R_touched:-none} buffers, another key ${R_plain:-none})"
 }
 
+ownlookup() {
+	[ "${R_ownplain:-none}" != none ] && [ "${R_owntouched:-none}" != none ] && [ "$R_owntouched" -le $((R_ownplain + 20)) ] && echo yes \
+		|| echo "no (${R_owntouched:-none} buffers, another key ${R_ownplain:-none})"
+}
+
 arms dc pgcolumnar
 check "premise: the lookup goes through the index" \
 	"$(PSQL -c "$VIA" -c "EXPLAIN (COSTS OFF) SELECT v FROM dc WHERE id = 7" | grep -c 'Index Scan using dc_pkey')" "1"
@@ -185,6 +209,10 @@ check "a session that has read a row group's delete marks also marks the entries
 check "a scan over 1500 deleted rows in 20 row groups that an older snapshot still sees reads fewer than 12000 buffers" \
 	"$R_scan, $([ -n "$R_scanbufs" ] && [ "$R_scanbufs" -lt 12000 ] && echo yes || echo "no (${R_scanbufs:-none} buffers)")" "500 and 2000 rows, yes"
 check "a lookup in a temporary table leaves another session's uncommitted rows alone" "$R_temp" "temporary table 0, 190 rows"
+check "after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key" \
+	"$R_ownnew, $(ownlookup)" "7=300, yes"
+check "a cursor opened before a transaction updated the row still finds the first version through the index" "$R_ownold" "7=0"
+check "after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index" "$R_ownundone" "7=300,8=0"
 
 arms dh heap
 check "heap control: after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key" \
@@ -194,6 +222,10 @@ check "heap control: a snapshot older than the updates still finds its version t
 check "heap control: a row is found through the index after a DELETE that looked for it rolled back" "$R_back" "9=0"
 check "heap control: a row that another session looked for before it was committed is found after the commit" "$R_new" "before no row, after 500=5"
 check "heap control: a session that has read a row group's delete marks also marks the entries of rows deleted later" "$(later)" "yes"
+check "heap control: after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key" \
+	"$R_ownnew, $(ownlookup)" "7=300, yes"
+check "heap control: a cursor opened before a transaction updated the row still finds the first version through the index" "$R_ownold" "7=0"
+check "heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index" "$R_ownundone" "7=300,8=0"
 
 check "heap control: a lookup in a temporary table leaves another session's uncommitted rows alone" "$R_temp" "temporary table 0, 190 rows"
 

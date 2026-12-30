@@ -2962,7 +2962,23 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	{
 		snapshot->xmin = snapshot->xmax = InvalidTransactionId;
 		snapshot->speculativeToken = 0;
+	}
 
+	/*
+	 * A row whose delete mark this transaction has flushed is gone for every
+	 * snapshot that sees the mark, and the registry answers that from memory. A
+	 * row that one transaction updates many times leaves an index entry for each
+	 * old version, and a version is a row group of its own when every UPDATE is
+	 * a statement. So each lookup of the key read the catalog twice for every old
+	 * version. It comes before the buffer's check below, which walks a buffer
+	 * for every subtransaction that has marked rows. The row is not dead to other
+	 * transactions, so all_dead stays false.
+	 */
+	if (PgColumnarCidMarkSeen(PgColumnarStorageId(rel), rowNumber, snapshot))
+		return false;
+
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
+	{
 		/*
 		 * A row this transaction has marked deleted, with the mark still in its
 		 * buffer, needs no catalog read (#2589): it is gone, and nobody else is

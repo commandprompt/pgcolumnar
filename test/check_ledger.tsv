@@ -2407,6 +2407,7 @@ cursor_table_in_use	cursor_table_in_use	premise: sqlstate_of reports an error's 
 cursor_table_in_use	cursor_table_in_use	ungrouped aggregate: a cursor fetched, closed and committed leaves no relcache reference leak warning	15;16;17;18;19	2026-12-02	M5 both End callbacks never close the held relation, which leaks the relcache reference (jdatcmd V3, review of #2321)
 cursor_table_in_use	cursor_table_in_use	ungrouped aggregate: a cursor still open at COMMIT leaves no relcache reference leak warning	15;16;17;18;19	2026-12-02	M5 both End callbacks never close the held relation, which leaks the relcache reference (jdatcmd V3, review of #2321)
 dead_index_entries	dead_index_entries	a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll reads the catalog at SERIALIZABLE (an assertion build)
+dead_index_entries	dead_index_entries	a cursor opened before a transaction updated the row still finds the first version through the index	15;16;17;18;19	2026-12-30	a delete mark of this transaction hides its row from a snapshot older than the mark's command
 dead_index_entries	dead_index_entries	a lookup in a temporary table leaves another session's uncommitted rows alone	15;16;17;18;19	2026-12-30	the horizon of a temporary table is not limited to RecentXmin
 dead_index_entries	dead_index_entries	a row is found through the index after a DELETE that looked for it rolled back	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll judges by the latest snapshot, not the oldest xmin
 dead_index_entries	dead_index_entries	a row that another session looked for before it was committed is found after the commit	15;16;17;18;19	2026-12-30	a row whose group the horizon does not see is called dead
@@ -2414,13 +2415,18 @@ dead_index_entries	dead_index_entries	a scan over 1500 deleted rows in 20 row gr
 dead_index_entries	dead_index_entries	a session that has read a row group's delete marks also marks the entries of rows deleted later	15;16;17;18;19	2026-12-30	kept marks are never read again at a newer horizon
 dead_index_entries	dead_index_entries	a snapshot older than the updates still finds its version through the index	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll judges by the latest snapshot, not the oldest xmin
 dead_index_entries	dead_index_entries	after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key	15;16;17;18;19	2026-12-30	an index fetch never reports a row dead to everyone, so no entry is marked
+dead_index_entries	dead_index_entries	after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index	15;16;17;18;19	2026-12-30	an aborted subtransaction's delete marks stay in the hash of own marks
+dead_index_entries	dead_index_entries	after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key	15;16;17;18;19	2026-12-30	an index fetch asks the catalog about a row this transaction deleted itself
 dead_index_entries	dead_index_entries	heap control: a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: a cursor opened before a transaction updated the row still finds the first version through the index	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: a lookup in a temporary table leaves another session's uncommitted rows alone	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: a row is found through the index after a DELETE that looked for it rolled back	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: a row that another session looked for before it was committed is found after the commit	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: a session that has read a row group's delete marks also marks the entries of rows deleted later	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: a snapshot older than the updates still finds its version through the index	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	no backend was terminated by a signal	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll reads the catalog at SERIALIZABLE (an assertion build)
 dead_index_entries	dead_index_entries	premise: the lookup goes through the index	15;16;17;18;19	never	-

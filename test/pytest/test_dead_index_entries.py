@@ -157,6 +157,21 @@ def _arms(cluster, dsn, am):
         a.execute("COMMIT")
         r["temp"] = f"temporary table {found}, {_one(b, f'SELECT count(*) FROM {t}')} rows"
 
+        # one transaction updates a row many times (#2647): its old versions are not dead
+        # to others, so no entry is marked, but it knows its own delete marks
+        _fresh(b, t, am)
+        with b.transaction(force_rollback=True):
+            b.execute(f"DECLARE c CURSOR FOR SELECT id || '=' || v FROM {t} WHERE id = 7")
+            b.execute(f"DO $$ BEGIN FOR i IN 1..300 LOOP UPDATE {t} SET v = v + 1 WHERE id = 7; END LOOP; END $$")
+            r["own old"] = ",".join(x[0] for x in b.execute("FETCH ALL FROM c"))
+            r["own"] = (_look(b, t, 7), _bufs(b, t, 7), _bufs(b, t, 8))
+            b.execute("SAVEPOINT s")
+            for _ in range(2):
+                b.execute(f"UPDATE {t} SET v = v + 1 WHERE id IN (7, 8)")
+            _look(b, t, 7)
+            b.execute("ROLLBACK TO s")
+            r["own undone"] = f"{_look(b, t, 7)},{_look(b, t, 8)}"
+
         # the keys are spread over 20 row groups, more than a session keeps the marks of
         for i in range(20):
             b.execute(f"INSERT INTO {t} SELECT g, 1 FROM generate_series({1001 + i}, 3000, 20) g")
@@ -316,6 +331,40 @@ def test_heap_serializable_lookup(die, expect):
 def test_heap_temp_table_lookup(die, expect):
     expect.text(die["heap"]["temp"], "temporary table 0, 190 rows",
                 "heap control: a lookup in a temporary table leaves another session's uncommitted rows alone")
+
+def _own(r):
+    seen, touched, plain = r["own"]
+    return f"{seen}, " + ("yes" if touched <= plain + 20 else f"no ({touched} buffers, another key {plain})")
+
+
+def test_own_updates_lookup(die, expect):
+    expect.text(_own(die["pgcolumnar"]), "7=300, yes",
+                "after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key")
+
+
+def test_cursor_older_than_own_updates(die, expect):
+    expect.text(die["pgcolumnar"]["own old"], "7=0",
+                "a cursor opened before a transaction updated the row still finds the first version through the index")
+
+
+def test_own_updates_rolled_back(die, expect):
+    expect.text(die["pgcolumnar"]["own undone"], "7=300,8=0",
+                "after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index")
+
+
+def test_heap_own_updates_lookup(die, expect):
+    expect.text(_own(die["heap"]), "7=300, yes",
+                "heap control: after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key")
+
+
+def test_heap_cursor_older_than_own_updates(die, expect):
+    expect.text(die["heap"]["own old"], "7=0",
+                "heap control: a cursor opened before a transaction updated the row still finds the first version through the index")
+
+
+def test_heap_own_updates_rolled_back(die, expect):
+    expect.text(die["heap"]["own undone"], "7=300,8=0",
+                "heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index")
 
 
 def test_dead_index_entries_no_crash(die, expect):

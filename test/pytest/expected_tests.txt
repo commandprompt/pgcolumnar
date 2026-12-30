@@ -3383,4 +3383,6 @@ guard_tests 980
 # their premise, six heap controls and the crash count.
 # cluster_tests 11924 -> 11928 for the review of #2646: a SERIALIZABLE lookup and a temporary table's lookup in
 # test_dead_index_entries.py, and their heap controls. test_replication.py stays one test.
-cluster_tests 11928
+# cluster_tests 11928 -> 11934 for #2647's six tests in test_dead_index_entries.py: three arms where one
+# transaction updates its own row many times, and their heap controls.
+cluster_tests 11934

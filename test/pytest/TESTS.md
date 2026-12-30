@@ -21354,11 +21354,13 @@ The two write-skew arms hold what a SERIALIZABLE read owes other transactions. C
 
 ## 474. test_dead_index_entries.py: an index entry of a row that is dead to every transaction is marked
 
-The twin of `test/dead_index_entries.sh`, with the same 19 check names (#2645). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
+The twin of `test/dead_index_entries.sh`, with the same 25 check names (#2645, #2647). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
 
 The first arm updates one row in 800 transactions and compares the buffers of a lookup of its key with those of another key. nbtree removes marked entries from the page for good, so the other arms hold the ways in which that could lose a row. A repeatable read snapshot that is older than the updates looks for the first version. A `DELETE` looks for its own row and rolls back. One session looks for a row that another has inserted and not committed. The removal's WAL record must carry a conflict horizon as new as the newest version it removes, or a standby query with an older snapshot could lose the row. This is read from `pg_waldump`: on a real standby, the catalog's own pruning writes conflict records that hide a missing one. Two arms hold the cost of the marks that a session keeps for each row group. One goes through 20 groups in turn, more than a session keeps. Main reads 8,537 buffers there, and a session that replaces marks freely 17,538.
 
 Two arms come from OffgridwithJD's review of #2646. A `SERIALIZABLE` lookup of a deleted row crashed an assertion build, because core's conflict checks take an MVCC snapshot to be the transaction's own. It runs last, since a crash ends every session. And a lookup in a temporary table, with `ignore_system_indexes` on, stored another session's running transaction as aborted, so that session's rows were lost. The review's third finding needs a standby, and is in section 152.
+
+In the last arms one transaction updates its own row (#2647). The old versions are not dead to others, so no entry is marked. The transaction knows its own delete marks, and answers from memory. Main reads 1,238 buffers after 300 updates, and the fix 10. Two arms hold what that answer must not break. A cursor opened before the updates sees the first version. After `ROLLBACK TO SAVEPOINT`, the versions that the undone updates replaced are found again.
 
 Another session's snapshot, such as the one autovacuum's `ANALYZE` holds, delays the marks. So the two arms that need a mark ask again, for a limited time.
 
@@ -21377,6 +21379,9 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | do not note the horizon that rows are judged at | the removal's horizon |
 | read the catalog at `SERIALIZABLE` | the `SERIALIZABLE` lookup, and the crash count, on an assertion build |
 | do not limit the horizon to `RecentXmin` | the temporary table's lookup |
+| ask the catalog about the transaction's own marks | its own lookup |
+| hide a row from every snapshot once it is marked | the cursor |
+| keep the marks of an aborted subtransaction | the rollback to a savepoint |
 
 ### Every test
 
@@ -21400,4 +21405,10 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | `test_temp_table_lookup` | a lookup in a temporary table leaves another session's uncommitted rows alone |
 | `test_heap_serializable_lookup` | heap control: a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing |
 | `test_heap_temp_table_lookup` | heap control: a lookup in a temporary table leaves another session's uncommitted rows alone |
+| `test_own_updates_lookup` | after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key |
+| `test_cursor_older_than_own_updates` | a cursor opened before a transaction updated the row still finds the first version through the index |
+| `test_own_updates_rolled_back` | after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index |
+| `test_heap_own_updates_lookup` | heap control: after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key |
+| `test_heap_cursor_older_than_own_updates` | heap control: a cursor opened before a transaction updated the row still finds the first version through the index |
+| `test_heap_own_updates_rolled_back` | heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index |
 | `test_dead_index_entries_no_crash` | no backend was terminated by a signal |
