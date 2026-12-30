@@ -3383,4 +3383,5 @@ guard_tests 980
 # restated by jdatcmd onto 8f52c0c6: 11914 + 19 (this branch's tests) = 11933.
 # #2647: 11933 + 8 (dead_index_entries) = 11941.
 # restated by jdatcmd onto 0fa28c9c: 11941 + 0 (this branch's tests) = 11941.
-cluster_tests 11941
+# restated by jdatcmd onto a7b9f2ca: 11941 + 1 (this branch's tests) = 11942.
+cluster_tests 11942

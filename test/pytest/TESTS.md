@@ -6295,6 +6295,8 @@ awk. Neither file names the other.
 | `a text key that INSERT ... SELECT reads through a hash index is stored unchanged` | a statement that copies the value stores the right one |
 | `3000 text keys looked up in turn through a hash index all come back as stored` | the slot moves from row to row; on PG 19 this gave wrong text with no error |
 | `an index scan that has read 3000 rows holds the decoded values of one row` | the slot frees a row's values when it moves on |
+| `premise: every one of the 2000 rows conflicted, so the insert wrote none` | the next arm makes and drops 2000 slots |
+| `after 2000 rows conflicted with an exclusion constraint, their slots hold no decoded values` | a dropped slot frees its values |
 
 ### Every test
 
@@ -6311,6 +6313,7 @@ have a function each.
 | `test_a_key_that_insert_select_copies` | the same for `INSERT ... SELECT` |
 | `test_many_keys_in_turn` | the same for 3000 keys, one after another |
 | `test_a_scan_keeps_one_row_of_values` | an open index scan holds less than 64 kB of decoded values after 3000 rows of 1000 bytes |
+| `test_a_dropped_slot_takes_its_values_with_it` | 2000 conflicts with an exclusion constraint leave no decoded values behind |
 
 **THE NAMES PREMISE COUNTS, it does not flag.** It reads
 `expect.at_least(len(ams), 1, ...)` rather than a `"named"` string, for two
