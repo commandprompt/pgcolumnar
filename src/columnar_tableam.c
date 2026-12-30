@@ -596,6 +596,14 @@ typedef struct PgColumnarSlot
 	uint64		settledStorageId;
 
 	/*
+	 * #2648: the values a deferred decode made. The executor may ask for them
+	 * in memory it frees while it still uses the row, as for the recheck of a
+	 * lossy index, so they live here until the slot moves on. NULL until the
+	 * first decode. This is the slot's own, so clearing the slot only empties it.
+	 */
+	MemoryContext valueCx;
+
+	/*
 	 * #2101: the scan that stored the row, so getsysattr can find its row
 	 * group under the scan's own snapshot. Per row, like rel above; NULL when
 	 * the row did not come from a scan, and then xmin is not answered.
@@ -660,9 +668,9 @@ pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts, bool all)
 	 * runs from a slot materialization during tuplesort_puttupleslot, whose
 	 * current context on PG17 is a bump context that forbids pfree (#720); a
 	 * Bitmapset built and freed there would trip "pfree is not supported by the
-	 * bump memory allocator". The reader below still writes its decoded values
-	 * into the caller's context (palloc is fine there); only the transient set
-	 * lives here, and deleting the context frees it without a pfree upstream.
+	 * bump memory allocator". Only the transient set lives here, and deleting
+	 * the context frees it without a pfree upstream. The decoded values go to
+	 * the slot's own context, which outlives the caller's (#2648).
 	 */
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "columnar decode-upto",
 									ALLOCSET_SMALL_SIZES);
@@ -674,7 +682,11 @@ pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts, bool all)
 		needed = bms_add_member(needed, i);
 		ndecode++;
 	}
-	MemoryContextSwitchTo(oldContext);
+	if (cslot->valueCx == NULL)
+		cslot->valueCx = AllocSetContextCreate(slot->tts_mcxt,
+											   "columnar slot values",
+											   ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(cslot->valueCx);
 
 	/*
 	 * The deterministic measure of #2057: how many columns this fetch decodes
@@ -703,6 +715,7 @@ pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts, bool all)
 										   cslot->snapshot,
 										   slot->tts_values, slot->tts_isnull);
 
+	MemoryContextSwitchTo(oldContext);
 	MemoryContextDelete(scratch);
 
 	/*
@@ -781,6 +794,7 @@ pgcolumnar_slot_init(TupleTableSlot *slot)
 	cslot->wanted = NULL;
 	cslot->sparse = false;
 	cslot->settledStorageId = 0;
+	cslot->valueCx = NULL;
 	cslot->scanRel = NULL;
 	cslot->scanSnapshot = NULL;
 	cslot->gxRel = NULL;
@@ -810,6 +824,20 @@ pgcolumnar_slot_clear(TupleTableSlot *slot)
 	cslot->scanRel = NULL;		/* the gx cache describes the scan: kept */
 	cslot->scanSnapshot = NULL;
 	TTSOpsVirtual.clear(slot);
+	if (cslot->valueCx != NULL)
+		MemoryContextReset(cslot->valueCx);
+}
+
+/* the values' context hangs off a context that may outlive the slot (#2648) */
+static void
+pgcolumnar_slot_release(TupleTableSlot *slot)
+{
+	PgColumnarSlot *cslot = (PgColumnarSlot *) slot;
+
+	if (cslot->valueCx != NULL)
+		MemoryContextDelete(cslot->valueCx);
+	cslot->valueCx = NULL;
+	TTSOpsVirtual.release(slot);
 }
 
 /*
@@ -9469,6 +9497,7 @@ _PG_init(void)
 	PgColumnarSlotOps.init = pgcolumnar_slot_init;
 	PgColumnarSlotOps.getsomeattrs = pgcolumnar_slot_getsomeattrs;
 	PgColumnarSlotOps.clear = pgcolumnar_slot_clear;
+	PgColumnarSlotOps.release = pgcolumnar_slot_release;
 	PgColumnarSlotOps.materialize = pgcolumnar_slot_materialize;
 	PgColumnarSlotOps.copyslot = pgcolumnar_slot_copyslot;
 	PgColumnarSlotOps.copy_minimal_tuple = pgcolumnar_slot_copy_minimal_tuple;

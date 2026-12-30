@@ -6198,6 +6198,11 @@ import_triggers	import_triggers	premise: COPY FROM into a heap table under sessi
 import_triggers	import_triggers	premise: COPY FROM into a heap table under session_replication_role replica fires the ALWAYS and REPLICA triggers only	15;16;17;18;19	never	-
 import_triggers	import_triggers	premise: a heap table's deferred foreign key refuses COPY FROM at COMMIT, and not when the key arrives before it	15;16;17;18;19	never	-
 import_triggers	import_triggers	premise: an INSERT ... SELECT of two copies of the rows into a heap table fires each statement trigger once and each row trigger per row	15;16;17;18;19	never	-
+index_am_support	index_am_support	3000 text keys looked up in turn through a hash index all come back as stored	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
+index_am_support	index_am_support	a text key read through a bitmap scan that checks each row again is the stored text	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
+index_am_support	index_am_support	a text key read through a hash index is the stored text	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
+index_am_support	index_am_support	a text key that INSERT ... SELECT reads through a hash index is stored unchanged	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
+index_am_support	index_am_support	an index scan that has read 3000 rows holds the decoded values of one row	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory;columnar_tableam.c: pgcolumnar_slot_clear does not reset the slot's value context
 index_am_support	index_am_support	an overlap query reaches the row through a GiST index	15;16;17;18;19	2026-09-23	pgcolumnar_index_build_range_scan errors, so CREATE INDEX fails
 index_am_support	index_am_support	btree answers its operator with the same rows the scan returns	15;16;17;18;19	2026-09-23	pgcolumnar_index_build_range_scan drops two rows in three, so the index misses entries
 index_am_support	index_am_support	btree answers through the index it built	15;16;17;18;19	never	-
@@ -6216,6 +6221,7 @@ index_am_support	index_am_support	premise: the btree predicate matches rows at a
 index_am_support	index_am_support	premise: the fixture holds every row	15;16;17;18;19	never	-
 index_am_support	index_am_support	premise: the gist predicate matches rows at all	15;16;17;18;19	never	-
 index_am_support	index_am_support	premise: the hash predicate matches rows at all	15;16;17;18;19	never	-
+index_am_support	index_am_support	premise: the lookup of a text key uses the hash index, by an index scan and by a bitmap scan	15;16;17;18;19	never	-
 index_am_support	index_am_support	premise: the spgist predicate matches rows at all	15;16;17;18;19	never	-
 index_am_support	index_am_support	spgist answers its operator with the same rows the scan returns	15;16;17;18;19	2026-09-23	pgcolumnar_index_build_range_scan drops two rows in three, so the index misses entries
 index_am_support	index_am_support	spgist answers through the index it built	15;16;17;18;19	never	-

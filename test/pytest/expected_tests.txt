@@ -3379,8 +3379,6 @@ guard_tests 980
 # restated by jdatcmd onto fead3b51: 11894 + 9 (this branch's tests) = 11903.
 # restated by jdatcmd onto ca7b2f9f: 11903 + 6 (this branch's tests) = 11909.
 # restated by jdatcmd onto fd0963dd: 11909 + 0 (this branch's tests) = 11909.
-# cluster_tests 11909 -> 11924 for #2645's 15 tests in the new test_dead_index_entries.py: seven columnar arms,
-# their premise, six heap controls and the crash count.
-# cluster_tests 11924 -> 11928 for the review of #2646: a SERIALIZABLE lookup and a temporary table's lookup in
-# test_dead_index_entries.py, and their heap controls. test_replication.py stays one test.
-cluster_tests 11928
+# #2648 (OffgridwithJD): 11909 + 5 (test_index_am_support.py: a row the index asks to check again) = 11914.
+# restated by jdatcmd onto 8f52c0c6: 11914 + 19 (this branch's tests) = 11933.
+cluster_tests 11933
