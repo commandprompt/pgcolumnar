@@ -25,6 +25,8 @@ being usable, and nobody has measured a plan that chooses them.
 import pathlib
 import re
 
+import psycopg
+
 ROWS = 15_000            # own corpus size; the shell twin uses another
 
 FEATURES = pathlib.Path(__file__).resolve().parents[2] / "docs" / "features.md"
@@ -228,3 +230,102 @@ def test_every_access_method_the_page_claims_builds_and_answers(pgc_conn, expect
                 if re.search(r"Index (Only )?Scan using ias_probe|Bitmap Index Scan on ias_probe", line)), 1,
             "an overlap query reaches the row through a GiST index",
         )
+
+
+# ---- a row that the index asks to check again (#2648) ---------------------------------
+#
+# A hash index makes the executor test the key once more on the row itself. The key was
+# decoded in memory that is freed right after that test, and the next expression of the
+# same row wrote over it. Each query here builds a string first and reads the key second.
+# None reads a column behind the key, because that decodes the row again.
+
+KEYS = 3_000             # the check's name says so
+FILL = "Q" * 11          # as long as the start of a key, so it lands on the freed one
+
+
+def _keyed(c):
+    c.execute("CREATE TABLE rcp (id int, k text) USING pgcolumnar")
+    c.execute(f"INSERT INTO rcp SELECT g, 'text-value-' || g FROM generate_series(1, {KEYS}) g")
+    c.execute("CREATE INDEX rcp_k ON rcp USING hash (k)")
+    c.execute("ANALYZE rcp")
+    c.execute("SET pgcolumnar.enable_custom_scan = off")
+    c.execute("SET enable_seqscan = off")
+
+
+def _answer(c, sql):
+    """The first row as text, or the error: an error is one of the wrong answers."""
+    try:
+        return "|".join(str(v) for v in c.execute(sql).fetchone())
+    except psycopg.errors.DataCorrupted as e:
+        return str(e).splitlines()[0]
+
+
+LOOK = f"SELECT '{FILL}' || id, k FROM rcp WHERE k = 'text-value-77'"
+STORED = f"{FILL}77|text-value-77"
+
+
+def _plan(c, sql):
+    return "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql).fetchall())
+
+
+def test_a_key_read_through_a_hash_index(pgc_conn, expect):
+    with pgc_conn.cursor() as c:
+        _keyed(c)
+        c.execute("SET enable_bitmapscan = off")
+        by_index = "Index Scan using rcp_k" in _plan(c, LOOK)
+        got = _answer(c, LOOK)
+        c.execute("RESET enable_bitmapscan")
+        c.execute("SET enable_indexscan = off")
+        by_bitmap = "Bitmap Index Scan on rcp_k" in _plan(c, LOOK)
+        expect.text(f"{by_index},{by_bitmap}", "True,True",
+                    "premise: the lookup of a text key uses the hash index, "
+                    "by an index scan and by a bitmap scan")
+        expect.text(got, STORED, "a text key read through a hash index is the stored text")
+
+
+def test_a_key_read_through_a_bitmap_recheck(pgc_conn, expect):
+    with pgc_conn.cursor() as c:
+        _keyed(c)
+        c.execute("SET enable_indexscan = off")
+        expect.text(_answer(c, LOOK), STORED,
+                    "a text key read through a bitmap scan that checks each row again is the stored text")
+
+
+def test_a_key_that_insert_select_copies(pgc_conn, expect):
+    with pgc_conn.cursor() as c:
+        _keyed(c)
+        c.execute("SET enable_bitmapscan = off")
+        c.execute("CREATE TABLE rcp_copy (x text, k text)")
+        expect.text(_answer(c, f"INSERT INTO rcp_copy {LOOK} RETURNING x, k"), STORED,
+                    "a text key that INSERT ... SELECT reads through a hash index is stored unchanged")
+
+
+def test_many_keys_in_turn(pgc_conn, expect):
+    with pgc_conn.cursor() as c:
+        _keyed(c)
+        for off in ("bitmapscan", "hashjoin", "mergejoin"):
+            c.execute(f"SET enable_{off} = off")
+        rows = c.execute(
+            f"SELECT g, s.x, s.k FROM generate_series(1, {KEYS}) g, LATERAL "
+            f"(SELECT '{FILL}' || id AS x, k FROM rcp WHERE k = 'text-value-' || g OFFSET 0) s").fetchall()
+        right = sum(1 for g, x, k in rows if x == f"{FILL}{g}" and k == f"text-value-{g}")
+        expect.text(f"{len(rows)}:{right}", f"{KEYS}:{KEYS}",
+                    "3000 text keys looked up in turn through a hash index all come back as stored")
+
+
+def test_a_scan_keeps_one_row_of_values(pgc_conn, expect):
+    with pgc_conn.cursor() as c:
+        c.execute("CREATE TABLE rcq (id int, w text) USING pgcolumnar")
+        c.execute("INSERT INTO rcq SELECT g, repeat(md5(g::text), 32) FROM generate_series(1, 3000) g")
+        c.execute("CREATE INDEX rcq_id ON rcq (id)")
+        for off in ("pgcolumnar.enable_custom_scan", "enable_seqscan", "enable_bitmapscan"):
+            c.execute(f"SET {off} = off")
+        with pgc_conn.transaction():
+            c.execute("DECLARE rcq_c NO SCROLL CURSOR FOR SELECT length(w) FROM rcq WHERE id > 0")
+            c.execute("MOVE 2999 IN rcq_c")
+            n, held = c.execute("SELECT count(*), coalesce(sum(total_bytes), 0)::bigint "
+                                "FROM pg_backend_memory_contexts "
+                                "WHERE name = 'columnar slot values'").fetchone()
+        expect.text("no such memory" if n == 0 else "less than 64 kB" if held < 65536 else str(held),
+                    "less than 64 kB",
+                    "an index scan that has read 3000 rows holds the decoded values of one row")
