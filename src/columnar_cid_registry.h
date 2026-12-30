@@ -31,6 +31,7 @@ extern bool PgColumnarCidGroupHidden(uint64 storageId, uint64 firstRow,
 extern bool PgColumnarCidGroupAffected(uint64 storageId, uint64 firstRow,
 									   uint64 rowCount, Snapshot snapshot);
 extern void PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid);
+extern void PgColumnarCidRegistryDiscardStorage(uint64 storageId);
 extern void PgColumnarCidRegistryPromoteSubXact(SubTransactionId subid,
 												SubTransactionId parent);
 extern void PgColumnarCidRegistryReset(void);

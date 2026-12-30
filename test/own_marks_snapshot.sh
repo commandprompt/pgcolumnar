@@ -188,6 +188,27 @@ check "at SERIALIZABLE a write skew fails with 40001 when the table read already
 check "at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot" \
 	"$(insert_skew pgcolumnar)" "40001"
 
+# 10. In the transaction that created a table, TRUNCATE empties it in place: the storage
+#     stays, and its row numbers start again (#2659). The transaction's marks of the old
+#     rows must not count for the new ones. Each write has a transaction of its own.
+refilled() {	# refilled AM -> how many rows each write of row 5 found, or its error
+	local w name sql got out=""
+	for w in "update:UPDATE omt SET v = v + 1 WHERE id = 5" "delete:DELETE FROM omt WHERE id = 5" \
+		"upsert:INSERT INTO omt VALUES (5, 1) ON CONFLICT (id) DO UPDATE SET v = 99" "lock:SELECT id FROM omt WHERE id = 5 FOR UPDATE"; do
+		name=${w%%:*} sql=${w#*:}
+		case $name in lock) ;; *) sql="$sql RETURNING id" ;; esac
+		got="$(q "BEGIN; CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1; INSERT INTO omt SELECT g, 0 FROM generate_series(1, 20) g;
+			UPDATE omt SET v = 1 WHERE id = 4; DELETE FROM omt WHERE id = 5; TRUNCATE omt;
+			INSERT INTO omt SELECT g, 7 FROM generate_series(1, 20) g; $sql; ROLLBACK;" 2>&1)"
+		out="$out${out:+, }$name $(grep -cx 5 <<<"$got")"
+	done
+	echo "$out"
+}
+check "heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked" \
+	"$(refilled heap)" "update 1, delete 1, upsert 1, lock 1"
+check "after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked" \
+	"$(refilled pgcolumnar)" "update 1, delete 1, upsert 1, lock 1"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

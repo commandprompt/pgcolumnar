@@ -1979,6 +1979,11 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- A transaction that creates a table, updates or deletes rows, truncates the table and
+  fills it again can now change the new rows (#2659). `UPDATE` and `DELETE` of some of
+  them failed with "tuple to be updated was already modified by an operation triggered by
+  the current command", an upsert failed with "unexpected self-updated tuple", and
+  `SELECT ... FOR UPDATE` left them out. No stored data was wrong.
 - A `text` value, or any other value stored by reference, that a query reads through a
   hash index is now always the stored one (#2648). The index makes the executor check
   each row again, and the value was freed after that check while the row still used it.

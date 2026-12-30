@@ -495,16 +495,19 @@ PgColumnarCidGroupAffected(uint64 storageId, uint64 firstRow, uint64 rowCount,
 	return false;
 }
 
-/* a subtransaction aborted: its flushes are undone, so forget them */
-void
-PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
+/*
+ * Forget the writes of one subtransaction, or, with InvalidSubTransactionId, those
+ * to one storage.
+ */
+static void
+cid_registry_discard(SubTransactionId subid, uint64 storageId)
 {
+	bool		bySubid = subid != InvalidSubTransactionId;
 	List	   *keptRows = NIL;
 	List	   *keptMarks = NIL;
 	ListCell   *lc;
 	MemoryContext old;
 
-	cid_published_discard_subxact(subid);
 	if (CidRegistryContext == NULL)
 		return;
 	CidVersion++;
@@ -515,7 +518,7 @@ PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
 	{
 		CidRowRun  *r = (CidRowRun *) lfirst(lc);
 
-		if (r->subid == subid)
+		if (bySubid ? r->subid == subid : r->storageId == storageId)
 		{
 			pfree(r);
 			continue;
@@ -527,7 +530,7 @@ PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
 	{
 		CidMarkSet *m = (CidMarkSet *) lfirst(lc);
 
-		if (m->subid == subid)
+		if (bySubid ? m->subid == subid : m->storageId == storageId)
 		{
 			if (m->bits)
 				pfree(m->bits);
@@ -544,6 +547,27 @@ PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
 	MemoryContextSwitchTo(old);
 	CidRowRuns = keptRows;
 	CidMarkSets = keptMarks;
+}
+
+/* a subtransaction aborted: its flushes are undone, so forget them */
+void
+PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
+{
+	cid_published_discard_subxact(subid);
+	cid_registry_discard(subid, 0);
+}
+
+/*
+ * PgColumnarCidRegistryDiscardStorage
+ *		A storage was emptied in place and kept its id, and its row numbers start
+ *		again (#2659). A mark of an old row would answer for a new one: the new
+ *		row would look deleted by this transaction. No open scan can still need
+ *		the old rows, because TRUNCATE refuses a table that is in use.
+ */
+void
+PgColumnarCidRegistryDiscardStorage(uint64 storageId)
+{
+	cid_registry_discard(InvalidSubTransactionId, storageId);
 }
 
 /* a subtransaction committed: its flushes now belong to the parent */

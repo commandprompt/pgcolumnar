@@ -123,6 +123,30 @@ def _insert_skew(a, b, am):
     return got
 
 
+def _refilled(a, am):
+    """-> how many rows each write of row 5 found, or its error. In the transaction that
+    created a table, TRUNCATE empties it in place: the storage stays, and its row numbers
+    start again (#2659). The marks of the old rows must not count for the new ones."""
+    got = []
+    for name, sql in (("update", "UPDATE omt SET v = v + 1 WHERE id = 5 RETURNING id"),
+                      ("delete", "DELETE FROM omt WHERE id = 5 RETURNING id"),
+                      ("upsert", "INSERT INTO omt VALUES (5, 1) ON CONFLICT (id) DO UPDATE SET v = 99 RETURNING id"),
+                      ("lock", "SELECT id FROM omt WHERE id = 5 FOR UPDATE")):
+        with a.transaction(force_rollback=True):
+            a.execute(f"CREATE TABLE omt (id int PRIMARY KEY, v int) USING {am}")
+            a.execute("INSERT INTO omt SELECT g, 0 FROM generate_series(1, 20) g")
+            a.execute("UPDATE omt SET v = 1 WHERE id = 4")
+            a.execute("DELETE FROM omt WHERE id = 5")
+            a.execute("TRUNCATE omt")
+            a.execute("INSERT INTO omt SELECT g, 7 FROM generate_series(1, 20) g")
+            try:
+                with a.transaction():
+                    got.append(f"{name} {len(a.execute(sql).fetchall())}")
+            except psycopg.Error as e:
+                got.append(f"{name} {e.sqlstate}")
+    return ", ".join(got)
+
+
 @pytest.fixture(scope="module")
 def oms(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -151,6 +175,7 @@ def oms(pgc_cluster):
                 r[f"skew {am}"] = _skew(a, b, am, None)
                 r[f"skew marked {am}"] = _skew(a, b, am, "DELETE FROM oms2 WHERE id = 900")
                 r[f"insert skew {am}"] = _insert_skew(a, b, am)
+                r[f"refilled {am}"] = _refilled(a, am)
             # 400 of 4000 rows deleted and committed, 200 more by this transaction: 15%.
             # Counting the committed marks again in its own version would give 25%.
             a.execute("DROP TABLE oms")
@@ -190,6 +215,8 @@ CASES = [
      "at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
     ("insert skew", "40001",
      "at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot"),
+    ("refilled", "update 1, delete 1, upsert 1, lock 1",
+     "after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked"),
 ]
 
 HEAP_CASES = [
@@ -213,6 +240,8 @@ HEAP_CASES = [
      "heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete"),
     ("insert skew", "40001",
      "heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot"),
+    ("refilled", "update 1, delete 1, upsert 1, lock 1",
+     "heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked"),
 ]
 
 

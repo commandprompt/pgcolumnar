@@ -2228,6 +2228,7 @@ pgcolumnar_relation_nontransactional_truncate(Relation rel)
 			PgColumnarDeleteMetadata(p->projStorageId);
 	}
 	list_free(projs);
+	PgColumnarCidRegistryDiscardStorage(storageId);
 
 	/*
 	 * The same stale-write-state hazard as the rewrite path above, reached the
