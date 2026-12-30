@@ -899,6 +899,10 @@ true until the next version shipped.
   the square of their number (#2661). For each group it sampled, it read the metadata of
   every group. With 4,000 groups of 4 rows it took 7.6 s and now takes 0.2 s.
   Autovacuum runs the same `ANALYZE`.
+- `INSERT` and `UPDATE` on a table with an `AFTER ... FOR EACH ROW` trigger no longer read
+  the whole list of row groups again for each row (#2675). It happened when the trigger
+  function runs no query of its own. An `INSERT` of 20,000 rows into 2,000 row groups took
+  7.9 s, and now takes 0.04 s.
 - After `DROP EXTENSION` and `CREATE EXTENSION` in a transaction that had changed a
   columnar table, a new table works as it should (#2669). It could get the storage id of
   the old one, and with it the transaction's record of deleted rows. `UPDATE` and `DELETE`

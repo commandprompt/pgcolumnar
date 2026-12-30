@@ -20,6 +20,7 @@
 #include "columnar_metadata.h"
 #include "columnar_reader.h"
 #include "columnar_storage.h"
+#include "columnar_write_state.h"
 #include "fmgr.h"
 #include "access/detoast.h"
 #include "access/htup_details.h"
@@ -5843,11 +5844,19 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 			return rg;
 
 		/*
+		 * A row that is still in this transaction's write buffer has no row group.
+		 * An AFTER ROW trigger fetches each new row while it is there, and the
+		 * caller then asks the buffer (#2675).
+		 */
+		if (PgColumnarStorageRowIsBuffered(storageId, rowNumber))
+			return NULL;
+
+		/*
 		 * Refresh once: the row may be in a group flushed after this memo was
 		 * built, in this very command. The re-read is the exact read the
 		 * unmemoized path performs, under the same snapshot the key was
-		 * computed from. A row still absent (buffered, deleted, nonexistent)
-		 * costs one read per fetch -- the old cost, no worse.
+		 * computed from. A row still absent (deleted, nonexistent) costs one
+		 * read per fetch -- the old cost, no worse.
 		 */
 		MemoryContextReset(m->cx);
 		pgcolumnar_group_memo_fill(m, storageId, cid, metaSnapshot, true);
@@ -5882,6 +5891,8 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 	rg = pgcolumnar_group_memo_find(m, rowNumber, metaSnapshot);
 	if (rg != NULL)
 		return rg;
+	if (PgColumnarStorageRowIsBuffered(storageId, rowNumber))
+		return NULL;			/* as above */
 	MemoryContextReset(m->cx);
 	pgcolumnar_group_memo_fill(m, storageId, cid, metaSnapshot, true);
 	/* a fresh build IS the unmemoized read; no second attempt needed */
