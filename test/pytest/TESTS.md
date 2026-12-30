@@ -9158,6 +9158,8 @@ A module fixture builds `bfe_old` (50,000 rows before `ADD COLUMN v`, 10,000 aft
 
 The pytest twin of `test/zonemap_cost.sh` (ported for #1341), every check by the shell's name. The cost model used to quote a full columnar scan whatever the zone maps excluded, so an index scan priced at its best case won a plan it ran 11.6 times slower (#434). One 200,000-row table holds three keys over the same values: `seq` ascends with physical order and prunes 16 of 20 row groups; `scat` is scattered and prunes none, the control a blanket discount would fail; `saw` is uncorrelated globally but tight inside each group, so it prunes as hard as `seq` while its correlation says otherwise (#461). Pruning is measured from EXPLAIN ANALYZE's chunk-groups-removed counter before any price is compared (#477). Plans and cost relations only, never wall clock. On a private database, because `pg_stats` is read by table name.
 
+A second table holds 1,200 rows in 120 row groups, one for each small INSERT (#2656). The metadata answers an aggregate with one entry for each group, and the cost took the groups to be full. So `max()` of an indexed column read all 120 where one index lookup answers. Core offers its own answer for `min()` and `max()` when an index gives the order, and then the metadata answer is not offered. The source before the fix fails the index arm. A mutant that never offers the metadata answer fails the three arms where the index cannot help. With parallel workers allowed, core keeps its path over a disabled index in the list, and the planner will not pick it. OffgridwithJD's review found that the first version took that path for an answer, so `max()` read the whole table. On PG 17 to 19 one arm holds that.
+
 ### Every test
 
 Each check is its own test over a module fixture that runs every step in the shell's order, each reading's SETs on the connection that runs it. A failed query is a `query_error()`, refused on either side by name.
@@ -9178,6 +9180,13 @@ Each check is its own test over a module fixture that runs every step in the she
 | `test_a_demonstrably_pruning_restriction_is_discounted` | `saw` costs under 0.8 of `scat` |
 | `test_it_is_priced_close_to_the_correlated_arm` | and under 1.5 times `seq` |
 | `test_the_planner_picks_the_columnar_scan_for_it` | the plan for `saw` is the columnar scan |
+| `test_small_inserts_made_a_group_each` | premise: 120 small inserts made 120 row groups |
+| `test_max_over_small_groups_uses_the_index` | `max()` of the indexed column over them uses the index (#2656) |
+| `test_max_over_small_groups_returns_the_largest` | and it returns the largest value |
+| `test_count_over_small_groups_reads_the_metadata` | `count(*)` over the same groups is answered from the metadata |
+| `test_max_with_no_index_reads_the_metadata` | so is `max()` of a column with no index |
+| `test_max_with_index_scans_off_reads_the_metadata` | and so is `max()` of the indexed column with index scans off |
+| `test_max_with_index_scans_off_and_workers_reads_the_metadata` | and so it is with parallel workers allowed, where core keeps its path over the disabled index |
 | `test_the_correlated_query_returns_the_same_rows_either_way` | the grouped counts agree with the custom scan on and off |
 | `test_the_correlated_query_returns_the_right_count` | 40,000 rows match `seq` |
 

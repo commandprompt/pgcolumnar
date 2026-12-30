@@ -259,7 +259,7 @@ Projections in the administration guide for detail.
 ## Find the latest reading per device
 
 "What is the latest reading for each device?" is the usual time-series question.
-`max(ts)` over a whole table is answered from zone maps and reads almost no data.
+`max(ts)` over a whole table is answered from zone maps, or from an index on `ts`, and reads almost no data.
 Per device, choose one of two forms.
 
 To answer it fast for many devices, add a btree on the device and the timestamp:

@@ -71,7 +71,8 @@ stronger codec writes less.
   hash. The executor always re-applies the full qualifier, so skipping never
   changes results.
 - Vectorized aggregate. The zone-map metadata answers an ungrouped `count`, `min` or
-  `max` with no filter, and `sum` and `avg` on `smallint` and `integer`. With
+  `max` with no filter, and `sum` and `avg` on `smallint` and `integer`. When an index
+  can answer the `min` or `max`, the index does. With
   `pgcolumnar.enable_ungrouped_vector_agg` on, a fold over the decoded values answers
   more: filtered aggregates, and `sum` and `avg` on `bigint` and floating-point columns.
   That setting is off by default. `count(*)` with no filter is one case of
