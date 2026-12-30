@@ -17202,6 +17202,7 @@ zonemap_cost	zonemap_cost	an uncorrelated restriction gets no pruning discount (
 zonemap_cost	zonemap_cost	and it is priced below the index scan it used to lose to (#434)	15;16;17;18;19	2026-10-19	the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
 zonemap_cost	zonemap_cost	and it returns the largest value	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	and priced close to the correlated arm it matches physically (#461)	15;16;17;18;19	never	-
+zonemap_cost	zonemap_cost	and so it is with parallel workers allowed, where core keeps its path over the disabled index	15;16;17;18;19	2026-12-30	the source at 028a3e34, where a MinMaxAggPath over a disabled index counts as an answer from core (#2656)
 zonemap_cost	zonemap_cost	and the planner picks the columnar scan for it	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	count(*) over the same groups is still answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
 zonemap_cost	zonemap_cost	max() of a column with no index over the same groups is still answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)

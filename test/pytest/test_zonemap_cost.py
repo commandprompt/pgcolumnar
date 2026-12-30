@@ -152,6 +152,8 @@ def zc(pgc_cluster):
             r[key] = _first(dsn, AGG_NODE, SERIAL, f"EXPLAIN (COSTS OFF) SELECT {agg}")
         r["max off"] = _first(dsn, AGG_NODE, SERIAL, "SET enable_indexscan=off",
                               "SET enable_indexonlyscan=off", "EXPLAIN (COSTS OFF) SELECT max(id) FROM zc_small")
+        r["max off workers"] = _first(dsn, AGG_NODE, "SET max_parallel_workers_per_gather=2", "SET enable_indexscan=off",
+                                      "SET enable_indexonlyscan=off", "EXPLAIN (COSTS OFF) SELECT max(id) FROM zc_small")
         r["seq node"] = node("seq")
         r["seq col"], r["seq idx"] = cost("seq", NO_INDEX), cost("seq", INDEX_ONLY)
         print(f"-- correlated: chosen={r['seq node']}  columnar={r['seq col']}  index={r['seq idx']}")
@@ -298,6 +300,12 @@ def test_max_with_no_index_reads_the_metadata(zc, expect):
 def test_max_with_index_scans_off_reads_the_metadata(zc, expect):
     expect.text(zc["max off"], "Custom Scan (PgColumnarScan)",
                 "with index scans off, max() of an indexed column is answered from the metadata")
+
+
+def test_max_with_index_scans_off_and_workers_reads_the_metadata(zc, expect):
+    expect.text(zc["max off workers"], "Custom Scan (PgColumnarScan)",
+                "and so it is with parallel workers allowed, where core keeps its path over the disabled index")
+
 
 # ---- correctness, which the cost model may not change ----------------------
 
