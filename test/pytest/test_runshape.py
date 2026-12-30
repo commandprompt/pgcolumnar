@@ -540,16 +540,54 @@ def _bind_all(ports):
     return " ".join(got)
 
 
+def _four_that_bind(pick, rounds=5):
+    """-> (four ports from pick(), what binding them all at once said, the rounds it took).
+    The pickers reserve in a folder of the test's own, so a real run does not see these
+    ports, and may take one or probe it between the pick and the bind (#2685). That costs
+    a round. Ports that are not four different ones cost the test: the caller sees them."""
+    for n in range(1, rounds + 1):
+        ports = pick()
+        said = _bind_all(ports)
+        if len(set(ports)) != 4 or said == "bound bound bound bound":
+            break
+    return ports, said, n
+
+
 def test_four_twin_runs_picking_one_slot_get_four_ports(tmp_path, expect):
     """Four pytest runs (not workers of one run) ask for one slot of one worker at once."""
     alone = _picked([_twin_picker(_pick_env(tmp_path, f"alone{i}")) for i in range(2)])
     expect.num(len(set(alone)), 1,
                f"premise: two twin pickers that share no reservations take one port: {alone}")
     env = _pick_env(tmp_path)
-    ports = _picked([_twin_picker(env) for _ in range(4)])
+    ports, said, _ = _four_that_bind(lambda: _picked([_twin_picker(env) for _ in range(4)]))
     expect.num(len(set(ports)), 4, f"four twin runs picking one slot at once get four ports: {ports}")
-    expect.text(_bind_all(ports), "bound bound bound bound",
+    expect.text(said, "bound bound bound bound",
                 "and each twin run binds the port it was given")
+
+
+def test_a_port_another_process_takes_after_the_pick_costs_a_round(tmp_path, expect, monkeypatch):
+    """This test plays the other process: it listens on one of the first four ports."""
+    import socket
+    from pgc_cluster import pick_port
+    monkeypatch.setenv("PGC_PORT_RESERVE_DIR", str(tmp_path / "taken"))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
+        given = []
+
+        def pick():
+            given.append([pick_port(27, worker_id="gw0") for _ in range(4)])
+            if len(given) == 1:
+                other.bind(("127.0.0.1", given[0][2]))
+                other.listen()
+            return given[-1]
+
+        ports, said, rounds = _four_that_bind(pick)
+        expect.text("yes" if rounds > 1 and said == "bound bound bound bound" and other.getsockname()[1] not in ports
+                    else f"no ({rounds}: {said})", "yes",
+                    "a port that another process takes after the pick costs a round, and the next four ports bind")
+        same = [other.getsockname()[1]] * 4
+        ports, said, rounds = _four_that_bind(lambda: same)
+        expect.text(f"{len(set(ports))} port, {rounds} round", "1 port, 1 round",
+                    "one port handed out four times is reported at once, not tried again")
 
 
 def test_a_pick_waits_for_a_picker_that_holds_the_lock(tmp_path, expect):

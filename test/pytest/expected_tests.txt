@@ -420,7 +420,8 @@
 # restated by jdatcmd onto c72032ee: 977 + 1 (this branch's guard tests) = 978.
 # restated by jdatcmd onto ef669e76: 978 + 1 (this branch's guard tests) = 979.
 # slow suites first: 979 + 1 (test_suite_accounting.py: the slowest suites start first) = 980.
-guard_tests 980
+# #2685, jdatcmd: 980 + 1 (test_runshape.py: a port another process takes costs a round) = 981.
+guard_tests 981
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
