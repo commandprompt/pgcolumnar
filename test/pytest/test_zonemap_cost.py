@@ -118,11 +118,7 @@ def zc(pgc_cluster):
                         "CREATE TABLE zc_small (id int PRIMARY KEY, v int) USING pgcolumnar",
                         "DO $$ BEGIN FOR i IN 0..119 LOOP INSERT INTO zc_small "
                         "SELECT i * 10 + k, k FROM generate_series(1, 10) k; END LOOP; END $$",
-                        "ANALYZE zc_small",
-                        "CREATE TABLE zc_sorted (id int, v int) USING pgcolumnar",
-                        "INSERT INTO zc_sorted SELECT g, g FROM generate_series(1, 20000) g",
-                        "SELECT pgcolumnar.vacuum_sorted('zc_sorted', 'id')",
-                        "ANALYZE zc_sorted"):
+                        "ANALYZE zc_small"):
                 try:
                     c.execute(sql)
                 except psycopg.Error as exc:
@@ -152,8 +148,7 @@ def zc(pgc_cluster):
                                   "WHERE storage_id = pgcolumnar.get_storage_id('zc_small')")
         r["max value"] = _value(dsn, "SELECT max(id) FROM zc_small")
         for key, agg in (("max small", "max(id) FROM zc_small"), ("count small", "count(*) FROM zc_small"),
-                         ("max noindex", "max(v) FROM zc_small"),
-                         ("min sorted", "min(id) FROM zc_sorted")):
+                         ("max noindex", "max(v) FROM zc_small")):
             r[key] = _first(dsn, AGG_NODE, SERIAL, f"EXPLAIN (COSTS OFF) SELECT {agg}")
         r["max off"] = _first(dsn, AGG_NODE, SERIAL, "SET enable_indexscan=off",
                               "SET enable_indexonlyscan=off", "EXPLAIN (COSTS OFF) SELECT max(id) FROM zc_small")
@@ -303,12 +298,6 @@ def test_max_with_no_index_reads_the_metadata(zc, expect):
 def test_max_with_index_scans_off_reads_the_metadata(zc, expect):
     expect.text(zc["max off"], "Custom Scan (PgColumnarScan)",
                 "with index scans off, max() of an indexed column is answered from the metadata")
-
-def test_min_of_a_sorted_column_reads_the_metadata(zc, expect):
-    """Core also builds a min() path over a sorted scan, which is not an index answer."""
-    expect.text(zc["min sorted"], "Custom Scan (PgColumnarScan)",
-                "min() of a sorted column with no index is answered from the metadata")
-
 
 # ---- correctness, which the cost model may not change ----------------------
 

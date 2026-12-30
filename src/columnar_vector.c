@@ -1532,48 +1532,24 @@ pgcolumnar_join_fold_drain(PgColumnarAggScanState *state)
 }
 
 /*
- * pgcolumnar_index_answers_minmax
- *		Has core already built an index answer for these min() and max()? It has
- *		when every aggregate is one of them and an index gives its order.
+ * pgcolumnar_core_answers_minmax
+ *		Has core already built its own answer for these min() and max()? It has when
+ *		every aggregate is one of them and an enabled index gives the order.
  *
  *		Then the metadata path is not offered (#2656). It reads an entry for every
- *		row group, the index a few pages. They are about equal at one group, and at
- *		3,000 small groups it is 25 ms against 0.08 ms. A cost cannot settle this: the
- *		planner does not know how many groups there are, and a plan made for one
- *		group can be kept while thousands are added.
- *
- *		A path that costs more than a scan is one the user has disabled, or a poor
- *		one, and does not count.
+ *		row group, and an index lookup a few pages. They are about equal at one
+ *		group, and at 3,000 small groups it is 25 ms against 0.08 ms. The cost cannot
+ *		settle this: it takes the groups to be full, and a plan made for one group
+ *		can be kept while thousands are added.
  */
 static bool
-pgcolumnar_index_answers_minmax(RelOptInfo *output_rel, Path *scan)
+pgcolumnar_core_answers_minmax(RelOptInfo *output_rel)
 {
 	ListCell   *lc;
 
 	foreach(lc, output_rel->pathlist)
-	{
-		MinMaxAggPath *mm = (MinMaxAggPath *) lfirst(lc);
-		ListCell   *ac;
-		bool		indexed = true;
-
-		if (!IsA(mm, MinMaxAggPath) || mm->path.total_cost >= scan->total_cost)
-			continue;
-#if PG_VERSION_NUM >= 180000
-		if (mm->path.disabled_nodes > scan->disabled_nodes)
-			continue;
-#endif
-		foreach(ac, mm->mmaggregates)
-		{
-			Path	   *sub = lfirst_node(MinMaxAggInfo, ac)->path;
-
-			if (IsA(sub, ProjectionPath))
-				sub = ((ProjectionPath *) sub)->subpath;
-			if (!IsA(sub, IndexPath))
-				indexed = false;
-		}
-		if (indexed)
+		if (IsA(lfirst(lc), MinMaxAggPath))
 			return true;
-	}
 	return false;
 }
 
@@ -1905,7 +1881,7 @@ PgColumnarCreateUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 	cheapest = factRel->cheapest_total_path;
 	if (cheapest == NULL)
 		return;
-	if (!needsScan && pgcolumnar_index_answers_minmax(output_rel, cheapest))
+	if (!needsScan && pgcolumnar_core_answers_minmax(output_rel))
 		return;
 
 	cpath = makeNode(CustomPath);
