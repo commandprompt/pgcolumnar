@@ -19758,6 +19758,8 @@ Red on main (238eeb69) with these tests, PG 18.7, the fixed tree's reader replac
 
 @jdatcmd measured the same two checks red on a busier box, at 5.29x and 6.15x against 1.39x and 1.80x on this head, which is the margin the 4x bound is sized for.
 
+The three tables are timed in turn, ten rounds, and each table keeps its minimum (#2678). Before, each table had its five runs in a row, so a burst of load over one table's runs went into the ratio: a full run read 4.56x on code that measures about 2x. Proof, PG 17, 100 measurements while bursts of 0.1 to 0.5 s of load shared the backend's core: in the old order wide/heap reached 4.16x, and in turn it stays at or below 2.15x.
+
 Removal proof. The six mutants below are @jdatcmd's, measured on PG 18 at f97fd0ab, one line of the change removed in each; the two marked **re-run** were measured again here, and DELNOCURSOR's row is the one that moved.
 
 | mutant | what it removes | caught by |

@@ -15,8 +15,8 @@ which test_column_projection.py carries a note about for the same reason.
 
 THE RATIOS RUN UNDER PGC_SKIP_TIMING, deliberately, and that is the shell's decision
 rather than a new one. `check_ratio` has no skip branch -- `check_ratio_needs_quiet_machine`
-is the helper that does -- because both arms are measured back to back in the same run and
-compared by MINIMUM over repeated executions, so they move together under load. The bound
+is the helper that does -- because both arms are measured in turn in the same run and
+compared by MINIMUM over repeated rounds, so they move together under load (#2678). The bound
 is 4x, and it is nowhere near either side: these arms exist to catch the per-row walk
 coming back, not to police a few percent. A twin that declined here would leave the
 property asserted in one harness only, which is what the parity goal forbids.
@@ -50,17 +50,18 @@ NARROW = 4
 # median because it is the reading least disturbed by anything else on the machine --
 # which is what makes a same-run ratio safe on a shared runner.
 BEST_MS = """
-CREATE OR REPLACE FUNCTION wtp_best_ms(q text, runs int DEFAULT 5)
-RETURNS double precision LANGUAGE plpgsql AS $f$
-DECLARE t0 timestamptz; ms double precision; best double precision := NULL;
+CREATE OR REPLACE FUNCTION wtp_best_ms(qs text[], runs int DEFAULT 10)
+RETURNS double precision[] LANGUAGE plpgsql AS $f$
+DECLARE t0 timestamptz; best double precision[];
 BEGIN
   FOR i IN 1..runs LOOP
-    t0 := clock_timestamp();
-    EXECUTE q;
-    ms := extract(epoch FROM clock_timestamp() - t0) * 1000;
-    IF best IS NULL OR ms < best THEN best := ms; END IF;
+    FOR k IN 1..cardinality(qs) LOOP
+      t0 := clock_timestamp();
+      EXECUTE qs[k];
+      best[k] := least(best[k], round(extract(epoch FROM clock_timestamp() - t0)::numeric * 1000, 3));
+    END LOOP;
   END LOOP;
-  RETURN round(best::numeric, 3);
+  RETURN best;
 END $f$;
 """
 
@@ -112,15 +113,16 @@ def _agree(a, b):
     return "same" if a == b else f"differ: [{a}] and [{b}]"
 
 
-def _best_ms(dsn, table, sql):
-    """-> the minimum of five server-side runs, in ms, or None if nothing was measured."""
+def _best_ms(dsn, tables, sql):
+    """-> for each table the minimum of ten server-side runs, in ms, or None if nothing was
+    measured. Each round runs every table once: when one table had all its runs before the
+    next one, a burst of load over them went straight into the ratio (#2678)."""
     try:
         with psycopg.connect(dsn, autocommit=True, options=SERIAL) as conn:
-            got = conn.execute("SELECT wtp_best_ms(%s)",
-                               (_for_table(table, sql),)).fetchone()[0]
+            return conn.execute("SELECT wtp_best_ms(%s)",
+                                ([_for_table(t, sql) for t in tables],)).fetchone()[0]
     except psycopg.Error:
-        return None
-    return float(got) if got is not None else None
+        return [None] * len(tables)
 
 
 def _measured(ms):
@@ -165,9 +167,7 @@ def wtp(pgc_cluster):
         _run(dsn, BEST_MS)
 
         r = {}
-        r["n ms"] = _best_ms(dsn, "n", PROBE)
-        r["w ms"] = _best_ms(dsn, "w", PROBE)
-        r["h ms"] = _best_ms(dsn, "h", PROBE)
+        r["n ms"], r["w ms"], r["h ms"] = _best_ms(dsn, ["n", "w", "h"], PROBE)
         print(f"-- one projected column: narrow({NARROW}) {r['n ms']}ms  "
               f"wide({WIDE}) {r['w ms']}ms  heap({WIDE}) {r['h ms']}ms")
 
