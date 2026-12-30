@@ -11190,6 +11190,7 @@ A read that names its columns fills only their ranges of the reused buffer. A re
 | `test_the_reuse_fixture_has_several_row_groups` | premise: the fixture has several row groups, or reuse cannot matter |
 | `test_the_one_group_arm_reads_one_group` | premise: the one-group arm really reads exactly one row group |
 | `test_the_all_groups_arm_reads_every_group` | premise: the all-groups arm really reads every row group |
+| `test_a_major_fault_does_not_hide_the_minor_ones` | the minor faults of the last run are read when the backend has had a major fault (#2701) |
 | `test_the_instrument_reports_faults` | premise: the instrument reports a nonzero fault count at all |
 | `test_reading_every_group_reuses_the_buffer` | reading every group does not cost per-group faults (ratio well under the group count) |
 | `test_the_full_scan_matches_the_mirror` | the full scan matches a heap mirror exactly |

@@ -3406,4 +3406,5 @@ guard_tests 982
 # restated by jdatcmd onto 8a4cd5e0: 12012 + 6 (this branch's tests) = 12018.
 # restated by jdatcmd onto 113dd801: 12018 + 5 (this branch's tests) = 12023.
 # restated by jdatcmd onto 9f965fcb: 12023 + 3 (this branch's tests) = 12026.
-cluster_tests 12026
+# #2701, jdatcmd: 12026 + 1 (test_reader_buffer_reuse.py: a major page fault does not hide the minor ones) = 12027.
+cluster_tests 12027
