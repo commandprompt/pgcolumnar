@@ -47,6 +47,15 @@ BEGIN
   END;
   r := ed_plan(q); ests := ests || CASE WHEN r.est BETWEEN 200 AND 1000 THEN ' some' ELSE ' ' || r.est END;
 END $f$;
+CREATE FUNCTION ed_spread(OUT grps int, OUT bufs int, OUT est int) LANGUAGE plpgsql AS $f$
+BEGIN
+  SELECT count(DISTINCT ((e.ctid::text::point)[0] * 291 + (e.ctid::text::point)[1] - 1)::bigint / 10000) INTO grps
+    FROM ed_g e WHERE id <= 100;
+  FOR i IN 1..100 LOOP EXECUTE 'DELETE FROM ed_g WHERE id = ' || i; END LOOP;
+  PERFORM ed_plan('SELECT v FROM ed_g WHERE id BETWEEN 1 AND 500');
+  SELECT p.bufs INTO bufs FROM ed_plan('SELECT v FROM ed_g WHERE id BETWEEN 1 AND 500') p;
+  SELECT p.est INTO est FROM ed_plan('SELECT v FROM ed_g WHERE id BETWEEN 1 AND 90') p;
+END $f$;
 """
 
 
@@ -139,6 +148,14 @@ def ed(pgc_cluster):
         _run(dsn, END_FUNCS)
         got = str(_value(dsn, "SELECT bufs || '|' || ests FROM ed_end()"))
         r["end bufs"], _, r["end ests"] = got.partition("|")
+        # the keys spread over ten row groups: each dead row is in another group than the last
+        _run(dsn, "CREATE TABLE ed_g (id int PRIMARY KEY, v int) USING pgcolumnar; "
+                  "SELECT pgcolumnar.set_options('ed_g', stripe_row_limit => 10000); "
+                  "INSERT INTO ed_g SELECT (g::bigint * 7919) % 100003, g FROM generate_series(1, 100000) g;")
+        _run(dsn, "VACUUM ANALYZE ed_g")
+        got = str(_value(dsn, "SELECT grps || '|' || bufs || '|' || est FROM ed_spread()"))
+        r["spread groups"], r["spread bufs"], r["spread est"] = (got.split("|") + ["", ""])[:3]
+        print(f"-- keys 1 to 100 are in {r['spread groups']} row groups; planning buffers: {r['spread bufs']}")
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -207,3 +224,17 @@ def test_planning_at_a_deleted_end_reads_the_marks_once(ed, expect):
 def test_the_estimate_at_a_deleted_end_is_not_stale(ed, expect):
     expect.text(ed["end ests"] or ed["end bufs"], "some none some",
                 "in one statement, that range's estimate follows a DELETE of its rows, and the DELETE's rollback")
+
+
+def test_the_spread_table_has_its_deleted_rows_in_ten_groups(ed, expect):
+    expect.text(ed["spread groups"], "10", "premise: the deleted rows of the spread table are in ten row groups")
+
+
+def test_planning_at_a_deleted_end_spread_over_groups(ed, expect):
+    b = ed["spread bufs"]
+    expect.text("at most 500" if b.isdigit() and int(b) <= 500 else (b or ed["spread groups"]), "at most 500",
+                "planning such a range when the deleted rows are spread over ten row groups reads at most 500 buffers")
+
+
+def test_a_deleted_range_spread_over_groups_is_estimated_empty(ed, expect):
+    expect.text(ed["spread est"] or ed["spread groups"], "1", "a range whose rows are all deleted, spread over ten row groups, is estimated at one row")
