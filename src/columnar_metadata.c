@@ -5978,16 +5978,13 @@ PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 	return rg;
 }
 
-/*
- * PgColumnarReadRowGroupList
- *		The native row groups of a storage, ordered by group number.
- */
-List *
-PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
+/* the storage's row groups, or only the one numbered *groupNumber */
+static List *
+read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)
 {
 	Relation	rel = open_columnar_table("row_group", AccessShareLock);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
-	ScanKeyData key[1];
+	ScanKeyData key[2];
 	SysScanDesc scan;
 	HeapTuple	tuple;
 	List	   *result = NIL;
@@ -5995,6 +5992,9 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 
 	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
+	if (groupNumber != NULL)
+		ScanKeyInit(&key[1], Anum_row_group_group_number, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum((int64) *groupNumber));
 	/*
 	 * Index scan on row_group_pkey, so a fetch reads this storage's groups
 	 * rather than a heap scan of every storage's row groups in the database.
@@ -6014,7 +6014,8 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 	 * last group read, whoever wrote it. Each group records its own pair below,
 	 * and pgcolumnar_fetch_row reports the pair of the row it fetched (#2390).
 	 */
-	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
+	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot,
+							  groupNumber != NULL ? 2 : 1, key);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
 		NativeRowGroupMetadata *rg = row_group_from_tuple(tuple, tupdesc, storageId);
@@ -6036,8 +6037,30 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 	table_close(rel, AccessShareLock);
 
 	list_sort(result, row_group_cmp);
-	row_group_hint_learn(storageId, result);
+	if (groupNumber == NULL)
+		row_group_hint_learn(storageId, result);
 	return result;
+}
+
+/*
+ * PgColumnarReadRowGroupList
+ *		The native row groups of a storage, ordered by group number.
+ */
+List *
+PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
+{
+	return read_row_groups(storageId, NULL, snapshot);
+}
+
+/*
+ * PgColumnarReadOneRowGroup
+ *		The list with only this row group, or an empty one when the snapshot does
+ *		not see it. A reader of one group need not read them all (#2661).
+ */
+List *
+PgColumnarReadOneRowGroup(uint64 storageId, uint64 groupNumber, Snapshot snapshot)
+{
+	return read_row_groups(storageId, &groupNumber, snapshot);
 }
 
 /*

@@ -896,6 +896,10 @@ true until the next version shipped.
   small row groups (#2656). The planner took the groups to be full, and read the
   metadata of every one. A table filled by 3,000 one-row `INSERT`s took 25 ms for a
   `max()` and now takes less than 0.1 ms.
+- `ANALYZE` of a table with many small row groups no longer takes time that grows with
+  the square of their number (#2661). For each group it sampled, it read the metadata of
+  every group. With 4,000 groups of 4 rows it took 7.6 s and now takes 0.2 s.
+  Autovacuum runs the same `ANALYZE`.
 - Many one-row `DELETE` or `UPDATE` statements in one transaction no longer get slower
   with each one (#2651). Each passed over every version of the row group's delete marks
   that the transaction had written, and over the whole mask, several times. 8,000

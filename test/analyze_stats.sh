@@ -806,4 +806,23 @@ check "growth without vacuum does not inflate the all-visible saving (#507)" \
 	fi)" \
 	"yes"
 
+# ---- #2661: a sample of many small row groups ---------------------------------
+#
+# The sampler starts a reader for each row group it visits. Each one read the metadata
+# of every group of the table, so 60 groups took 3,600 reads, and 4,000 took seconds.
+psql_run "CREATE TABLE smallg (id int, v int) USING pgcolumnar;
+	DO \$\$ BEGIN FOR i IN 0..59 LOOP INSERT INTO smallg SELECT i * 4 + k, k FROM generate_series(1, 4) k; END LOOP; END \$\$;" >/dev/null
+RGREADS="SELECT 'reads=' || pg_stat_get_xact_tuples_returned('pgcolumnar.row_group_pkey'::regclass);"
+SMALLG="$(psql_run "BEGIN; $RGREADS ANALYZE smallg; $RGREADS COMMIT;" 2>&1 | sed -n 's/.*reads=\([0-9]*\).*/\1/p' | tr '\n' ' ')"
+read -r SMALLG_A SMALLG_B <<<"$SMALLG"
+echo "-- 60 small groups: index entries read before and after ANALYZE = $SMALLG"
+check_num "premise: 60 small inserts made 60 row groups (#2661)" \
+	"$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('smallg')")" "60"
+check "ANALYZE of 60 small row groups reads fewer than 600 entries of the row group index (#2661)" \
+	"$(if ! pgc_is_number "$SMALLG_A" || ! pgc_is_number "$SMALLG_B"; then echo "no reading ($SMALLG)"
+	elif [ $((SMALLG_B - SMALLG_A)) -gt 0 ] && [ $((SMALLG_B - SMALLG_A)) -lt 600 ]; then echo yes
+	else echo "no ($((SMALLG_B - SMALLG_A)))"; fi)" "yes"
+check_text "and it counts every row and every value of a column (#2661)" \
+	"$(q "SELECT (SELECT reltuples FROM pg_class WHERE relname = 'smallg') || ' rows, id ' || (SELECT n_distinct FROM pg_stats WHERE tablename = 'smallg' AND attname = 'id') || ', v ' || (SELECT n_distinct FROM pg_stats WHERE tablename = 'smallg' AND attname = 'v')")" "240 rows, id -1, v 4"
+
 pgc_summary
