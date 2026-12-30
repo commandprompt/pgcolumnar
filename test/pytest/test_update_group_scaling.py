@@ -177,9 +177,33 @@ def _after_row(dsn, am):
                 reads.append(int(conn.execute(WORK).fetchone()[0] - before))
             got.append("{}/{}".format(*conn.execute(
                 "SELECT current_setting('ugs.n'), current_setting('ugs.v')").fetchone()))
+        if am == "pgcolumnar":
+            reads.append(_six_partitions(conn))
         conn.execute(f"DROP TABLE {t}")
         conn.execute("DROP FUNCTION ugs_sum()")
     return reads, " ".join(got)
+
+
+def _six_partitions(conn):
+    """A backend keeps the row groups of the last 4 storages it fetched from. Rows that go
+    to 6 partitions in turn find none of them kept, so each fetch starts from nothing. It
+    must not read the list then either. -> the row_group tuples an INSERT of 300 rows read,
+    or how many rows the trigger got."""
+    conn.execute("CREATE TABLE ugs_six (p int, v int) PARTITION BY LIST (p)")
+    for p in range(6):
+        conn.execute(f"CREATE TABLE ugs_six_{p} PARTITION OF ugs_six FOR VALUES IN ({p}) USING pgcolumnar")
+        for _ in range(20):
+            conn.execute(f"INSERT INTO ugs_six_{p} SELECT {p}, g FROM generate_series(1, 10) g")
+    conn.execute("CREATE TRIGGER t AFTER INSERT ON ugs_six FOR EACH ROW EXECUTE FUNCTION ugs_sum()")
+    conn.execute("SET ugs.n = 0")
+    conn.execute("SET ugs.v = 0")
+    with conn.transaction():
+        before = conn.execute(WORK).fetchone()[0]
+        conn.execute("INSERT INTO ugs_six SELECT g % 6, g FROM generate_series(1, 300) g")
+        read = int(conn.execute(WORK).fetchone()[0] - before)
+    rows = conn.execute("SELECT current_setting('ugs.n')").fetchone()[0]
+    conn.execute("DROP TABLE ugs_six")
+    return read if rows == "300" else f"the trigger got {rows} rows"
 
 
 def _two_parts(dsn, am):
@@ -306,6 +330,71 @@ def _steps(dsn, groups):
     return int(got[0]) if len(got) == 1 else f"{len(got)} lines"
 
 
+def _one_row_steps(dsn, n):
+    """-> the lookup steps of n one-row DELETEs in one transaction. Before a write marks a
+    row, it asks whether this transaction marked it already (#2676)."""
+    said = []
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE ugs_one_{n} (id int, v int) USING pgcolumnar")
+        conn.execute(f"INSERT INTO ugs_one_{n} SELECT g, 0 FROM generate_series(1, {n}) g")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.add_notice_handler(lambda d: said.append(d.message_primary or ""))
+        conn.execute("SET client_min_messages = debug2")
+        conn.execute(f"DO $$ BEGIN FOR i IN 1..{n} LOOP DELETE FROM ugs_one_{n} WHERE id = i; END LOOP; END $$")
+    got = re.findall(r"delete marks in 1 row groups, (\d+) lookup steps", "\n".join(said))
+    return sum(map(int, got)) if len(got) == n else f"{len(got)} lines"
+
+
+def _index_cursor(dsn, am):
+    """A DELETE of 100 rows and one of a single row are remembered in different ways. An
+    index fetch by a cursor that is older than both must still find their rows. The next
+    transaction must start with neither of them. -> the rows that the cursor sees, those
+    then deleted, and those deleted after the commit, or the error."""
+    t = f"ugs_oc_{am}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 400) g")
+        for s in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            conn.execute(f"SET {s} = off")
+        try:
+            with conn.transaction():
+                conn.execute(f"DECLARE c CURSOR FOR SELECT id, v FROM {t} WHERE id > 0 ORDER BY id")
+                conn.execute(f"DELETE FROM {t} WHERE id <= 100")
+                conn.execute(f"DELETE FROM {t} WHERE id = 150")
+                with conn.transaction(force_rollback=True):
+                    conn.execute(f"DELETE FROM {t} WHERE id BETWEEN 201 AND 300")
+                    conn.execute(f"DELETE FROM {t} WHERE id = 350")
+                seen = len(conn.execute("FETCH ALL FROM c").fetchall())
+                conn.execute("CLOSE c")
+                got = conn.execute(f"DELETE FROM {t}").rowcount
+            conn.execute(f"INSERT INTO {t} VALUES (1, 0)")
+            after = conn.execute(f"DELETE FROM {t} WHERE id = 1").rowcount
+        except psycopg.Error as exc:
+            return exc.sqlstate
+        conn.execute(f"DROP TABLE {t}")
+    return f"{seen}/{got}/{after}"
+
+
+def _own_function(dsn, am):
+    """The UPDATE meets row 1 first. Its function deletes rows that the UPDATE comes to
+    later. -> what the UPDATE gives after each of the two DELETEs."""
+    out, t = [], f"ugs_of_{am}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for what in ("BETWEEN 2 AND 101", "= 2"):
+            conn.execute(f"DROP TABLE IF EXISTS {t}")
+            conn.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
+            conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 200) g")
+            conn.execute(f"CREATE OR REPLACE FUNCTION {t}(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN "
+                         f"IF i = 1 THEN DELETE FROM {t} WHERE id {what}; END IF; RETURN i; END $$")
+            try:
+                out.append(conn.execute(f"UPDATE {t} SET v = {t}(id)").statusmessage)
+            except psycopg.Error as exc:
+                out.append(exc.sqlstate)
+        conn.execute(f"DROP TABLE {t}")
+        conn.execute(f"DROP FUNCTION {t}(int)")
+    return " ".join(out)
+
+
 def _reverse(dsn, am):
     """-> rows, sum of v, ids after an UPDATE that meets the rows from the last row group to
     the first, and then all of them again. The marks are kept in row order whatever order
@@ -379,6 +468,9 @@ def ugs(pgc_cluster):
     r["reverse"] = {am: _reverse(dsn, am) for am in ("heap", "pgcolumnar")}
     r["after row"] = {am: _after_row(dsn, am) for am in ("heap", "pgcolumnar")}
     r["two parts"] = {am: _two_parts(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["one row 200"], r["one row 800"] = _one_row_steps(dsn, 200), _one_row_steps(dsn, 800)
+    r["index cursor"] = {am: _index_cursor(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["own function"] = {am: _own_function(dsn, am) for am in ("heap", "pgcolumnar")}
     r["crashes"] = _logcount(pgc_cluster, "terminated by signal") - crashes
     yield r
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -505,7 +597,7 @@ def test_no_backend_crashed_in_the_scaling_scenarios(ugs, expect):
 
 
 def test_after_row_trigger_reads(ugs, expect):
-    ins, upd = ugs["after row"]["pgcolumnar"][0]
+    ins, upd = ugs["after row"]["pgcolumnar"][0][:2]
     expect.text("yes" if ins < 300 and upd < 300 else f"no ({ins}, {upd})", "yes",
                 "under an AFTER ROW trigger, an INSERT and an UPDATE of 300 rows each read fewer than 300 row-group catalog rows with 64 groups")
 
@@ -528,3 +620,36 @@ def test_two_partitions_heap(ugs, expect):
 def test_two_partitions(ugs, expect):
     expect.text(ugs["two parts"]["pgcolumnar"], "2327/2327 200/200",
                 "an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows")
+
+
+def test_one_row_deletes_in_one_transaction(ugs, expect):
+    few, many = ugs["one row 200"], ugs["one row 800"]
+    print(f"-- 200 one-row DELETEs in one transaction take {few} lookup steps, 800 take {many}")
+    expect.text(_ratio(many, few, BOUND), "within",
+                "800 one-row DELETEs in one transaction look for their own earlier marks in steps proportional to their number")
+
+
+def test_index_cursor_older_than_the_deletes_heap(ugs, expect):
+    expect.text(ugs["index cursor"]["heap"], "400/299/1",
+                "heap control: an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh")
+
+
+def test_index_cursor_older_than_the_deletes(ugs, expect):
+    expect.text(ugs["index cursor"]["pgcolumnar"], "400/299/1",
+                "an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh")
+
+
+def test_update_of_a_row_its_function_deleted_heap(ugs, expect):
+    expect.text(ugs["own function"]["heap"], "27000 27000",
+                "heap control: an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row")
+
+
+def test_update_of_a_row_its_function_deleted(ugs, expect):
+    expect.text(ugs["own function"]["pgcolumnar"], "27000 27000",
+                "an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row")
+
+
+def test_after_row_trigger_reads_over_six_partitions(ugs, expect):
+    read = ugs["after row"]["pgcolumnar"][0][2]
+    expect.text("yes" if isinstance(read, int) and read < 300 else f"no ({read})", "yes",
+                "under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each")

@@ -899,6 +899,9 @@ true until the next version shipped.
   the square of their number (#2661). For each group it sampled, it read the metadata of
   every group. With 4,000 groups of 4 rows it took 7.6 s and now takes 0.2 s.
   Autovacuum runs the same `ANALYZE`.
+- Many one-row `DELETE` or `UPDATE` statements in one transaction no longer walk a list of
+  all its earlier writes for each row (#2676). The time grew with the square of their
+  number. 80,000 deletes through a cursor now take a third of the time.
 - `INSERT` and `UPDATE` on a table with an `AFTER ... FOR EACH ROW` trigger no longer read
   the whole list of row groups again for each row (#2675). It happened when the trigger
   function runs no query of its own. An `INSERT` of 20,000 rows into 2,000 row groups took
