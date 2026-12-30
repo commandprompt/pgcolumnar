@@ -898,6 +898,10 @@ true until the next version shipped.
   those of the table it is writing. An `UPDATE` of 128,000 rows in 10 partitions took
   163 s and now takes 0.5 to 0.7 s. Raising `pgcolumnar.row_lock_marks` is no longer
   needed for this.
+- Updating one row many times, such as a counter, is much faster (#2634). Each `UPDATE`
+  leaves an old version, and the unique check of the next one asks about them all. For
+  each, it read the table's whole list of row groups. Now it reads one catalog row. In
+  a test, 480 updates of one row took 9.0 s and now take about 1 s.
 - Planning no longer slows down after many `DELETE`s in one transaction (#2622). When a
   query's range reaches the deleted end of an indexed column, the planner steps over
   each dead row. For each one it read every version of the group's delete record. Now

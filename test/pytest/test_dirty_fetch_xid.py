@@ -19,6 +19,7 @@ advisory:<class>. a gives up after 30 s (statement_timeout, 57014), so main cann
 the module. Fixture: 3000 rows in row groups of 1000; keys 7 and 8 share group 1, 2500 is
 in group 3. ON A PRIVATE DATABASE.
 """
+import re
 import threading
 import time
 
@@ -48,6 +49,7 @@ END $$"""
 RR = "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t}"
 SER = "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM {t} WHERE id = 7"
 NOLOCK = "SET pgcolumnar.enable_unique_insert_lock = off"
+KNOW = "INSERT INTO {t} VALUES (5001, 9)"
 RESET = "RESET pgcolumnar.enable_unique_insert_lock"
 LOCKS = """SELECT string_agg(CASE WHEN locktype = 'advisory' THEN 'advisory:' || objsubid
                                ELSE locktype END, ',')
@@ -157,6 +159,20 @@ ARMS = [
     ("an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back",
      "transactionid|23505|1:0", "transactionid|23505|1:0", MOVE, "ROLLBACK", "INSERT INTO {t} VALUES (8, 9)",
      {"pre": D7, "row": K8}),
+    # the same waits with the row's group found through the row group hint (#2634): a has
+    # read the list before. To know b's open row group, a first gives up its wait for
+    # another key of b's (KNOW).
+    ("row group hint: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back",
+     "transactionid|23505|1:0", "transactionid|23505|1:0", MOVE, "ROLLBACK", "INSERT INTO {t} VALUES (8, 9)",
+     {"pre": D7 + "; SELECT count(*) FROM {t}", "row": K8}),
+    ("row group hint: an INSERT of key 5000 waits for an open INSERT of it whose row group it already knows, and succeeds when it rolls back",
+     "transactionid|ok|1", "transactionid|ok|1", "INSERT INTO {t} VALUES (5000, 1), (5001, 1)", "ROLLBACK",
+     "INSERT INTO {t} VALUES (5000, 9)",
+     {"pre": NOLOCK, "post": RESET, "row": K5, "mid": KNOW}),
+    ("row group hint: an INSERT of key 5000 waits for an open INSERT of it whose row group it already knows, and fails with 23505 when it commits",
+     "transactionid|23505|1", "transactionid|23505|1", "INSERT INTO {t} VALUES (5000, 1), (5001, 1)", "COMMIT",
+     "INSERT INTO {t} VALUES (5000, 9)",
+     {"pre": NOLOCK, "post": RESET, "row": K5, "mid": KNOW}),
 ]
 
 
@@ -204,6 +220,13 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
         if opt.get("c"):
             with psycopg.connect(dsn, autocommit=True) as c:
                 c.execute(opt["c"].format(t=t))
+        if opt.get("mid"):
+            a.execute("SET lock_timeout = '100ms'")
+            try:
+                a.execute(opt["mid"].format(t=t))
+            except psycopg.errors.LockNotAvailable:
+                pass
+            a.execute("RESET lock_timeout")
         got = {}
 
         def run_a():
@@ -265,6 +288,23 @@ def _moves(dsn):
     return f"{n}|{'true' if before != after else 'false'}"
 
 
+def _damage(dsn):
+    """Two row groups cover the same rows: what a unique check says, twice in one session."""
+    _fresh(dsn, "dmg", "pgcolumnar")
+    _one(dsn, "INSERT INTO pgcolumnar.row_group SELECT (jsonb_populate_record(g, '{\"group_number\": 900}')).* "
+              "FROM pgcolumnar.row_group g WHERE storage_id = pgcolumnar.get_storage_id('dmg') AND group_number = 1")
+    out = []
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for _ in range(2):
+            try:
+                conn.execute("INSERT INTO dmg VALUES (7, 1)")
+                out.append("no error")
+            except psycopg.Error as exc:
+                m = re.search(r"is covered by row groups (.*) under a dirty snapshot", str(exc))
+                out.append(m.group(1) if m else _err(exc))
+    return "|".join(out)
+
+
 @pytest.fixture(scope="module")
 def dfx(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -292,6 +332,7 @@ def dfx(pgc_cluster):
         for i, (name, _eh, _ec, bsql, bend, asql, opt) in enumerate(ARMS):
             for am in ("heap", "pgcolumnar"):
                 r[(name, am)] = _scenario(dsn, f"s{i}_{am[0]}", am, bsql, bend, asql, opt)
+        r["damage"] = _damage(dsn)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -328,6 +369,11 @@ def test_dirty_fetch_premise_rewrite_moves(dfx, expect):
     expect.text(dfx["moves"], "1|true",
                 "premise: compact_rewrite in an open transaction rewrites row group 1 once key 7 is deleted, "
                 "and moves key 8 to a new row")
+
+
+def test_dirty_fetch_reports_two_groups_for_one_row(dfx, expect):
+    expect.text(dfx["damage"], "1 and 900|1 and 900",
+                "a unique check of a row that two row groups cover reports the damage, after a read of the list and again")
 
 
 def test_dirty_fetch_no_backend_crashed(dfx, expect):

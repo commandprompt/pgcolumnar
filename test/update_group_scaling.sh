@@ -179,6 +179,25 @@ same_work() { if [ "${1:-0}" -gt 0 ] && [ "$1" = "$2" ]; then echo same; else ec
 check "a prepared one-row UPDATE by key reads as many row-group catalog rows with 64 groups as with 16" "$(same_work "$hu_s" "$hu_l")" "same"
 check "a prepared one-row SELECT of a row this session just moved reads as many row-group catalog rows with 64 groups as with 16" "$(same_work "$hs_s" "$hs_l")" "same"
 
+# One row updated many times (#2634). Each UPDATE leaves an index entry and a row group,
+# and the next one's unique check asks about every old version. It must find each one's
+# group with one catalog row: after 4 times the UPDATEs it reads about 4 times as many
+# rows. When it read the whole list for each, it was about 16 times.
+hot="$(q "$IDX CREATE TABLE ugs_hot (id int PRIMARY KEY, v int) USING pgcolumnar;
+	INSERT INTO ugs_hot SELECT g, 0 FROM generate_series(1, 1000) g; ANALYZE ugs_hot;
+	PREPARE u AS UPDATE ugs_hot SET v = v + 1 WHERE id = 5; BEGIN;
+	DO \$\$ BEGIN FOR i IN 1..20 LOOP EXECUTE 'UPDATE ugs_hot SET v = v + 1 WHERE id = 5'; END LOOP; END \$\$;
+	EXECUTE u; SELECT 'b20 ' || $READS; EXECUTE u; SELECT 'a20 ' || $READS;
+	DO \$\$ BEGIN FOR i IN 1..58 LOOP EXECUTE 'UPDATE ugs_hot SET v = v + 1 WHERE id = 5'; END LOOP; END \$\$;
+	EXECUTE u; SELECT 'b80 ' || $READS; EXECUTE u; SELECT 'a80 ' || $READS; COMMIT;
+	SELECT 'v ' || v || ' ' || (SELECT count(*) FROM ugs_hot) FROM ugs_hot WHERE id = 5;" |
+	awk '{r[$1] = $2} $1 == "v" {v = $2 "," $3} END {print r["a20"] - r["b20"], r["a80"] - r["b80"], v}')"
+read -r hot_20 hot_80 hot_v <<<"$hot"
+echo "-- one more UPDATE of one row reads ${hot_20:-none} row_group tuples after 21 of them, ${hot_80:-none} after 80"
+check_ratio "one more UPDATE of a row updated 80 times reads row-group catalog rows in proportion to the old versions" \
+	"${hot_80:-0}" "${hot_20:-0}" 6
+check "82 UPDATEs of one row are all counted, and the table keeps its rows" "${hot_v:-none}" "82,1000"
+
 # The hint is not an answer: the caller's snapshot is. The cursor's snapshot is older
 # than the other session's INSERT, and its scan starts after the lookup has read the new
 # group's range.
