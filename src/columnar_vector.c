@@ -919,6 +919,9 @@ static bool pgcolumnar_groupagg_simple_key(Oid typ);
  */
 #define COLUMNAR_GROUPAGG_JUMP	64
 
+/* how far the planner counts row groups for min() and max() (#2656) */
+#define COLUMNAR_MINMAX_COUNT_LIMIT 256
+
 static int pgcolumnar_groupagg_size_hint(CustomScanState *node, int maxGroups);
 static void pgcolumnar_groupagg_flush(PgColumnarGroupAggScanState *state);
 static void pgcolumnar_groupagg_merge_put_all(PgColumnarGroupAggScanState *state);
@@ -1944,7 +1947,13 @@ PgColumnarCreateUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 		double		ngroups;
 		double		dirtyFraction = 0.0;
 		Snapshot	snap = GetActiveSnapshot();
+		bool		minmax = false;
+		Cost		groupCost;
 		Cost		cost;
+
+		for (i = 0; i < naggs; i++)
+			if (specs[i].kind == COLUMNAR_AGG_MIN || specs[i].kind == COLUMNAR_AGG_MAX)
+				minmax = true;
 
 		/*
 		 * Row groups are governed by stripe_row_limit, not chunk_group_row_limit:
@@ -1991,14 +2000,35 @@ PgColumnarCreateUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 			if (PgColumnarStorageHasDeleteVector(PgColumnarStorageId(frel),
 											   PgColumnarCatalogSnapshot(snap)))
 				dirtyFraction = 0.25;
+
+			/*
+			 * An index can answer min() or max() too, so here the number of
+			 * groups decides the plan, and many small inserts make far more
+			 * groups than full ones would be (#2656). Past the limit the index
+			 * has won long ago, and planning need not count on.
+			 */
+			if (minmax && input_rel->indexlist != NIL &&
+				ngroups < COLUMNAR_MINMAX_COUNT_LIMIT)
+				ngroups = Max(ngroups, (double)
+							  PgColumnarCountRowGroups(PgColumnarStorageId(frel),
+													   PgColumnarCatalogSnapshot(snap),
+													   COLUMNAR_MINMAX_COUNT_LIMIT));
 			table_close(frel, AccessShareLock);
 		}
 		else
 			dirtyFraction = 0.25;
 
 		cost = cpu_tuple_cost * 10;		/* getting to the catalog */
-		cost += ngroups * (cpu_tuple_cost +
-						   cpu_operator_cost * (double) naggs);
+		groupCost = cpu_tuple_cost + cpu_operator_cost * (double) naggs;
+
+		/*
+		 * A bound is read from the group's zone map, a catalog row of its own.
+		 * Measured, a group then takes 7 us where a whole index lookup, priced at
+		 * about 0.33, takes 50 us.
+		 */
+		if (minmax)
+			groupCost += 3 * cpu_tuple_cost;
+		cost += ngroups * groupCost;
 		cost += dirtyFraction * cheapest->total_cost;
 
 		/* reading metadata is never dearer than reading the table */

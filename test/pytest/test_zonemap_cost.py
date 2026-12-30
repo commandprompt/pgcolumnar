@@ -28,7 +28,7 @@ ROWS = 200000
 CUT = ROWS * 8 // 10
 QUERY = "SELECT tag, count(*) FROM zc WHERE {col} > %d GROUP BY tag" % CUT
 NODE = re.compile(r"Custom Scan \(PgColumnarScan\)|Index Scan|Seq Scan")
-AGG_NODE = r"Custom Scan \(PgColumnarScan\)|Index Only Scan|Index Scan|Seq Scan"
+AGG_NODE = re.compile(r"Custom Scan \(PgColumnarScan\)|Index Only Scan|Index Scan|Seq Scan")
 COST = re.compile(r"cost=[0-9.]+\.\.([0-9.]+)")
 REMOVED = re.compile(r"Columnar Chunk Groups Removed by Filter: ([0-9]+)")
 SERIAL = "SET max_parallel_workers_per_gather = 0"
