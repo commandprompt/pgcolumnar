@@ -227,6 +227,59 @@ def _serializable(dsn, am):
         return query_error(str(e).splitlines()[0])
 
 
+def _reused(cluster, am):
+    """-> whether the storage id came back, the rows found before their commit, and the
+    rows that a new session finds after it. The delete marks that a session keeps belong to one table. DROP and
+    CREATE EXTENSION start the storage ids again, so a new table gets the id of the dropped
+    one (#2668). If the old table's marks call the uncommitted rows dead, their index
+    entries are lost for good."""
+    db = f"die_reuse_{am}"
+    col = am == "pgcolumnar"
+    with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+        c.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+        c.execute(f"CREATE DATABASE {db}")
+    dsn = cluster.dsn(dbname=db)
+    found = ("SELECT count(l.v) FROM generate_series(1, 20) g, "
+             "LATERAL (SELECT v FROM t WHERE id = g OFFSET 0) l")
+    try:
+        with psycopg.connect(dsn, autocommit=True) as a, psycopg.connect(dsn, autocommit=True) as b:
+            ids = []
+
+            def table():
+                a.execute(f"CREATE TABLE t (id int PRIMARY KEY, v int) USING {am}")
+                ids.append(_one(a, "SELECT pgcolumnar.get_storage_id('t')") if col else 0)
+
+            if col:
+                a.execute("CREATE EXTENSION pgcolumnar")
+            for s in VIA:
+                a.execute(s)
+            table()
+            a.execute("INSERT INTO t SELECT g, 0 FROM generate_series(1, 2000) g")
+            a.execute("DELETE FROM t WHERE id <= 1000")
+            b.execute("CREATE TABLE bump (x int)")
+            for i in (1, 2):
+                a.execute(f"SELECT v FROM t WHERE id = {i}")
+            if col:
+                a.execute("DROP EXTENSION pgcolumnar CASCADE")
+                a.execute("CREATE EXTENSION pgcolumnar")
+            else:
+                a.execute("DROP TABLE t")
+            table()
+            # a session of its own: b has the dropped extension's objects cached
+            with psycopg.connect(dsn, autocommit=True) as w:
+                w.execute("BEGIN")
+                w.execute("INSERT INTO t SELECT g, g FROM generate_series(1, 2000) g")
+                early = _one(a, found)
+                w.execute("COMMIT")
+        with psycopg.connect(dsn, autocommit=True) as n:
+            for s in VIA:
+                n.execute(s)
+            return f"{'same id' if ids[0] == ids[1] else 'other id'}, early={early}, found {_one(n, found)}"
+    finally:
+        with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+            c.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+
+
 @pytest.fixture(scope="module")
 def die(pgc_cluster):
     log = pgc_cluster.datadir / "server.log"
@@ -241,6 +294,7 @@ def die(pgc_cluster):
         r = {am: _arms(pgc_cluster, dsn, am) for am in ("pgcolumnar", "heap")}
         for am in ("heap", "pgcolumnar"):    # last, because a crash ends every session
             r[am]["serializable"] = _serializable(dsn, am)
+        r["reused"] = {am: _reused(pgc_cluster, am) for am in ("heap", "pgcolumnar")}
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -390,6 +444,16 @@ def test_heap_own_updates_rolled_back(die, expect):
 def test_heap_new_rows_after_truncate_in_place(die, expect):
     expect.text(die["heap"]["trunc"], "found 8, 23505",
                 "heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused")
+
+
+def test_a_storage_id_that_came_back(die, expect):
+    expect.text(die["reused"]["pgcolumnar"], "same id, early=0, found 20",
+                "rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id")
+
+
+def test_heap_a_table_made_again(die, expect):
+    expect.text(die["reused"]["heap"], "same id, early=0, found 20",
+                "heap control: rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id")
 
 
 def test_dead_index_entries_no_crash(die, expect):

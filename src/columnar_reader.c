@@ -6409,6 +6409,7 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	static struct PgColumnarDeadMarks
 	{
 		uint64		storageId;
+		RelFileLocator locator;	/* DROP EXTENSION starts the ids again (#2668) */
 		uint64		firstRowNumber;
 		uint64		rowCount;	/* 0: nothing kept */
 		TransactionId recentXmin;
@@ -6437,6 +6438,7 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	for (i = 0; i < lengthof(slots); i++)
 	{
 		if (slots[i].rowCount == 0 || slots[i].storageId != storageId ||
+			!COLUMNAR_LOCATOR_EQUALS(slots[i].locator, COLUMNAR_REL_LOCATOR(rel)) ||
 			rowNumber < slots[i].firstRowNumber ||
 			rowNumber - slots[i].firstRowNumber >= slots[i].rowCount)
 			continue;
@@ -6510,6 +6512,7 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 			kept->maskLen = maskLen;
 		}
 		kept->storageId = storageId;
+		kept->locator = COLUMNAR_REL_LOCATOR(rel);
 		kept->firstRowNumber = rg->firstRowNumber;
 		kept->recentXmin = RecentXmin;
 		kept->useful = false;

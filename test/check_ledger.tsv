@@ -2432,9 +2432,11 @@ dead_index_entries	dead_index_entries	heap control: after 800 transactions updat
 dead_index_entries	dead_index_entries	heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	heap control: the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes	15;16;17;18;19	never	-
 dead_index_entries	dead_index_entries	no backend was terminated by a signal	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll reads the catalog at SERIALIZABLE (an assertion build)
 dead_index_entries	dead_index_entries	premise: the lookup goes through the index	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id	15;16;17;18;19	2026-12-30	the source before #2668, which keeps delete marks by storage id alone
 dead_index_entries	dead_index_entries	the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes	15;16;17;18;19	2026-12-30	pgcolumnar_index_delete_tuples returns no conflict horizon for marked entries
 debug_hook_privilege	debug_hook_privilege	and that refusal is the owner gate too	15;16;17;18;19	2026-10-14	the debug set-metapage-version hook without its owner check
 debug_hook_privilege	debug_hook_privilege	and the refusal is the owner gate, not an EXECUTE denial	15;16;17;18;19	2026-10-14	pgcolumnar_debug_advance_reserved_offset without its owner check
