@@ -333,6 +333,58 @@ two_parts() {	# two_parts AM -> the rows of each partition, and how many are cha
 check "heap control: an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows" "$(two_parts heap)" "2327/2327 200/200"
 check "an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows" "$(two_parts pgcolumnar)" "2327/2327 200/200"
 
+# ---- many one-row writes in one transaction (#2676) ------------------------------------
+# Before a write marks a row, it asks whether this transaction marked it already. That was
+# a walk over a list with an entry for each earlier write.
+one_steps() {	# one_steps N -> the lookup steps of N one-row DELETEs in one transaction
+	psql_run "CREATE TABLE ugs_one_$1 (id int, v int) USING pgcolumnar;
+		INSERT INTO ugs_one_$1 SELECT g, 0 FROM generate_series(1, $1) g;" >/dev/null
+	psql_run "SET client_min_messages = debug2;
+		DO \$\$ BEGIN FOR i IN 1..$1 LOOP DELETE FROM ugs_one_$1 WHERE id = i; END LOOP; END \$\$;" 2>&1 |
+		sed -n 's/.*delete marks in 1 row groups, \([0-9]*\) lookup steps.*/\1/p' |
+		awk -v n="$1" '{s += $1} END {if (NR == n) print s; else print NR " lines"}'
+}
+one_s="$(one_steps 200)" one_l="$(one_steps 800)"
+echo "-- 200 one-row DELETEs in one transaction take ${one_s:-none} lookup steps, 800 take ${one_l:-none}"
+check_ratio "800 one-row DELETEs in one transaction look for their own earlier marks in steps proportional to their number" \
+	"$one_l" "$one_s" 6
+
+# A DELETE of 100 rows and one of a single row are remembered in different ways. An index
+# fetch by a cursor that is older than both must still find their rows. The next
+# transaction must start with neither of them.
+index_cursor() {	# index_cursor AM -> rows a cursor sees, then deleted, then deleted after a commit, or the error
+	psql_run "CREATE TABLE ugs_oc_$1 (id int PRIMARY KEY, v int) USING $1;
+		INSERT INTO ugs_oc_$1 SELECT g, 0 FROM generate_series(1, 400) g;" >/dev/null
+	psql_run "DO \$\$ DECLARE c refcursor; r record; seen int := 0; n int; k int; BEGIN
+		SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;
+		OPEN c FOR SELECT id, v FROM ugs_oc_$1 WHERE id > 0 ORDER BY id;
+		DELETE FROM ugs_oc_$1 WHERE id <= 100; DELETE FROM ugs_oc_$1 WHERE id = 150;
+		BEGIN DELETE FROM ugs_oc_$1 WHERE id BETWEEN 201 AND 300; DELETE FROM ugs_oc_$1 WHERE id = 350;
+			RAISE EXCEPTION 'undo'; EXCEPTION WHEN raise_exception THEN NULL; END;
+		LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; seen := seen + 1; END LOOP; CLOSE c;
+		DELETE FROM ugs_oc_$1; GET DIAGNOSTICS n = ROW_COUNT; COMMIT;
+		INSERT INTO ugs_oc_$1 VALUES (1, 0); DELETE FROM ugs_oc_$1 WHERE id = 1; GET DIAGNOSTICS k = ROW_COUNT;
+		RAISE NOTICE 'got %/%/%', seen, n, k; END \$\$;" 2>&1 |
+		sed -n 's/.*NOTICE: *got \(.*\)/\1/p; s/^.*\(ERROR.*\)/\1/p'
+}
+check "heap control: an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh" "$(index_cursor heap)" "400/299/1"
+check "an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh" "$(index_cursor pgcolumnar)" "400/299/1"
+
+# The UPDATE meets row 1 first. Its function deletes rows that the UPDATE comes to later.
+own_function() {	# own_function AM -> what the UPDATE gives after each of the two DELETEs
+	local what
+	for what in "BETWEEN 2 AND 101" "= 2"; do
+		psql_run "DROP TABLE IF EXISTS ugs_of_$1; CREATE TABLE ugs_of_$1 (id int, v int) USING $1;
+			INSERT INTO ugs_of_$1 SELECT g, 0 FROM generate_series(1, 200) g;
+			CREATE OR REPLACE FUNCTION ugs_of_$1(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS \$\$ BEGIN
+				IF i = 1 THEN DELETE FROM ugs_of_$1 WHERE id $what; END IF; RETURN i; END \$\$;" >/dev/null
+		psql_run "DO \$\$ BEGIN UPDATE ugs_of_$1 SET v = ugs_of_$1(id); RAISE NOTICE 'got no error';
+			EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'got %', SQLSTATE; END \$\$;" 2>&1 | sed -n 's/.*NOTICE: *got //p'
+	done | paste -sd' '
+}
+check "heap control: an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row" "$(own_function heap)" "27000 27000"
+check "an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row" "$(own_function pgcolumnar)" "27000 27000"
+
 check "no backend terminated by signal during the scenarios" \
 	"$(( $(logcount 'terminated by signal') - crashes_before ))" "0"
 

@@ -18,6 +18,8 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 | #2665 | `compact_rewrite` over many small row groups | deleting and inserting one joined catalog row again for each group; every search then read the dead versions |
 | #2664 | one `DELETE` or `UPDATE` over many small row groups | walking two lists with an entry for each group, to find the group of each row and its delete marks |
 | #2651 | many one-row deletes in one transaction | walking every version of the group's delete marks that the transaction wrote, and every bit of the mask |
+| #2675 | an `AFTER ROW` trigger whose function runs no query, on a table with many row groups | reading every group's metadata for each new row, because the row was still in the write buffer and so in no group |
+| #2676 | many one-row writes in one transaction | walking a list of the transaction's earlier writes, although a hash of the same marks existed |
 
 ## Finding the next one
 
