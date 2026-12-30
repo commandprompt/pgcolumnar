@@ -21376,7 +21376,7 @@ Three arms hold what a transaction with many one-row DELETEs does (#2651). Each 
 
 ## 474. test_dead_index_entries.py: an index entry of a row that is dead to every transaction is marked
 
-The twin of `test/dead_index_entries.sh`, with the same 27 check names (#2645, #2647). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
+The twin of `test/dead_index_entries.sh`, with the same 39 check names (#2645, #2647, #2658). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
 
 The first arm updates one row in 800 transactions and compares the buffers of a lookup of its key with those of another key. nbtree removes marked entries from the page for good, so the other arms hold the ways in which that could lose a row. A repeatable read snapshot that is older than the updates looks for the first version. A `DELETE` looks for its own row and rolls back. One session looks for a row that another has inserted and not committed. The removal's WAL record must carry a conflict horizon as new as the newest version it removes, or a standby query with an older snapshot could lose the row. This is read from `pg_waldump`: on a real standby, the catalog's own pruning writes conflict records that hide a missing one. Two arms hold the cost of the marks that a session keeps for each row group. One goes through 20 groups in turn, more than a session keeps. Main reads 8,537 buffers there, and a session that replaces marks freely 17,538.
 
@@ -21386,7 +21386,9 @@ In the last arms one transaction updates its own row (#2647). The old versions a
 
 One more arm comes from OffgridwithJD's review of #2655. In the transaction that created a table, `TRUNCATE` empties it in place, and columnar starts its row numbers again at 1. The marks of the old rows then answered for the new rows. The index missed them, and a duplicate of a primary key was accepted.
 
-Another session's snapshot, such as the one autovacuum's `ANALYZE` holds, delays the marks. So the two arms that need a mark ask again, for a limited time.
+Six arms hold rows that have no row group (#2658). A rolled-back version has none, and its entry stayed for good. The base of the fix reads 2,011 buffers after 400 undone updates, and the fix 12. The live row shares a posting list with many of the undone versions. The index can never mark such a list, on heap either, so the session remembers which rows are gone. But the row of a running transaction has no row group yet either. So a session keeps the highest row number it met in the index, with the next transaction id, and waits until the horizon has passed that id. One arm keeps looking for a row while its transaction runs. One looks for a row whose number was reserved before and given back. One runs overlapping transactions all the time, where the limit must still be reached. In one, an in-place `TRUNCATE` starts the row numbers again, and the old limit must not cover a new row. The last has 66,000 row groups. A session keeps no hints for so many, and a missing hint is no proof that a row has no group.
+
+Another session's snapshot, such as the one autovacuum's `ANALYZE` holds, delays the marks. So the arms that need a mark ask again, for a limited time.
 
 Removal proof, on PG 18, with the same names red in both harnesses:
 
@@ -21407,6 +21409,13 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | hide a row from every snapshot once it is marked | the cursor |
 | keep the marks of an aborted subtransaction | the rollback to a savepoint |
 | keep the marks over an in-place `TRUNCATE` | the new rows after `TRUNCATE` |
+| the base of the #2658 fix | the lookup after a rollback, and the busy table |
+| do not remember which rows are gone | the lookup after a rollback |
+| take a missing hint as proof that a row is gone | the older snapshot of a table of many row groups |
+| do not wait for the horizon before such a mark | the row of a running transaction |
+| take the metapage's next row number as the limit | the row with a given-back number |
+| let the waiting limit take in newer numbers | the busy table |
+| keep the limit over an in-place `TRUNCATE` | the row numbers that start again |
 
 ### Every test
 
@@ -21438,4 +21447,16 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | `test_heap_cursor_older_than_own_updates` | heap control: a cursor opened before a transaction updated the row still finds the first version through the index |
 | `test_heap_own_updates_rolled_back` | heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index |
 | `test_heap_new_rows_after_truncate_in_place` | heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused |
+| `test_lookup_after_a_rollback` | after a transaction that updated a row 400 times rolled back, a lookup of its key reads about as many buffers as a lookup of another key |
+| `test_old_snapshot_and_many_row_groups` | a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it |
+| `test_row_of_a_running_transaction` | a row that another session kept looking for while its transaction ran is found after the commit |
+| `test_row_with_a_given_back_number` | a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit |
+| `test_marks_on_a_busy_table` | while there is always a transaction running, the entries of rolled-back versions are still marked |
+| `test_row_numbers_that_start_again` | after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit |
+| `test_heap_lookup_after_a_rollback` | heap control: after a transaction that updated a row 400 times rolled back, a lookup of its key reads about as many buffers as a lookup of another key |
+| `test_heap_old_snapshot_and_many_row_groups` | heap control: a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it |
+| `test_heap_row_of_a_running_transaction` | heap control: a row that another session kept looking for while its transaction ran is found after the commit |
+| `test_heap_row_with_a_given_back_number` | heap control: a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit |
+| `test_heap_marks_on_a_busy_table` | heap control: while there is always a transaction running, the entries of rolled-back versions are still marked |
+| `test_heap_row_numbers_that_start_again` | heap control: after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit |
 | `test_dead_index_entries_no_crash` | no backend was terminated by a signal |

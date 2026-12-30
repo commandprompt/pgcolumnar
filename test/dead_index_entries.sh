@@ -170,6 +170,93 @@ arms() {
 	read -r R_ownold R_ownnew R_owntouched R_ownplain R_ownundone <<<"$R_own"
 	echo "-- $2: one transaction, 300 updates: $R_own"
 
+	# versions that were rolled back (#2658). They have no row group, like a row that a
+	# running transaction has not written yet. A session tells them apart once every
+	# transaction that ran at its first look has ended, so it looks more than once
+	# the table is large enough for the live row to share a posting list with undone
+	# versions. The index can never mark that list, so the session has to remember them
+	fresh "ud$t" "$2"
+	psql_run "INSERT INTO ud$t SELECT g, 0 FROM generate_series(101, 2000) g;" >/dev/null
+	PSQL -c "BEGIN" -c "DO \$\$ BEGIN FOR i IN 1..400 LOOP UPDATE ud$t SET v = v + 1 WHERE id = 7; END LOOP; END \$\$" -c "ROLLBACK" >/dev/null
+	again=()
+	for i in $(seq 1 20); do
+		again+=(-c "SELECT v FROM ud$t WHERE id = 7" -c "SELECT 'bufs'" -c "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT v FROM ud$t WHERE id = 7" -c "SELECT pg_sleep(0.05), pg_current_xact_id()")
+	done
+	again+=(-c "SELECT 'live'" -c "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT v FROM ud$t WHERE id = 8")
+	read -r R_undone R_undoneplain <<<"$(PSQL -c "$VIA" -c "SELECT v FROM ud$t WHERE id = 8" "${again[@]}" \
+		| awk '/^(bufs|live)$/ { d = 0; w = $0; next }
+		       /Buffers: shared/ && !d { n = 0; for (i = 1; i <= NF; i++) if ($i ~ /^(hit|read)=/) { split($i, a, "="); n += a[2] }
+		                                 if (w == "live") live = n; else if (best == "" || n < best) best = n; d = 1 }
+		       END { print best, live }')"
+	R_undonerow="$(look "ud$t" 7)"
+	echo "-- $2: buffers of a lookup after 400 rolled-back updates: ${R_undone:-none}, another key ${R_undoneplain:-none}"
+
+	# a table of more row groups than a session keeps hints for. Session e first learns that
+	# the writer of higher numbers has ended. Then it looks for a deleted row that an older
+	# snapshot of session a still sees
+	PSQL -c "CREATE TABLE bg$t (id int, v int) USING $2" >/dev/null
+	PSQL -c "DO \$\$ BEGIN FOR i IN 1..66000 LOOP INSERT INTO bg$t VALUES (i, 0); IF i % 500 = 0 THEN COMMIT; END IF; END LOOP; END \$\$" >/dev/null
+	PSQL -c "CREATE UNIQUE INDEX ON bg$t (id)" -c "BEGIN" -c "INSERT INTO bg$t SELECT g, 0 FROM generate_series(100001, 100005) g" -c "ROLLBACK" >/dev/null
+	sess_open e
+	for i in 1 2 3; do say e "bga$i$t" "SELECT count(v) FROM bg$t WHERE id > 100000; SELECT pg_current_xact_id();" >/dev/null; done
+	say a "bgb$t" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM pg_class;" >/dev/null
+	PSQL -c "DELETE FROM bg$t WHERE id = 7" >/dev/null
+	R_big="$(say e "bgc$t" "SELECT 'new ' || count(v) FROM bg$t WHERE id = 7;")"
+	R_big="$R_big, $(say a "bgd$t" "SELECT 'old ' || count(v) FROM bg$t WHERE id = 7;")"
+	say a "bge$t" "COMMIT;" >/dev/null
+	PSQL -c "DROP TABLE bg$t" >/dev/null
+
+	# a transaction that has inserted a row runs on while another session looks for it
+	# again and again, and transactions come and go. The row is in no row group yet
+	say a "run$t" "BEGIN; INSERT INTO $t VALUES (600, 6);" >/dev/null
+	again=()
+	for i in $(seq 1 10); do again+=(-c "SELECT count(v) FROM $t WHERE id = 600" -c "SELECT pg_current_xact_id()"); done
+	R_running="during $(PSQL -c "$VIA" "${again[@]}" | awk 'NR % 2 { n += $1 } END { print n + 0 }')"
+	say a "ran$t" "COMMIT;" >/dev/null
+	R_running="$R_running, after $(look "$t" 600)"
+
+	# a writer reserves many row numbers, and gives back at the end of its statement those
+	# it did not use, so the next transaction's row has a number that was once reserved.
+	# Session e looks while the first statement still runs: a lock of e's holds it there
+	say e "ga$t" "SELECT pg_advisory_lock(2658);" >/dev/null
+	printf '%s\n' "INSERT INTO $t SELECT g, 7 FROM generate_series(700, 701) g WHERE g = 700 OR pg_advisory_lock_shared(2658) IS NOT NULL;" >&"${SFD[a]}"
+	for i in $(seq 1 100); do
+		[ "$(q "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")" = 1 ] && break
+		sleep 0.1
+	done
+	R_reused="$(say e "gb$t" "SELECT count(v) FROM $t WHERE id = 700;")"
+	R_reused="$([ "$i" -lt 100 ] && echo "held" || echo "not held"), first ${R_reused##* }"
+	say e "gc$t" "SELECT pg_advisory_unlock(2658);" >/dev/null
+	say a "gd$t" "SELECT pg_advisory_unlock_shared(2658);" >/dev/null
+	say a "tak$t" "BEGIN; INSERT INTO $t VALUES (702, 8);" >/dev/null
+	R_reused="$R_reused, second $(say e "ge$t" "SELECT count(v) FROM $t WHERE id = 702;")"
+	say a "tkn$t" "COMMIT;" >/dev/null
+	R_reused="$R_reused, after $(look "$t" 700) $(look "$t" 702)"
+
+	# session e sees the numbers of 1000 rolled-back rows in a table it has just created.
+	# TRUNCATE then starts the numbers again, and session a's row gets one of them
+	say e "gf$t" "BEGIN; CREATE TABLE rn$t (id int PRIMARY KEY, v int) USING $2; SAVEPOINT s; INSERT INTO rn$t SELECT g, 0 FROM generate_series(1, 1000) g; ROLLBACK TO s; RELEASE s;" >/dev/null
+	say e "gg$t" "SELECT count(v) FROM rn$t WHERE id BETWEEN 990 AND 1000; TRUNCATE rn$t; INSERT INTO rn$t VALUES (1, 1); COMMIT;" >/dev/null
+	say a "rna$t" "BEGIN; INSERT INTO rn$t VALUES (2, 2);" >/dev/null
+	R_again="during $(say e "gh$t" "SELECT count(v) FROM rn$t WHERE id = 2;")"
+	say a "rnb$t" "COMMIT;" >/dev/null
+	R_again="$R_again, after $(look "rn$t" 2)"
+
+	# sessions a and c take turns, so a transaction is always running, and the horizon
+	# never reaches the newest one. Session e rolls back 25 updates in each round, and looks
+	say a "tu0$t" "BEGIN; SELECT pg_current_xact_id();" >/dev/null
+	for i in $(seq 1 12); do
+		if [ $((i % 2)) = 1 ]; then on=c; off=a; else on=a; off=c; fi
+		say e "tr$i$t" "BEGIN; DO \$\$ BEGIN FOR i IN 1..25 LOOP UPDATE $t SET v = v + 1 WHERE id = 8; END LOOP; END \$\$; ROLLBACK;" >/dev/null
+		say $on "to$i$t" "BEGIN; SELECT pg_current_xact_id();" >/dev/null
+		say e "tl$i$t" "SELECT v FROM $t WHERE id = 8;" >/dev/null
+		say $off "tf$i$t" "COMMIT;" >/dev/null
+	done
+	R_busy="$(say e "tb$t" "SELECT v FROM $t WHERE id = 8;"), $(PSQL -c "$VIA" -c "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT v FROM $t WHERE id = 8" | sumbufs)"
+	say a "tue$t" "COMMIT;" >/dev/null
+	echo "-- $2: row and buffers of a lookup after 12 rounds of 25 rolled-back updates: $R_busy"
+	printf '%s\n' "\\q" >&"${SFD[e]}"; eval "exec ${SFD[e]}>&-"; wait "${SPID[e]}" 2>/dev/null; rm -f "$W/e.in"
+
 	# TRUNCATE empties a table that this transaction created in place, and columnar starts
 	# its row numbers again. The marks of the old rows must not answer for the new ones
 	R_trunc="$(PSQL -v VERBOSITY=sqlstate -c "$VIA" -c "BEGIN" -c "CREATE TABLE tr$t (id int PRIMARY KEY, v int) USING $2" \
@@ -203,6 +290,16 @@ ownlookup() {
 		|| echo "no (${R_owntouched:-none} buffers, another key ${R_ownplain:-none})"
 }
 
+busy() {
+	local n="${R_busy##*, }"
+	[ -n "$n" ] && [ "$n" -lt 800 ] && echo "${R_busy%%, *}, yes" || echo "${R_busy%%, *}, no (${n:-none} buffers)"
+}
+
+undone() {
+	[ "${R_undone:-none}" != none ] && [ "${R_undoneplain:-none}" != none ] && [ "$R_undone" -le $((R_undoneplain + 20)) ] && echo yes \
+		|| echo "no (${R_undone:-none} buffers, another key ${R_undoneplain:-none})"
+}
+
 arms dc pgcolumnar
 check "premise: the lookup goes through the index" \
 	"$(PSQL -c "$VIA" -c "EXPLAIN (COSTS OFF) SELECT v FROM dc WHERE id = 7" | grep -c 'Index Scan using dc_pkey')" "1"
@@ -220,6 +317,13 @@ check "after one transaction updated a row 300 times, its own lookup of the key 
 	"$R_ownnew, $(ownlookup)" "7=300, yes"
 check "a cursor opened before a transaction updated the row still finds the first version through the index" "$R_ownold" "7=0"
 check "after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index" "$R_ownundone" "7=300,8=0"
+check "after a transaction that updated a row 400 times rolled back, a lookup of its key reads about as many buffers as a lookup of another key" \
+	"$R_undonerow, $(undone)" "7=0, yes"
+check "a row that another session kept looking for while its transaction ran is found after the commit" "$R_running" "during 0, after 600=6"
+check "a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit" "$R_reused" "held, first 0, second 0, after 700=7 702=8"
+check "a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it" "$R_big" "new 0, old 1"
+check "while there is always a transaction running, the entries of rolled-back versions are still marked" "$(busy)" "0, yes"
+check "after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit" "$R_again" "during 0, after 2=2"
 check "after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused" "$R_trunc" "found 8 ERROR: 23505 "
 
 arms dh heap
@@ -234,6 +338,13 @@ check "heap control: after one transaction updated a row 300 times, its own look
 	"$R_ownnew, $(ownlookup)" "7=300, yes"
 check "heap control: a cursor opened before a transaction updated the row still finds the first version through the index" "$R_ownold" "7=0"
 check "heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index" "$R_ownundone" "7=300,8=0"
+check "heap control: after a transaction that updated a row 400 times rolled back, a lookup of its key reads about as many buffers as a lookup of another key" \
+	"$R_undonerow, $(undone)" "7=0, yes"
+check "heap control: a row that another session kept looking for while its transaction ran is found after the commit" "$R_running" "during 0, after 600=6"
+check "heap control: a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit" "$R_reused" "held, first 0, second 0, after 700=7 702=8"
+check "heap control: a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it" "$R_big" "new 0, old 1"
+check "heap control: while there is always a transaction running, the entries of rolled-back versions are still marked" "$(busy)" "0, yes"
+check "heap control: after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit" "$R_again" "during 0, after 2=2"
 check "heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused" "$R_trunc" "found 8 ERROR: 23505 "
 
 check "heap control: a lookup in a temporary table leaves another session's uncommitted rows alone" "$R_temp" "temporary table 0, 190 rows"

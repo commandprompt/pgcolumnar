@@ -896,6 +896,13 @@ true until the next version shipped.
   with each one (#2651). Each passed over every version of the row group's delete marks
   that the transaction had written, and over the whole mask, several times. 8,000
   one-row `DELETE`s in a table of 150,000 rows took 31 s and now take about 3 s.
+  index also reuses the space of the marked entries.
+- A lookup is no longer slow for good after a transaction that updated its row many
+  times rolls back (#2658). The index entries of the undone versions stayed until
+  `REINDEX`, and every lookup of the key read the catalog for each one. After 800 undone
+  updates, a lookup took 6.1 ms and now takes 0.2 ms. A session learns at its first lookup
+  which entries have no row, and passes over them once every transaction that was running
+  then has ended. The same goes for rows whose row group `VACUUM` has removed.
 - One transaction that updates the same row many times no longer reads the catalog for
   every old version of it (#2647). 2,000 updates of one row took 17.9 s and now take
   0.7 s. With each update in its own `EXCEPTION` block, 1,000 took 11.8 s and now take

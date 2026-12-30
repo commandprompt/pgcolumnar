@@ -6380,9 +6380,10 @@ pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
  * PgColumnarRowDeadToAll
  *		Is the row's delete committed and older than every snapshot that can
  *		read the table (#2645)? The caller lets nbtree remove the row's index
- *		entry for good, so only a stored delete mark that a snapshot at the
- *		table's horizon sees proves it. A row whose group has no catalog row
- *		may still sit in another backend's write buffer: it is not called dead.
+ *		entry for good, so it takes proof: a stored delete mark that a snapshot at
+ *		the table's horizon sees, or no row group and a writer that ended before
+ *		that horizon (#2658). A row whose group has no catalog row may still sit
+ *		in a running transaction's write buffer: it is not called dead.
  *
  *		An index scan asks this for one deleted row after another, so the marks
  *		of the last few groups are kept. They answer for the horizon they were
@@ -6418,6 +6419,7 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	MemoryContext tmp;
 	MemoryContext old;
 	bool		judged;
+	bool		gone = false;
 	int			i;
 
 	/*
@@ -6485,7 +6487,9 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	judged = rg != NULL;
 	if (!judged)
 		rg = PgColumnarFindRowGroup(storageId, rowNumber, SnapshotSelf);
-	if (rg != NULL)
+	if (rg == NULL)
+		gone = PgColumnarRowGone(storageId, rowNumber, horizon);
+	else
 	{
 		char	   *mask = NULL;
 		uint32		maskLen = 0;
@@ -6512,6 +6516,8 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(tmp);
 
+	if (gone)
+		return true;
 	if (kept->rowCount > 0 &&
 		dv_row_deleted(kept->mask, kept->maskLen, rowNumber - kept->firstRowNumber))
 		kept->useful = true;

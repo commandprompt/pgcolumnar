@@ -15,6 +15,7 @@ read, and the WAL), own database, its own connections in place of the shell's fi
 """
 
 import re
+import threading
 import time
 
 import psycopg
@@ -171,6 +172,115 @@ def _arms(cluster, dsn, am):
             _look(b, t, 7)
             b.execute("ROLLBACK TO s")
             r["own undone"] = f"{_look(b, t, 7)},{_look(b, t, 8)}"
+
+        # versions that were rolled back (#2658). They have no row group, like a row that a
+        # running transaction has not written yet. A session tells them apart once every
+        # transaction that ran at its first look has ended, so it looks more than once
+        # the table is large enough for the live row to share a posting list with undone
+        # versions. The index can never mark that list, so the session has to remember them
+        u = f"ud{t}"
+        _fresh(b, u, am)
+        b.execute(f"INSERT INTO {u} SELECT g, 0 FROM generate_series(101, 2000) g")
+        with b.transaction(force_rollback=True):
+            b.execute(f"DO $$ BEGIN FOR i IN 1..400 LOOP UPDATE {u} SET v = v + 1 WHERE id = 7; END LOOP; END $$")
+        for _ in range(100):
+            r["undone"] = (_look(b, u, 7), _bufs(b, u, 7), _bufs(b, u, 8))
+            if r["undone"][1] <= r["undone"][2] + 20:
+                break
+            time.sleep(0.05)
+            b.execute("SELECT pg_current_xact_id()")
+
+        # a table of more row groups than a session keeps hints for. b first learns that the
+        # writer of higher numbers has ended. Then it looks for a deleted row that an older
+        # snapshot of a still sees
+        g = f"bg{t}"
+        b.execute(f"CREATE TABLE {g} (id int, v int) USING {am}")
+        b.execute(f"DO $$ BEGIN FOR i IN 1..66000 LOOP INSERT INTO {g} VALUES (i, 0); "
+                  "IF i % 500 = 0 THEN COMMIT; END IF; END LOOP; END $$")
+        b.execute(f"CREATE UNIQUE INDEX ON {g} (id)")
+        with b.transaction(force_rollback=True):
+            b.execute(f"INSERT INTO {g} SELECT g, 0 FROM generate_series(100001, 100005) g")
+        for _ in range(3):
+            _one(b, f"SELECT count(v) FROM {g} WHERE id > 100000")
+            b.execute("SELECT pg_current_xact_id()")
+        a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        _one(a, "SELECT count(*) FROM pg_class")
+        b.execute(f"DELETE FROM {g} WHERE id = 7")
+        r["many groups"] = (f"new {_one(b, f'SELECT count(v) FROM {g} WHERE id = 7')}, "
+                            f"old {_one(a, f'SELECT count(v) FROM {g} WHERE id = 7')}")
+        a.execute("COMMIT")
+        b.execute(f"DROP TABLE {g}")
+
+        # a transaction that has inserted a row runs on while another session looks for it
+        # again and again, and transactions come and go. The row is in no row group yet
+        a.execute("BEGIN")
+        a.execute(f"INSERT INTO {t} VALUES (600, 6)")
+        during = 0
+        for _ in range(10):
+            during += _one(b, f"SELECT count(v) FROM {t} WHERE id = 600")
+            b.execute("SELECT pg_current_xact_id()")
+        a.execute("COMMIT")
+        r["running"] = f"during {during}, after {_look(b, t, 600)}"
+
+        # a writer reserves many row numbers, and gives back at the end of its statement those
+        # it did not use, so the next transaction's row has a number that was once reserved.
+        # b looks while the first statement still runs: a lock of b's holds it there
+        find = f"SELECT count(v) FROM {t} WHERE id = "
+        b.execute("SELECT pg_advisory_lock(2658)")
+        held = threading.Thread(target=a.execute, args=(
+            f"INSERT INTO {t} SELECT g, 7 FROM generate_series(700, 701) g "
+            "WHERE g = 700 OR pg_advisory_lock_shared(2658) IS NOT NULL",))
+        held.start()
+        state = "not held"
+        for _ in range(100):
+            if _one(b, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted") == 1:
+                state = "held"
+                break
+            time.sleep(0.1)
+        first = _one(b, find + "700")
+        b.execute("SELECT pg_advisory_unlock(2658)")
+        held.join()
+        a.execute("SELECT pg_advisory_unlock_shared(2658)")
+        a.execute("BEGIN")
+        a.execute(f"INSERT INTO {t} VALUES (702, 8)")
+        second = _one(b, find + "702")
+        a.execute("COMMIT")
+        r["reused"] = f"{state}, first {first}, second {second}, after {_look(b, t, 700)} {_look(b, t, 702)}"
+
+        # b sees the numbers of 1000 rolled-back rows in a table it has just created. TRUNCATE
+        # then starts the numbers again, and a's row gets one of them
+        b.execute("BEGIN")
+        b.execute(f"CREATE TABLE rn{t} (id int PRIMARY KEY, v int) USING {am}")
+        b.execute("SAVEPOINT s")
+        b.execute(f"INSERT INTO rn{t} SELECT g, 0 FROM generate_series(1, 1000) g")
+        b.execute("ROLLBACK TO s")
+        b.execute("RELEASE s")
+        _one(b, f"SELECT count(v) FROM rn{t} WHERE id BETWEEN 990 AND 1000")
+        b.execute(f"TRUNCATE rn{t}")
+        b.execute(f"INSERT INTO rn{t} VALUES (1, 1)")
+        b.execute("COMMIT")
+        a.execute("BEGIN")
+        a.execute(f"INSERT INTO rn{t} VALUES (2, 2)")
+        during = _one(b, f"SELECT count(v) FROM rn{t} WHERE id = 2")
+        a.execute("COMMIT")
+        r["numbers again"] = f"during {during}, after {_look(b, f'rn{t}', 2)}"
+
+        # sessions a and c take turns, so a transaction is always running, and the horizon
+        # never reaches the newest one
+        with psycopg.connect(dsn, autocommit=True) as c:
+            turn = [a, c]
+            a.execute("BEGIN")
+            a.execute("SELECT pg_current_xact_id()")
+            for _ in range(12):
+                with b.transaction(force_rollback=True):
+                    b.execute(f"DO $$ BEGIN FOR i IN 1..25 LOOP UPDATE {t} SET v = v + 1 WHERE id = 8; END LOOP; END $$")
+                turn[1].execute("BEGIN")
+                turn[1].execute("SELECT pg_current_xact_id()")
+                _look(b, t, 8)
+                turn[0].execute("COMMIT")
+                turn.reverse()
+            r["busy"] = (_look(b, t, 8), _bufs(b, t, 8))
+            turn[0].execute("COMMIT")
 
         # TRUNCATE empties a table that this transaction created in place, and columnar
         # starts its row numbers again: the old rows' marks must not answer for the new
@@ -394,3 +504,70 @@ def test_heap_new_rows_after_truncate_in_place(die, expect):
 
 def test_dead_index_entries_no_crash(die, expect):
     expect.num(die["crashes"], 0, "no backend was terminated by a signal")
+
+
+def _undone(r):
+    row, bufs, plain = r["undone"]
+    return f"{row}, " + ("yes" if bufs <= plain + 20 else f"no ({bufs} buffers, another key {plain})")
+
+
+def test_lookup_after_a_rollback(die, expect):
+    expect.text(_undone(die["pgcolumnar"]), "7=0, yes",
+                "after a transaction that updated a row 400 times rolled back, a lookup of its key reads about as many buffers as a lookup of another key")
+
+
+def test_row_of_a_running_transaction(die, expect):
+    expect.text(die["pgcolumnar"]["running"], "during 0, after 600=6",
+                "a row that another session kept looking for while its transaction ran is found after the commit")
+
+
+def test_heap_lookup_after_a_rollback(die, expect):
+    expect.text(_undone(die["heap"]), "7=0, yes",
+                "heap control: after a transaction that updated a row 400 times rolled back, a lookup of its key reads about as many buffers as a lookup of another key")
+
+
+def test_heap_row_of_a_running_transaction(die, expect):
+    expect.text(die["heap"]["running"], "during 0, after 600=6",
+                "heap control: a row that another session kept looking for while its transaction ran is found after the commit")
+
+
+def test_row_with_a_given_back_number(die, expect):
+    expect.text(die["pgcolumnar"]["reused"], "held, first 0, second 0, after 700=7 702=8",
+                "a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit")
+
+
+def test_marks_on_a_busy_table(die, expect):
+    row, bufs = die["pgcolumnar"]["busy"]
+    expect.text(f"{row}, " + ("yes" if bufs < 800 else f"no ({bufs} buffers)"), "8=0, yes",
+                "while there is always a transaction running, the entries of rolled-back versions are still marked")
+
+
+def test_heap_row_with_a_given_back_number(die, expect):
+    expect.text(die["heap"]["reused"], "held, first 0, second 0, after 700=7 702=8",
+                "heap control: a row whose number an earlier transaction reserved and gave back is found after another session looked for it before the commit")
+
+
+def test_heap_marks_on_a_busy_table(die, expect):
+    row, bufs = die["heap"]["busy"]
+    expect.text(f"{row}, " + ("yes" if bufs < 800 else f"no ({bufs} buffers)"), "8=0, yes",
+                "heap control: while there is always a transaction running, the entries of rolled-back versions are still marked")
+
+
+def test_row_numbers_that_start_again(die, expect):
+    expect.text(die["pgcolumnar"]["numbers again"], "during 0, after 2=2",
+                "after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit")
+
+
+def test_heap_row_numbers_that_start_again(die, expect):
+    expect.text(die["heap"]["numbers again"], "during 0, after 2=2",
+                "heap control: after a TRUNCATE in the transaction that created a table, a row of a running transaction is still found after its commit")
+
+
+def test_old_snapshot_and_many_row_groups(die, expect):
+    expect.text(die["pgcolumnar"]["many groups"], "new 0, old 1",
+                "a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it")
+
+
+def test_heap_old_snapshot_and_many_row_groups(die, expect):
+    expect.text(die["heap"]["many groups"], "new 0, old 1",
+                "heap control: a deleted row that an older snapshot sees is found through the index of a table of 66000 row groups, after another session looked for it")
