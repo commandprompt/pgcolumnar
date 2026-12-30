@@ -21337,6 +21337,8 @@ Removal proof: on the source before the fix, the five REPEATABLE READ and SERIAL
 
 The two write-skew arms hold what a SERIALIZABLE read owes other transactions. Connection `a` takes its snapshot. Connection `b` reads `oms`, deletes from `oms2` and commits. Then `a` reads `oms2` and deletes from `oms`, so each read what the other changed and `a` must fail with 40001. A read of the marks that is not a snapshot read misses the conflict, and `a` commits. The planner and an aggregate make snapshot reads of their own, which would hide that, so `a` runs a prepared, already planned read of one row. A third arm does the same in one table, where `a`'s own write is an INSERT.
 
+Three arms hold what a transaction with many one-row DELETEs does (#2651). Each DELETE writes a new version of the group's `delete_vector` row, and a search of its index passes over all of them. The transaction remembers where its newest version is. So the last 100 of 300 DELETEs may search that index fewer than 100 times: the source before the fix does 301 searches, and the fixed one does 1. The marks themselves must stay right. After the 300 DELETEs, the transaction sees all of them, and a cursor opened before them sees none. In the last arm, `a` deletes under a savepoint and rolls it back, `b` deletes and commits, and `a` deletes again. Its new version is built on `b`'s, which its snapshot does not see. A mutant that keeps the memory over the rollback shows `b`'s deletes there.
+
 ### Every test
 
 | test | what it holds |
@@ -21361,6 +21363,11 @@ The two write-skew arms hold what a SERIALIZABLE read owes other transactions. C
 | `test_own_marks_heap[skew]` | heap control: at SERIALIZABLE a write skew over two tables fails with 40001 |
 | `test_own_marks_heap[skew_marked]` | heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete |
 | `test_own_marks_heap[insert_skew]` | heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot |
+| `test_own_marks[many]` | after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none |
+| `test_own_marks[undone]` | after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks_heap[many]` | heap control: after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none |
+| `test_own_marks_heap[undone]` | heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot |
+| `test_many_own_deletes_search` | the last 100 of 300 one-row DELETEs in a transaction search the index of the delete marks fewer than 100 times |
 | `test_own_marks_compact_rewrite_count` | compact_rewrite counts the committed deletes and the transaction's own once each |
 | `test_own_marks_no_crash` | no backend was terminated by a signal |
 

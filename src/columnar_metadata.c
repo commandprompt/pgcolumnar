@@ -1861,8 +1861,9 @@ dv_bits_or(DeleteVectorMetadata *dst, const DeleteVectorMetadata *src)
  * this one holds a version of it, so a version found here, and still visible to
  * SnapshotSelf, is the only one that is.
  *
- * A subtransaction's abort forgets everything: its versions are dead. So does a
- * rewrite of the catalog table, which moves its rows.
+ * A subtransaction's abort forgets everything, because its versions are dead and the
+ * next one can be built on another committed version. So does a rewrite of the catalog
+ * table, which moves its rows.
  */
 typedef struct DvOwnKey
 {
@@ -1936,9 +1937,8 @@ dv_own_fetch(Relation rel, ItemPointer tid, uint64 storageId, uint64 groupNumber
 }
 
 /*
- * Remember the version just written. `replaced` is the one it took the place of, or
- * NULL. With no entry to carry on from, one scan over every version finds the
- * committed one that this transaction's versions are built on.
+ * Remember the version just written. For a group with no entry yet, one scan over
+ * every version finds the committed one that this transaction's are built on.
  */
 static void
 dv_own_note(Relation rel, Oid dvIdx, ScanKey key, uint64 storageId,
