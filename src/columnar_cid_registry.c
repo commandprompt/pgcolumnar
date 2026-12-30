@@ -318,25 +318,6 @@ PgColumnarCidMarkSeen(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 	return e != NULL && PgColumnarCidVisible(snapshot, e->cid);
 }
 
-/*
- * PgColumnarCidForgetMarkSeen
- *		The storage was emptied in place and gives its row numbers out again, so
- *		what PgColumnarCidMarkSeen knows is about rows that are gone.
- */
-void
-PgColumnarCidForgetMarkSeen(uint64 storageId)
-{
-	HASH_SEQ_STATUS seq;
-	CidMarkEntry *e;
-
-	if (CidMarkHash == NULL)
-		return;
-	hash_seq_init(&seq, CidMarkHash);
-	while ((e = hash_seq_search(&seq)) != NULL)
-		if (e->key.storageId == storageId)
-			hash_search(CidMarkHash, &e->key, HASH_REMOVE, NULL);
-}
-
 static bool cid_mark_set_has(const CidMarkSet *m, uint64 rowNumber);
 
 /*
@@ -589,16 +570,19 @@ PgColumnarCidGroupAffected(uint64 storageId, uint64 firstRow, uint64 rowCount,
 	return false;
 }
 
-/* a subtransaction aborted: its flushes are undone, so forget them */
-void
-PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
+/*
+ * Forget the writes of one subtransaction, or, with InvalidSubTransactionId, those
+ * to one storage.
+ */
+static void
+cid_registry_discard(SubTransactionId subid, uint64 storageId)
 {
+	bool		bySubid = subid != InvalidSubTransactionId;
 	List	   *keptRows = NIL;
 	List	   *keptMarks = NIL;
 	ListCell   *lc;
 	MemoryContext old;
 
-	cid_published_discard_subxact(subid);
 	if (CidRegistryContext == NULL)
 		return;
 	CidVersion++;
@@ -609,7 +593,7 @@ PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
 	{
 		CidRowRun  *r = (CidRowRun *) lfirst(lc);
 
-		if (r->subid == subid)
+		if (bySubid ? r->subid == subid : r->storageId == storageId)
 		{
 			pfree(r);
 			continue;
@@ -621,7 +605,7 @@ PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
 	{
 		CidMarkSet *m = (CidMarkSet *) lfirst(lc);
 
-		if (m->subid == subid)
+		if (bySubid ? m->subid == subid : m->storageId == storageId)
 		{
 			if (CidMarkHash != NULL && m->n <= CID_MARK_HASH_MAX)
 			{
@@ -652,6 +636,27 @@ PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
 	MemoryContextSwitchTo(old);
 	CidRowRuns = keptRows;
 	CidMarkSets = keptMarks;
+}
+
+/* a subtransaction aborted: its flushes are undone, so forget them */
+void
+PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
+{
+	cid_published_discard_subxact(subid);
+	cid_registry_discard(subid, 0);
+}
+
+/*
+ * PgColumnarCidRegistryDiscardStorage
+ *		A storage was emptied in place and kept its id, and its row numbers start
+ *		again (#2659). A mark of an old row would answer for a new one: the new
+ *		row would look deleted by this transaction. No open scan can still need
+ *		the old rows, because TRUNCATE refuses a table that is in use.
+ */
+void
+PgColumnarCidRegistryDiscardStorage(uint64 storageId)
+{
+	cid_registry_discard(InvalidSubTransactionId, storageId);
 }
 
 /* a subtransaction committed: its flushes now belong to the parent */

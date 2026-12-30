@@ -162,6 +162,65 @@ def _undone(a, b, am):
     return got
 
 
+def _refilled(a, am):
+    """-> how many rows each write of row 5 found, or its error. In the transaction that
+    created a table, TRUNCATE empties it in place: the storage stays, and its row numbers
+    start again (#2659). The marks of the old rows must not count for the new ones."""
+    got = []
+    for name, sql in (("update", "UPDATE omt SET v = v + 1 WHERE id = 5 RETURNING id"),
+                      ("delete", "DELETE FROM omt WHERE id = 5 RETURNING id"),
+                      ("upsert", "INSERT INTO omt VALUES (5, 1) ON CONFLICT (id) DO UPDATE SET v = 99 RETURNING id"),
+                      ("lock", "SELECT id FROM omt WHERE id = 5 FOR UPDATE")):
+        with a.transaction(force_rollback=True):
+            a.execute(f"CREATE TABLE omt (id int PRIMARY KEY, v int) USING {am}")
+            a.execute("INSERT INTO omt SELECT g, 0 FROM generate_series(1, 20) g")
+            a.execute("UPDATE omt SET v = 1 WHERE id = 4")
+            a.execute("DELETE FROM omt WHERE id = 5")
+            a.execute("TRUNCATE omt")
+            a.execute("INSERT INTO omt SELECT g, 7 FROM generate_series(1, 20) g")
+            try:
+                with a.transaction():
+                    got.append(f"{name} {len(a.execute(sql).fetchall())}")
+            except psycopg.Error as e:
+                got.append(f"{name} {e.sqlstate}")
+    return ", ".join(got)
+
+
+def _other_table(a, am):
+    """-> the rows that a cursor on another table sees, after a DELETE and after an INSERT
+    there. What TRUNCATE forgets is one table's, and the cursor still needs the other's."""
+    got = []
+    for change in ("DELETE FROM omu WHERE id <= 5",
+                   "INSERT INTO omu SELECT g, 0 FROM generate_series(21, 40) g"):
+        with a.transaction(force_rollback=True):
+            for t in ("omt", "omu"):
+                a.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+                a.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 20) g")
+            a.execute("DECLARE omc CURSOR FOR SELECT id FROM omu")
+            a.execute(change)
+            a.execute("TRUNCATE omt")
+            got.append(str(len(a.execute("FETCH ALL FROM omc").fetchall())))
+    return " ".join(got)
+
+
+def _twice(a, am):
+    """-> the error of an upsert that proposes one key twice, or "none". It has to meet a
+    row that its own command has flushed, so the row groups are small. The rows inserted
+    before the TRUNCATE must be forgotten too."""
+    with a.transaction(force_rollback=True):
+        a.execute("SET LOCAL pgcolumnar.stripe_row_limit = 1000")
+        a.execute(f"CREATE TABLE omt (id int PRIMARY KEY, v int) USING {am}")
+        a.execute("INSERT INTO omt SELECT g, 0 FROM generate_series(1, 6000) g")
+        a.execute("TRUNCATE omt")
+        try:
+            with a.transaction():
+                a.execute("INSERT INTO omt SELECT 1 + (g - 1) % 2500, g FROM generate_series(1, 5000) g "
+                          "ON CONFLICT (id) DO UPDATE SET v = excluded.v")
+            return "none"
+        except psycopg.Error as e:
+            return e.sqlstate
+
+
 @pytest.fixture(scope="module")
 def oms(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -192,6 +251,9 @@ def oms(pgc_cluster):
                 r[f"insert skew {am}"] = _insert_skew(a, b, am)
                 r[f"many {am}"], r[f"scans {am}"] = _many(a, am)
                 r[f"undone {am}"] = _undone(a, b, am)
+                r[f"refilled {am}"] = _refilled(a, am)
+                r[f"other table {am}"] = _other_table(a, am)
+                r[f"twice {am}"] = _twice(a, am)
             # 400 of 4000 rows deleted and committed, 200 more by this transaction: 15%.
             # Counting the committed marks again in its own version would give 25%.
             a.execute("DROP TABLE oms")
@@ -235,6 +297,12 @@ CASES = [
      "after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none"),
     ("undone", "205,206,207,300=300,900",
      "after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot"),
+    ("refilled", "update 1, delete 1, upsert 1, lock 1",
+     "after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked"),
+    ("other table", "20 20",
+     "after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others"),
+    ("twice", "21000",
+     "after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000"),
 ]
 
 HEAP_CASES = [
@@ -262,6 +330,12 @@ HEAP_CASES = [
      "heap control: after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none"),
     ("undone", "205,206,207,300=300,900",
      "heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot"),
+    ("refilled", "update 1, delete 1, upsert 1, lock 1",
+     "heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked"),
+    ("other table", "20 20",
+     "heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others"),
+    ("twice", "21000",
+     "heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000"),
 ]
 
 

@@ -2229,8 +2229,8 @@ pgcolumnar_relation_nontransactional_truncate(Relation rel)
 	}
 	list_free(projs);
 
-	/* the old rows' marks must not answer for the new rows of the same numbers (#2647) */
-	PgColumnarCidForgetMarkSeen(storageId);
+	/* the old rows' marks must not answer for the new rows of the same numbers (#2647, #2659) */
+	PgColumnarCidRegistryDiscardStorage(storageId);
 
 	/*
 	 * The same stale-write-state hazard as the rewrite path above, reached the

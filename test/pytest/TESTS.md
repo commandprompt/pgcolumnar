@@ -21357,6 +21357,10 @@ The two write-skew arms hold what a SERIALIZABLE read owes other transactions. C
 
 Three arms hold what a transaction with many one-row DELETEs does (#2651). Each DELETE writes a new version of the group's `delete_vector` row, and a search of its index passes over all of them. The transaction remembers where its newest version is. So the last 100 of 300 DELETEs may search that index fewer than 100 times: the source before the fix does 301 searches, and the fixed one does 1. The marks themselves must stay right. After the 300 DELETEs, the transaction sees all of them, and a cursor opened before them sees none. In the last arm, `a` deletes under a savepoint and rolls it back, `b` deletes and commits, and `a` deletes again. Its new version is built on `b`'s, which its snapshot does not see. A mutant that keeps the memory over the rollback shows `b`'s deletes there.
 
+The `refilled` arm is a transaction that creates a table, changes rows, truncates the table and fills it again (#2659). Such a `TRUNCATE` works in place: the storage keeps its id, and its row numbers start again. The transaction's marks of the old rows counted for the new ones, so each of the four writes found no row, or failed.
+
+Two more arms come from jdatcmd's review of #2662. They hold what that forgetting must cover, and no more. In `other table`, a cursor on a second table is older than a `DELETE` or an `INSERT` there. If the `TRUNCATE` drops the marks of every table, the cursor loses 5 rows. If it drops the inserted runs of every table, the cursor sees 20 more. In `twice`, one upsert proposes a key twice. If the runs from before the `TRUNCATE` are kept, it updates the row instead of failing with 21000.
+
 ### Every test
 
 | test | what it holds |
@@ -21371,6 +21375,9 @@ Three arms hold what a transaction with many one-row DELETEs does (#2651). Each 
 | `test_own_marks[skew]` | at SERIALIZABLE a write skew over two tables fails with 40001 |
 | `test_own_marks[skew_marked]` | at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete |
 | `test_own_marks[insert_skew]` | at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot |
+| `test_own_marks[refilled]` | after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked |
+| `test_own_marks[other_table]` | after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others |
+| `test_own_marks[twice]` | after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000 |
 | `test_own_marks_heap[rr]` | heap control: at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[ser]` | heap control: at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[pre]` | heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete |
@@ -21386,6 +21393,9 @@ Three arms hold what a transaction with many one-row DELETEs does (#2651). Each 
 | `test_own_marks_heap[many]` | heap control: after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none |
 | `test_own_marks_heap[undone]` | heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot |
 | `test_many_own_deletes_search` | the last 100 of 300 one-row DELETEs in a transaction search the index of the delete marks fewer than 100 times |
+| `test_own_marks_heap[refilled]` | heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked |
+| `test_own_marks_heap[other_table]` | heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others |
+| `test_own_marks_heap[twice]` | heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000 |
 | `test_own_marks_compact_rewrite_count` | compact_rewrite counts the committed deletes and the transaction's own once each |
 | `test_own_marks_no_crash` | no backend was terminated by a signal |
 

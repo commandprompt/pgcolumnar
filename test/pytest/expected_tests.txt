@@ -3388,4 +3388,5 @@ guard_tests 980
 # restated by jdatcmd onto 7315ab1e: 11947 + 6 (this branch's tests) = 11953.
 # #2656, jdatcmd: 11953 + 1 (test_zonemap_cost.py: index scans off with workers allowed) = 11954.
 # restated by jdatcmd onto 6dbd7141: 11954 + 4 (this branch's tests) = 11958.
-cluster_tests 11958
+# restated by jdatcmd onto 5a9c95e1: 11958 + 6 (this branch's tests) = 11964.
+cluster_tests 11964

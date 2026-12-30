@@ -20,7 +20,6 @@ extern void PgColumnarCidRegisterMarkRows(uint64 storageId, const uint64 *rows,
 										  uint32 n, CommandId cid);
 extern bool PgColumnarCidRowHidden(uint64 storageId, uint64 rowNumber,
 								   Snapshot snapshot);
-extern void PgColumnarCidForgetMarkSeen(uint64 storageId);
 extern bool PgColumnarCidMarkSeen(uint64 storageId, uint64 rowNumber,
 								  Snapshot snapshot);
 extern bool PgColumnarCidMarkCid(uint64 storageId, uint64 rowNumber, CommandId *cid);
@@ -34,6 +33,7 @@ extern bool PgColumnarCidGroupHidden(uint64 storageId, uint64 firstRow,
 extern bool PgColumnarCidGroupAffected(uint64 storageId, uint64 firstRow,
 									   uint64 rowCount, Snapshot snapshot);
 extern void PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid);
+extern void PgColumnarCidRegistryDiscardStorage(uint64 storageId);
 extern void PgColumnarCidRegistryPromoteSubXact(SubTransactionId subid,
 												SubTransactionId parent);
 extern void PgColumnarCidRegistryReset(void);
