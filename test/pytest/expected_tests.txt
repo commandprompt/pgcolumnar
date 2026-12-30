@@ -3379,4 +3379,6 @@ guard_tests 980
 # restated by jdatcmd onto fead3b51: 11894 + 9 (this branch's tests) = 11903.
 # restated by jdatcmd onto ca7b2f9f: 11903 + 6 (this branch's tests) = 11909.
 # restated by jdatcmd onto fd0963dd: 11909 + 0 (this branch's tests) = 11909.
-cluster_tests 11909
+# cluster_tests 11909 -> 11924 for #2645's 15 tests in the new test_dead_index_entries.py: seven columnar arms,
+# their premise, six heap controls and the crash count.
+cluster_tests 11924

@@ -2936,7 +2936,7 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	Relation	rel = scan->rel;
 	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
 
-	/* columnar rows are 1:1 with item pointers: no chain, never dead here */
+	/* columnar rows are 1:1 with item pointers: no chain */
 	*call_again = false;
 	if (all_dead != NULL)
 		*all_dead = false;
@@ -3024,7 +3024,16 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 		PgColumnarSlotStoreDeferred(slot, rel, SnapshotAny, rowNumber);
 	}
 	else
+	{
+		/*
+		 * Let the index mark the entry, as heap does, once nobody can see the
+		 * row (#2645). Without the mark, every later scan and unique check
+		 * looks the row up again. A standby ignores the marks.
+		 */
+		if (all_dead != NULL && !RecoveryInProgress())
+			*all_dead = PgColumnarRowDeadToAll(rel, rowNumber);
 		return false;
+	}
 
 	/*
 	 * The unique check's last question before it raises 23505, and a deferrable
@@ -3551,8 +3560,9 @@ pgcolumnar_crosscheck_refuses(Relation rel, ItemPointer tid, Snapshot crosscheck
  *		genuinely dead item marked non-deletable would make nbtree assert
  *		(ndeletable > 0 || nupdatable > 0). Entries left in place are still
  *		filtered on fetch, so either way is correct. The snapshot conflict horizon
- *		is reported as invalid (no conflict), matching the delete vector's own MVCC on
- *		the catalog.
+ *		of a removal is the newest transaction that could have deleted one of
+ *		the rows (#2645): a standby query with an older snapshot may still need
+ *		the entry.
  */
 #if PG_VERSION_NUM < 140000
 /*
@@ -3608,9 +3618,22 @@ pgcolumnar_index_delete_tuples(Relation rel, TM_IndexDeleteOp *delstate)
 	 * Assert.
 	 */
 	if (delstate->bottomup)
+	{
 		delstate->ndeltids = 0;
+		return InvalidTransactionId;
+	}
 
-	return InvalidTransactionId;
+	/*
+	 * The marks come from PgColumnarRowDeadToAll. Every deleter it accepts
+	 * precedes the horizon of that moment, and so today's: a standby snapshot
+	 * that is older than this may still see one of the rows.
+	 */
+	{
+		TransactionId horizon = GetOldestNonRemovableTransactionId(rel);
+
+		TransactionIdRetreat(horizon);
+		return horizon;
+	}
 }
 #endif
 

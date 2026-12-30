@@ -519,6 +519,7 @@ behaviour, the source of that number is named.
 - [471. test_ci_ledger_prior.py: every job that runs the ledger gate has a prior commit](#471-test_ci_ledger_priorpy-every-job-that-runs-the-ledger-gate-has-a-prior-commit)
 - [472. test_fetch_cache_keep.py: an index fetch keeps the groups it decoded past the statement, and never returns a stale row](#472-test_fetch_cache_keeppy-an-index-fetch-keeps-the-groups-it-decoded-past-the-statement-and-never-returns-a-stale-row)
 - [473. test_own_marks_snapshot.py: a transaction's own DELETE or UPDATE does not change which other transactions' deletes it sees](#473-test_own_marks_snapshotpy-a-transactions-own-delete-or-update-does-not-change-which-other-transactions-deletes-it-sees)
+- [474. test_dead_index_entries.py: an index entry of a row that is dead to every transaction is marked](#474-test_dead_index_entriespy-an-index-entry-of-a-row-that-is-dead-to-every-transaction-is-marked)
 
 ## 1. How to read a test in here
 
@@ -21348,3 +21349,44 @@ The two write-skew arms hold what a SERIALIZABLE read owes other transactions. C
 | `test_own_marks_heap[insert_skew]` | heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot |
 | `test_own_marks_compact_rewrite_count` | compact_rewrite counts the committed deletes and the transaction's own once each |
 | `test_own_marks_no_crash` | no backend was terminated by a signal |
+
+## 474. test_dead_index_entries.py: an index entry of a row that is dead to every transaction is marked
+
+The twin of `test/dead_index_entries.sh`, with the same 15 check names (#2645). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
+
+The first arm updates one row in 800 transactions and compares the buffers of a lookup of its key with those of another key. nbtree removes marked entries from the page for good, so the other arms hold the ways in which that could lose a row. A repeatable read snapshot that is older than the updates looks for the first version. A `DELETE` looks for its own row and rolls back. One session looks for a row that another has inserted and not committed. The removal's WAL record must carry a conflict horizon as new as the newest version it removes, or a standby query with an older snapshot could lose the row. This is read from `pg_waldump`: on a real standby, the catalog's own pruning writes conflict records that hide a missing one. Two arms hold the cost of the marks that a session keeps for each row group. One goes through 20 groups in turn, more than a session keeps. Main reads 8,537 buffers there, and a session that replaces marks freely 17,538.
+
+Another session's snapshot, such as the one autovacuum's `ANALYZE` holds, delays the marks. So the two arms that need a mark ask again, for a limited time.
+
+Removal proof, on PG 18, with the same names red in both harnesses:
+
+| change | checks that fail |
+| --- | --- |
+| main's source | the lookup, the removal's horizon, and rows deleted later |
+| judge by the latest snapshot | the older snapshot, the rolled-back `DELETE`, and the scan's row count |
+| call every row dead that the fetch does not find | those three, and the row not yet committed |
+| call a row dead when the horizon sees no group for it | the older snapshot, and the row not yet committed |
+| return no conflict horizon | the removal's horizon |
+| read a group's marks again for each row | the scan over 1,500 deleted rows |
+| replace kept marks that have found no dead row yet | the scan over 1,500 deleted rows |
+| never read a group's marks again | rows deleted later |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_lookup_uses_the_index` | premise: the lookup goes through the index |
+| `test_lookup_stays_cheap` | after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key |
+| `test_removal_logs_a_horizon` | the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes |
+| `test_old_snapshot_keeps_its_version` | a snapshot older than the updates still finds its version through the index |
+| `test_rolled_back_delete` | a row is found through the index after a DELETE that looked for it rolled back |
+| `test_row_looked_for_before_its_commit` | a row that another session looked for before it was committed is found after the commit |
+| `test_rows_deleted_after_the_marks_were_read` | a session that has read a row group's delete marks also marks the entries of rows deleted later |
+| `test_scan_over_rows_an_older_snapshot_sees` | a scan over 1500 deleted rows in 20 row groups that an older snapshot still sees reads fewer than 12000 buffers |
+| `test_heap_lookup_stays_cheap` | heap control: after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key |
+| `test_heap_removal_logs_a_horizon` | heap control: the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes |
+| `test_heap_old_snapshot_keeps_its_version` | heap control: a snapshot older than the updates still finds its version through the index |
+| `test_heap_rolled_back_delete` | heap control: a row is found through the index after a DELETE that looked for it rolled back |
+| `test_heap_row_looked_for_before_its_commit` | heap control: a row that another session looked for before it was committed is found after the commit |
+| `test_heap_rows_deleted_later` | heap control: a session that has read a row group's delete marks also marks the entries of rows deleted later |
+| `test_dead_index_entries_no_crash` | no backend was terminated by a signal |

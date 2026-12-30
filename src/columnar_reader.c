@@ -31,6 +31,7 @@
 #include "commands/defrem.h"
 #include "miscadmin.h"
 #include "parser/parse_coerce.h"
+#include "storage/procarray.h"
 #include "utils/lsyscache.h"
 #include "utils/rangetypes.h"
 #include "port/atomics.h"
@@ -6373,6 +6374,130 @@ pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
 		deleted = true;
 
 	return !deleted;
+}
+
+/*
+ * PgColumnarRowDeadToAll
+ *		Is the row's delete committed and older than every snapshot that can
+ *		read the table (#2645)? The caller lets nbtree remove the row's index
+ *		entry for good, so only a stored delete mark that a snapshot at the
+ *		table's horizon sees proves it. A row whose group has no catalog row
+ *		may still sit in another backend's write buffer: it is not called dead.
+ *
+ *		An index scan asks this for one deleted row after another, so the marks
+ *		of the last few groups are kept. They answer for the horizon they were
+ *		read at, and a mark that this horizon sees stays. A new horizon is
+ *		computed only when RecentXmin has moved, as GlobalVisTestFor's callers
+ *		do. A group that is newer than the horizon is kept with no marks.
+ *
+ *		"Not dead" is always a safe answer. So marks that have found no dead row
+ *		are not replaced before RecentXmin moves, and a row of one more group is
+ *		called not dead without a read. Otherwise a scan that goes through many
+ *		groups in turn, whose rows an old snapshot still sees, would read the
+ *		catalog again for every row.
+ */
+bool
+PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
+{
+	static struct PgColumnarDeadMarks
+	{
+		uint64		storageId;
+		uint64		firstRowNumber;
+		uint64		rowCount;	/* 0: nothing kept */
+		TransactionId recentXmin;
+		bool		useful;		/* these marks have found a dead row */
+		char	   *mask;
+		uint32		maskLen;
+	}			slots[16];
+	static int	nextSlot = 0;
+	struct PgColumnarDeadMarks *kept = NULL;
+	uint64		storageId = PgColumnarStorageId(rel);
+	SnapshotData horizonData;
+	Snapshot	horizon;
+	NativeRowGroupMetadata *rg;
+	MemoryContext tmp;
+	MemoryContext old;
+	bool		judged;
+	int			i;
+
+	for (i = 0; i < lengthof(slots); i++)
+	{
+		if (slots[i].rowCount == 0 || slots[i].storageId != storageId ||
+			rowNumber < slots[i].firstRowNumber ||
+			rowNumber - slots[i].firstRowNumber >= slots[i].rowCount)
+			continue;
+		if (dv_row_deleted(slots[i].mask, slots[i].maskLen,
+						   rowNumber - slots[i].firstRowNumber))
+		{
+			slots[i].useful = true;
+			return true;
+		}
+		if (TransactionIdEquals(slots[i].recentXmin, RecentXmin))
+			return false;
+		kept = &slots[i];		/* read it again, at a new horizon */
+		break;
+	}
+	for (i = 0; i < lengthof(slots) && kept == NULL; i++)
+	{
+		if (slots[nextSlot].rowCount == 0 || slots[nextSlot].useful ||
+			!TransactionIdEquals(slots[nextSlot].recentXmin, RecentXmin))
+			kept = &slots[nextSlot];
+		nextSlot = (nextSlot + 1) % lengthof(slots);
+	}
+	if (kept == NULL)
+		return false;
+
+	kept->rowCount = 0;
+	if (kept->mask != NULL)
+		pfree(kept->mask);
+	kept->mask = NULL;
+	kept->maskLen = 0;
+
+	tmp = AllocSetContextCreate(CurrentMemoryContext, "columnar row dead to all",
+								ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(tmp);
+	memset(&horizonData, 0, sizeof(horizonData));
+	horizonData.snapshot_type = SNAPSHOT_MVCC;
+	horizonData.xmin = GetOldestNonRemovableTransactionId(rel);
+	horizonData.xmax = horizonData.xmin;
+	horizonData.curcid = FirstCommandId;
+	/* registered: a visibility check asserts it (PG 18+) */
+	horizon = RegisterSnapshot(&horizonData);
+	rg = PgColumnarFindRowGroup(storageId, rowNumber, horizon);
+	judged = rg != NULL;
+	if (!judged)
+		rg = PgColumnarFindRowGroup(storageId, rowNumber, SnapshotSelf);
+	if (rg != NULL)
+	{
+		char	   *mask = NULL;
+		uint32		maskLen = 0;
+
+		if (judged)
+			pgcolumnar_merge_delete_vectors(PgColumnarReadDeleteVectorList(storageId,
+																		   rg->groupNumber,
+																		   horizon),
+											(uint32) ((rg->rowCount + 7) / 8),
+											&mask, &maskLen);
+		if (mask != NULL)
+		{
+			kept->mask = MemoryContextAlloc(TopMemoryContext, maskLen);
+			memcpy(kept->mask, mask, maskLen);
+			kept->maskLen = maskLen;
+		}
+		kept->storageId = storageId;
+		kept->firstRowNumber = rg->firstRowNumber;
+		kept->recentXmin = RecentXmin;
+		kept->useful = false;
+		kept->rowCount = rg->rowCount;
+	}
+	UnregisterSnapshot(horizon);
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(tmp);
+
+	if (kept->rowCount > 0 &&
+		dv_row_deleted(kept->mask, kept->maskLen, rowNumber - kept->firstRowNumber))
+		kept->useful = true;
+	return kept->rowCount > 0 && kept->useful;
 }
 
 /*

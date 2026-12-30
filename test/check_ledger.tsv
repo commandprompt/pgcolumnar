@@ -2406,6 +2406,21 @@ cursor_table_in_use	cursor_table_in_use	premise: sqlstate_of reports a clean cal
 cursor_table_in_use	cursor_table_in_use	premise: sqlstate_of reports an error's SQLSTATE	15;16;17;18;19	never	-
 cursor_table_in_use	cursor_table_in_use	ungrouped aggregate: a cursor fetched, closed and committed leaves no relcache reference leak warning	15;16;17;18;19	2026-12-02	M5 both End callbacks never close the held relation, which leaks the relcache reference (jdatcmd V3, review of #2321)
 cursor_table_in_use	cursor_table_in_use	ungrouped aggregate: a cursor still open at COMMIT leaves no relcache reference leak warning	15;16;17;18;19	2026-12-02	M5 both End callbacks never close the held relation, which leaks the relcache reference (jdatcmd V3, review of #2321)
+dead_index_entries	dead_index_entries	a row is found through the index after a DELETE that looked for it rolled back	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll judges by the latest snapshot, not the oldest xmin
+dead_index_entries	dead_index_entries	a row that another session looked for before it was committed is found after the commit	15;16;17;18;19	2026-12-30	a row whose group the horizon does not see is called dead
+dead_index_entries	dead_index_entries	a scan over 1500 deleted rows in 20 row groups that an older snapshot still sees reads fewer than 12000 buffers	15;16;17;18;19	2026-12-30	a group's marks are read again for each deleted row
+dead_index_entries	dead_index_entries	a session that has read a row group's delete marks also marks the entries of rows deleted later	15;16;17;18;19	2026-12-30	kept marks are never read again at a newer horizon
+dead_index_entries	dead_index_entries	a snapshot older than the updates still finds its version through the index	15;16;17;18;19	2026-12-30	PgColumnarRowDeadToAll judges by the latest snapshot, not the oldest xmin
+dead_index_entries	dead_index_entries	after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key	15;16;17;18;19	2026-12-30	an index fetch never reports a row dead to everyone, so no entry is marked
+dead_index_entries	dead_index_entries	heap control: a row is found through the index after a DELETE that looked for it rolled back	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: a row that another session looked for before it was committed is found after the commit	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: a session that has read a row group's delete marks also marks the entries of rows deleted later	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: a snapshot older than the updates still finds its version through the index	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	heap control: the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	no backend was terminated by a signal	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	premise: the lookup goes through the index	15;16;17;18;19	never	-
+dead_index_entries	dead_index_entries	the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes	15;16;17;18;19	2026-12-30	pgcolumnar_index_delete_tuples returns no conflict horizon for marked entries
 debug_hook_privilege	debug_hook_privilege	and that refusal is the owner gate too	15;16;17;18;19	2026-10-14	the debug set-metapage-version hook without its owner check
 debug_hook_privilege	debug_hook_privilege	and the refusal is the owner gate, not an EXECUTE denial	15;16;17;18;19	2026-10-14	pgcolumnar_debug_advance_reserved_offset without its owner check
 debug_hook_privilege	debug_hook_privilege	backend alive	15;16;17;18;19	never	-
