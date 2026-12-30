@@ -2031,6 +2031,11 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- A read, `UPDATE` or `DELETE` by key on a columnar table no longer crashes the server
+  while another session has more than 64 open subtransactions (#2696). `SAVEPOINT` and
+  PL/pgSQL `EXCEPTION` blocks make them, on any table. It needed a second session with
+  a few open subtransactions too. The crash ended every session of the server. Stored
+  data was not damaged.
 - A transaction that creates a table, updates or deletes rows, truncates the table and
   fills it again can now change the new rows (#2659). `UPDATE` and `DELETE` of some of
   them failed with "tuple to be updated was already modified by an operation triggered by

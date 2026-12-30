@@ -3800,6 +3800,8 @@ static struct
 static bool
 pgcolumnar_record_cache_matches(uint64 storageId, Snapshot snapshot)
 {
+	int32		subxcnt = PgColumnarSnapshotSubxids(snapshot);
+
 	return pgcolumnar_record_cache.valid &&
 		snapshot->snapshot_type == SNAPSHOT_MVCC &&
 		pgcolumnar_record_cache.storageId == storageId &&
@@ -3809,18 +3811,20 @@ pgcolumnar_record_cache_matches(uint64 storageId, Snapshot snapshot)
 		pgcolumnar_record_cache.xmax == snapshot->xmax &&
 		pgcolumnar_record_cache.suboverflowed == snapshot->suboverflowed &&
 		pgcolumnar_record_cache.xcnt == snapshot->xcnt &&
-		pgcolumnar_record_cache.subxcnt == snapshot->subxcnt &&
+		pgcolumnar_record_cache.subxcnt == subxcnt &&
 		(snapshot->xcnt == 0 ||
 		 memcmp(pgcolumnar_record_cache.xip, snapshot->xip,
 				sizeof(TransactionId) * snapshot->xcnt) == 0) &&
-		(snapshot->subxcnt <= 0 ||
+		(subxcnt <= 0 ||
 		 memcmp(pgcolumnar_record_cache.subxip, snapshot->subxip,
-				sizeof(TransactionId) * snapshot->subxcnt) == 0);
+				sizeof(TransactionId) * subxcnt) == 0);
 }
 
 static void
 pgcolumnar_record_cache_store(uint64 storageId, Snapshot snapshot, bool any)
 {
+	int32		subxcnt = PgColumnarSnapshotSubxids(snapshot);
+
 	pgcolumnar_record_cache.valid = false;
 	if (snapshot->snapshot_type != SNAPSHOT_MVCC)
 		return;
@@ -3833,9 +3837,9 @@ pgcolumnar_record_cache_store(uint64 storageId, Snapshot snapshot, bool any)
 			: repalloc(pgcolumnar_record_cache.xip, sizeof(TransactionId) * n);
 		pgcolumnar_record_cache.maxXip = n;
 	}
-	if (snapshot->subxcnt > pgcolumnar_record_cache.maxSubxip)
+	if (subxcnt > pgcolumnar_record_cache.maxSubxip)
 	{
-		int32		n = Max(snapshot->subxcnt, 64);
+		int32		n = Max(subxcnt, 64);
 
 		pgcolumnar_record_cache.subxip = pgcolumnar_record_cache.subxip == NULL
 			? MemoryContextAlloc(TopMemoryContext, sizeof(TransactionId) * n)
@@ -3845,9 +3849,9 @@ pgcolumnar_record_cache_store(uint64 storageId, Snapshot snapshot, bool any)
 	if (snapshot->xcnt > 0)
 		memcpy(pgcolumnar_record_cache.xip, snapshot->xip,
 			   sizeof(TransactionId) * snapshot->xcnt);
-	if (snapshot->subxcnt > 0)
+	if (subxcnt > 0)
 		memcpy(pgcolumnar_record_cache.subxip, snapshot->subxip,
-			   sizeof(TransactionId) * snapshot->subxcnt);
+			   sizeof(TransactionId) * subxcnt);
 	pgcolumnar_record_cache.any = any;
 	pgcolumnar_record_cache.storageId = storageId;
 	pgcolumnar_record_cache.lxid = PGC_TAM_MY_LXID;
@@ -3856,7 +3860,7 @@ pgcolumnar_record_cache_store(uint64 storageId, Snapshot snapshot, bool any)
 	pgcolumnar_record_cache.xmax = snapshot->xmax;
 	pgcolumnar_record_cache.suboverflowed = snapshot->suboverflowed;
 	pgcolumnar_record_cache.xcnt = snapshot->xcnt;
-	pgcolumnar_record_cache.subxcnt = snapshot->subxcnt;
+	pgcolumnar_record_cache.subxcnt = subxcnt;
 	pgcolumnar_record_cache.valid = true;
 }
 

@@ -68,4 +68,20 @@ extern double PgColumnarEstimatePruneSurvival(uint64 storageId, TupleDesc tupdes
 											List *qual, Index scanrelid,
 											uint64 ngroups, int sampleTarget);
 
+/*
+ * How many entries of snapshot->subxip count: 0 when the list overflowed.
+ *
+ * A session with more than 64 subtransactions makes a snapshot suboverflowed.
+ * subxcnt then keeps the number collected before that, but PostgreSQL does not
+ * read the list, and CopySnapshot leaves subxip NULL. Only a snapshot taken
+ * during recovery uses an overflowed list. Never use subxcnt itself (#2696).
+ */
+static inline int32
+PgColumnarSnapshotSubxids(Snapshot snapshot)
+{
+	if (snapshot->suboverflowed && !snapshot->takenDuringRecovery)
+		return 0;
+	return snapshot->subxcnt;
+}
+
 #endif							/* PGCOLUMNAR_READER_H */

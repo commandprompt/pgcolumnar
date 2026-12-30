@@ -266,6 +266,60 @@ def _truncate_then_fetch(dsn):
     return "".join(f"{n}/" for n in out)
 
 
+def _overflowed(dsn, r):
+    """#2696: a session with more than 64 subtransactions makes every other session's
+    snapshot "suboverflowed". The count of those collected before that stays, and the
+    list is NULL. One long holder among four short ones: which is collected first depends
+    on their slots. Each has added rows with id 7, which nobody else may see, and holds a
+    row lock, so that a DELETE looks for lock records and fills the record cache."""
+    read = ("SELECT string_agg(g || '=' || x.v, ',' ORDER BY g, x.v) FROM generate_series(5,9) g, "
+            "LATERAL (SELECT v FROM ovf WHERE ovf.id = g) x")
+    holders = []
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute("CREATE TABLE ovf (id int, v int) USING pgcolumnar")
+            c.execute("INSERT INTO ovf SELECT g, g FROM generate_series(1,3000) g")
+            c.execute("CREATE INDEX ovf_id ON ovf (id)")
+        for n in (3, 3, 70, 3, 3):
+            h = psycopg.connect(dsn)
+            holders.append(h)
+            h.execute("SELECT id FROM ovf WHERE id = 3000 FOR KEY SHARE")
+            for _ in range(n):
+                h.execute("SAVEPOINT s")
+                h.execute("INSERT INTO ovf VALUES (7, -1)")
+                h.execute("RELEASE s")
+        # a snapshot leaves out the transactions younger than the last one that ended
+        _value(dsn, "SELECT txid_current()")
+        r["ovf holders"] = _value(dsn, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                                       "AND state = 'idle in transaction' AND backend_xid IS NOT NULL")
+        for key, change in (("ovf read", ()),
+                            ("ovf write", ("UPDATE ovf SET v = v + 100 WHERE id IN (6, 7)", "DELETE FROM ovf WHERE id = 8"))):
+            try:
+                with psycopg.connect(dsn, autocommit=True) as c:
+                    for sql in (*FORCE, *change):
+                        c.execute(sql)
+                    r[key] = c.execute(read).fetchone()[0]
+            except psycopg.Error as exc:
+                r[key] = _failed(exc)
+                _await_up(dsn)
+        # both caches must still answer: a key that never matches costs a catalog read a row
+        scans = "SELECT pg_stat_get_xact_numscans('pgcolumnar.{}'::regclass)"
+        with psycopg.connect(dsn) as c:
+            for sql in FORCE:
+                c.execute(sql)
+            c.execute("SELECT count(x.v) FROM generate_series(1001,1500) g, "
+                      "LATERAL (SELECT v FROM ovf WHERE ovf.id = g) x")
+            r["ovf groups"] = c.execute(scans.format("row_group_pkey")).fetchone()[0]
+            c.execute("DELETE FROM ovf WHERE id BETWEEN 1001 AND 1500")
+            r["ovf records"] = c.execute(scans.format("row_lock_record_pkey")).fetchone()[0]
+    except psycopg.Error as exc:
+        for key in ("ovf holders", "ovf read", "ovf write", "ovf groups", "ovf records"):
+            r.setdefault(key, _failed(exc))
+    finally:
+        for h in holders:
+            h.close()
+
+
 @pytest.fixture(scope="module")
 def fm(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as adm:
@@ -333,6 +387,7 @@ def fm(pgc_cluster):
             FORCE, commit=True)
         _await_up(dsn)
         r["truncate"] = _truncate_then_fetch(dsn)
+        _overflowed(dsn, r)
         r["alive"] = _survived(dsn, pgc_cluster, before)
         yield r
     finally:
@@ -403,6 +458,32 @@ def test_fgm_delete_visible_to_the_next_fetch(fm, expect):
 
 def test_fgm_same_transaction_truncate_then_fetch(fm, expect):
     expect.text(fm["truncate"], "50/100/100/", "same-transaction TRUNCATE then fetch sees only the new rows")
+
+
+def test_fgm_five_sessions_hold_open_subtransactions(fm, expect):
+    expect.text(fm["ovf holders"], "5", "premise: five sessions hold open subtransactions, one of them 70")
+
+
+def test_fgm_reads_beside_an_overflowed_snapshot(fm, expect):
+    expect.text(fm["ovf read"], "5=5,6=6,7=7,8=8,9=9",
+                "reads by key beside a session with 70 open subtransactions find each row once")
+
+
+def test_fgm_writes_beside_an_overflowed_snapshot(fm, expect):
+    expect.text(fm["ovf write"], "5=5,6=106,7=107,9=9",
+                "and so do an UPDATE and a DELETE by key, and the read after them")
+
+
+def test_fgm_group_memo_answers_beside_an_overflowed_snapshot(fm, expect):
+    n = fm["ovf groups"]
+    expect.text("yes" if isinstance(n, int) and n <= 20 else f"no: {n}", "yes",
+                "500 fetches beside an overflowed snapshot read row_group at most 20 times")
+
+
+def test_fgm_record_cache_answers_beside_an_overflowed_snapshot(fm, expect):
+    n = fm["ovf records"]
+    expect.text("yes" if isinstance(n, int) and 1 <= n <= 20 else f"no: {n}", "yes",
+                "a DELETE of 500 rows beside it looks for lock records, and at most 20 times")
 
 
 def test_fgm_backend_alive(fm, expect):
