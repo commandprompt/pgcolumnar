@@ -245,3 +245,34 @@ def test_one_command_records_its_ranges_once(pgc_conn, expect):
     expect.text(_rewrite(pgc_conn, "off", 300, "id % 8 = 0", "id % 8 = 4"),
                 "150/150/150 150/150/300 0 gaps of 0 bytes, 900 rows",
                 "coalesce off: compact_rewrite records a range for each row group")
+
+
+def _retire(conn, options, call):
+    """-> "groups retired, whether free_space holds all their bytes in whole pages", for a
+    table of 30 row groups of 100 rows. Each command that retires groups records their space
+    with a call of its own, so a missed call loses the space without a word (#2665)."""
+    page = conn.execute("SELECT current_setting('block_size')::int - 24").fetchone()[0]
+    conn.execute("DROP TABLE IF EXISTS n")
+    conn.execute("CREATE TABLE n (id int, ts timestamptz) USING pgcolumnar WITH (autovacuum_enabled = false)")
+    conn.execute(f"SELECT pgcolumnar.set_options('n', {options})")
+    for i in range(30):
+        conn.execute(f"INSERT INTO n SELECT {i * 100} + k, now() - interval '10 days' FROM generate_series(1, 100) k")
+    lengths = conn.execute("SELECT byte_length FROM pgcolumnar.row_group "
+                           "WHERE storage_id = pgcolumnar.get_storage_id('n')").fetchall()
+    was = sum(-(-int(b) // page) * page for (b,) in lengths)
+    retired = conn.execute(f"SELECT {call}").fetchone()[0]
+    free = sum(int(b) for (b,) in conn.execute(
+        "SELECT byte_length FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('n')"))
+    return f"{retired} retired, " + ("all their space" if free == was else f"{free} of {was} bytes")
+
+
+def test_merge_small_groups_records_the_space(pgc_conn, expect):
+    expect.text(_retire(pgc_conn, "stripe_row_limit => 1000", "pgcolumnar.merge_small_groups('n')"),
+                "30 retired, all their space",
+                "merge_small_groups records the space of every row group it retires")
+
+
+def test_expire_records_the_space(pgc_conn, expect):
+    expect.text(_retire(pgc_conn, "ttl_column => 'ts', ttl_interval => '1 day'", "pgcolumnar.expire('n')"),
+                "30 retired, all their space",
+                "expire records the space of every row group it retires")

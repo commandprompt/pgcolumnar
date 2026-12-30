@@ -5923,11 +5923,21 @@ source reddens the first two checks. A command that passes over the transaction'
 rows, or does not delete them, reddens the second. One that does not join reddens the
 first two, and one that loses a range reddens all three.
 
+Each command that retires row groups records their space with a call of its own. A
+command that misses the call loses the space without a word. So `merge_small_groups` and
+`expire` each retire 30 groups of 100 rows, and `free_space` must then hold all their
+bytes, in whole pages. Removal proof, in both harnesses on PG 19: without the call in one
+command, only that command's check fails, with 0 bytes recorded. `compact`,
+`compact_rewrite` and `recluster` have checks that see this already, here and in
+`test_native_reclaim.py`.
+
 ### Every arm
 
 | test | what it holds |
 | --- | --- |
 | `test_one_command_records_its_ranges_once` | `compact_rewrite of many row groups writes their joined range once`; `it joins its ranges with those that the same transaction freed before, on both sides`; `coalesce off: compact_rewrite records a range for each row group` |
+| `test_merge_small_groups_records_the_space` | merge_small_groups records the space of every row group it retires |
+| `test_expire_records_the_space` | expire records the space of every row group it retires |
 | `test_native_reclaim_frag` | every arm: the row counts per mode before and after the block delete, `coalesce on: parity with heap`, `coalesce off: parity with heap`, `coalesce on: compact retired every dead group`, `coalesce off: compact retired every dead group`, `coalesce off: compact leaves more than one free_space row`, `coalesce merges adjacent frees (fewer free_space rows)`, `coalesce never larger than whole-range reuse`, `coalesce on: reuse splits an oversized freed range, so no byte between ranges is lost`, and `the horizon report names a session that holds a snapshot` |
 
 ## 63. test_native_vacuum_race.py: compaction must not drop a concurrent commit
