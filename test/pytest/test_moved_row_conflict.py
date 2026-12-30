@@ -267,10 +267,15 @@ def _others(dsn, r):
                                   + "|" + _one(dsn, f"SELECT count(*) || ':' || min(v) FROM {t} WHERE id = 80"))
 
     _fresh(dsn, "fz", "pgcolumnar")
-    _run(dsn, "VACUUM (FREEZE) pgcolumnar.row_group")
-    r["frozen premise"] = _one(dsn, "SELECT bool_and(age(r.xmin) > age(c.relfrozenxid))::text FROM pgcolumnar.row_group r, "
-                                    "pg_class c WHERE r.storage_id = pgcolumnar.get_storage_id('fz') "
-                                    "AND c.oid = 'pgcolumnar.row_group'::regclass")
+    # another session's snapshot, such as autovacuum's ANALYZE, stops the freeze: repeat it (#2643)
+    for _ in range(100):
+        _run(dsn, "VACUUM (FREEZE) pgcolumnar.row_group")
+        r["frozen premise"] = _one(dsn, "SELECT bool_and(age(r.xmin) > age(c.relfrozenxid))::text FROM pgcolumnar.row_group r, "
+                                        "pg_class c WHERE r.storage_id = pgcolumnar.get_storage_id('fz') "
+                                        "AND c.oid = 'pgcolumnar.row_group'::regclass")
+        if r["frozen premise"] == "true":
+            break
+        time.sleep(0.1)
     r["frozen"] = (_race(dsn, "REPEATABLE READ", DO5.format(t="fz"), [_rewrite_of("pgcolumnar", "compact", "fz")])
                    + "|" + _row5(dsn, "fz"))
 

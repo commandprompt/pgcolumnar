@@ -271,10 +271,15 @@ check "a key the rewrite's own transaction inserts after the rewrite fails an ol
 # ---- frozen sources ---------------------------------------------------------------------
 
 fresh fz pgcolumnar
-psql_run "VACUUM (FREEZE) pgcolumnar.row_group;" >/dev/null
-check "premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid)" \
-	"$(q "SELECT bool_and(age(r.xmin) > age(c.relfrozenxid))::text FROM pgcolumnar.row_group r, pg_class c
-	      WHERE r.storage_id = pgcolumnar.get_storage_id('fz') AND c.oid = 'pgcolumnar.row_group'::regclass")" "true"
+# another session's snapshot, such as autovacuum's ANALYZE, stops the freeze: repeat it (#2643)
+for i in $(seq 1 100); do
+	psql_run "VACUUM (FREEZE) pgcolumnar.row_group;" >/dev/null
+	frozen="$(q "SELECT bool_and(age(r.xmin) > age(c.relfrozenxid))::text FROM pgcolumnar.row_group r, pg_class c
+	      WHERE r.storage_id = pgcolumnar.get_storage_id('fz') AND c.oid = 'pgcolumnar.row_group'::regclass")"
+	[ "$frozen" = true ] && break
+	sleep 0.1
+done
+check "premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid)" "$frozen" "true"
 check "DO NOTHING on a moved row whose sources are frozen skips" \
 	"$(race fz 'REPEATABLE READ' "$(printf "$DO5" fz)" "$(rewrite_of pgcolumnar compact fz)")|$(row5 fz)" "ok|1:5"
 
