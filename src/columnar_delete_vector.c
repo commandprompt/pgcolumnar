@@ -979,6 +979,26 @@ PgColumnarFlushDeleteVectorForRelation(Relation rel)
 }
 
 /*
+ * delete_vector_flush_under
+ *		Flush one buffer while the subtransaction `current` runs.
+ *
+ *		An enclosing statement's marks are written and kept (#1360), for the
+ *		reason PgColumnarFlushWriteStateForRelation gives, and once written are
+ *		visible to any deeper read.
+ */
+static void
+delete_vector_flush_under(DeleteVectorBuffer *buf, SubTransactionId current)
+{
+	bool		keep = (buf->subid != current);
+
+	if (buf->flushedUnder != InvalidSubTransactionId)
+		return;
+	delete_vector_flush_buffer(buf, keep);
+	if (keep && buf->chunks != NIL)
+		buf->flushedUnder = current;
+}
+
+/*
  * PgColumnarFlushDeleteVectorForRelid
  *		The same, by relation OID, for a caller that has a plan rather than an
  *		open relation (the index-only-scan flush at executor start, #2169).
@@ -993,21 +1013,35 @@ PgColumnarFlushDeleteVectorForRelid(Oid relid)
 	foreach(lc, PgColumnarDeleteVectorBuffers)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
-		bool		keep = (buf->subid != current);
 
-		if (buf->relid != relid)
-			continue;
+		if (buf->relid == relid)
+			delete_vector_flush_under(buf, current);
+	}
+}
 
-		/*
-		 * An enclosing statement's marks are written and kept (#1360), for the
-		 * reason PgColumnarFlushWriteStateForRelation gives, and once written
-		 * are visible to any deeper read.
-		 */
-		if (buf->flushedUnder != InvalidSubTransactionId)
-			continue;
-		delete_vector_flush_buffer(buf, keep);
-		if (keep && buf->chunks != NIL)
-			buf->flushedUnder = current;
+/*
+ * PgColumnarFlushDeleteVectorsForRoom
+ *		The shared table of row marks is full: flush this backend's marks of
+ *		every relation. With the written relation's alone, a statement that
+ *		writes several, such as partitions, left the marks of the earlier ones
+ *		in the table. They kept it full, and every later row flushed alone
+ *		(#2619).
+ *
+ *		Not those of an enclosing statement: its marks would be written and kept
+ *		(delete_vector_flush_under), which frees no place now.
+ */
+void
+PgColumnarFlushDeleteVectorsForRoom(void)
+{
+	SubTransactionId current = GetCurrentSubTransactionId();
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		if (buf->subid == current)
+			delete_vector_flush_under(buf, current);
 	}
 }
 
@@ -1116,6 +1150,8 @@ PgColumnarDeleteVectorPromoteSubXact(SubTransactionId subid, SubTransactionId pa
 		{
 			if (parent == buf->subid)
 			{
+				/* no later flush would free their places (#2626 review) */
+				PgColumnarRowMarkFlushed(buf->storageId, buf->subid);
 				delete_vector_reset_buffer(buf);
 				buf->flushedUnder = InvalidSubTransactionId;
 			}

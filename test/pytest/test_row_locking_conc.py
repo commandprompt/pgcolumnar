@@ -24,6 +24,7 @@ import psycopg
 import pytest
 
 import test_row_locking as rl1
+from pgc_vacuity import query_error
 
 LK = rl1.LK
 U1 = rl1.U1
@@ -979,6 +980,95 @@ def _sweeps(dsn):
     return "yes" if o >= 50 and s < 10 else f"no: {o} overflows, {s} sweeps"
 
 
+def _parts_fresh(conn, t, am):
+    conn.execute(f"DROP TABLE IF EXISTS {t}")
+    conn.execute(f"CREATE TABLE {t} (id int, v int) PARTITION BY RANGE (id)")
+    for i in range(4):
+        conn.execute(f"CREATE TABLE {t}_{i + 1} PARTITION OF {t} "
+                     f"FOR VALUES FROM ({i * 100 + 1}) TO ({i * 100 + 101}) USING {am}")
+    conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 400) g")
+
+
+def _parts(dsn):
+    """one statement writes 100 rows of each of 4 tables through 16 places (#2619)
+    -> how often each finds no place, and the rows after it"""
+    out = {}
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            _parts_fresh(conn, "pt_p", "pgcolumnar")
+            for key, stmt, after in (
+                    ("update", "UPDATE pt_p SET v = 1",
+                     "SELECT count(*) || ' ' || count(DISTINCT id) || ' ' || sum(v) FROM pt_p"),
+                    ("delete", "DELETE FROM pt_p", "SELECT count(*)::text FROM pt_p")):
+                o0 = conn.execute(OVQ).fetchone()[0]
+                conn.execute(stmt)
+                d = conn.execute(OVQ).fetchone()[0] - o0
+                out[key] = "10 to 40" if 10 <= d <= 40 else str(d)
+                out[key + "_rows"] = conn.execute(after).fetchone()[0]
+    except psycopg.Error as exc:
+        for key in ("update", "update_rows", "delete", "delete_rows"):
+            out.setdefault(key, query_error(rl1._err(exc)))
+    return out
+
+
+def _partsub(dsn, t, am):
+    """a block inside a DELETE over partitions fills the mark table and fails (#2619)"""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            _parts_fresh(conn, t, am)
+            conn.execute(f"DROP TABLE IF EXISTS {t}_in")
+            conn.execute(f"CREATE TABLE {t}_in (id int, v int) USING {am}")
+            conn.execute(f"INSERT INTO {t}_in SELECT g, 0 FROM generate_series(1, 100) g")
+            conn.execute(f"""CREATE OR REPLACE FUNCTION {t}_f(i int) RETURNS bool LANGUAGE plpgsql AS $$
+                BEGIN
+                  IF i = 210 THEN
+                    BEGIN
+                      DELETE FROM {t}_in;
+                      RAISE EXCEPTION 'undo';
+                    EXCEPTION WHEN raise_exception THEN NULL;
+                    END;
+                  END IF;
+                  RETURN true;
+                END $$""")
+            conn.execute(f"DELETE FROM {t} WHERE id <= 300 AND {t}_f(id)")
+            return conn.execute(f"SELECT count(*) || ' ' || min(id) || ' in=' || "
+                                f"(SELECT count(*) FROM {t}_in) FROM {t}").fetchone()[0]
+    except psycopg.Error as exc:
+        return rl1._err(exc)
+
+
+def _partheld(dsn, inner):
+    """a block at the third partition's first row commits (#2626 review)
+    -> the places in use after the DELETE, before its commit, then the rows"""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            _parts_fresh(conn, "ph_p", "pgcolumnar")
+            conn.execute("DROP TABLE IF EXISTS ph_in, ph_ran")
+            conn.execute("CREATE TABLE ph_in (id int, v int) USING pgcolumnar")
+            conn.execute("INSERT INTO ph_in SELECT g, 0 FROM generate_series(1, 100) g")
+            conn.execute("CREATE TABLE ph_ran (i int)")
+            conn.execute(f"""CREATE OR REPLACE FUNCTION ph_f(i int) RETURNS bool LANGUAGE plpgsql AS $$
+                BEGIN
+                  IF i = 201 THEN
+                    BEGIN
+                      {inner};
+                      INSERT INTO ph_ran VALUES (i);
+                    EXCEPTION WHEN division_by_zero THEN NULL;
+                    END;
+                  END IF;
+                  RETURN true;
+                END $$""")
+            conn.execute("BEGIN")
+            conn.execute("DELETE FROM ph_p WHERE id <= 300 AND ph_f(id)")
+            got = conn.execute("SELECT 'in use=' || entries_in_use || ' ran=' || (SELECT count(*) FROM ph_ran) "
+                               "|| ' left=' || (SELECT count(*) || ' ' || min(id) FROM ph_p) "
+                               "FROM pgcolumnar.row_lock_mark_usage()").fetchone()[0]
+            conn.execute("COMMIT")
+            return got
+    except psycopg.Error as exc:
+        return query_error(rl1._err(exc))
+
+
 def _reclaim(dsn):
     t = "rc_p"
     rl1._fresh(dsn, t, "pgcolumnar")
@@ -1142,6 +1232,11 @@ def rlc(pgc_cluster):
                 r[("fullcarry_" + op, am)] = _fullcarry(dsn, f"fc{op[0]}_{am[0]}", am, op)
         r["fc_usage"] = " ".join(f"{op}:{USAGE.get('fc_' + op, 'not measured')}" for op in ("delete", "key"))
         r["sweeps"] = _sweeps(dsn)
+        r["parts"] = _parts(dsn)
+        for am in ("heap", "pgcolumnar"):
+            r[("partsub", am)] = _partsub(dsn, f"ps_{am[0]}", am)
+        r["partheld other"] = _partheld(dsn, "DELETE FROM ph_in")
+        r["partheld read"] = _partheld(dsn, "PERFORM count(*) FROM ph_p")
         r["reclaim"] = _reclaim(dsn)
         r["reclaim_gone"] = USAGE.get("r1", "") or "none"
         r["stmtflush"] = _stmtflush(dsn)
@@ -1393,6 +1488,45 @@ def test_esc_rewrite(rlc, expect):
 def test_a_full_table_is_seldom_swept(rlc, expect):
     expect.text(rlc["sweeps"], "yes",
                 "a DELETE of 1000 rows that fills the mark table 50 times or more sweeps it fewer than 10 times")
+
+
+def test_parts_update(rlc, expect):
+    expect.text(rlc["parts"].get("update", str(rlc["parts"])), "10 to 40",
+                "an UPDATE of 400 rows in 4 partitions, through 16 places, finds no place 10 to 40 times")
+
+
+def test_parts_update_rows(rlc, expect):
+    expect.text(rlc["parts"].get("update_rows", str(rlc["parts"])), "400 400 400",
+                "that UPDATE changed each of the 400 rows once")
+
+
+def test_parts_delete(rlc, expect):
+    expect.text(rlc["parts"].get("delete", str(rlc["parts"])), "10 to 40",
+                "a DELETE of 400 rows in 4 partitions, through 16 places, finds no place 10 to 40 times")
+
+
+def test_parts_delete_rows(rlc, expect):
+    expect.text(rlc["parts"].get("delete_rows", str(rlc["parts"])), "0", "that DELETE left no row")
+
+
+def test_partsub_heap_control(rlc, expect):
+    expect.text(rlc[("partsub", "heap")], "100 301 in=100",
+                "heap control: a DELETE over partitions keeps every mark when a block inside it fills the mark table and fails")
+
+
+def test_partsub(rlc, expect):
+    expect.text(rlc[("partsub", "pgcolumnar")], "100 301 in=100",
+                "a DELETE over partitions keeps every mark when a block inside it fills the mark table and fails")
+
+
+def test_partheld_other(rlc, expect):
+    expect.text(rlc["partheld other"], "in use=0 ran=1 left=100 301",
+                "a DELETE over partitions holds no place in the mark table once it ends, when a block inside it filled the table and committed")
+
+
+def test_partheld_read(rlc, expect):
+    expect.text(rlc["partheld read"], "in use=0 ran=1 left=100 301",
+                "a DELETE over partitions holds no place in the mark table once it ends, when a block inside it read the partitions and committed")
 
 
 def test_reclaim(rlc, expect):

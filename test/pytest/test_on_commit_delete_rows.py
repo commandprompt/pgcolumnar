@@ -198,6 +198,20 @@ def _await_server(dsn):
             time.sleep(0.3)
 
 
+def _await_other_sessions(dsn):
+    """Wait, bounded, until no other client is in the database. A session's backend
+    drops its temp tables after the client has gone, and only then leaves
+    pg_stat_activity, so a count of every catalog row made earlier can include
+    theirs (#2620)."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for _ in range(300):
+            n = c.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                          "AND backend_type = 'client backend' AND pid <> pg_backend_pid()").fetchone()[0]
+            if n == 0:
+                return
+            time.sleep(0.1)
+
+
 def _session(dsn, script, am):
     """-> what one session read, then " err=" and every error's SQLSTATE, or
     "none". Like psql without ON_ERROR_STOP, it goes on after an error. A lost
@@ -254,6 +268,7 @@ def ocd(pgc_cluster):
         leak0 = leaks()
         arms = {name: (_session(dsn, script, "heap"), _session(dsn, script, "pgcolumnar"))
                 for name, _want, script in ARMS}
+        _await_other_sessions(dsn)
         meta_out = _session(dsn, META, "pgcolumnar")
         vals, err = meta_out.rsplit(" err=", 1)
         meta = vals.split(",") + [""] * 8
