@@ -266,7 +266,7 @@ snapshot. The flush writes the catalog row first and removes the entries after.
 Subtransaction abort and transaction end remove what is left, and a full table
 sweeps out entries whose xid is no longer running. The size is
 `pgcolumnar.row_lock_marks`, fixed at server start. A writer that finds the
-table full flushes its own marks of that storage instead. The library loads only through
+table full flushes its own marks of every storage instead (#2619). The library loads only through
 `shared_preload_libraries`, so the table always exists.
 
 The same file keeps the holder count (#2095 step 4d), under the same LWLock.
