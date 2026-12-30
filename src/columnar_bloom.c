@@ -25,7 +25,9 @@
 
 #include "access/htup_details.h"
 #include "catalog/pg_collation.h"
+#include "catalog/pg_type.h"
 #include "lib/hyperloglog.h"
+#include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
 /*
@@ -51,6 +53,38 @@ PgColumnarCollationIsDeterministic(Oid collid)
 		ReleaseSysCache(tp);
 	}
 	return result;
+}
+
+/*
+ * PgColumnarTypeHasComposite
+ *		Whether the type is a composite or contains one: a domain, an array or a
+ *		range over it, at any depth.
+ *
+ *		No stored Bloom filter, zone map, sorted mark or sketch of such a column
+ *		can be trusted (#2631). record_cmp and the record hash functions go over
+ *		the attributes the type has NOW. ALTER TYPE ... ADD or DROP ATTRIBUTE, or
+ *		ADD or DROP COLUMN on a table whose row type it is, changes those without
+ *		rewriting the column. Every reader of a stored statistic asks here, rather
+ *		than the ALTER clearing it: a cascade from DROP TYPE or DROP DOMAIN drops
+ *		an attribute too, and a table that is already stale is then right as well.
+ */
+bool
+PgColumnarTypeHasComposite(Oid typid)
+{
+	for (;;)
+	{
+		Oid			inner;
+
+		typid = getBaseType(typid);
+		if (OidIsValid(inner = get_element_type(typid)))
+			typid = inner;
+		else if (type_is_range(typid))
+			typid = get_range_subtype(typid);
+		else if (type_is_multirange(typid))
+			typid = get_multirange_range(typid);
+		else
+			return get_typtype(typid) == TYPTYPE_COMPOSITE;
+	}
 }
 
 /* target ~1% false positives: ~10 bits/value, 6 probes */

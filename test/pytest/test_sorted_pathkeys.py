@@ -681,12 +681,12 @@ def test_a_domain_and_an_array_carry_their_base_collation(fx, expect):
                    "REFUSE: an ARRAY of a collatable type is collatable")
 
 
-def test_a_composite_is_claimed_and_postgres_closes_the_hole(fx, expect):
-    """A COMPOSITE has attcollation InvalidOid while comparing by its FIELD collations,
-    which looks like a hole. It is closed by PostgreSQL, not by this extension: a
-    composite's attribute cannot be altered while any column uses the type. The arm
-    asserts the refusal, so if that ever stops being true this goes red rather than
-    quietly wrong."""
+def test_a_composite_is_refused_because_an_attribute_can_be_dropped(fx, expect):
+    """A COMPOSITE has attcollation InvalidOid while comparing by its FIELDS. Their
+    collations cannot change: PostgreSQL refuses to alter an attribute while any column
+    uses the type, and the last claim here asserts that. But an attribute can be DROPPED
+    under a stored column, and the order is then another one. So a composite is refused
+    (#2631); test_alter_column_type.py shows the wrong rows a claim gave."""
     import psycopg
     with fx.cursor() as cur:
         cur.execute('CREATE TYPE comp_t AS (a text COLLATE "C", b int)')
@@ -699,10 +699,11 @@ def test_a_composite_is_claimed_and_postgres_closes_the_hole(fx, expect):
         expect.text(str(_one(cur, "SELECT (attcollation = 0)::text FROM pg_attribute "
                                   "WHERE attrelid = 't_comp'::regclass "
                                   "AND attname = 'k'")), "true",
-                    "premise: a composite column's attcollation is InvalidOid, so it "
-                    "IS claimed")
-        expect.num(1 if _plans_sort(cur, "SELECT k FROM t_comp ORDER BY k") else 0, 0,
-                   "and it is claimed")
+                    "premise: a composite column's attcollation is InvalidOid, so the "
+                    "collation rule does not refuse it")
+        expect.num(1 if _plans_sort(cur, "SELECT k FROM t_comp ORDER BY k") else 0, 1,
+                   "REFUSE: a COMPOSITE, because ALTER TYPE can drop an attribute it is "
+                   "ordered by")
     message = ""
     try:
         with fx.cursor() as cur:

@@ -352,20 +352,21 @@ psql_run "SELECT pgcolumnar.vacuum_sorted('t_arr', 'k');"
 check "REFUSE: an ARRAY of a collatable type is collatable" \
 	"$(sorts 'SELECT k FROM t_arr ORDER BY k')" "yes"
 
-# A COMPOSITE has attcollation InvalidOid while comparing by its FIELD
-# collations, which looks like a hole. It is closed by PostgreSQL, not by this
-# extension: a composite's attribute cannot be altered while any column uses the
-# type. The arm asserts the refusal, so if that ever stops being true this goes
-# red rather than going quietly wrong.
+# A COMPOSITE has attcollation InvalidOid while comparing by its FIELDS. Their
+# collations cannot change: PostgreSQL refuses to alter an attribute while any
+# column uses the type, and the last arm here asserts that. But an attribute can be
+# DROPPED under a stored column, and the order is then another one. So a composite
+# is refused (#2631); alter_column_type.sh shows the wrong rows a claim gave.
 psql_run "CREATE TYPE comp_t AS (a text COLLATE \"C\", b int);"
 psql_run "CREATE TABLE t_comp (id int, k comp_t) USING pgcolumnar;"
 psql_run "SELECT pgcolumnar.set_options('t_comp', stripe_row_limit => 1000, chunk_group_row_limit => 250);"
 psql_run "INSERT INTO t_comp SELECT g, ROW('v' || g, g)::comp_t FROM generate_series(1,2000) g;"
 psql_run "SELECT pgcolumnar.vacuum_sorted('t_comp', 'k');"
-check "premise: a composite column's attcollation is InvalidOid, so it IS claimed" \
+check "premise: a composite column's attcollation is InvalidOid, so the collation rule does not refuse it" \
 	"$(q "SELECT (attcollation = 0)::text FROM pg_attribute WHERE attrelid = 't_comp'::regclass AND attname = 'k';")" \
 	"true"
-check "and it is claimed" "$(sorts 'SELECT k FROM t_comp ORDER BY k')" "no"
+check "REFUSE: a COMPOSITE, because ALTER TYPE can drop an attribute it is ordered by" \
+	"$(sorts 'SELECT k FROM t_comp ORDER BY k')" "yes"
 check_text "PostgreSQL refuses to change a composite's field collation while a column uses it" \
 	"$(psql_run "ALTER TYPE comp_t ALTER ATTRIBUTE a TYPE text COLLATE \"C\" CASCADE;" 2>&1 | grep -oE 'cannot alter type' | head -1)" \
 	"cannot alter type"
