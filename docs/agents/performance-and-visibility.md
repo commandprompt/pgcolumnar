@@ -21,6 +21,13 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 - Time planning and execution separately before you name a cause. #2622 first looked like slow reading, and it was planning.
 - State the trigger only after you have varied it. #2619 first looked like a limit of about 70 partitions, and the trigger was the number of rows.
 
+## Letting PostgreSQL remove something for good
+
+- The horizon can go back, as when a standby's feedback starts again. A removal must log a transaction at least as new as the newest deleter, not the horizon of that moment (#2646).
+- Code that core calls while it holds an index page locked must not open a catalog. A lock wait there has no deadlock check.
+- Core's `SERIALIZABLE` checks take an MVCC snapshot to be the transaction's own. A snapshot made by hand fails an assertion there.
+- The horizon of a temporary table passes other sessions' running transactions. Do not read shared tables with it.
+
 ## Adding a cache
 
 - List every kind of snapshot that reaches the code: MVCC, `SnapshotSelf`, `SnapshotAny`, dirty and non-vacuumable. The planner uses a non-vacuumable one to look up the end of an index.

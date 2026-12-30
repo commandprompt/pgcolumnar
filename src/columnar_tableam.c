@@ -3624,16 +3624,10 @@ pgcolumnar_index_delete_tuples(Relation rel, TM_IndexDeleteOp *delstate)
 	}
 
 	/*
-	 * The marks come from PgColumnarRowDeadToAll. Every deleter it accepts
-	 * precedes the horizon of that moment, and so today's: a standby snapshot
-	 * that is older than this may still see one of the rows.
+	 * The marks come from PgColumnarRowDeadToAll. A standby snapshot that does
+	 * not see every deleter it accepted may still need one of the entries.
 	 */
-	{
-		TransactionId horizon = GetOldestNonRemovableTransactionId(rel);
-
-		TransactionIdRetreat(horizon);
-		return horizon;
-	}
+	return PgColumnarNewestDeadHorizon();
 }
 #endif
 
@@ -10413,6 +10407,7 @@ _PG_init(void)
 		PgColumnarAutovacuumRegister();
 		/* the slots a parallel leader publishes its own-write registry in (#2247) */
 		PgColumnarCidRegistryShmemRegister();
+		PgColumnarDeadHorizonShmemRegister();
 	}
 
 	RegisterXactCallback(pgcolumnar_xact_callback, NULL);

@@ -74,6 +74,7 @@ say() {
 	echo timeout
 }
 sess_open a
+sess_open c
 
 # arms NAME AM: every reading for one access method, in the R_* variables
 arms() {
@@ -140,6 +141,16 @@ arms() {
 		       END { print best, live }')"
 	echo "-- $2: buffers of a scan over 90 deleted rows and 10 live ones: ${R_every:-none}, over the live ones ${R_live:-none}"
 
+	# a lookup in a temporary table, whose horizon passes the other sessions' running
+	# transactions. With the system indexes off, its catalog scans read their rows too
+	fresh "$t" "$2"
+	say c "ta$t" "BEGIN; INSERT INTO $t SELECT g, 0 FROM generate_series(101, 200) g; DELETE FROM $t WHERE id <= 10;" >/dev/null
+	env PGOPTIONS="-c ignore_system_indexes=on" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX -c "$VIA" \
+		-c "CREATE TEMP TABLE tt (id int PRIMARY KEY, v int) USING $2; INSERT INTO tt SELECT g, 0 FROM generate_series(1, 30) g" \
+		-c "DELETE FROM tt WHERE id = 2" -c "SELECT count(v) FROM tt WHERE id = 2" >"$W/tt.$t" 2>&1
+	say c "tb$t" "COMMIT;" >/dev/null
+	R_temp="temporary table $(tail -1 "$W/tt.$t"), $(q "SELECT count(*) FROM $t") rows"
+
 	# deleted rows that an older snapshot keeps: each scan asks about every one again
 	seen="SELECT count(v) FROM $t WHERE id BETWEEN 1001 AND 3000"
 	# the keys are spread over 20 row groups, more than a session keeps the marks of
@@ -173,6 +184,7 @@ check "a row that another session looked for before it was committed is found af
 check "a session that has read a row group's delete marks also marks the entries of rows deleted later" "$(later)" "yes"
 check "a scan over 1500 deleted rows in 20 row groups that an older snapshot still sees reads fewer than 12000 buffers" \
 	"$R_scan, $([ -n "$R_scanbufs" ] && [ "$R_scanbufs" -lt 12000 ] && echo yes || echo "no (${R_scanbufs:-none} buffers)")" "500 and 2000 rows, yes"
+check "a lookup in a temporary table leaves another session's uncommitted rows alone" "$R_temp" "temporary table 0, 190 rows"
 
 arms dh heap
 check "heap control: after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key" \
@@ -183,7 +195,30 @@ check "heap control: a row is found through the index after a DELETE that looked
 check "heap control: a row that another session looked for before it was committed is found after the commit" "$R_new" "before no row, after 500=5"
 check "heap control: a session that has read a row group's delete marks also marks the entries of rows deleted later" "$(later)" "yes"
 
-printf '%s\n' "\\q" >&"${SFD[a]}"; exec {SFD[a]}>&-; wait "${SPID[a]}" 2>/dev/null
+check "heap control: a lookup in a temporary table leaves another session's uncommitted rows alone" "$R_temp" "temporary table 0, 190 rows"
+
+# A SERIALIZABLE transaction looks for a row deleted since an older snapshot. Core's
+# conflict checks assert that a snapshot is the transaction's own. Last, because a crash
+# ends every session, and columnar after heap.
+serializable() {	# serializable NAME AM
+	fresh "$1" "$2"
+	psql_run "DELETE FROM $1 WHERE id = 1;" >/dev/null
+	say a "sa$1" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM $1 WHERE id = 5;" >/dev/null
+	psql_run "DELETE FROM $1 WHERE id = 2;" >/dev/null
+	R_ser="$(PSQL -c "$VIA" -c "BEGIN ISOLATION LEVEL SERIALIZABLE" -c "SELECT 'found ' || count(v) FROM $1 WHERE id = 2" -c "COMMIT" 2>&1 | grep -oE 'found .*|server closed.*' | head -1)"
+}
+serializable dh heap
+check "heap control: a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing" "$R_ser" "found 0"
+say a "sbdh" "COMMIT;" >/dev/null
+serializable dc pgcolumnar
+check "a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing" "$R_ser" "found 0"
+
+for s in a c; do
+	( printf '%s\n' "\\q" >&"${SFD[$s]}" ) 2>/dev/null	# a session that a crash ended takes a SIGPIPE there
+	eval "exec ${SFD[$s]}>&-"
+	wait "${SPID[$s]}" 2>/dev/null
+done
+for i in $(seq 1 60); do [ "$(q "SELECT 1" 2>/dev/null)" = 1 ] && break; sleep 0.5; done
 check "no backend was terminated by a signal" "$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null)" "0"
 
 pgc_summary

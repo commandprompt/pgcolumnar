@@ -6420,6 +6420,13 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	bool		judged;
 	int			i;
 
+	/*
+	 * Core's SERIALIZABLE conflict checks take an MVCC snapshot to be the
+	 * transaction's own, and assert what that implies. The one below is older.
+	 */
+	if (IsolationIsSerializable())
+		return false;
+
 	for (i = 0; i < lengthof(slots); i++)
 	{
 		if (slots[i].rowCount == 0 || slots[i].storageId != storageId ||
@@ -6458,9 +6465,20 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	old = MemoryContextSwitchTo(tmp);
 	memset(&horizonData, 0, sizeof(horizonData));
 	horizonData.snapshot_type = SNAPSHOT_MVCC;
+
+	/*
+	 * No later than RecentXmin. The horizon of a temporary table passes the
+	 * running transactions of other sessions. A catalog row that one of them
+	 * wrote would look aborted, and the visibility check would store that.
+	 */
 	horizonData.xmin = GetOldestNonRemovableTransactionId(rel);
+	if (TransactionIdPrecedes(RecentXmin, horizonData.xmin))
+		horizonData.xmin = RecentXmin;
 	horizonData.xmax = horizonData.xmin;
 	horizonData.curcid = FirstCommandId;
+	/* before any mark can follow; a temporary index logs no removal */
+	if (!RelationUsesLocalBuffers(rel))
+		PgColumnarNoteDeadHorizon(horizonData.xmin);
 	/* registered: a visibility check asserts it (PG 18+) */
 	horizon = RegisterSnapshot(&horizonData);
 	rg = PgColumnarFindRowGroup(storageId, rowNumber, horizon);

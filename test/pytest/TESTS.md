@@ -8594,6 +8594,8 @@ A standby holds the primary's horizon back too, once `hot_standby_feedback` is o
 
 Scenario 5 (#2440) runs before that arm, with `max_standby_streaming_delay` at 1 s. A standby snapshot older than a rewrite that reuses a freed byte range must read its old rows or get the 40001 recovery conflict, never other rows. Each arm runs in a fresh database with bloom filters off: on main, heap pruning of a full `pgcolumnar.bloom` or other catalog page cancelled the old snapshot in some arms, so they passed by luck. The arms: int columns; a text column under none, pglz, lz4 and zstd (on main: other rows, or a decode error); a READ COMMITTED cursor; a snapshot whose xmin is the freeing rewrite's xid, which a horizon of `freed_xid - 1` misses; an end truncation and an append under a snapshot taken through another table; and a read while recovery waits on the conflict, which a record written after the data pages fails. Each reuse arm has a premise that the second rewrite's group starts at the offset the first one freed. The controls pass on main too: heap, a snapshot newer than the freeing rewrite, and `hot_standby_feedback`, under which the second rewrite does not reuse the range and nothing is cancelled.
 
+One arm of that scenario is about marked index entries (#2645). The primary marks the entries of deleted rows while the standby sends no feedback. Then the feedback starts, with an xmin older than the `DELETE`, and the primary removes the entries. A removal that logs the horizon of that moment names a transaction older than the deleter. The standby's snapshot then read 0 of its 400 rows. The arm reads while recovery waits for the snapshot, and a premise checks that the primary removed entries. A heap control runs the same steps.
+
 ### Every test
 
 | test | what it holds |
@@ -21352,9 +21354,11 @@ The two write-skew arms hold what a SERIALIZABLE read owes other transactions. C
 
 ## 474. test_dead_index_entries.py: an index entry of a row that is dead to every transaction is marked
 
-The twin of `test/dead_index_entries.sh`, with the same 15 check names (#2645). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
+The twin of `test/dead_index_entries.sh`, with the same 19 check names (#2645). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
 
 The first arm updates one row in 800 transactions and compares the buffers of a lookup of its key with those of another key. nbtree removes marked entries from the page for good, so the other arms hold the ways in which that could lose a row. A repeatable read snapshot that is older than the updates looks for the first version. A `DELETE` looks for its own row and rolls back. One session looks for a row that another has inserted and not committed. The removal's WAL record must carry a conflict horizon as new as the newest version it removes, or a standby query with an older snapshot could lose the row. This is read from `pg_waldump`: on a real standby, the catalog's own pruning writes conflict records that hide a missing one. Two arms hold the cost of the marks that a session keeps for each row group. One goes through 20 groups in turn, more than a session keeps. Main reads 8,537 buffers there, and a session that replaces marks freely 17,538.
+
+Two arms come from OffgridwithJD's review of #2646. A `SERIALIZABLE` lookup of a deleted row crashed an assertion build, because core's conflict checks take an MVCC snapshot to be the transaction's own. It runs last, since a crash ends every session. And a lookup in a temporary table, with `ignore_system_indexes` on, stored another session's running transaction as aborted, so that session's rows were lost. The review's third finding needs a standby, and is in section 152.
 
 Another session's snapshot, such as the one autovacuum's `ANALYZE` holds, delays the marks. So the two arms that need a mark ask again, for a limited time.
 
@@ -21370,6 +21374,9 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | read a group's marks again for each row | the scan over 1,500 deleted rows |
 | replace kept marks that have found no dead row yet | the scan over 1,500 deleted rows |
 | never read a group's marks again | rows deleted later |
+| do not note the horizon that rows are judged at | the removal's horizon |
+| read the catalog at `SERIALIZABLE` | the `SERIALIZABLE` lookup, and the crash count, on an assertion build |
+| do not limit the horizon to `RecentXmin` | the temporary table's lookup |
 
 ### Every test
 
@@ -21389,4 +21396,8 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | `test_heap_rolled_back_delete` | heap control: a row is found through the index after a DELETE that looked for it rolled back |
 | `test_heap_row_looked_for_before_its_commit` | heap control: a row that another session looked for before it was committed is found after the commit |
 | `test_heap_rows_deleted_later` | heap control: a session that has read a row group's delete marks also marks the entries of rows deleted later |
+| `test_serializable_lookup` | a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing |
+| `test_temp_table_lookup` | a lookup in a temporary table leaves another session's uncommitted rows alone |
+| `test_heap_serializable_lookup` | heap control: a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing |
+| `test_heap_temp_table_lookup` | heap control: a lookup in a temporary table leaves another session's uncommitted rows alone |
 | `test_dead_index_entries_no_crash` | no backend was terminated by a signal |

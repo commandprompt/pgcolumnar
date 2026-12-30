@@ -21,6 +21,7 @@ import psycopg
 import pytest
 
 from pgc_cluster import _asroot
+from pgc_vacuity import query_error
 
 DB = "pgc_die"
 UPDATES = 800
@@ -140,6 +141,22 @@ def _arms(cluster, dsn, am):
             time.sleep(0.1)
             b.execute("SELECT pg_current_xact_id()")
 
+        # a lookup in a temporary table, whose horizon passes the other sessions' running
+        # transactions. With the system indexes off, its catalog scans read their rows too
+        _fresh(b, t, am)
+        a.execute("BEGIN")
+        a.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(101, 200) g")
+        a.execute(f"DELETE FROM {t} WHERE id <= 10")
+        with psycopg.connect(dsn, autocommit=True, options="-c ignore_system_indexes=on") as c:
+            for s in VIA:
+                c.execute(s)
+            c.execute(f"CREATE TEMP TABLE tt (id int PRIMARY KEY, v int) USING {am}")
+            c.execute("INSERT INTO tt SELECT g, 0 FROM generate_series(1, 30) g")
+            c.execute("DELETE FROM tt WHERE id = 2")
+            found = _one(c, "SELECT count(v) FROM tt WHERE id = 2")
+        a.execute("COMMIT")
+        r["temp"] = f"temporary table {found}, {_one(b, f'SELECT count(*) FROM {t}')} rows"
+
         # the keys are spread over 20 row groups, more than a session keeps the marks of
         for i in range(20):
             b.execute(f"INSERT INTO {t} SELECT g, 1 FROM generate_series({1001 + i}, 3000, 20) g")
@@ -154,6 +171,31 @@ def _arms(cluster, dsn, am):
     return r
 
 
+def _serializable(dsn, am):
+    """-> what a SERIALIZABLE lookup of a row deleted since an older snapshot finds. Core's
+    conflict checks assert that a snapshot is the transaction's own."""
+    t = "d" + am[0]
+    try:
+        with (psycopg.connect(dsn, autocommit=True) as a, psycopg.connect(dsn, autocommit=True) as b,
+              psycopg.connect(dsn, autocommit=True) as c):
+            _fresh(b, t, am)
+            b.execute(f"DELETE FROM {t} WHERE id = 1")
+            a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            a.execute(f"SELECT count(*) FROM {t} WHERE id = 5")
+            b.execute(f"DELETE FROM {t} WHERE id = 2")
+            for s in VIA + ("BEGIN ISOLATION LEVEL SERIALIZABLE",):
+                c.execute(s)
+            return f"found {_one(c, f'SELECT count(v) FROM {t} WHERE id = 2')}"
+    except psycopg.Error as e:
+        for _ in range(60):
+            try:
+                psycopg.connect(dsn).close()
+                break
+            except psycopg.Error:
+                time.sleep(0.5)
+        return query_error(str(e).splitlines()[0])
+
+
 @pytest.fixture(scope="module")
 def die(pgc_cluster):
     log = pgc_cluster.datadir / "server.log"
@@ -166,6 +208,8 @@ def die(pgc_cluster):
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
         r = {am: _arms(pgc_cluster, dsn, am) for am in ("pgcolumnar", "heap")}
+        for am in ("heap", "pgcolumnar"):    # last, because a crash ends every session
+            r[am]["serializable"] = _serializable(dsn, am)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -252,6 +296,26 @@ def test_heap_row_looked_for_before_its_commit(die, expect):
 def test_heap_rows_deleted_later(die, expect):
     expect.text(_later(die["heap"]), "yes",
                 "heap control: a session that has read a row group's delete marks also marks the entries of rows deleted later")
+
+
+def test_serializable_lookup(die, expect):
+    expect.text(die["pgcolumnar"]["serializable"], "found 0",
+                "a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing")
+
+
+def test_temp_table_lookup(die, expect):
+    expect.text(die["pgcolumnar"]["temp"], "temporary table 0, 190 rows",
+                "a lookup in a temporary table leaves another session's uncommitted rows alone")
+
+
+def test_heap_serializable_lookup(die, expect):
+    expect.text(die["heap"]["serializable"], "found 0",
+                "heap control: a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing")
+
+
+def test_heap_temp_table_lookup(die, expect):
+    expect.text(die["heap"]["temp"], "temporary table 0, 190 rows",
+                "heap control: a lookup in a temporary table leaves another session's uncommitted rows alone")
 
 
 def test_dead_index_entries_no_crash(die, expect):

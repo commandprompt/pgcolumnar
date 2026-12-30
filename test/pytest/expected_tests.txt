@@ -3381,4 +3381,6 @@ guard_tests 980
 # restated by jdatcmd onto fd0963dd: 11909 + 0 (this branch's tests) = 11909.
 # cluster_tests 11909 -> 11924 for #2645's 15 tests in the new test_dead_index_entries.py: seven columnar arms,
 # their premise, six heap controls and the crash count.
-cluster_tests 11924
+# cluster_tests 11924 -> 11928 for the review of #2646: a SERIALIZABLE lookup and a temporary table's lookup in
+# test_dead_index_entries.py, and their heap controls. test_replication.py stays one test.
+cluster_tests 11928
