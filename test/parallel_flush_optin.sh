@@ -167,29 +167,37 @@ check_text "the dispatch metric is byte-identical for a random and a constant co
 # The fixture makes the window deterministic. Seven cheap int columns are encoded
 # and published within the first second; one text column at zstd level 19 keeps a
 # worker encoding for many seconds, and a terminated worker exits only at its next
-# interrupt check, after that column. The first cancel is a 2s statement_timeout,
+# interrupt check, after that column. The first cancel is a statement_timeout,
 # so it lands in the dispatcher's wait with the cheap outputs published; the second
-# is pg_cancel_backend at 3.5s, while the cleanup waits for the encoding worker.
+# is pg_cancel_backend 1.5s later, while the cleanup waits for the encoding worker.
+#
+# On a busy machine a 2s timeout can end the statement while it still builds its
+# rows, before the flush starts a worker (#2636). So when no worker was seen at the
+# second cancel, the arm runs again with a longer timeout.
 dsm() { q "SELECT string_agg(f, ' ' ORDER BY f) FROM pg_ls_dir('pg_dynshmem') f"; }
 pf_workers() { q "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pgcolumnar parallel_flush worker'"; }
 q "CREATE TABLE dc (a int, b int, c int, d int, e int, f int, g int, x text) USING pgcolumnar;" >/dev/null
 DSM0="$(dsm)"
 DCOUT="$PGC_WORKDIR/double_cancel.out"
-env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
-	-v VERBOSITY=verbose -c "SET application_name = 'pf_double_cancel';" \
-	-c "SET pgcolumnar.parallel_flush = on;" -c "SET pgcolumnar.compression = zstd;" \
-	-c "SET pgcolumnar.compression_level = 19;" -c "SET pgcolumnar.stripe_row_limit = 1000000;" \
-	-c "SET statement_timeout = '2s';" \
-	-c "INSERT INTO dc SELECT g, g, g, g, g, g, g, md5(g::text) || md5((g * 7)::text) || md5((g * 13)::text) FROM generate_series(1, 150000) g;" \
-	>"$DCOUT" 2>&1 &
-DCPID=$!
-sleep 3.5
-W_AT="$(pf_workers)"
-NEW_AT="$(LC_ALL=C comm -13 <(tr ' ' '\n' <<<"$DSM0" | LC_ALL=C sort) <(dsm | tr ' ' '\n' | LC_ALL=C sort) | grep -c .)"
-q "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'pf_double_cancel';" >/dev/null
-wait "$DCPID"
-for _ in $(seq 1 120); do [ "$(pf_workers)" = 0 ] && break; sleep 1; done
-LEFT="$(LC_ALL=C comm -13 <(tr ' ' '\n' <<<"$DSM0" | LC_ALL=C sort) <(dsm | tr ' ' '\n' | LC_ALL=C sort) | grep -c .)"
+for DC_TIMEOUT in ${PGC_DC_TIMEOUTS:-2 5 12 30}; do
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-v VERBOSITY=verbose -c "SET application_name = 'pf_double_cancel';" \
+		-c "SET pgcolumnar.parallel_flush = on;" -c "SET pgcolumnar.compression = zstd;" \
+		-c "SET pgcolumnar.compression_level = 19;" -c "SET pgcolumnar.stripe_row_limit = 1000000;" \
+		-c "SET statement_timeout = '${DC_TIMEOUT}s';" \
+		-c "INSERT INTO dc SELECT g, g, g, g, g, g, g, md5(g::text) || md5((g * 7)::text) || md5((g * 13)::text) FROM generate_series(1, 150000) g;" \
+		>"$DCOUT" 2>&1 &
+	DCPID=$!
+	sleep "$(awk -v t="$DC_TIMEOUT" 'BEGIN { print t + 1.5 }')"
+	W_AT="$(pf_workers)"
+	NEW_AT="$(LC_ALL=C comm -13 <(tr ' ' '\n' <<<"$DSM0" | LC_ALL=C sort) <(dsm | tr ' ' '\n' | LC_ALL=C sort) | grep -c .)"
+	q "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'pf_double_cancel';" >/dev/null
+	wait "$DCPID"
+	for _ in $(seq 1 120); do [ "$(pf_workers)" = 0 ] && break; sleep 1; done
+	LEFT="$(LC_ALL=C comm -13 <(tr ' ' '\n' <<<"$DSM0" | LC_ALL=C sort) <(dsm | tr ' ' '\n' | LC_ALL=C sort) | grep -c .)"
+	# only a run that never reached the wait is repeated: any other reading stands
+	[ "$W_AT" = 0 ] && [ "$NEW_AT" = 0 ] && [ "$LEFT" = 0 ] || break
+done
 
 check_text "premise: a flush worker is still encoding when the second cancel lands" \
 	"$([ "${W_AT:-0}" -ge 1 ] 2>/dev/null && echo yes || echo "no (workers=[$W_AT])")" "yes"
