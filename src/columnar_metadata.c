@@ -1853,6 +1853,207 @@ dv_bits_or(DeleteVectorMetadata *dst, const DeleteVectorMetadata *src)
 }
 
 /*
+ * Where this transaction's newest version of a group's delete_vector row is (#2651).
+ *
+ * Each statement that deletes writes a new version, and the older ones stay until the
+ * transaction ends. An index scan for the key passes over all of them, so a loop of
+ * one-row DELETEs got slower with each. No other transaction can write the row while
+ * this one holds a version of it, so a version found here, and still visible to
+ * SnapshotSelf, is the only one that is.
+ *
+ * A subtransaction's abort forgets everything, because its versions are dead and the
+ * next one can be built on another committed version. So does a rewrite of the catalog
+ * table, which moves its rows.
+ */
+typedef struct DvOwnKey
+{
+	uint64		storageId;
+	uint64		groupNumber;
+} DvOwnKey;
+
+typedef struct DvOwnRow
+{
+	DvOwnKey	key;			/* must be first */
+	ItemPointerData tid;		/* this transaction's newest version */
+	ItemPointerData baseTid;	/* the committed version it was built on */
+	bool		hasBase;
+	bool		complete;		/* no committed version but the base matters */
+} DvOwnRow;
+
+static HTAB *DvOwnRows = NULL;
+static MemoryContext DvOwnCx = NULL;
+static Oid	DvOwnFile = InvalidOid;
+
+/* at the end of the transaction, and when a subtransaction aborts */
+void
+PgColumnarDvOwnForget(void)
+{
+	if (DvOwnCx != NULL)
+		MemoryContextDelete(DvOwnCx);
+	DvOwnCx = NULL;
+	DvOwnRows = NULL;
+}
+
+static DvOwnRow *
+dv_own_find(Relation rel, uint64 storageId, uint64 groupNumber)
+{
+	DvOwnKey	key;
+
+	if (DvOwnRows == NULL)
+		return NULL;
+	if (DvOwnFile != rel->rd_rel->relfilenode)
+	{
+		PgColumnarDvOwnForget();
+		return NULL;
+	}
+	key.storageId = storageId;
+	key.groupNumber = groupNumber;
+	return hash_search(DvOwnRows, &key, HASH_FIND, NULL);
+}
+
+/*
+ * The version at tid, a copy, when it is this group's row and `snapshot` sees it.
+ * NULL otherwise.
+ */
+static HeapTuple
+dv_own_fetch(Relation rel, ItemPointer tid, uint64 storageId, uint64 groupNumber,
+			 Snapshot snapshot)
+{
+	HeapTupleData tup;
+	Buffer		buf;
+	HeapTuple	result = NULL;
+	bool		isnull;
+
+	tup.t_self = *tid;
+	if (!heap_fetch(rel, snapshot, &tup, &buf, false))
+		return NULL;
+	if ((uint64) DatumGetInt64(heap_getattr(&tup, Anum_delete_vector_storage_id,
+											RelationGetDescr(rel), &isnull)) == storageId &&
+		(uint64) DatumGetInt64(heap_getattr(&tup, Anum_delete_vector_group_number,
+											RelationGetDescr(rel), &isnull)) == groupNumber)
+		result = heap_copytuple(&tup);
+	ReleaseBuffer(buf);
+	return result;
+}
+
+/*
+ * Remember the version just written. For a group with no entry yet, one scan over
+ * every version finds the committed one that this transaction's are built on.
+ */
+static void
+dv_own_note(Relation rel, Oid dvIdx, ScanKey key, uint64 storageId,
+			uint64 groupNumber, ItemPointer tid)
+{
+	DvOwnRow   *row = dv_own_find(rel, storageId, groupNumber);
+	DvOwnKey	k;
+
+	if (row == NULL)
+	{
+		SysScanDesc scan;
+		HeapTuple	tuple;
+		ItemPointerData base;
+		int			bases = 0;
+		int			others = 0;
+
+		scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) scan->slot;
+
+			LockBuffer(bslot->buffer, BUFFER_LOCK_SHARE);
+			if (!TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data)))
+			{
+				if (!(tuple->t_data->t_infomask & HEAP_XMAX_INVALID) &&
+					!HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask) &&
+					TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetUpdateXid(tuple->t_data)))
+				{
+					base = tuple->t_self;
+					bases++;
+				}
+				else
+					others++;
+			}
+			LockBuffer(bslot->buffer, BUFFER_LOCK_UNLOCK);
+		}
+		systable_endscan(scan);
+
+		if (DvOwnRows == NULL)
+		{
+			HASHCTL		ctl;
+
+			DvOwnCx = AllocSetContextCreate(TopTransactionContext,
+											"columnar own delete vectors",
+											ALLOCSET_SMALL_SIZES);
+			memset(&ctl, 0, sizeof(ctl));
+			ctl.keysize = sizeof(DvOwnKey);
+			ctl.entrysize = sizeof(DvOwnRow);
+			ctl.hcxt = DvOwnCx;
+			DvOwnRows = hash_create("columnar own delete vectors", 64, &ctl,
+									HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+			DvOwnFile = rel->rd_rel->relfilenode;
+		}
+		memset(&k, 0, sizeof(k));
+		k.storageId = storageId;
+		k.groupNumber = groupNumber;
+		row = hash_search(DvOwnRows, &k, HASH_ENTER, NULL);
+		row->hasBase = (bases == 1);
+		if (row->hasBase)
+			row->baseTid = base;
+		/* a snapshot that sees the base sees no version before it */
+		row->complete = (bases == 1 || (bases == 0 && others == 0));
+	}
+	row->tid = *tid;
+}
+
+/*
+ * dv_read_own_newest
+ *		What dv_read_own_writer returns, without its walk over every version: true
+ *		when the snapshot sees both this transaction's newest version and the
+ *		committed one it was built on. Then it sees nothing else. Not for
+ *		SERIALIZABLE, whose conflict checks need the walk.
+ */
+static bool
+dv_read_own_newest(Relation rel, uint64 storageId, uint64 groupNumber,
+				   Snapshot snapshot, List **result)
+{
+	DvOwnRow   *row = dv_own_find(rel, storageId, groupNumber);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	HeapTuple	tuple;
+	DeleteVectorMetadata *own;
+	DeleteVectorMetadata *base = NULL;
+
+	if (row == NULL || !row->complete || IsolationIsSerializable())
+		return false;
+	if (row->hasBase)
+	{
+		TransactionId xmin;
+
+		tuple = dv_own_fetch(rel, &row->baseTid, storageId, groupNumber, SnapshotAny);
+		if (tuple == NULL)
+			return false;
+		xmin = HeapTupleHeaderGetXmin(tuple->t_data);
+		if (XidInMVCCSnapshot(xmin, snapshot) || !TransactionIdDidCommit(xmin))
+			return false;
+		base = dv_tuple_meta(tuple, tupdesc, groupNumber);
+	}
+	tuple = dv_own_fetch(rel, &row->tid, storageId, groupNumber, snapshot);
+	if (tuple == NULL)
+		return false;
+	own = dv_tuple_meta(tuple, tupdesc, groupNumber);
+	if (base != NULL)
+	{
+		uint32		i;
+
+		for (i = 0; i < Min(own->bitmapLen, base->bitmapLen); i++)
+			own->bitmap[i] &= ~base->bitmap[i];
+		own->deletedCount = (int) pg_popcount(own->bitmap, (int) own->bitmapLen);
+		*result = lappend(*result, base);
+	}
+	*result = lappend(*result, own);
+	return true;
+}
+
+/*
  * dv_read_own_writer
  *		The group's marks as an MVCC snapshot of a transaction that may have
  *		written them itself (#2609).
@@ -2010,9 +2211,28 @@ PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId, Snapshot snaps
 	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_MVCC &&
 		TransactionIdIsValid(GetTopTransactionIdIfAny()))
 	{
-		result = dv_read_own_writer(rel, dvIdx, key, snapshot, stripeId);
+		if (!dv_read_own_newest(rel, storageId, stripeId, snapshot, &result))
+			result = dv_read_own_writer(rel, dvIdx, key, snapshot, stripeId);
 		table_close(rel, AccessShareLock);
 		return result;
+	}
+
+	/* this transaction's own version is the only one these snapshots see (#2651) */
+	if (snapshot != NULL && (snapshot->snapshot_type == SNAPSHOT_SELF ||
+							 snapshot->snapshot_type == SNAPSHOT_DIRTY))
+	{
+		DvOwnRow   *row = dv_own_find(rel, storageId, stripeId);
+
+		if (row != NULL &&
+			(tuple = dv_own_fetch(rel, &row->tid, storageId, stripeId, snapshot)) != NULL)
+		{
+			DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
+
+			if (snapshot->snapshot_type == SNAPSHOT_DIRTY)
+				rm->dirtyXmin = snapshot->xmin;
+			table_close(rel, AccessShareLock);
+			return lappend(result, rm);
+		}
 	}
 
 	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
@@ -2615,7 +2835,9 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 	Relation	rel;
 	TupleDesc	tupdesc;
 	ScanKeyData key[2];
-	SysScanDesc scan;
+	SysScanDesc scan = NULL;
+	Oid			dvIdx = pgcolumnar_index_oid("delete_vector_pkey");
+	DvOwnRow   *ownRow;
 	HeapTuple	existing;
 	HeapTuple	tuple;
 	Datum		values[Natts_delete_vector];
@@ -2680,13 +2902,16 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 	 * SnapshotSelf is unchanged: the upsert has to see its own uncommitted
 	 * row, and systable_beginscan applies the same snapshot to an index scan.
 	 */
+	ownRow = dv_own_find(rel, storageId, rm->groupNumber);
+	existing = ownRow == NULL ? NULL :
+		dv_own_fetch(rel, &ownRow->tid, storageId, rm->groupNumber, SnapshotSelf);
+	if (existing == NULL)
 	{
-		Oid			dvIdx = pgcolumnar_index_oid("delete_vector_pkey");
-
 		scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx),
 								  SnapshotSelf, 2, key);
+		existing = systable_getnext(scan);
 	}
-	if (HeapTupleIsValid(existing = systable_getnext(scan)))
+	if (HeapTupleIsValid(existing))
 	{
 		bool		isnull;
 		Datum		existingBitmap;
@@ -2700,18 +2925,10 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 				(uint32) (VARSIZE(eb) - VARHDRSZ) : 0;
 			char	   *ebytes = VARDATA(eb);
 			uint32		i;
-			int			bit;
 
-			deletedCount = 0;
-			for (i = 0; i < rm->bitmapLen; i++)
-			{
-				if (i < elen)
-					rm->bitmap[i] |= ebytes[i];
-			}
-			for (i = 0; i < rm->bitmapLen; i++)
-				for (bit = 0; bit < 8; bit++)
-					if (rm->bitmap[i] & (1 << bit))
-						deletedCount++;
+			for (i = 0; i < Min(rm->bitmapLen, elen); i++)
+				rm->bitmap[i] |= ebytes[i];
+			deletedCount = (int) pg_popcount(rm->bitmap, (int) rm->bitmapLen);
 		}
 
 		/* and the stored kinds, which the same rows keep (#2095, section 7) */
@@ -2736,7 +2953,8 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 			TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(existing->t_data)) &&
 			HeapTupleHeaderGetCmin(existing->t_data) >= GetCurrentCommandId(false);
 	}
-	systable_endscan(scan);
+	if (scan != NULL)
+		systable_endscan(scan);
 
 	memset(nulls, false, sizeof(nulls));
 	values[Anum_delete_vector_storage_id - 1] = Int64GetDatum((int64) storageId);
@@ -2767,6 +2985,7 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 	else
 		CatalogTupleInsert(rel, tuple);
 
+	dv_own_note(rel, dvIdx, key, storageId, rm->groupNumber, &tuple->t_self);
 	heap_freetuple(tuple);
 	table_close(rel, RowExclusiveLock);
 }

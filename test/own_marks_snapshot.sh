@@ -188,7 +188,53 @@ check "at SERIALIZABLE a write skew fails with 40001 when the table read already
 check "at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot" \
 	"$(insert_skew pgcolumnar)" "40001"
 
-# 10. In the transaction that created a table, TRUNCATE empties it in place: the storage
+# 10. many one-row DELETEs in one transaction (#2651). Each writes a new version of the
+#     group's delete_vector row, and a search of its index passes over all of them. The
+#     transaction knows where its newest version is, so it does not search.
+many() {	# many AM -> "rows a cursor from before sees, rows left", and SCANS
+	local m
+	q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int PRIMARY KEY, v int) USING $1; INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g;" >/dev/null
+	sync || return
+	m=$MARK
+	send "BEGIN; DECLARE c CURSOR FOR SELECT id FROM oms;"
+	send "DO \$\$ BEGIN FOR i IN 1..200 LOOP DELETE FROM oms WHERE id = i; END LOOP; END \$\$;"
+	send "SELECT 'scans=' || pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass);"
+	send "DO \$\$ BEGIN FOR i IN 201..300 LOOP DELETE FROM oms WHERE id = i; END LOOP; END \$\$;"
+	send "SELECT 'scans=' || pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass);"
+	send "FETCH ALL FROM c \\g | awk 'END { print \"old=\" NR }'"
+	send "SELECT 'left=' || count(v) FROM oms; COMMIT;"
+	sync || return
+	since "$m" | grep -E '^(old|left|scans)=[0-9]+$' | tr '\n' ' '
+}
+# 11. A deletes under a savepoint and rolls it back. B then deletes and commits, so A's
+#     next DELETE is built on B's version, which A's snapshot does not see
+undone() {	# undone AM -> what A sees
+	local m
+	q "DROP TABLE IF EXISTS oms; CREATE TABLE oms (id int, v int) USING $1; INSERT INTO oms SELECT g, g FROM generate_series(1, 4000) g;" >/dev/null
+	send "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) > 0 FROM pg_class \\g /dev/null"
+	send "SAVEPOINT s; $A_DEL; ROLLBACK TO s;"
+	sync || return
+	m=$MARK
+	q "$B_DEL" >/dev/null
+	send "$A_DEL;"
+	send "$SEEN"
+	send "COMMIT;"
+	sync || return
+	since "$m" | grep -v '^$' | grep -vE '^(BEGIN|COMMIT|DELETE|ROLLBACK|SAVEPOINT)' | tr '\n' '|' | sed 's/|$//'
+}
+rows() { grep -oE '(old|left)=[0-9]+' <<<"$1" | tr '\n' ' '; }
+check "heap control: after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none" "$(rows "$(many heap)")" "old=4000 left=3700 "
+MANY="$(many pgcolumnar)"
+echo "-- many one-row DELETEs: $MANY"
+check "after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none" "$(rows "$MANY")" "old=4000 left=3700 "
+SCANS="$(grep -oE 'scans=[0-9]+' <<<"$MANY" | cut -d= -f2 | tr '\n' ' ' | awk 'NF == 2 { print $2 - $1 }')"
+check "the last 100 of 300 one-row DELETEs in a transaction search the index of the delete marks fewer than 100 times" \
+	"$([ -n "$SCANS" ] && [ "$SCANS" -lt 100 ] && echo yes || echo "no (${SCANS:-none})")" "yes"
+check "heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot" \
+	"$(undone heap)" "205,206,207,300=300,900"
+check "after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot" \
+	"$(undone pgcolumnar)" "205,206,207,300=300,900"
+# 12. In the transaction that created a table, TRUNCATE empties it in place: the storage
 #     stays, and its row numbers start again (#2659). The transaction's marks of the old
 #     rows must not count for the new ones. Each write has a transaction of its own.
 refilled() {	# refilled AM -> how many rows each write of row 5 found, or its error

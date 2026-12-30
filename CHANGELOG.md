@@ -892,6 +892,10 @@ true until the next version shipped.
   takes 0.4 ms. A read of the row by its key took 19 ms and now takes 0.2 ms. A btree
   index also reuses the space of the marked entries. An entry whose row group `VACUUM`
   has already removed stays until `REINDEX`.
+- Many one-row `DELETE` or `UPDATE` statements in one transaction no longer get slower
+  with each one (#2651). Each passed over every version of the row group's delete marks
+  that the transaction had written, and over the whole mask, several times. 8,000
+  one-row `DELETE`s in a table of 150,000 rows took 31 s and now take about 3 s.
 - One transaction that updates the same row many times no longer reads the catalog for
   every old version of it (#2647). 2,000 updates of one row took 17.9 s and now take
   0.7 s. With each update in its own `EXCEPTION` block, 1,000 took 11.8 s and now take

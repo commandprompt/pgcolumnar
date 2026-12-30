@@ -7386,6 +7386,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 				PgColumnarDiscardAllPendingWrites();
 				PgColumnarDiscardAllDeleteVectors();
 				PgColumnarCidRegistryReset();
+				PgColumnarDvOwnForget();
 				/* the prepared writes may still roll back: keep none (#2595) */
 				PgColumnarReleaseFetchCache();
 			}
@@ -7411,6 +7412,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			PgColumnarDiscardAllPendingWrites();
 			PgColumnarDiscardAllDeleteVectors();
 			PgColumnarCidRegistryReset();
+			PgColumnarDvOwnForget();
 
 			/*
 			 * The fetch cache's entries outlive the transaction (#2595): a
@@ -7451,6 +7453,7 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			PgColumnarWriteStateDiscardSubXact(mySubid);
 			PgColumnarDeleteVectorDiscardSubXact(mySubid);
 			PgColumnarCidRegistryDiscardSubXact(mySubid);
+			PgColumnarDvOwnForget();
 			/*
 			 * The fetch cache is kept (#2595 review): a rolled-back savepoint
 			 * hands none of its storage ids or group numbers out again, so a kept

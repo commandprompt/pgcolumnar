@@ -6295,6 +6295,8 @@ awk. Neither file names the other.
 | `a text key that INSERT ... SELECT reads through a hash index is stored unchanged` | a statement that copies the value stores the right one |
 | `3000 text keys looked up in turn through a hash index all come back as stored` | the slot moves from row to row; on PG 19 this gave wrong text with no error |
 | `an index scan that has read 3000 rows holds the decoded values of one row` | the slot frees a row's values when it moves on |
+| `premise: every one of the 2000 rows conflicted, so the insert wrote none` | the next arm makes and drops 2000 slots |
+| `after 2000 rows conflicted with an exclusion constraint, their slots hold no decoded values` | a dropped slot frees its values |
 
 ### Every test
 
@@ -6311,6 +6313,7 @@ have a function each.
 | `test_a_key_that_insert_select_copies` | the same for `INSERT ... SELECT` |
 | `test_many_keys_in_turn` | the same for 3000 keys, one after another |
 | `test_a_scan_keeps_one_row_of_values` | an open index scan holds less than 64 kB of decoded values after 3000 rows of 1000 bytes |
+| `test_a_dropped_slot_takes_its_values_with_it` | 2000 conflicts with an exclusion constraint leave no decoded values behind |
 
 **THE NAMES PREMISE COUNTS, it does not flag.** It reads
 `expect.at_least(len(ams), 1, ...)` rather than a `"named"` string, for two
@@ -10386,11 +10389,11 @@ Every test reads one value from a module fixture that builds a private database 
 
 ## 225. test_fsst_verdict_cache.py: the FSST keep/drop verdict is cached with an age bound
 
-The twin of `test/fsst_verdict_cache.sh` (#472). Cached HELPS and HURTS verdicts store byte-identical chunks, a bound of one row group re-decides every time, a bounded cache tracks a column that changes character more closely than an unbounded one, values match a heap loaded from the same generator, and caching makes an md5 load use at least 10% less CPU time. The load's cost is the CPU time of its own backend, not elapsed time, because a busy machine made one pair of loads look equal by the clock (#2559).
+The twin of `test/fsst_verdict_cache.sh` (#472). Cached HELPS and HURTS verdicts store byte-identical chunks, a bound of one row group re-decides every time, a bounded cache tracks a column that changes character more closely than an unbounded one, values match a heap loaded from the same generator, and a load of six row groups decides once instead of six times. The writer logs one `DEBUG2` line for each decision, and the test counts them. Comparing CPU time failed a correct build now and then, and two loads without caching could pass it (#2653).
 
 ### Every test
 
-Every test reads one value from a module fixture that builds a private database in the shell's order. A decline and a value comparison carry their row counts, and a timed load must have loaded.
+Every test reads one value from a module fixture that builds a private database in the shell's order. A decline and a value comparison carry their row counts.
 
 | test | what it holds |
 | --- | --- |
@@ -10409,7 +10412,7 @@ Every test reads one value from a module fixture that builds a private database 
 | `test_an_unbounded_cache_really_does_diverge` | an unbounded cache really does diverge on this fixture |
 | `test_a_bounded_cache_tracks_the_change_more_closely` | a bounded cache tracks the change more closely than an unbounded one |
 | `test_the_changing_column_still_returns_its_values` | and the changing column still returns its values |
-| `test_caching_the_verdict_makes_the_load_measurably_faster` | caching the verdict makes the load measurably faster |
+| `test_caching_takes_one_decision_for_six_row_groups` | six row groups take six FSST decisions without caching and one with it, for md5 and for prose |
 
 ## 226. test_import_exclusion.py: import_arrow enforces an exclusion constraint, and a rewrite does not
 
@@ -21337,6 +21340,8 @@ Removal proof: on the source before the fix, the five REPEATABLE READ and SERIAL
 
 The two write-skew arms hold what a SERIALIZABLE read owes other transactions. Connection `a` takes its snapshot. Connection `b` reads `oms`, deletes from `oms2` and commits. Then `a` reads `oms2` and deletes from `oms`, so each read what the other changed and `a` must fail with 40001. A read of the marks that is not a snapshot read misses the conflict, and `a` commits. The planner and an aggregate make snapshot reads of their own, which would hide that, so `a` runs a prepared, already planned read of one row. A third arm does the same in one table, where `a`'s own write is an INSERT.
 
+Three arms hold what a transaction with many one-row DELETEs does (#2651). Each DELETE writes a new version of the group's `delete_vector` row, and a search of its index passes over all of them. The transaction remembers where its newest version is. So the last 100 of 300 DELETEs may search that index fewer than 100 times: the source before the fix does 301 searches, and the fixed one does 1. The marks themselves must stay right. After the 300 DELETEs, the transaction sees all of them, and a cursor opened before them sees none. In the last arm, `a` deletes under a savepoint and rolls it back, `b` deletes and commits, and `a` deletes again. Its new version is built on `b`'s, which its snapshot does not see. A mutant that keeps the memory over the rollback shows `b`'s deletes there.
+
 The `refilled` arm is a transaction that creates a table, changes rows, truncates the table and fills it again (#2659). Such a `TRUNCATE` works in place: the storage keeps its id, and its row numbers start again. The transaction's marks of the old rows counted for the new ones, so each of the four writes found no row, or failed.
 
 Two more arms come from jdatcmd's review of #2662. They hold what that forgetting must cover, and no more. In `other table`, a cursor on a second table is older than a `DELETE` or an `INSERT` there. If the `TRUNCATE` drops the marks of every table, the cursor loses 5 rows. If it drops the inserted runs of every table, the cursor sees 20 more. In `twice`, one upsert proposes a key twice. If the runs from before the `TRUNCATE` are kept, it updates the row instead of failing with 21000.
@@ -21368,6 +21373,11 @@ Two more arms come from jdatcmd's review of #2662. They hold what that forgettin
 | `test_own_marks_heap[skew]` | heap control: at SERIALIZABLE a write skew over two tables fails with 40001 |
 | `test_own_marks_heap[skew_marked]` | heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete |
 | `test_own_marks_heap[insert_skew]` | heap control: at SERIALIZABLE a transaction that inserted fails with 40001 when it reads rows another transaction deleted after its snapshot |
+| `test_own_marks[many]` | after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none |
+| `test_own_marks[undone]` | after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot |
+| `test_own_marks_heap[many]` | heap control: after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none |
+| `test_own_marks_heap[undone]` | heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot |
+| `test_many_own_deletes_search` | the last 100 of 300 one-row DELETEs in a transaction search the index of the delete marks fewer than 100 times |
 | `test_own_marks_heap[refilled]` | heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked |
 | `test_own_marks_heap[other_table]` | heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others |
 | `test_own_marks_heap[twice]` | heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000 |

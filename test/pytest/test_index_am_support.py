@@ -329,3 +329,25 @@ def test_a_scan_keeps_one_row_of_values(pgc_conn, expect):
         expect.text("no such memory" if n == 0 else "less than 64 kB" if held < 65536 else str(held),
                     "less than 64 kB",
                     "an index scan that has read 3000 rows holds the decoded values of one row")
+
+
+def test_a_dropped_slot_takes_its_values_with_it(pgc_conn, expect):
+    """An exclusion constraint makes and drops a slot for each conflicting row, inside one
+    statement. A trigger that runs before the statement ends counts what is left."""
+    fill = "INSERT INTO rce SELECT g, 'text-value-' || g FROM generate_series(1, 2000) g"
+    with pgc_conn.cursor() as c:
+        c.execute("CREATE TABLE rce (id int, k text, EXCLUDE USING hash (k WITH =)) USING pgcolumnar")
+        c.execute(fill)
+        c.execute("CREATE TABLE rce_seen (n int)")
+        c.execute("CREATE FUNCTION rce_count() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                  "INSERT INTO rce_seen SELECT count(*) FROM pg_backend_memory_contexts "
+                  "WHERE name = 'columnar slot values'; RETURN NULL; END $$")
+        c.execute("CREATE TRIGGER rce_after AFTER INSERT ON rce FOR EACH STATEMENT EXECUTE FUNCTION rce_count()")
+        c.execute(fill + " ON CONFLICT DO NOTHING")
+        expect.wrote(c, 0,
+                     "premise: every one of the 2000 rows conflicted, so the insert wrote none")
+        left = c.execute("SELECT n FROM rce_seen").fetchall()
+        rows = c.execute("SELECT count(*) FROM rce").fetchone()[0]
+    got = "fewer than 10 left" if len(left) == 1 and left[0][0] < 10 else f"{left} left"
+    expect.text(f"{rows} rows, {got}", "2000 rows, fewer than 10 left",
+                "after 2000 rows conflicted with an exclusion constraint, their slots hold no decoded values")

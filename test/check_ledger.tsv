@@ -3286,13 +3286,13 @@ fsst_verdict_cache	fsst_verdict_cache	an unbounded cache really does diverge on 
 fsst_verdict_cache	fsst_verdict_cache	and it still declines fsst	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	and it still keeps fsst, rather than silently dropping it	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	and the changing column still returns its values	15;16;17;18;19	2026-10-21	FSST decode writes symbol 1's bytes for symbol 0
-fsst_verdict_cache	fsst_verdict_cache	caching the verdict makes the load measurably faster	15;16;17;18;19	2026-10-21	the FSST verdict is never reused
 fsst_verdict_cache	fsst_verdict_cache	premise: and it spans several row groups, so caching has something to reuse	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: and the md5 corpus DROPS it, so the two arms are different branches	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the md5 fixture loaded	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the prose corpus KEEPS fsst, so the HELPS branch is exercised	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the prose fixture loaded	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the three changing-column loads all produced bytes to compare	15;16;17;18;19	never	-
+fsst_verdict_cache	fsst_verdict_cache	six row groups take six FSST decisions without caching and one with it, for md5 and for prose	15;16;17;18;19	2026-12-30	columnar_write_state.c: the FSST verdict is never reused;columnar_write_state.c: a verdict that FSST hurts is not reused
 fsst_verdict_cache	fsst_verdict_cache	the cached load returns the same values as heap	15;16;17;18;19	2026-10-21	FSST decode writes symbol 1's bytes for symbol 0
 fuzz	fuzz	every iteration loaded all its rows	15;16;17;18;19	never	-
 fuzz	fuzz	every iteration's IS NULL count agrees with heap	15;16;17;18;19	never	-
@@ -6210,6 +6210,7 @@ index_am_support	index_am_support	3000 text keys looked up in turn through a has
 index_am_support	index_am_support	a text key read through a bitmap scan that checks each row again is the stored text	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
 index_am_support	index_am_support	a text key read through a hash index is the stored text	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
 index_am_support	index_am_support	a text key that INSERT ... SELECT reads through a hash index is stored unchanged	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory
+index_am_support	index_am_support	after 2000 rows conflicted with an exclusion constraint, their slots hold no decoded values	15;16;17;18;19	2026-12-30	columnar_tableam.c: pgcolumnar_slot_release does not delete the slot's value context
 index_am_support	index_am_support	an index scan that has read 3000 rows holds the decoded values of one row	15;16;17;18;19	2026-12-30	main e98e32c6, before #2648: a deferred slot decodes into the caller's memory;columnar_tableam.c: pgcolumnar_slot_clear does not reset the slot's value context
 index_am_support	index_am_support	an overlap query reaches the row through a GiST index	15;16;17;18;19	2026-09-23	pgcolumnar_index_build_range_scan errors, so CREATE INDEX fails
 index_am_support	index_am_support	btree answers its operator with the same rows the scan returns	15;16;17;18;19	2026-09-23	pgcolumnar_index_build_range_scan drops two rows in three, so the index misses entries
@@ -6222,6 +6223,7 @@ index_am_support	index_am_support	hash answers its operator with the same rows t
 index_am_support	index_am_support	hash answers through the index it built	15;16;17;18;19	never	-
 index_am_support	index_am_support	hash builds an index over a columnar table	15;16;17;18;19	2026-09-23	pgcolumnar_index_build_range_scan errors, so CREATE INDEX fails
 index_am_support	index_am_support	premise: btree, which the page claims, has a probe in this suite	15;16;17;18;19	never	-
+index_am_support	index_am_support	premise: every one of the 2000 rows conflicted, so the insert wrote none	15;16;17;18;19	never	-
 index_am_support	index_am_support	premise: gist, which the page claims, has a probe in this suite	15;16;17;18;19	never	-
 index_am_support	index_am_support	premise: hash, which the page claims, has a probe in this suite	15;16;17;18;19	never	-
 index_am_support	index_am_support	premise: spgist, which the page claims, has a probe in this suite	15;16;17;18;19	never	-
@@ -10489,7 +10491,9 @@ on_commit_delete_rows	on_commit_delete_rows	three commits leave no more pgcolumn
 on_commit_delete_rows	on_commit_delete_rows	three transactions in turn each commit and leave the table empty	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata
 on_commit_delete_rows	on_commit_delete_rows	with a savepoint rolled back and one released, a COMMIT empties the table	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata
 on_commit_delete_rows	on_commit_delete_rows	with a unique index: a COMMIT empties the table and its index	15;16;17;18;19	2026-12-15	main 82e29239 (PG 18.7 cassert and PG 15.20) - the ON COMMIT truncate deleted again the column_extent rows the pre-commit callback had deleted in the same command (XX000);NOCCI: no CommandCounterIncrement before the truncate deletes the metadata;NOREG: the serial index build reads under an unregistered snapshot (TRAP on PG 18 cassert)
+own_marks_snapshot	own_marks_snapshot	after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	after COMMIT another session sees both transactions' deletes	15;16;17;18;19	never	-
+own_marks_snapshot	own_marks_snapshot	after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot	15;16;17;18;19	2026-12-30	mutant NOFORGET: the version a rolled-back DELETE was built on is still remembered (#2651)
 own_marks_snapshot	own_marks_snapshot	after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others	15;16;17;18;19	2026-12-30	an in-place TRUNCATE drops the delete marks, or the inserted runs, of every storage
 own_marks_snapshot	own_marks_snapshot	after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000	15;16;17;18;19	2026-12-30	an in-place TRUNCATE keeps the storage's inserted runs
 own_marks_snapshot	own_marks_snapshot	after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked	15;16;17;18;19	2026-12-30	an in-place TRUNCATE leaves the storage's rows in the registry of own delete marks
@@ -10503,7 +10507,9 @@ own_marks_snapshot	own_marks_snapshot	at SERIALIZABLE a transaction's own DELETE
 own_marks_snapshot	own_marks_snapshot	at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete	15;16;17;18;19	2026-12-29	mutant NOSSI: the read at SERIALIZABLE makes no ordinary snapshot read, so it misses marks a concurrent transaction committed (#2609)
 own_marks_snapshot	own_marks_snapshot	at SERIALIZABLE a write skew over two tables fails with 40001	15;16;17;18;19	2026-12-29	mutant NOSSI: the read at SERIALIZABLE makes no ordinary snapshot read, so it misses marks a concurrent transaction committed (#2609)
 own_marks_snapshot	own_marks_snapshot	compact_rewrite counts the committed deletes and the transaction's own once each	15;16;17;18;19	2026-12-29	mutant NOCOUNT: the transaction's own version keeps its stored count after the built-on version's marks are taken out of it
+own_marks_snapshot	own_marks_snapshot	heap control: after 300 one-row DELETEs a transaction sees all of them, and a cursor older than them sees none	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: after COMMIT another session sees both transactions' deletes	15;16;17;18;19	never	-
+own_marks_snapshot	own_marks_snapshot	heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked	15;16;17;18;19	never	-
@@ -10517,6 +10523,7 @@ own_marks_snapshot	own_marks_snapshot	heap control: at SERIALIZABLE a transactio
 own_marks_snapshot	own_marks_snapshot	heap control: at SERIALIZABLE a write skew fails with 40001 when the table read already had a committed delete	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	heap control: at SERIALIZABLE a write skew over two tables fails with 40001	15;16;17;18;19	never	-
 own_marks_snapshot	own_marks_snapshot	no backend was terminated by a signal	15;16;17;18;19	never	-
+own_marks_snapshot	own_marks_snapshot	the last 100 of 300 one-row DELETEs in a transaction search the index of the delete marks fewer than 100 times	15;16;17;18;19	2026-12-30	the source before #2651, which searches the index for the group's delete marks three times for each DELETE
 owner_analyze	owner_analyze	PUBLIC has no EXECUTE on pgcolumnar.caller_owns_table	15;16;17;18;19	2026-12-23	1132b754 (#2562 head) without the fix: the owner is refused (42501) and the helpers do not exist
 owner_analyze	owner_analyze	a non-owner's analyze is refused with 42501 and writes no statistics	15;16;17;18;19	never	-
 owner_analyze	owner_analyze	a non-owner's analyze_catalog is refused with 42501	15;16;17;18;19	2026-12-23	1132b754 (#2562 head) without the fix: the owner is refused (42501) and the helpers do not exist;GETUSER: caller_owns_table judges GetUserId, the helpers' owner;NOOWNER: the helpers without their owner check and filter

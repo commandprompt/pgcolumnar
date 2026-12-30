@@ -684,18 +684,23 @@ delete_vector_reset_buffer(DeleteVectorBuffer *buf)
 static void
 delete_vector_register_chunk(DeleteVectorBuffer *buf, DeleteVectorChunkBuffer *chunk)
 {
-	uint64	   *rows = palloc(sizeof(uint64) * Max(chunk->rowCount, 1));
+	uint64	   *rows;
+	uint64		size = pg_popcount(chunk->mask, (int) chunk->maskLen);
 	uint32		n = 0;
 	uint64		bit;
 	ListCell   *lc;
 
-	for (bit = 0; bit < chunk->rowCount; bit++)
+	foreach(lc, buf->otherCids)
+		size = Max(size, ((DeleteVectorCidRows *) lfirst(lc))->n);
+	rows = palloc(sizeof(uint64) * Max(size, 1));
+	for (bit = dv_next_marked(chunk->mask, chunk->maskLen, 0);
+		 bit < chunk->rowCount;
+		 bit = dv_next_marked(chunk->mask, chunk->maskLen, bit + 1))
 	{
 		uint64		rowNumber = chunk->startRowNumber + bit;
 
-		if (dv_row_deleted(chunk->mask, chunk->maskLen, bit) &&
-			(buf->otherCids == NIL ||
-			 delete_vector_mark_cid(buf, rowNumber) == buf->firstCid))
+		if (buf->otherCids == NIL ||
+			delete_vector_mark_cid(buf, rowNumber) == buf->firstCid)
 			rows[n++] = rowNumber;
 	}
 	PgColumnarCidRegisterMarkRows(buf->storageId, rows, n, buf->firstCid);
@@ -818,13 +823,8 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		foreach(cc, buf->chunks)
 		{
 			DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(cc);
-			uint32		i;
-			int			bit;
 
-			for (i = 0; i < chunk->maskLen; i++)
-				for (bit = 0; bit < 8; bit++)
-					if (chunk->mask[i] & (1 << bit))
-						nrows++;
+			nrows += pg_popcount(chunk->mask, (int) chunk->maskLen);
 		}
 		if (nrows > 0)
 		{
@@ -832,13 +832,12 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 			foreach(cc, buf->chunks)
 			{
 				DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(cc);
-				uint32		i;
-				int			bit;
+				uint64		bit;
 
-				for (i = 0; i < chunk->maskLen; i++)
-					for (bit = 0; bit < 8; bit++)
-						if (chunk->mask[i] & (1 << bit))
-							rows[ri++] = chunk->startRowNumber + (uint64) (i * 8 + bit);
+				for (bit = dv_next_marked(chunk->mask, chunk->maskLen, 0);
+					 bit != PG_UINT64_MAX;
+					 bit = dv_next_marked(chunk->mask, chunk->maskLen, bit + 1))
+					rows[ri++] = chunk->startRowNumber + bit;
 			}
 			PgColumnarSerializeFlushRows(buf->storageId, rows, (int) nrows);
 			pfree(rows);
@@ -849,17 +848,9 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 	{
 		DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(lc);
 		DeleteVectorMetadata rm;
-		uint32		i;
-		int			bit;
-		int			deleted = 0;
-
-		for (i = 0; i < chunk->maskLen; i++)
-			for (bit = 0; bit < 8; bit++)
-				if (chunk->mask[i] & (1 << bit))
-					deleted++;
 
 		rm.groupNumber = chunk->stripeId;
-		rm.deletedCount = deleted;
+		rm.deletedCount = (int) pg_popcount(chunk->mask, (int) chunk->maskLen);
 		rm.bitmap = chunk->mask;
 		rm.bitmapLen = chunk->maskLen;
 		rm.updated = chunk->updated;
@@ -945,13 +936,14 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 			uint64		bitIndex;
 
 			/* only the marked rows' blocks, once each, as the mark cleared them */
-			for (bitIndex = 0; bitIndex < chunk->rowCount; bitIndex++)
+			for (bitIndex = dv_next_marked(chunk->mask, chunk->maskLen, 0);
+				 bitIndex < chunk->rowCount;
+				 bitIndex = dv_next_marked(chunk->mask, chunk->maskLen, bitIndex + 1))
 			{
 				uint64		rowNumber = chunk->startRowNumber + bitIndex;
 				uint64		block = rowNumber / COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
 
-				if (!dv_row_deleted(chunk->mask, chunk->maskLen, bitIndex) ||
-					block == lastBlock)
+				if (block == lastBlock)
 					continue;
 				PgColumnarVMClearForRow(rel, rowNumber);
 				lastBlock = block;
