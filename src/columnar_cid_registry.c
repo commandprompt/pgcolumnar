@@ -318,6 +318,25 @@ PgColumnarCidMarkSeen(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 	return e != NULL && PgColumnarCidVisible(snapshot, e->cid);
 }
 
+/*
+ * PgColumnarCidForgetMarkSeen
+ *		The storage was emptied in place and gives its row numbers out again, so
+ *		what PgColumnarCidMarkSeen knows is about rows that are gone.
+ */
+void
+PgColumnarCidForgetMarkSeen(uint64 storageId)
+{
+	HASH_SEQ_STATUS seq;
+	CidMarkEntry *e;
+
+	if (CidMarkHash == NULL)
+		return;
+	hash_seq_init(&seq, CidMarkHash);
+	while ((e = hash_seq_search(&seq)) != NULL)
+		if (e->key.storageId == storageId)
+			hash_search(CidMarkHash, &e->key, HASH_REMOVE, NULL);
+}
+
 static bool cid_mark_set_has(const CidMarkSet *m, uint64 rowNumber);
 
 /*
