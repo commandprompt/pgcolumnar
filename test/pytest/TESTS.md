@@ -1886,9 +1886,15 @@ port and binds nothing until all have picked, and each pick sleeps a second betw
 probe and its reservation (`PGC_PORT_PICK_DELAY`), so it fails without the lock as well.
 The pickers reserve in a directory of the test's own.
 
+A real run does not see those reservations. It may take one of the ports, or probe it, between
+the pick and the bind (#2685). The arm then picks four new ports, up to five times. It does not
+try again when the four ports are not different, so a picker that hands out one port twice still
+fails. Beside two other pickers, 107 of 3,000 tries failed with one round, and none with five.
+
 | test | what it asserts | how it fails |
 | --- | --- | --- |
 | `test_four_twin_runs_picking_one_slot_get_four_ports` | premise: two twin pickers alone take one port; four processes asking `pick_port(27)` for gw0 at once get four ports, and all four bind | main, or the reservation skip, its write or the lock removed: one port |
+| `test_a_port_another_process_takes_after_the_pick_costs_a_round` | the test listens on one of the first four ports: a second round follows, and its four ports bind; one port handed out four times is reported after one round (#2685) | no second round: the bind fails |
 | `test_a_pick_waits_for_a_picker_that_holds_the_lock` | premise: `pick_port` alone takes a port; with the test holding `<dir>/lock` (at least 3 s, and three times an unblocked pick) and reserving that port before it lets go, the pick waits and takes another | the lock removed, or taken on another file: the pick returns at once with the port |
 | `test_a_pick_reserves_its_port_naming_its_picker` | the port's reservation file holds the picker's pid and the time, and its mtime is the time | the file never written, or pid and time swapped |
 | `test_pick_port_reserves_in_the_stated_directory_by_default` | with `PGC_PORT_RESERVE_DIR` unset, `port_reserve_dir()` is `/tmp/pgcolumnar-ports-<uid>`, and `$TMPDIR/pgcolumnar-ports-<uid>` when `TMPDIR` is set | another default name, or `TMPDIR` ignored |
