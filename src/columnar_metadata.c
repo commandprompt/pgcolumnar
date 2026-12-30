@@ -11,6 +11,7 @@
  */
 #include "columnar.h"
 
+#include "columnar_cid_registry.h"
 #include "columnar_metadata.h"
 #include "fmgr.h"
 #include "columnar_compat.h"
@@ -589,6 +590,13 @@ pgcolumnar_scan_index_oid(Relation rel, const char *name)
 /*
  * PgColumnarNextStorageId
  *		Draw the next value from pgcolumnar.storageid_seq (spec 3, 7.6).
+ *
+ *		DROP EXTENSION and CREATE EXTENSION start the sequence again. If this
+ *		transaction wrote under an id before that, its registered rows and marks
+ *		would answer for the new storage, so such an id is passed over (#2669). They
+ *		cannot be dropped instead: ROLLBACK TO SAVEPOINT can bring the old table
+ *		back. The table's file cannot be part of their key, because SET TABLESPACE
+ *		changes the file and keeps the id.
  */
 uint64
 PgColumnarNextStorageId(void)
@@ -602,7 +610,9 @@ PgColumnarNextStorageId(void)
 				(errcode(ERRCODE_UNDEFINED_OBJECT),
 				 errmsg("pgcolumnar.storageid_seq does not exist")));
 
-	value = nextval_internal(seqOid, false);
+	do
+		value = nextval_internal(seqOid, false);
+	while (PgColumnarCidRegistryHasStorage((uint64) value));
 	return (uint64) value;
 }
 

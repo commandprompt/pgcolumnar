@@ -3392,4 +3392,5 @@ guard_tests 980
 # #2668, jdatcmd: 11964 + 2 (test_dead_index_entries.py: a storage id that came back, and heap's control) = 11966.
 # #2664, jdatcmd: 11966 + 3 (test_update_group_scaling.py: many small groups, and rows in reverse order with heap's control) = 11969.
 # #2665, jdatcmd: 11969 + 1 (test_native_reclaim_frag.py: one command records its ranges once) = 11970.
-cluster_tests 11970
+# #2669, jdatcmd: 11970 + 4 (test_own_marks_snapshot.py: a storage id that starts again in the transaction, on heap and columnar) = 11974.
+cluster_tests 11974
