@@ -56,6 +56,31 @@ print(" ".join(got))
 ' "$@"
 }
 
+_rp_pick_four() {	# four pickers at once from one seed -> " PORT PORT PORT PORT"
+	local _i
+	for _i in 0 1 2 3; do
+		_rp_pick "$_rp_tmp/four" 7 1 > "$_rp_tmp/four$_i.out" &
+	done
+	wait
+	for _i in 0 1 2 3; do
+		printf ' %s' "$(_rp_port "$(cat "$_rp_tmp/four$_i.out")")"
+	done
+}
+
+# _rp_four_that_bind PICKER -> sets _rp_four to PICKER's four ports, _rp_said to what
+# binding them all at once said, and _rp_rounds to the rounds it took, 5 at most. The
+# pickers reserve in this part's own directory, so a real run does not see these ports,
+# and may take one or probe it between the pick and the bind (#2685). That costs a round.
+# Ports that are not four different ones cost the check: the caller sees them.
+_rp_four_that_bind() {
+	for _rp_rounds in 1 2 3 4 5; do
+		_rp_four="$("$1")"
+		_rp_said="$(_rp_bind_all $_rp_four)"
+		[ "$(printf '%s\n' $_rp_four | sort -u | wc -l)" -eq 4 ] || break
+		[ "$_rp_said" != "bound bound bound bound" ] || break
+	done
+}
+
 # (a) Four suites pick at once from one seed.
 for _rp_i in 0 1; do
 	_rp_pick "$_rp_tmp/alone$_rp_i" 7 1 > "$_rp_tmp/alone$_rp_i.out" &
@@ -65,18 +90,41 @@ _rp_alone="$(_rp_port "$(cat "$_rp_tmp/alone0.out")") $(_rp_port "$(cat "$_rp_tm
 check "premise: two shell pickers that share no reservations take one port" \
 	"$(printf '%s\n' $_rp_alone | sort -u | wc -l | tr -d ' ')" "1"
 
-for _rp_i in 0 1 2 3; do
-	_rp_pick "$_rp_tmp/four" 7 1 > "$_rp_tmp/four$_rp_i.out" &
-done
-wait
-_rp_four=""
-for _rp_i in 0 1 2 3; do
-	_rp_four="$_rp_four $(_rp_port "$(cat "$_rp_tmp/four$_rp_i.out")")"
-done
+_rp_four_that_bind _rp_pick_four
 check "four shell suites picking from one seed at once get four ports" \
 	"$(printf '%s\n' $_rp_four | sort -u | wc -l | tr -d ' ') ($_rp_four )" "4 ($_rp_four )"
 check_text "and each shell suite binds the port it was given" \
-	"$(_rp_bind_all $_rp_four)" "bound bound bound bound"
+	"$_rp_said" "bound bound bound bound"
+
+# Another process takes one of the first four ports: this part listens on it.
+_rp_pick_taken() {
+	local _p _i
+	_p="$(for _i in 1 2 3 4; do _rp_port "$(_rp_pick "$_rp_tmp/taken" 7)"; printf ' '; done)"
+	if [ ! -f "$_rp_tmp/taken.port" ]; then
+		set -- $_p
+		printf '%s\n' "$3" > "$_rp_tmp/taken.port"
+		python3 -c '
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen()
+open(sys.argv[2], "w").close()
+time.sleep(120)
+' "$3" "$_rp_tmp/taken.ready" > /dev/null 2>&1 &
+		printf '%s\n' "$!" > "$_rp_tmp/taken.pid"
+		for _i in $(seq 100); do [ -f "$_rp_tmp/taken.ready" ] && break; sleep 0.1; done
+	fi
+	printf '%s' "$_p"
+}
+_rp_four_that_bind _rp_pick_taken
+kill "$(cat "$_rp_tmp/taken.pid")" 2>/dev/null
+case " $_rp_four " in *" $(cat "$_rp_tmp/taken.port") "*) _rp_said="$_rp_said, with the taken port" ;; esac
+check_text "a port that another process takes after the pick costs a round, and the next four ports bind" \
+	"$([ "$_rp_rounds" -gt 1 ] && echo "more than one round" || echo "no more than $_rp_rounds round"): $_rp_said" \
+	"more than one round: bound bound bound bound"
+_rp_pick_same() { printf '%s %s %s %s' $(cat "$_rp_tmp/taken.port" "$_rp_tmp/taken.port" "$_rp_tmp/taken.port" "$_rp_tmp/taken.port"); }
+_rp_four_that_bind _rp_pick_same
+check "one port handed out four times is reported at once, not tried again" "$_rp_rounds" "1"
 
 # (b) Another picker holds the lock, and reserves the port this pick would take
 # just before it lets go. The pick must wait for it, then skip that port.
@@ -152,6 +200,6 @@ check_text "a reservation an hour old whose picker still runs blocks the pick" \
 	"$(_rp_repick "$$" 3600)" "moved"
 
 rm -rf "$_rp_tmp"
-unset -f _rp_pick _rp_port _rp_bind_all _rp_repick
-unset _rp_tmp _rp_lib _rp_i _rp_alone _rp_four _rp_first _rp_holder _rp_t0 _rp_got _rp_took \
+unset -f _rp_pick _rp_port _rp_bind_all _rp_repick _rp_pick_four _rp_four_that_bind _rp_pick_taken _rp_pick_same
+unset _rp_said _rp_rounds _rp_tmp _rp_lib _rp_i _rp_alone _rp_four _rp_first _rp_holder _rp_t0 _rp_got _rp_took \
 	_rp_pp _rp_now _rp_res _rp_owner _rp_then _rp_mt _rp_named _rp_dead
