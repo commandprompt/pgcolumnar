@@ -5406,8 +5406,9 @@ PgColumnarWriteStatePromoteSubXact(SubTransactionId subid, SubTransactionId pare
 	foreach(lc, PgColumnarWriteStates)
 	{
 		PgColumnarWriteState *writeState = (PgColumnarWriteState *) lfirst(lc);
+		bool		mine = writeState->subid == subid;
 
-		if (writeState->subid == subid)
+		if (mine)
 		{
 			writeState->subid = parent;
 			writeState->xid = InvalidTransactionId;
@@ -5428,6 +5429,30 @@ PgColumnarWriteStatePromoteSubXact(SubTransactionId subid, SubTransactionId pare
 			}
 			else
 				writeState->flushedUnder = parent;
+		}
+
+		/*
+		 * A block that wrote its rows out hands over an empty buffer. Kept, one
+		 * stays for each EXCEPTION block of a loop, and every later row walks
+		 * them all (#2690). It goes out of the list in place: a flush further up
+		 * may be walking that list, at an earlier entry.
+		 */
+		if (mine && writeState->stripeRowCount == 0 && !writeState->haveReservation &&
+			writeState->flushedUnder == InvalidSubTransactionId &&
+			!write_state_busy(writeState) && !ws_has_projection_rows(writeState))
+		{
+			ListCell   *pc;
+
+			PgColumnarWriteStates = foreach_delete_current(PgColumnarWriteStates, lc);
+			foreach(pc, writeState->projWriters)
+			{
+				PgColumnarProjWriter *w = (PgColumnarProjWriter *) lfirst(pc);
+
+				if (w->innerWs != NULL)
+					MemoryContextDelete(w->innerWs->stripeContext);
+				MemoryContextDelete(w->ctx);	/* its row array, and w itself */
+			}
+			MemoryContextDelete(writeState->stripeContext);
 		}
 	}
 }
