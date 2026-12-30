@@ -5335,7 +5335,7 @@ pgcolumnar_group_memo_find(PgColumnarGroupMemo *m, uint64 rowNumber,
 	rg = PgColumnarFindRowGroup(m->storageId, rowNumber, metaSnapshot);
 	if (rg != NULL)
 	{
-		m->groups = lappend(m->groups, rg);
+		m->groups = PgColumnarRowGroupAdd(m->groups, rg);
 		m->lastGroup = rg;
 	}
 	MemoryContextSwitchTo(oldcx);
@@ -5385,25 +5385,17 @@ static NativeRowGroupMetadata *
 pgcolumnar_groups_walk(List *groups, NativeRowGroupMetadata **last,
 					   uint64 rowNumber)
 {
-	ListCell   *lc;
+	NativeRowGroupMetadata *g;
 
 	if (*last != NULL &&
 		rowNumber >= (*last)->firstRowNumber &&
 		rowNumber < (*last)->firstRowNumber + (*last)->rowCount)
 		return *last;
 
-	foreach(lc, groups)
-	{
-		NativeRowGroupMetadata *g = (NativeRowGroupMetadata *) lfirst(lc);
-
-		if (rowNumber >= g->firstRowNumber &&
-			rowNumber < g->firstRowNumber + g->rowCount)
-		{
-			*last = g;
-			return g;
-		}
-	}
-	return NULL;
+	g = PgColumnarRowGroupAmong(groups, rowNumber);
+	if (g != NULL)
+		*last = g;
+	return g;
 }
 
 /* the covering group in this memo, or NULL */

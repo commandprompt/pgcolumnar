@@ -755,6 +755,10 @@ extern uint64 PgColumnarNextStorageId(void);
 
 extern void PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName);
 extern List *PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot);
+extern uint64 PgColumnarRowLookupSteps;	/* for a DEBUG2 line (#2664) */
+extern NativeRowGroupMetadata *PgColumnarRowGroupAmong(List *groups,
+													   uint64 rowNumber);
+extern List *PgColumnarRowGroupAdd(List *groups, NativeRowGroupMetadata *rg);
 extern List *PgColumnarReadOneRowGroup(uint64 storageId, uint64 groupNumber,
 									  Snapshot snapshot);
 

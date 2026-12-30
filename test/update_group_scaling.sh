@@ -32,6 +32,7 @@
 # Premises: the group counts the fixture intends. Then each statement's answer
 # is checked, an UPDATE through two columnar partitions whose row numbers
 # coincide keeps every row's own values, and no backend terminated by signal.
+# The last arms hold the lookups that a writer makes in memory (#2664).
 #
 # Twin: test/pytest/test_update_group_scaling.py, every check by this name.
 #
@@ -240,6 +241,35 @@ reuse="$(script ugs_reuse <<-SQL | awk '$1 == "id" {if (a == "") a = $2; else s 
 SQL
 )"
 check "a new table with a dropped table's storage id is read by its own row groups" "$reuse" "same id|-60|-1500"
+
+# ---- one statement over many small row groups (#2664) --------------------------------
+# For each row, a DELETE asks which group holds it and whether it is already marked. Both
+# walked a list with an entry for each group, so the work was rows times groups. The writer
+# counts the steps of these lookups, and logs them at DEBUG2 when it writes the marks.
+steps() {	# steps GROUPS -> the lookup steps of a DELETE of every row, 4 rows to a group
+	psql_run "CREATE TABLE ugs_many_$1 (id int, v int) USING pgcolumnar;
+		DO \$\$ BEGIN FOR i IN 0..$1 - 1 LOOP INSERT INTO ugs_many_$1 SELECT i * 4 + k, 0 FROM generate_series(1, 4) k; END LOOP; END \$\$;" >/dev/null
+	psql_run "SET client_min_messages = debug2; DELETE FROM ugs_many_$1;" 2>&1 |
+		sed -n "s/.*delete marks in $1 row groups, \([0-9]*\) lookup steps.*/\1/p"
+}
+steps_s="$(steps 256)" steps_l="$(steps 1024)"
+echo "-- a DELETE of 256 small row groups takes ${steps_s:-none} lookup steps, of 1024 ${steps_l:-none}"
+check_ratio "a DELETE over 1024 small row groups finds its rows' groups in steps proportional to the rows, not rows times groups" \
+	"$steps_l" "$steps_s" 6
+
+# The marks are kept in row order whatever order the rows arrive in. Here they arrive from
+# the last group to the first, and then all of them again. The second time, each row must be
+# found marked: heap changes it once. Six groups, because a statement keeps the first eight
+# groups it needs one at a time, and must put each in its place too.
+for am in heap pgcolumnar; do
+	psql_run "CREATE TABLE ugs_rev_$am (id int PRIMARY KEY, v int) USING $am;
+		DO \$\$ BEGIN FOR i IN 0..5 LOOP INSERT INTO ugs_rev_$am SELECT i * 4 + k, 0 FROM generate_series(1, 4) k; END LOOP; END \$\$;
+		SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off;
+		UPDATE ugs_rev_$am SET v = v + 1 FROM (SELECT g FROM generate_series(1, 2) k, generate_series(24, 1, -1) g ORDER BY k, g DESC) s WHERE id = s.g;" >/dev/null
+done
+rev_of() { q "SELECT count(*) || ' rows, sum ' || sum(v) || ', ' || count(DISTINCT id) || ' ids' FROM ugs_rev_$1"; }
+check "heap control: an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once" "$(rev_of heap)" "24 rows, sum 24, 24 ids"
+check "an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once" "$(rev_of pgcolumnar)" "24 rows, sum 24, 24 ids"
 
 check "no backend terminated by signal during the scenarios" \
 	"$(( $(logcount 'terminated by signal') - crashes_before ))" "0"

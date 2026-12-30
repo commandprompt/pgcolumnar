@@ -90,7 +90,7 @@ typedef struct DeleteVectorBuffer
 	 */
 	CommandId	firstCid;
 	List	   *otherCids;
-	List	   *chunks;			/* list of DeleteVectorChunkBuffer* */
+	List	   *chunks;			/* DeleteVectorChunkBuffer*, by startRowNumber */
 	List	   *rowGroupCache;	/* cached NativeRowGroupMetadata* for resolution */
 	int			foundGroups;	/* how many of them came by hint, one at a time (#2599) */
 
@@ -118,6 +118,8 @@ static List *PgColumnarDeleteVectorBuffers = NIL;
 
 static DeleteVectorBuffer *delete_vector_get_buffer(Relation rel, uint64 storageId);
 static NativeRowGroupMetadata *delete_vector_find_row_group(DeleteVectorBuffer *buf,
+													  uint64 rowNumber);
+static DeleteVectorChunkBuffer *delete_vector_chunk_of(DeleteVectorBuffer *buf,
 													  uint64 rowNumber);
 static DeleteVectorChunkBuffer *delete_vector_get_chunk(DeleteVectorBuffer *buf,
 											 uint64 stripeId, int chunkId,
@@ -210,7 +212,6 @@ delete_vector_get_buffer(Relation rel, uint64 storageId)
 static NativeRowGroupMetadata *
 delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 {
-	ListCell   *lc;
 	int			attempt;
 
 	if (buf->lastGroup != NULL &&
@@ -227,16 +228,13 @@ delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 	 */
 	for (attempt = 0; attempt < 3; attempt++)
 	{
-		foreach(lc, buf->rowGroupCache)
-		{
-			NativeRowGroupMetadata *g = (NativeRowGroupMetadata *) lfirst(lc);
+		NativeRowGroupMetadata *found =
+			PgColumnarRowGroupAmong(buf->rowGroupCache, rowNumber);
 
-			if (rowNumber >= g->firstRowNumber &&
-				rowNumber < g->firstRowNumber + g->rowCount)
-			{
-				buf->lastGroup = g;
-				return g;
-			}
+		if (found != NULL)
+		{
+			buf->lastGroup = found;
+			return found;
 		}
 
 		if (attempt < 2)
@@ -256,7 +254,7 @@ delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 				if (g != NULL)
 				{
 					buf->foundGroups++;
-					buf->rowGroupCache = lappend(buf->rowGroupCache, g);
+					buf->rowGroupCache = PgColumnarRowGroupAdd(buf->rowGroupCache, g);
 					buf->lastGroup = g;
 					MemoryContextSwitchTo(oldContext);
 					return g;
@@ -274,6 +272,47 @@ delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 	return NULL;
 }
 
+/* how many of the buffer's chunks start at rowNumber or before it */
+static int
+delete_vector_chunks_up_to(DeleteVectorBuffer *buf, uint64 rowNumber)
+{
+	int			lo = 0;
+	int			hi = list_length(buf->chunks);
+
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		PgColumnarRowLookupSteps++;
+		if (((DeleteVectorChunkBuffer *) list_nth(buf->chunks, mid))->startRowNumber <= rowNumber)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/*
+ * delete_vector_chunk_of
+ *		The buffered chunk whose rows include rowNumber, or NULL. Asked several
+ *		times for each row that a statement changes, so it searches (#2664).
+ */
+static DeleteVectorChunkBuffer *
+delete_vector_chunk_of(DeleteVectorBuffer *buf, uint64 rowNumber)
+{
+	DeleteVectorChunkBuffer *chunk = buf->lastChunk;
+	int			at;
+
+	if (chunk != NULL && rowNumber >= chunk->startRowNumber &&
+		rowNumber <= chunk->endRowNumber)
+		return chunk;
+	at = delete_vector_chunks_up_to(buf, rowNumber);
+	if (at == 0)
+		return NULL;
+	chunk = (DeleteVectorChunkBuffer *) list_nth(buf->chunks, at - 1);
+	return rowNumber <= chunk->endRowNumber ? chunk : NULL;
+}
+
 /*
  * delete_vector_get_chunk
  *		Find or create the chunk-group delete buffer for a chunk group.
@@ -282,24 +321,16 @@ static DeleteVectorChunkBuffer *
 delete_vector_get_chunk(DeleteVectorBuffer *buf, uint64 stripeId, int chunkId,
 				  uint64 startRowNumber, uint64 endRowNumber, uint64 rowCount)
 {
-	ListCell   *lc;
 	MemoryContext oldContext;
-	DeleteVectorChunkBuffer *chunk;
+	DeleteVectorChunkBuffer *chunk = delete_vector_chunk_of(buf, startRowNumber);
 
-	chunk = buf->lastChunk;
-	if (chunk != NULL && chunk->stripeId == stripeId &&
-		chunk->chunkId == chunkId && chunk->startRowNumber == startRowNumber)
-		return chunk;
-
-	foreach(lc, buf->chunks)
+	if (chunk != NULL)
 	{
-		chunk = (DeleteVectorChunkBuffer *) lfirst(lc);
-		if (chunk->stripeId == stripeId && chunk->chunkId == chunkId &&
-			chunk->startRowNumber == startRowNumber)
-		{
-			buf->lastChunk = chunk;
-			return chunk;
-		}
+		/* two groups of a storage never share a row number */
+		Assert(chunk->stripeId == stripeId && chunk->chunkId == chunkId &&
+			   chunk->startRowNumber == startRowNumber);
+		buf->lastChunk = chunk;
+		return chunk;
 	}
 
 	oldContext = MemoryContextSwitchTo(PgColumnarDeleteVectorContext);
@@ -311,7 +342,8 @@ delete_vector_get_chunk(DeleteVectorBuffer *buf, uint64 stripeId, int chunkId,
 	chunk->rowCount = rowCount;
 	chunk->maskLen = (uint32) ((rowCount + 7) / 8);
 	chunk->mask = palloc0(chunk->maskLen);
-	buf->chunks = lappend(buf->chunks, chunk);
+	buf->chunks = list_insert_nth(buf->chunks,
+								  delete_vector_chunks_up_to(buf, startRowNumber), chunk);
 	buf->lastChunk = chunk;
 	MemoryContextSwitchTo(oldContext);
 
@@ -446,20 +478,10 @@ PgColumnarUnmarkRowDeleted(Relation rel, uint64 rowNumber)
 	ListCell   *lc;
 	uint64		bitIndex;
 	uint32		i;
-	DeleteVectorChunkBuffer *chunk = NULL;
+	DeleteVectorChunkBuffer *chunk = delete_vector_chunk_of(buf, rowNumber);
 	char		bit;
 	bool		empty = true;
 
-	foreach(lc, buf->chunks)
-	{
-		DeleteVectorChunkBuffer *c = (DeleteVectorChunkBuffer *) lfirst(lc);
-
-		if (rowNumber >= c->startRowNumber && rowNumber <= c->endRowNumber)
-		{
-			chunk = c;
-			break;
-		}
-	}
 	if (chunk == NULL ||
 		!dv_row_deleted(chunk->mask, chunk->maskLen, rowNumber - chunk->startRowNumber))
 		elog(ERROR, "columnar: no unflushed mark of row " UINT64_FORMAT " to take back",
@@ -571,30 +593,22 @@ PgColumnarDeleteVectorBufferedDeleted(Relation rel, uint64 rowNumber, Snapshot s
 	foreach(lc, PgColumnarDeleteVectorBuffers)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
-		ListCell   *cc;
+		DeleteVectorChunkBuffer *chunk;
 
 		if (buf->relid != relid)
 			continue;
 
-		foreach(cc, buf->chunks)
-		{
-			DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(cc);
-			uint64		bitIndex;
-
-			if (rowNumber < chunk->startRowNumber ||
-				rowNumber > chunk->endRowNumber)
-				continue;
-			bitIndex = rowNumber - chunk->startRowNumber;
-
-			/*
-			 * A mark made by this snapshot's own command, or a later one, does
-			 * not delete the row for it (#2247). Only an MVCC snapshot filters;
-			 * the unique check and the self-modified check see every mark.
-			 */
-			if (dv_row_deleted(chunk->mask, chunk->maskLen, bitIndex) &&
-				PgColumnarCidVisible(snapshot, delete_vector_mark_cid(buf, rowNumber)))
-				return true;
-		}
+		/*
+		 * A mark made by this snapshot's own command, or a later one, does
+		 * not delete the row for it (#2247). Only an MVCC snapshot filters;
+		 * the unique check and the self-modified check see every mark.
+		 */
+		chunk = delete_vector_chunk_of(buf, rowNumber);
+		if (chunk != NULL &&
+			dv_row_deleted(chunk->mask, chunk->maskLen,
+						   rowNumber - chunk->startRowNumber) &&
+			PgColumnarCidVisible(snapshot, delete_vector_mark_cid(buf, rowNumber)))
+			return true;
 	}
 
 	return false;
@@ -614,21 +628,17 @@ PgColumnarDeleteVectorBufferedMarkCid(Relation rel, uint64 rowNumber, CommandId 
 	foreach(lc, PgColumnarDeleteVectorBuffers)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
-		ListCell   *cc;
+		DeleteVectorChunkBuffer *chunk;
 
 		if (buf->relid != relid)
 			continue;
-		foreach(cc, buf->chunks)
+		chunk = delete_vector_chunk_of(buf, rowNumber);
+		if (chunk != NULL &&
+			dv_row_deleted(chunk->mask, chunk->maskLen,
+						   rowNumber - chunk->startRowNumber))
 		{
-			DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(cc);
-
-			if (rowNumber < chunk->startRowNumber || rowNumber > chunk->endRowNumber)
-				continue;
-			if (dv_row_deleted(chunk->mask, chunk->maskLen, rowNumber - chunk->startRowNumber))
-			{
-				*cid = delete_vector_mark_cid(buf, rowNumber);
-				return true;
-			}
+			*cid = delete_vector_mark_cid(buf, rowNumber);
+			return true;
 		}
 	}
 	return false;
@@ -764,6 +774,11 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 
 	if (buf->chunks == NIL)
 		return;
+
+	/* the measure of #2664: the steps that found a row's group since the last flush */
+	elog(DEBUG2, "pgcolumnar: delete marks in %d row groups, " UINT64_FORMAT
+		 " lookup steps", list_length(buf->chunks), PgColumnarRowLookupSteps);
+	PgColumnarRowLookupSteps = 0;
 
 	/* deterministic lock-acquisition order across transactions (issue #4) */
 	list_sort(buf->chunks, delete_vector_chunk_cmp);

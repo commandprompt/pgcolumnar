@@ -5978,6 +5978,71 @@ PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 	return rg;
 }
 
+uint64		PgColumnarRowLookupSteps = 0;
+
+/* how many groups of the list start at rowNumber or before it */
+static int
+row_groups_up_to(List *groups, uint64 rowNumber)
+{
+	int			lo = 0;
+	int			hi = list_length(groups);
+
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		PgColumnarRowLookupSteps++;
+		if (((NativeRowGroupMetadata *) list_nth(groups, mid))->firstRowNumber <= rowNumber)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/*
+ * PgColumnarRowGroupAmong
+ *		The group in the list that covers rowNumber, or NULL.
+ *
+ *		The list is in the order of the group numbers, which is also the order of
+ *		the rows: PgColumnarReserveRowNumbers hands out a group's number and its
+ *		row numbers together, and both only go up. So this searches, where a walk
+ *		made a statement cost its rows times the table's groups (#2664).
+ */
+NativeRowGroupMetadata *
+PgColumnarRowGroupAmong(List *groups, uint64 rowNumber)
+{
+	int			at = row_groups_up_to(groups, rowNumber);
+	NativeRowGroupMetadata *g;
+
+	if (at > 0)
+	{
+		g = (NativeRowGroupMetadata *) list_nth(groups, at - 1);
+		if (rowNumber - g->firstRowNumber < g->rowCount)
+			return g;
+	}
+#ifdef USE_ASSERT_CHECKING
+	{
+		ListCell   *lc;
+
+		foreach(lc, groups)
+		{
+			g = (NativeRowGroupMetadata *) lfirst(lc);
+			Assert(rowNumber < g->firstRowNumber ||
+				   rowNumber - g->firstRowNumber >= g->rowCount);
+		}
+	}
+#endif
+	return NULL;
+}
+
+/* add one group to such a list, in its place */
+List *
+PgColumnarRowGroupAdd(List *groups, NativeRowGroupMetadata *rg)
+{
+	return list_insert_nth(groups, row_groups_up_to(groups, rg->firstRowNumber), rg);
+}
+
 /* the storage's row groups, or only the one numbered *groupNumber */
 static List *
 read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)

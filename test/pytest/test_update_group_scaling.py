@@ -20,6 +20,8 @@ statement looks up one at a time before it reads the list (PGCOLUMNAR_FIND_GROUP
 its new versions as new groups. Last, an UPDATE through two columnar partitions whose
 row numbers coincide, in groups of different sizes, keeps every row's own values.
 """
+import re
+
 import psycopg
 import pytest
 
@@ -210,6 +212,42 @@ def _logcount(pgc_cluster, needle):
     return (pgc_cluster.datadir / "server.log").read_text(errors="replace").count(needle)
 
 
+def _steps(dsn, groups):
+    """-> the lookup steps of a DELETE of every row of a table with 4 rows to a group. The
+    writer counts them, and logs them at DEBUG2 when it writes the marks (#2664)."""
+    said = []
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE ugs_many_{groups} (id int, v int) USING pgcolumnar")
+        conn.execute(f"DO $$ BEGIN FOR i IN 0..{groups} - 1 LOOP INSERT INTO ugs_many_{groups} "
+                     "SELECT i * 4 + k, 0 FROM generate_series(1, 4) k; END LOOP; END $$")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.add_notice_handler(lambda d: said.append(d.message_primary or ""))
+        conn.execute("SET client_min_messages = debug2")
+        conn.execute(f"DELETE FROM ugs_many_{groups}")
+    got = re.findall(rf"delete marks in {groups} row groups, (\d+) lookup steps", "\n".join(said))
+    return int(got[0]) if len(got) == 1 else f"{len(got)} lines"
+
+
+def _reverse(dsn, am):
+    """-> rows, sum of v, ids after an UPDATE that meets the rows from the last row group to
+    the first, and then all of them again. The marks are kept in row order whatever order
+    the rows arrive in, so the second time each row must be found marked. Six groups, because
+    a statement keeps the first eight it needs one at a time, each put in its place too."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE ugs_rev_{am} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"DO $$ BEGIN FOR i IN 0..5 LOOP INSERT INTO ugs_rev_{am} "
+                     "SELECT i * 4 + k, 0 FROM generate_series(1, 4) k; END LOOP; END $$")
+        for s in ("enable_hashjoin", "enable_mergejoin", "enable_material"):
+            conn.execute(f"SET {s} = off")
+        try:
+            conn.execute(f"UPDATE ugs_rev_{am} SET v = v + 1 FROM (SELECT g FROM generate_series(1, 2) k, "
+                         "generate_series(24, 1, -1) g ORDER BY k, g DESC) s WHERE id = s.g")
+        except psycopg.Error as exc:
+            return f"ERROR {exc.sqlstate}"
+        return conn.execute(f"SELECT count(*) || ' rows, sum ' || sum(v) || ', ' || count(DISTINCT id) || ' ids' "
+                            f"FROM ugs_rev_{am}").fetchone()[0]
+
+
 @pytest.fixture(scope="module")
 def ugs(pgc_cluster):
     dsn = pgc_cluster.dsn()
@@ -266,6 +304,8 @@ def ugs(pgc_cluster):
     for am in ("heap", "pgcolumnar"):
         r[f"cursor {am}"] = _old_cursor(dsn, am)
     r["reuse"] = _reused_storage_id(dsn)
+    r["steps 256"], r["steps 1024"] = _steps(dsn, 256), _steps(dsn, 1024)
+    r["reverse"] = {am: _reverse(dsn, am) for am in ("heap", "pgcolumnar")}
     r["crashes"] = _logcount(pgc_cluster, "terminated by signal") - crashes
     yield r
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -363,6 +403,23 @@ def test_an_older_cursor_does_not_see_the_new_group(ugs, expect):
 def test_a_storage_id_given_out_again(ugs, expect):
     expect.text(ugs["reuse"], "same id|[[(-60,)], [(-1500,)]]",
                 "a new table with a dropped table's storage id is read by its own row groups")
+
+
+def test_a_delete_over_many_small_groups(ugs, expect):
+    few, many = ugs["steps 256"], ugs["steps 1024"]
+    print(f"-- a DELETE of 256 small row groups takes {few} lookup steps, of 1024 {many}")
+    expect.text(_ratio(many, few, BOUND), "within",
+                "a DELETE over 1024 small row groups finds its rows' groups in steps proportional to the rows, not rows times groups")
+
+
+def test_rows_met_in_reverse_order_heap(ugs, expect):
+    expect.text(ugs["reverse"]["heap"], "24 rows, sum 24, 24 ids",
+                "heap control: an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once")
+
+
+def test_rows_met_in_reverse_order(ugs, expect):
+    expect.text(ugs["reverse"]["pgcolumnar"], "24 rows, sum 24, 24 ids",
+                "an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once")
 
 
 def test_no_backend_crashed_in_the_scaling_scenarios(ugs, expect):
