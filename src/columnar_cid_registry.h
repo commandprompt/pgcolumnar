@@ -20,6 +20,7 @@ extern void PgColumnarCidRegisterMarkRows(uint64 storageId, const uint64 *rows,
 										  uint32 n, CommandId cid);
 extern bool PgColumnarCidRowHidden(uint64 storageId, uint64 rowNumber,
 								   Snapshot snapshot);
+extern void PgColumnarCidForgetMarkSeen(uint64 storageId);
 extern bool PgColumnarCidMarkSeen(uint64 storageId, uint64 rowNumber,
 								  Snapshot snapshot);
 extern bool PgColumnarCidMarkCid(uint64 storageId, uint64 rowNumber, CommandId *cid);

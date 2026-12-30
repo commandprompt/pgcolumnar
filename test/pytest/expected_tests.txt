@@ -3381,6 +3381,6 @@ guard_tests 980
 # restated by jdatcmd onto fd0963dd: 11909 + 0 (this branch's tests) = 11909.
 # #2648 (OffgridwithJD): 11909 + 5 (test_index_am_support.py: a row the index asks to check again) = 11914.
 # restated by jdatcmd onto 8f52c0c6: 11914 + 19 (this branch's tests) = 11933.
-# #2647: 11933 + 6 (dead_index_entries) = 11939.
-# restated by jdatcmd onto 4cb7d40a: 11939 + 0 (this branch's tests) = 11939.
-cluster_tests 11939
+# #2647: 11933 + 8 (dead_index_entries) = 11941.
+# restated by jdatcmd onto 0fa28c9c: 11941 + 0 (this branch's tests) = 11941.
+cluster_tests 11941
