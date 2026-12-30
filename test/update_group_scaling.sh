@@ -428,6 +428,76 @@ own_function() {	# own_function AM -> what the UPDATE gives after each of the tw
 check "heap control: an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row" "$(own_function heap)" "27000 27000"
 check "an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row" "$(own_function pgcolumnar)" "27000 27000"
 
+# ---- statements in EXCEPTION blocks of one transaction (#2690) ---------------------------
+# Each block is a subtransaction with buffers of its own. When it commits they pass to the
+# parent, empty. They must not stay: every later row walked them all, and with a projection
+# each kept 2.3 MB until the end of the transaction.
+block_steps() {	# block_steps N -> the lookup steps of N one-row DELETEs, each in a block
+	psql_run "CREATE TABLE ugs_blk_$1 (id int, v int) USING pgcolumnar;
+		INSERT INTO ugs_blk_$1 SELECT g, 0 FROM generate_series(1, $1) g;" >/dev/null
+	psql_run "SET client_min_messages = debug2;
+		DO \$\$ BEGIN FOR i IN 1..$1 LOOP
+			BEGIN DELETE FROM ugs_blk_$1 WHERE id = i; EXCEPTION WHEN division_by_zero THEN NULL; END;
+		END LOOP; END \$\$;" 2>&1 |
+		sed -n 's/.*delete marks in 1 row groups, \([0-9]*\) lookup steps.*/\1/p' |
+		awk -v n="$1" '{s += $1} END {if (NR == n) print s; else print NR " lines"}'
+}
+blk_s="$(block_steps 100)" blk_l="$(block_steps 400)"
+echo "-- 100 one-row DELETEs in EXCEPTION blocks take ${blk_s:-none} lookup steps, 400 take ${blk_l:-none}"
+check_ratio "400 one-row DELETEs, each in an EXCEPTION block, look for their own earlier marks in steps proportional to their number" \
+	"$blk_l" "$blk_s" 6
+
+block_contexts() {	# block_contexts N -> the columnar memory contexts after N one-row INSERTs, each in a block
+	q "BEGIN; DO \$\$ BEGIN FOR i IN 1..$1 LOOP
+			BEGIN INSERT INTO ugs_blkp VALUES ($1 * 1000 + i, i); EXCEPTION WHEN division_by_zero THEN NULL; END;
+		END LOOP; END \$\$;
+		SELECT 'got ' || count(*) FROM pg_backend_memory_contexts WHERE name LIKE 'columnar%'; COMMIT;" | sed -n 's/^got //p'
+}
+psql_run "CREATE TABLE ugs_blkp (id int, v int) USING pgcolumnar;
+	SELECT pgcolumnar.add_projection('ugs_blkp', 'p1', ARRAY['v', 'id'], ARRAY['v']);" >/dev/null
+ctx_s="$(block_contexts 20)" ctx_l="$(block_contexts 200)"
+check "200 INSERTs, each in an EXCEPTION block, leave as many columnar memory contexts as 20 on a table with a projection" \
+	"$ctx_l" "${ctx_s:-no answer}"
+
+block_rows() {	# block_rows AM -> count, sum of ids and sum of values, by the table and by the projection's columns
+	psql_run "CREATE TABLE ugs_br_$1 (id int PRIMARY KEY, v int) USING $1;
+		$([ "$1" = heap ] || echo "SELECT pgcolumnar.add_projection('ugs_br_$1', 'p1', ARRAY['v'], ARRAY['v']);")
+		INSERT INTO ugs_br_$1 SELECT g, 0 FROM generate_series(1, 300) g;" >/dev/null
+	psql_run "BEGIN; DO \$\$ BEGIN FOR i IN 1..90 LOOP
+			BEGIN
+				INSERT INTO ugs_br_$1 VALUES (1000 + i, i);
+				BEGIN
+					DELETE FROM ugs_br_$1 WHERE id = i; INSERT INTO ugs_br_$1 VALUES (2000 + i, i);
+					IF i % 3 = 0 THEN PERFORM 1 / 0; END IF;
+				EXCEPTION WHEN division_by_zero THEN NULL; END;
+				UPDATE ugs_br_$1 SET v = v + 1 WHERE id IN (i, 1000 + i, 2000 + i);
+				IF i % 5 = 0 THEN PERFORM 1 / 0; END IF;
+			EXCEPTION WHEN division_by_zero THEN NULL; END;
+			INSERT INTO ugs_br_$1 VALUES (3000 + i, i);
+		END LOOP; END \$\$; COMMIT;" >/dev/null
+	q "SELECT count(*) || '/' || sum(id) || '/' || sum(v) || '/' || (SELECT sum(v) FROM ugs_br_$1 WHERE v > 0) FROM ugs_br_$1"
+}
+check "heap control: statements in EXCEPTION blocks that commit, fail and nest leave the rows, and the projection's rows, that heap has" "$(block_rows heap)" "462/490485/9639/9639"
+check "statements in EXCEPTION blocks that commit, fail and nest leave the rows, and the projection's rows, that heap has" "$(block_rows pgcolumnar)" "462/490485/9639/9639"
+
+# Three DELETEs in a block that commits, inside a block that fails. The marks of all three
+# pass to the outer block, and go with it; an index read later in the transaction asks.
+block_undo() {	# block_undo AM -> the rows an index read sees after the outer block failed
+	psql_run "CREATE TABLE ugs_bu_$1 (id int PRIMARY KEY, v int) USING $1;
+		INSERT INTO ugs_bu_$1 SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+	q "SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;
+		BEGIN; DO \$\$ BEGIN
+			BEGIN
+				BEGIN DELETE FROM ugs_bu_$1 WHERE id = 1; DELETE FROM ugs_bu_$1 WHERE id = 2; DELETE FROM ugs_bu_$1 WHERE id = 3;
+				EXCEPTION WHEN division_by_zero THEN NULL; END;
+				PERFORM 1 / 0;
+			EXCEPTION WHEN division_by_zero THEN NULL; END;
+		END \$\$;
+		SELECT 'got ' || count(*) FROM (SELECT id FROM ugs_bu_$1 WHERE id BETWEEN 1 AND 700 ORDER BY id) s; COMMIT;" | sed -n 's/^got //p'
+}
+check "heap control: a block that commits inside one that fails gives back every row its DELETEs took" "$(block_undo heap)" "700"
+check "a block that commits inside one that fails gives back every row its DELETEs took" "$(block_undo pgcolumnar)" "700"
+
 check "no backend terminated by signal during the scenarios" \
 	"$(( $(logcount 'terminated by signal') - crashes_before ))" "0"
 

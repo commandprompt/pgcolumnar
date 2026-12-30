@@ -421,7 +421,8 @@
 # restated by jdatcmd onto ef669e76: 978 + 1 (this branch's guard tests) = 979.
 # slow suites first: 979 + 1 (test_suite_accounting.py: the slowest suites start first) = 980.
 # #2685, jdatcmd: 980 + 1 (test_runshape.py: a port another process takes costs a round) = 981.
-guard_tests 981
+# #2685, OffgridwithJD: 981 + 1 (test_runshape.py: a pick skips a port that another process listens on) = 982.
+guard_tests 982
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3402,5 +3403,6 @@ guard_tests 981
 # #2675, jdatcmd: 12006 + 1 (test_update_group_scaling.py: a trigger's rows in more partitions than the lookup keeps) = 12007.
 # restated by jdatcmd onto 49b4f7a5: 12007 + 3 (this branch's tests) = 12010.
 # #2688, OffgridwithJD: 12010 + 2 (test_native_ios.py: the wait before a VACUUM, for a snapshot here and a transaction in another database) = 12012.
-# #2696, OffgridwithJD: 12012 + 5 (test_native_fetch_group_memo.py: reads and writes beside a session with more than 64 subtransactions) = 12017.
-cluster_tests 12017
+# restated by jdatcmd onto 8a4cd5e0: 12012 + 6 (this branch's tests) = 12018.
+# restated by jdatcmd onto 113dd801: 12018 + 5 (this branch's tests) = 12023.
+cluster_tests 12023
