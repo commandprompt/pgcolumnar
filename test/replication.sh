@@ -960,6 +960,73 @@ check "premise: the second rewrite of rp_ord wrote into the range the first free
 check "while recovery waits to cancel an old standby snapshot, the snapshot still reads its old rows" \
 	"$(rp_verdict "$before" "$after")" "old rows or 40001"
 
+# --- marked index entries, removed after the horizon went back (#2645) -------------
+# The primary marks the entries of deleted rows while the standby sends no feedback.
+# Then the feedback starts, with an xmin older than the DELETE, and the primary
+# removes the entries. The removal must still name the deleter in its WAL record: the
+# horizon of that moment is older, and the standby would lose rows it still sees.
+# Recovery may wait 60 s for the snapshot, so the read comes while it waits, or once
+# it has replayed everything without waiting.
+rp_via="SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_custom_scan = off;"
+rp_dead() {	# rp_dead NAME AM -> D_removed and D_verdict
+	local t=$1 sel="SELECT count(v), sum(v::bigint) FROM $1 WHERE id <= 400" node lsn0 lsn1 before after fx held=no _
+	pgc_pg "printf '%s\n' 'hot_standby_feedback = off' 'wal_receiver_status_interval = 1' 'max_standby_streaming_delay = 60s' >> '$SB_DIR/postgresql.conf'" >/dev/null 2>&1
+	sb_q "SELECT pg_reload_conf()" >/dev/null
+	rp_db "$t"
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $2 WITH (autovacuum_enabled = false); INSERT INTO $t SELECT g, g FROM generate_series(1, 400) g;" >/dev/null 2>&1
+	sync_or_fail "$t load"
+	for _ in $(seq 1 60); do
+		[ "$(q "SELECT count(*) FROM pg_replication_slots WHERE xmin IS NOT NULL")" = 0 ] && break
+		sleep 0.5
+	done
+	sess_open dd "$SB_PORT"
+	before="$(sess_run dd "$rp_via BEGIN ISOLATION LEVEL REPEATABLE READ; $sel;")"
+	node="$(q "SELECT pg_relation_filenode('${t}_pkey')")"
+	lsn0="$(q "SELECT pg_current_wal_insert_lsn()")"
+	psql_run "DELETE FROM $t WHERE id <= 400;" >/dev/null 2>&1
+	for _ in $(seq 1 10); do
+		q "$rp_via $sel" >/dev/null
+		q "SELECT pg_current_xact_id()" >/dev/null
+		sleep 0.1
+	done
+	pgc_pg "printf '%s\n' 'hot_standby_feedback = on' >> '$SB_DIR/postgresql.conf'" >/dev/null 2>&1
+	sb_q "SELECT pg_reload_conf()" >/dev/null
+	fx="$(sb_q "SELECT backend_xmin FROM pg_stat_activity WHERE application_name = 'rp_dd'")"
+	for _ in $(seq 1 60); do
+		if [ -n "$fx" ] && [ "$(q "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'pgc_standby'
+		                               AND xmin IS NOT NULL AND age(xmin) >= age('$fx'::xid)")" = 1 ]; then
+			held=yes
+			break
+		fi
+		sleep 0.5
+	done
+	psql_run "INSERT INTO $t SELECT g, 0 FROM generate_series(401, 1200) g;" >/dev/null 2>&1
+	lsn1="$(q "SELECT pg_current_wal_flush_lsn()")"
+	D_removed="feedback $held, removals $(pgc_pg "pg_waldump -r Btree -s '$lsn0' -e '$lsn1' -p '$PGC_PGDATA/pg_wal'" 2>/dev/null \
+		| grep 'desc: DELETE ' | grep -cE "/${node}[ ;,]" | awk '{ print ($1 > 0 ? "yes" : "none") }')"
+	for _ in $(seq 1 120); do
+		[ "$(sb_q "SELECT pg_last_wal_replay_lsn() >= '$lsn1'::pg_lsn OR EXISTS (SELECT 1 FROM pg_stat_activity
+		           WHERE backend_type = 'startup' AND wait_event = 'RecoveryConflictSnapshot')")" = t ] && break
+		sleep 0.25
+	done
+	after="$(sess_run dd "$sel;")"
+	sess_close dd
+	pgc_pg "printf '%s\n' 'max_standby_streaming_delay = 1s' >> '$SB_DIR/postgresql.conf'" >/dev/null 2>&1
+	sb_q "SELECT pg_reload_conf()" >/dev/null
+	sync_or_fail "$t removal"
+	rp_db_end
+	echo "  ($t before [$before] after [$after]; $D_removed)"
+	D_verdict="$(rp_verdict "$before" "$after")"
+}
+rp_dead rp_dead pgcolumnar
+check "premise: the primary removed marked index entries of rows that the standby snapshot sees (columnar)" "$D_removed" "feedback yes, removals yes"
+check "a standby snapshot reads its old rows by index or gets 40001 after the primary's horizon went back and marked entries were removed" \
+	"$D_verdict" "old rows or 40001"
+rp_dead rp_deadh heap
+check "premise: the primary removed marked index entries of rows that the standby snapshot sees (heap)" "$D_removed" "feedback yes, removals yes"
+check "heap control: a standby snapshot reads its old rows by index or gets 40001 after the primary's horizon went back and marked entries were removed" \
+	"$D_verdict" "old rows or 40001"
+
 # --- with hot_standby_feedback on, the reuse waits for the standby ---------------
 pgc_pg "printf '%s\\n' 'hot_standby_feedback = on' 'wal_receiver_status_interval = 1' >> '$SB_DIR/postgresql.conf'" \
 	>/dev/null 2>&1

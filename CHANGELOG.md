@@ -885,6 +885,18 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- A row that many transactions update, such as a counter, no longer gets slower with
+  every update (#2645). Each `UPDATE` leaves an index entry for the old version. Once no
+  transaction can see that version, an index scan now marks the entry, as on heap, and
+  later scans skip it. After 3,000 updates of one row, an update took 25 ms and now
+  takes 0.4 ms. A read of the row by its key took 19 ms and now takes 0.2 ms. A btree
+  index also reuses the space of the marked entries. An entry whose row group `VACUUM`
+  has already removed stays until `REINDEX`.
+- One transaction that updates the same row many times no longer reads the catalog for
+  every old version of it (#2647). 2,000 updates of one row took 17.9 s and now take
+  0.7 s. With each update in its own `EXCEPTION` block, 1,000 took 11.8 s and now take
+  0.4 s. This uses about 50 bytes of memory for each row that the transaction's small
+  writes delete or update, until it ends.
 - Index fetches that jump between row groups no longer decode a group again each time
   (#2611). A statement held at most 4 decoded groups, so an index in another order than
   the rows was very slow on a larger table. It now holds up to 64, within the 128 MB
