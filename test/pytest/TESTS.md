@@ -18764,7 +18764,7 @@ Removal proof on PG 18, the same names red in both harnesses: main 946ff4bf, 4 (
 
 ## 419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list
 
-The twin of `test/update_group_scaling.sh`, with the same 23 check names (#2374, #2599, #2634, #2664). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 16,000 rows in 16 groups and 64,000 rows in 64, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
+The twin of `test/update_group_scaling.sh`, with the same 34 check names (#2374, #2599, #2634, #2664, #2675, #2676). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 16,000 rows in 16 groups and 64,000 rows in 64, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
 
 The row group hint (#2599) lets a one-row statement find its group with one catalog row. Two prepared statements must read the same number of `row_group` tuples with 64 groups as with 16. Their plans are generic and already made, because planning reads the list. The counts also depend on other sessions: an old snapshot keeps old versions of the row unjudged, and an autovacuum of the table makes the plan again. So a second session holds a transaction older than the table, and a lock that keeps autovacuum away. Two more arms hold that a hint is never an answer: an older cursor must not return the rows of a group a later lookup learned, and a table that got a dropped table's storage id must be read by its own groups.
 
@@ -18775,6 +18775,12 @@ For #2599, on PG 18 in both harnesses: the base reads 74 and 266 tuples in the `
 Three arms hold how a writer finds a row's group and its marks in memory (#2664). Both were walks over a list with an entry for each group, so a `DELETE` over many small groups cost rows times groups. The writer counts the steps of these lookups and logs them at DEBUG2 when it writes the marks. For 256 groups of 4 rows a `DELETE` takes 10,210 steps, and for 1,024 groups 53,194. The lists are searched now, so they must stay in the order of the rows. An `UPDATE` meets the rows of six groups from the last to the first, and then all of them again.
 
 Removal proof for these, in both harnesses on PG 18. A linear search of the groups takes 14.95 times as many steps, and one of the marks 15.72 times, against the bound of 6. Adding a group's marks at the end of their list, not in their place, reddens the reverse arm. So does adding a found group at the end of its list, on an assertion build. The source before #2664 has no such line in its log, so the step arm is red there for that reason only.
+
+An `AFTER ROW` trigger fetches each new row by its address when the statement ends (#2675). The row is then still in the write buffer, and no row group holds it. The old source read the whole list again for each row: 19,200 `row_group` tuples for 300 rows and 64 groups. The fixed one reads 0 in the `INSERT` and 136 in the `UPDATE`. The trigger function runs no query, because the end of a query writes the buffer out. Two more checks compare the values that the trigger gets with heap's. The last two hold the storage: rows in one partition's write buffer must not answer for the rows of another. A mutant that looks only at the row number reddens the columnar one.
+
+The lookup asks the write buffer in two places, and each has a check of its own. A backend keeps the row groups of the last 4 storages. An `INSERT` into 6 partitions in turn finds none of them kept, and takes the second place. Without it, 300 rows read 6,000 `row_group` tuples, and with it 0. @OffgridwithJD found that gap in the review of #2681.
+
+Five checks hold how a write finds the transaction's own earlier marks (#2676). It walked a list with an entry for each earlier write: 200 one-row `DELETE`s took 19,900 steps and 800 took 319,600. They now take 199 and 799, because a mark of a small write is found in a hash. A write of more than 64 rows is not in the hash but in a list of its own. So the other checks use a `DELETE` of 100 rows and one of a single row. An older index cursor must still see their rows. An `UPDATE` whose function deletes a row that it comes to later must fail with 27000. Four mutants redden at least one of the five on PG 18: no search of the hash, no list for large writes, that list lost after a rolled back savepoint, and small writes put in the list too.
 
 ### Every test
 
@@ -18803,6 +18809,17 @@ Removal proof for these, in both harnesses on PG 18. A linear search of the grou
 | `test_rows_met_in_reverse_order_heap` | heap control: an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once |
 | `test_rows_met_in_reverse_order` | an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once |
 | `test_no_backend_crashed_in_the_scaling_scenarios` | no backend terminated by signal during the scenarios |
+| `test_after_row_trigger_reads` | under an AFTER ROW trigger, an INSERT and an UPDATE of 300 rows each read fewer than 300 row-group catalog rows with 64 groups |
+| `test_after_row_trigger_values_heap` | heap control: an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote |
+| `test_after_row_trigger_values` | an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote |
+| `test_two_partitions_heap` | heap control: an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows |
+| `test_two_partitions` | an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows |
+| `test_one_row_deletes_in_one_transaction` | 800 one-row DELETEs in one transaction look for their own earlier marks in steps proportional to their number |
+| `test_index_cursor_older_than_the_deletes_heap` | heap control: an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh |
+| `test_index_cursor_older_than_the_deletes` | an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh |
+| `test_update_of_a_row_its_function_deleted_heap` | heap control: an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row |
+| `test_update_of_a_row_its_function_deleted` | an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row |
+| `test_after_row_trigger_reads_over_six_partitions` | under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each |
 
 ## 420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row
 
@@ -19743,6 +19760,8 @@ Red on main (238eeb69) with these tests, PG 18.7, the fixed tree's reader replac
 | twin, 200,000 rows, this head | 8.6 ms | 10.8 ms | 8.5 ms | 1.26x | 1.26x |
 
 @jdatcmd measured the same two checks red on a busier box, at 5.29x and 6.15x against 1.39x and 1.80x on this head, which is the margin the 4x bound is sized for.
+
+The three tables are timed in turn, ten rounds, and each table keeps its minimum (#2678). Before, each table had its five runs in a row, so a burst of load over one table's runs went into the ratio: a full run read 4.56x on code that measures about 2x. Proof, PG 17, 100 measurements while bursts of 0.1 to 0.5 s of load shared the backend's core: in the old order wide/heap reached 4.16x, and in turn it stays at or below 2.15x.
 
 Removal proof. The six mutants below are @jdatcmd's, measured on PG 18 at f97fd0ab, one line of the change removed in each; the two marked **re-run** were measured again here, and DELNOCURSOR's row is the one that moved.
 

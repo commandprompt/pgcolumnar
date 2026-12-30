@@ -3396,4 +3396,7 @@ guard_tests 980
 # restated by jdatcmd onto 244c20cd: 11974 + 19 (this branch's tests) = 11993.
 # jdatcmd: 11993 + 1 (test_update_group_scaling.py: the premise that the one-row counts are held steady) = 11994.
 # #2665, OffgridwithJD: 11994 + 2 (test_native_reclaim_frag.py: merge_small_groups and expire record the space they free) = 11996.
-cluster_tests 11996
+# restated by jdatcmd onto 08092229: 11996 + 5 (this branch's tests) = 12001.
+# restated by jdatcmd onto ab16d9bb: 12001 + 5 (this branch's tests) = 12006.
+# #2675, jdatcmd: 12006 + 1 (test_update_group_scaling.py: a trigger's rows in more partitions than the lookup keeps) = 12007.
+cluster_tests 12007

@@ -290,6 +290,117 @@ rev_of() { q "SELECT count(*) || ' rows, sum ' || sum(v) || ', ' || count(DISTIN
 check "heap control: an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once" "$(rev_of heap)" "24 rows, sum 24, 24 ids"
 check "an UPDATE that meets each row twice, in the reverse order of the row groups, changes it once" "$(rev_of pgcolumnar)" "24 rows, sum 24, 24 ids"
 
+# ---- an AFTER ROW trigger fetches rows that are still in the write buffer (#2675) ------
+# The trigger gets the new row by its address when the statement ends. No row group holds
+# it yet. A lookup that does not find it must not read the whole list again for each row.
+# The function runs no query, because the end of a query writes the buffer out.
+psql_run "CREATE FUNCTION ugs_sum() RETURNS trigger LANGUAGE plpgsql AS \$\$ DECLARE x text; BEGIN
+	x := set_config('ugs.n', (current_setting('ugs.n')::int + 1)::text, false);
+	x := set_config('ugs.v', (current_setting('ugs.v')::bigint + NEW.v + CASE WHEN TG_OP = 'UPDATE' THEN 1000 * OLD.v ELSE 0 END)::text, false);
+	RETURN NULL; END \$\$;" >/dev/null
+after_row() {	# after_row AM -> the catalog rows an INSERT and an UPDATE read, and what the trigger got
+	psql_run "CREATE TABLE ugs_trg_$1 (id int, v int) USING $1; SET pgcolumnar.stripe_row_limit = 1000;
+		INSERT INTO ugs_trg_$1 SELECT g, 1 FROM generate_series(1, 64000) g;
+		CREATE TRIGGER t AFTER INSERT OR UPDATE ON ugs_trg_$1 FOR EACH ROW EXECUTE FUNCTION ugs_sum();" >/dev/null
+	q "SET ugs.n = 0; SET ugs.v = 0; BEGIN; SELECT 'a ' || $READS;
+	   INSERT INTO ugs_trg_$1 SELECT 0, g FROM generate_series(1, 300) g; SELECT 'b ' || $READS; COMMIT;
+	   SELECT 'got ' || current_setting('ugs.n') || '/' || current_setting('ugs.v'); SET ugs.n = 0; SET ugs.v = 0;
+	   BEGIN; SELECT 'c ' || $READS; UPDATE ugs_trg_$1 SET v = v + 1 WHERE id = 0; SELECT 'd ' || $READS; COMMIT;
+	   SELECT 'got ' || current_setting('ugs.n') || '/' || current_setting('ugs.v');" |
+		awk '{r[$1] = $2} $1 == "got" {g = g " " $2} END {print r["b"] - r["a"], r["d"] - r["c"], g}'
+}
+read -r tr_ins tr_upd tr_got <<<"$(after_row pgcolumnar)"
+read -r _ _ tr_heap <<<"$(after_row heap)"
+echo "-- under an AFTER ROW trigger, 300 rows read ${tr_ins:-none} row_group tuples in an INSERT and ${tr_upd:-none} in an UPDATE"
+check "under an AFTER ROW trigger, an INSERT and an UPDATE of 300 rows each read fewer than 300 row-group catalog rows with 64 groups" \
+	"$([ -n "$tr_upd" ] && [ "$tr_ins" -lt 300 ] && [ "$tr_upd" -lt 300 ] && echo yes || echo "no (${tr_ins:-none}, ${tr_upd:-none})")" "yes"
+check "heap control: an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote" "$tr_heap" "300/45150 300/45195450"
+check "an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote" "$tr_got" "300/45150 300/45195450"
+
+# A backend keeps the row groups of the last 4 storages it fetched from. Rows that go to 6
+# partitions in turn find none of them kept, so each fetch starts from nothing. It must not
+# read the list then either.
+psql_run "CREATE TABLE ugs_six (p int, v int) PARTITION BY LIST (p);
+	DO \$\$ BEGIN FOR p IN 0..5 LOOP
+		EXECUTE format('CREATE TABLE ugs_six_%s PARTITION OF ugs_six FOR VALUES IN (%s) USING pgcolumnar', p, p);
+		FOR i IN 1..20 LOOP EXECUTE format('INSERT INTO ugs_six_%s SELECT %s, g FROM generate_series(1, 10) g', p, p); END LOOP;
+	END LOOP; END \$\$;
+	CREATE TRIGGER t AFTER INSERT ON ugs_six FOR EACH ROW EXECUTE FUNCTION ugs_sum();" >/dev/null
+six="$(q "SET ugs.n = 0; SET ugs.v = 0; BEGIN; SELECT 'a ' || $READS;
+	INSERT INTO ugs_six SELECT g % 6, g FROM generate_series(1, 300) g; SELECT 'b ' || $READS; COMMIT;
+	SELECT 'got ' || current_setting('ugs.n');" | awk '{r[$1] = $2} END {if (r["got"] == 300) print r["b"] - r["a"]}')"
+echo "-- under an AFTER ROW trigger, 300 rows into 6 partitions read ${six:-none} row_group tuples"
+check "under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each" \
+	"$([ -n "$six" ] && [ "$six" -lt 300 ] && echo yes || echo "no (${six:-none})")" "yes"
+
+# Every table numbers its rows from 1, and each later row group starts at a multiple of 291.
+# The first partition's new rows, from 2328, are in the write buffer while the second
+# one's old rows are fetched. A statement finds the first eight groups one at a time. It
+# needs the whole list for the ninth, which starts at row 2328 too.
+two_parts() {	# two_parts AM -> the rows of each partition, and how many are changed, or the error
+	psql_run "CREATE TABLE ugs_two_$1 (p int, id int, v int) PARTITION BY LIST (p);
+		CREATE TABLE ugs_two_$1_1 PARTITION OF ugs_two_$1 FOR VALUES IN (1) USING $1;
+		CREATE TABLE ugs_two_$1_2 PARTITION OF ugs_two_$1 FOR VALUES IN (2) USING $1;
+		INSERT INTO ugs_two_$1 SELECT 1, g, 0 FROM generate_series(1, 2327) g;
+		DO \$\$ BEGIN FOR i IN 0..19 LOOP INSERT INTO ugs_two_$1 SELECT 2, i * 10 + k, 0 FROM generate_series(1, 10) k; END LOOP; END \$\$;" >/dev/null
+	psql_run "UPDATE ugs_two_$1 SET v = id;" 2>&1 | sed -n 's/^.*\(ERROR.*\)/\1/p'
+	q "SELECT string_agg(c, ' ' ORDER BY p) FROM (SELECT p, count(*) || '/' || count(*) FILTER (WHERE v = id) AS c FROM ugs_two_$1 GROUP BY p) z"
+}
+check "heap control: an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows" "$(two_parts heap)" "2327/2327 200/200"
+check "an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows" "$(two_parts pgcolumnar)" "2327/2327 200/200"
+
+# ---- many one-row writes in one transaction (#2676) ------------------------------------
+# Before a write marks a row, it asks whether this transaction marked it already. That was
+# a walk over a list with an entry for each earlier write.
+one_steps() {	# one_steps N -> the lookup steps of N one-row DELETEs in one transaction
+	psql_run "CREATE TABLE ugs_one_$1 (id int, v int) USING pgcolumnar;
+		INSERT INTO ugs_one_$1 SELECT g, 0 FROM generate_series(1, $1) g;" >/dev/null
+	psql_run "SET client_min_messages = debug2;
+		DO \$\$ BEGIN FOR i IN 1..$1 LOOP DELETE FROM ugs_one_$1 WHERE id = i; END LOOP; END \$\$;" 2>&1 |
+		sed -n 's/.*delete marks in 1 row groups, \([0-9]*\) lookup steps.*/\1/p' |
+		awk -v n="$1" '{s += $1} END {if (NR == n) print s; else print NR " lines"}'
+}
+one_s="$(one_steps 200)" one_l="$(one_steps 800)"
+echo "-- 200 one-row DELETEs in one transaction take ${one_s:-none} lookup steps, 800 take ${one_l:-none}"
+check_ratio "800 one-row DELETEs in one transaction look for their own earlier marks in steps proportional to their number" \
+	"$one_l" "$one_s" 6
+
+# A DELETE of 100 rows and one of a single row are remembered in different ways. An index
+# fetch by a cursor that is older than both must still find their rows. The next
+# transaction must start with neither of them.
+index_cursor() {	# index_cursor AM -> rows a cursor sees, then deleted, then deleted after a commit, or the error
+	psql_run "CREATE TABLE ugs_oc_$1 (id int PRIMARY KEY, v int) USING $1;
+		INSERT INTO ugs_oc_$1 SELECT g, 0 FROM generate_series(1, 400) g;" >/dev/null
+	psql_run "DO \$\$ DECLARE c refcursor; r record; seen int := 0; n int; k int; BEGIN
+		SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;
+		OPEN c FOR SELECT id, v FROM ugs_oc_$1 WHERE id > 0 ORDER BY id;
+		DELETE FROM ugs_oc_$1 WHERE id <= 100; DELETE FROM ugs_oc_$1 WHERE id = 150;
+		BEGIN DELETE FROM ugs_oc_$1 WHERE id BETWEEN 201 AND 300; DELETE FROM ugs_oc_$1 WHERE id = 350;
+			RAISE EXCEPTION 'undo'; EXCEPTION WHEN raise_exception THEN NULL; END;
+		LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; seen := seen + 1; END LOOP; CLOSE c;
+		DELETE FROM ugs_oc_$1; GET DIAGNOSTICS n = ROW_COUNT; COMMIT;
+		INSERT INTO ugs_oc_$1 VALUES (1, 0); DELETE FROM ugs_oc_$1 WHERE id = 1; GET DIAGNOSTICS k = ROW_COUNT;
+		RAISE NOTICE 'got %/%/%', seen, n, k; END \$\$;" 2>&1 |
+		sed -n 's/.*NOTICE: *got \(.*\)/\1/p; s/^.*\(ERROR.*\)/\1/p'
+}
+check "heap control: an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh" "$(index_cursor heap)" "400/299/1"
+check "an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh" "$(index_cursor pgcolumnar)" "400/299/1"
+
+# The UPDATE meets row 1 first. Its function deletes rows that the UPDATE comes to later.
+own_function() {	# own_function AM -> what the UPDATE gives after each of the two DELETEs
+	local what
+	for what in "BETWEEN 2 AND 101" "= 2"; do
+		psql_run "DROP TABLE IF EXISTS ugs_of_$1; CREATE TABLE ugs_of_$1 (id int, v int) USING $1;
+			INSERT INTO ugs_of_$1 SELECT g, 0 FROM generate_series(1, 200) g;
+			CREATE OR REPLACE FUNCTION ugs_of_$1(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS \$\$ BEGIN
+				IF i = 1 THEN DELETE FROM ugs_of_$1 WHERE id $what; END IF; RETURN i; END \$\$;" >/dev/null
+		psql_run "DO \$\$ BEGIN UPDATE ugs_of_$1 SET v = ugs_of_$1(id); RAISE NOTICE 'got no error';
+			EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'got %', SQLSTATE; END \$\$;" 2>&1 | sed -n 's/.*NOTICE: *got //p'
+	done | paste -sd' '
+}
+check "heap control: an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row" "$(own_function heap)" "27000 27000"
+check "an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row" "$(own_function pgcolumnar)" "27000 27000"
+
 check "no backend terminated by signal during the scenarios" \
 	"$(( $(logcount 'terminated by signal') - crashes_before ))" "0"
 

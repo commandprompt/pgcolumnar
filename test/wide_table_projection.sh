@@ -23,7 +23,7 @@
 # CPU in the producer's own loop, it touches no extra buffer, allocates nothing,
 # and no EXPLAIN counter reports it -- which is exactly why #338 shipped with it
 # and nothing went red. The arms are therefore built in the shape lib.sh
-# documents as safe on a shared runner: tables measured back to back in the same
+# documents as safe on a shared runner: tables measured IN TURN in the same
 # run, compared by MINIMUM over repeated executions, asserted as a ratio rather
 # than against an absolute. Both arms move together under load, so check_ratio
 # is correct here and check_ratio_needs_quiet_machine is not; see the argument
@@ -84,21 +84,26 @@ psql_run "CREATE TABLE w (id int, $(defs $WIDE)) USING pgcolumnar;"
 psql_run "INSERT INTO w (id, c0002, c0003, c0004) SELECT id, c0002, c0003, c0004 FROM h;"
 psql_run "ANALYZE h; ANALYZE n; ANALYZE w;"
 
-# Minimum wall time in ms over `runs` executions, timed server-side so the client
-# round trip is not in the number. MINIMUM, not mean or median: it is the reading
+# Minimum wall time in ms of each query over `runs` rounds, timed server-side so the
+# client round trip is not in the number. MINIMUM, not mean or median: it is the reading
 # least disturbed by anything else running on the machine, which is what makes a
 # same-run ratio safe on a shared runner.
-psql_run "CREATE OR REPLACE FUNCTION wtp_best_ms(q text, runs int DEFAULT 5)
-          RETURNS double precision LANGUAGE plpgsql AS \$f\$
-          DECLARE t0 timestamptz; ms double precision; best double precision := NULL;
+#
+# EACH ROUND RUNS EVERY QUERY ONCE (#2678). Before, one table had all its runs and then
+# the next one, so a burst of load over one table's runs went straight into the ratio:
+# one full run read 4.56x where the ratio is about 2x.
+psql_run "CREATE OR REPLACE FUNCTION wtp_best_ms(qs text[], runs int DEFAULT 10)
+          RETURNS double precision[] LANGUAGE plpgsql AS \$f\$
+          DECLARE t0 timestamptz; best double precision[];
           BEGIN
             FOR i IN 1..runs LOOP
-              t0 := clock_timestamp();
-              EXECUTE q;
-              ms := extract(epoch FROM clock_timestamp() - t0) * 1000;
-              IF best IS NULL OR ms < best THEN best := ms; END IF;
+              FOR k IN 1..cardinality(qs) LOOP
+                t0 := clock_timestamp();
+                EXECUTE qs[k];
+                best[k] := least(best[k], round(extract(epoch FROM clock_timestamp() - t0)::numeric * 1000, 3));
+              END LOOP;
             END LOOP;
-            RETURN round(best::numeric, 3);
+            RETURN best;
           END \$f\$;"
 
 # The SQL below carries % (LIKE patterns, modulus), so the table name goes in by
@@ -116,9 +121,11 @@ psql_at() {	# psql_at -c STMT [-c STMT ...] -> the last statement's output
 		-d "$PGC_DB" -Atq "$@" 2>&1
 }
 
-best_ms() {	# best_ms <table> <sql-with-@T@> -> minimum ms, or empty
-	psql_at -c "$NOPAR" \
-		-c "SELECT wtp_best_ms(\$q\$$(for_table "$1" "$2")\$q\$)"
+best_ms() {	# best_ms <sql-with-@T@> <table>... -> each table's minimum ms, or empty
+	local sql="$1" t qs=""
+	shift
+	for t in "$@"; do qs+="${qs:+, }\$q\$$(for_table "$t" "$sql")\$q\$"; done
+	psql_at -c "$NOPAR" -c "SELECT array_to_string(wtp_best_ms(ARRAY[$qs]), ' ')"
 }
 
 # ---------------------------------------------------------------------------
@@ -126,9 +133,7 @@ best_ms() {	# best_ms <table> <sql-with-@T@> -> minimum ms, or empty
 # ---------------------------------------------------------------------------
 PROBE='SELECT sum(length(c0002)) FROM @T@'
 
-N_MS="$(best_ms n "$PROBE")"
-W_MS="$(best_ms w "$PROBE")"
-H_MS="$(best_ms h "$PROBE")"
+read -r N_MS W_MS H_MS <<<"$(best_ms "$PROBE" n w h)"
 
 echo "-- one projected column: narrow($NARROW) ${N_MS}ms  wide($WIDE) ${W_MS}ms  heap($WIDE) ${H_MS}ms"
 

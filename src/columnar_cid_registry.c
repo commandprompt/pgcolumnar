@@ -93,7 +93,8 @@ typedef struct CidMarkSet
  * every old version of a row that this transaction updated many times, and each
  * version's mark is a set of its own, so a walk of CidMarkSets for each version
  * costs the square of their number. A set of more than CID_MARK_HASH_MAX rows is
- * not in here: a miss means "not known", never "not marked".
+ * not in here but in CidBigMarkSets: a miss means "not in a small set". A parallel
+ * worker's copy has no hash, and all its sets are in CidBigMarkSets.
  */
 #define CID_MARK_HASH_MAX	64
 
@@ -114,6 +115,7 @@ static HTAB *CidMarkHash = NULL;
 static MemoryContext CidRegistryContext = NULL;
 static List *CidRowRuns = NIL;
 static List *CidMarkSets = NIL;
+static List *CidBigMarkSets = NIL;	/* those of CidMarkSets not in CidMarkHash */
 static bool CidAny = false;
 static CommandId CidMax = FirstCommandId;
 static bool CidWorkerLoaded = false;
@@ -288,6 +290,8 @@ PgColumnarCidRegisterMarkRows(uint64 storageId, const uint64 *rows, uint32 n,
 			e->cid = cid;
 		}
 	}
+	else
+		CidBigMarkSets = lappend(CidBigMarkSets, llast(CidMarkSets));
 	MemoryContextSwitchTo(old);
 	cid_note_max(cid);
 	CidVersion++;
@@ -330,10 +334,26 @@ PgColumnarCidMarkCid(uint64 storageId, uint64 rowNumber, CommandId *cid)
 {
 	ListCell   *lc;
 
-	foreach(lc, CidMarkSets)
+	if (CidMarkHash != NULL)
+	{
+		CidMarkKey	key;
+		CidMarkEntry *e;
+
+		key.storageId = storageId;
+		key.rowNumber = rowNumber;
+		PgColumnarRowLookupSteps++;
+		e = hash_search(CidMarkHash, &key, HASH_FIND, NULL);
+		if (e != NULL)
+		{
+			*cid = e->cid;
+			return true;
+		}
+	}
+	foreach(lc, CidBigMarkSets)
 	{
 		CidMarkSet *m = (CidMarkSet *) lfirst(lc);
 
+		PgColumnarRowLookupSteps++;
 		if (m->storageId == storageId && cid_mark_set_has(m, rowNumber))
 		{
 			*cid = m->cid;
@@ -401,18 +421,11 @@ PgColumnarCidRowHidden(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 bool
 PgColumnarCidMarkHidden(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 {
-	ListCell   *lc;
+	CommandId	cid;
 
-	if (!cid_registry_may_hide(snapshot))
-		return false;
-	foreach(lc, CidMarkSets)
-	{
-		CidMarkSet *m = (CidMarkSet *) lfirst(lc);
-
-		if (m->storageId == storageId && cid_mark_set_has(m, rowNumber))
-			return !PgColumnarCidVisible(snapshot, m->cid);
-	}
-	return false;
+	return cid_registry_may_hide(snapshot) &&
+		PgColumnarCidMarkCid(storageId, rowNumber, &cid) &&
+		!PgColumnarCidVisible(snapshot, cid);
 }
 
 /*
@@ -580,6 +593,7 @@ cid_registry_discard(SubTransactionId subid, uint64 storageId)
 	bool		bySubid = subid != InvalidSubTransactionId;
 	List	   *keptRows = NIL;
 	List	   *keptMarks = NIL;
+	List	   *keptBig = NIL;
 	ListCell   *lc;
 	MemoryContext old;
 
@@ -629,13 +643,17 @@ cid_registry_discard(SubTransactionId subid, uint64 storageId)
 			continue;
 		}
 		keptMarks = lappend(keptMarks, m);
+		if (m->n > CID_MARK_HASH_MAX)
+			keptBig = lappend(keptBig, m);
 		cid_note_max(m->cid);
 	}
 	list_free(CidRowRuns);
 	list_free(CidMarkSets);
+	list_free(CidBigMarkSets);
 	MemoryContextSwitchTo(old);
 	CidRowRuns = keptRows;
 	CidMarkSets = keptMarks;
+	CidBigMarkSets = keptBig;
 }
 
 /* a subtransaction aborted: its flushes are undone, so forget them */
@@ -706,6 +724,7 @@ PgColumnarCidRegistryReset(void)
 	CidMarkHash = NULL;
 	CidRowRuns = NIL;
 	CidMarkSets = NIL;
+	CidBigMarkSets = NIL;
 	CidAny = false;
 	CidMax = FirstCommandId;
 	CidWorkerLoaded = false;
@@ -1144,6 +1163,7 @@ cid_worker_load(void)
 			p = cid_get(p, m->offsets, payload);
 		}
 		CidMarkSets = lappend(CidMarkSets, m);
+		CidBigMarkSets = lappend(CidBigMarkSets, m);
 		cid_note_max(m->cid);
 	}
 	MemoryContextSwitchTo(old);
