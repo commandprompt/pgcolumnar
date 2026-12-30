@@ -245,6 +245,8 @@ check_text "max() of a column with no index over the same groups is still answer
 	"$(agg_node "max(v) FROM zc_small")" "Custom Scan (PgColumnarScan)"
 check_text "with index scans off, max() of an indexed column is answered from the metadata" \
 	"$(agg_node "max(id) FROM zc_small" "SET enable_indexscan=off; SET enable_indexonlyscan=off;")" "Custom Scan (PgColumnarScan)"
+check_text "and so it is with parallel workers allowed, where core keeps its path over the disabled index" \
+	"$(agg_node "max(id) FROM zc_small" "SET max_parallel_workers_per_gather=2; SET enable_indexscan=off; SET enable_indexonlyscan=off;")" "Custom Scan (PgColumnarScan)"
 
 # ---- correctness, which the cost model may not change ----------------------
 check_text "the correlated query returns the same rows either way" \
