@@ -96,24 +96,43 @@ check "four shell suites picking from one seed at once get four ports" \
 check_text "and each shell suite binds the port it was given" \
 	"$_rp_said" "bound bound bound bound"
 
-# Another process takes one of the first four ports: this part listens on it.
-_rp_pick_taken() {
-	local _p _i
-	_p="$(for _i in 1 2 3 4; do _rp_port "$(_rp_pick "$_rp_tmp/taken" 7)"; printf ' '; done)"
-	if [ ! -f "$_rp_tmp/taken.port" ]; then
-		set -- $_p
-		printf '%s\n' "$3" > "$_rp_tmp/taken.port"
-		python3 -c '
+# _rp_listen PORT NAME -> 0 once a process of this part's own listens on PORT, with the
+# port in NAME.port and its pid in NAME.pid. 1 when PORT cannot be bound: a real run may
+# have taken it since the pick, or probe it at this moment (#2685).
+_rp_listen() {
+	local _pid _i
+	rm -f "$_rp_tmp/$2.ready"
+	python3 -c '
 import socket, sys, time
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.bind(("127.0.0.1", int(sys.argv[1])))
 s.listen()
 open(sys.argv[2], "w").close()
 time.sleep(120)
-' "$3" "$_rp_tmp/taken.ready" > /dev/null 2>&1 &
-		printf '%s\n' "$!" > "$_rp_tmp/taken.pid"
-		for _i in $(seq 100); do [ -f "$_rp_tmp/taken.ready" ] && break; sleep 0.1; done
-	fi
+' "$1" "$_rp_tmp/$2.ready" > /dev/null 2>&1 &
+	_pid=$!
+	for _i in $(seq 100); do
+		if [ -f "$_rp_tmp/$2.ready" ]; then
+			printf '%s\n' "$1" > "$_rp_tmp/$2.port"
+			printf '%s\n' "$_pid" > "$_rp_tmp/$2.pid"
+			return 0
+		fi
+		kill -0 "$_pid" 2>/dev/null || return 1
+		sleep 0.1
+	done
+	kill "$_pid" 2>/dev/null
+	return 1
+}
+
+# Another process takes one of the first four ports: this part listens on it.
+_rp_pick_taken() {
+	local _p _i _try
+	for _try in $(seq 20); do
+		_p="$(for _i in 1 2 3 4; do _rp_port "$(_rp_pick "$_rp_tmp/taken" 7)"; printf ' '; done)"
+		[ ! -f "$_rp_tmp/taken.port" ] || break
+		set -- $_p
+		_rp_listen "$3" taken && break
+	done
 	printf '%s' "$_p"
 }
 _rp_four_that_bind _rp_pick_taken
@@ -125,6 +144,21 @@ check_text "a port that another process takes after the pick costs a round, and 
 _rp_pick_same() { printf '%s %s %s %s' $(cat "$_rp_tmp/taken.port" "$_rp_tmp/taken.port" "$_rp_tmp/taken.port" "$_rp_tmp/taken.port"); }
 _rp_four_that_bind _rp_pick_same
 check "one port handed out four times is reported at once, not tried again" "$_rp_rounds" "1"
+
+# A port that a process listens on, and that no reservation names: the second pick has a
+# directory of its own.
+for _rp_i in $(seq 20); do
+	_rp_listen "$(_rp_port "$(_rp_pick "$_rp_tmp/used1" 7)")" used && break
+done
+_rp_got="$(_rp_port "$(_rp_pick "$_rp_tmp/used2" 7)")"
+_rp_took="$(cat "$_rp_tmp/used.port" 2>/dev/null)"
+kill "$(cat "$_rp_tmp/used.pid" 2>/dev/null)" 2>/dev/null
+case "$_rp_took:$_rp_got" in
+	"$_rp_took:$_rp_took"|:*|*[!0-9:]*) _rp_got="$_rp_got, in use: ${_rp_took:-no port}" ;;
+	*) _rp_got="another port" ;;
+esac
+check_text "a pick skips a port that another process listens on, with no reservation to tell it" \
+	"$_rp_got" "another port"
 
 # (b) Another picker holds the lock, and reserves the port this pick would take
 # just before it lets go. The pick must wait for it, then skip that port.
@@ -200,6 +234,6 @@ check_text "a reservation an hour old whose picker still runs blocks the pick" \
 	"$(_rp_repick "$$" 3600)" "moved"
 
 rm -rf "$_rp_tmp"
-unset -f _rp_pick _rp_port _rp_bind_all _rp_repick _rp_pick_four _rp_four_that_bind _rp_pick_taken _rp_pick_same
+unset -f _rp_pick _rp_port _rp_bind_all _rp_repick _rp_pick_four _rp_four_that_bind _rp_pick_taken _rp_pick_same _rp_listen
 unset _rp_said _rp_rounds _rp_tmp _rp_lib _rp_i _rp_alone _rp_four _rp_first _rp_holder _rp_t0 _rp_got _rp_took \
 	_rp_pp _rp_now _rp_res _rp_owner _rp_then _rp_mt _rp_named _rp_dead

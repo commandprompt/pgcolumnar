@@ -565,6 +565,20 @@ def test_four_twin_runs_picking_one_slot_get_four_ports(tmp_path, expect):
                 "and each twin run binds the port it was given")
 
 
+def _listen_on_a_pick(other, pick):
+    """The socket `other` listens on pick()'s port. -> that port. A real run may have taken
+    it since the pick, or probe it at this moment (#2685), and then the next pick is tried."""
+    for _ in range(20):
+        port = pick()
+        try:
+            other.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        other.listen()
+        return port
+    return f"none of 20 picks could be bound, the last was {port}"
+
+
 def test_a_port_another_process_takes_after_the_pick_costs_a_round(tmp_path, expect, monkeypatch):
     """This test plays the other process: it listens on one of the first four ports."""
     import socket
@@ -573,11 +587,14 @@ def test_a_port_another_process_takes_after_the_pick_costs_a_round(tmp_path, exp
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
         given = []
 
-        def pick():
+        def four():
             given.append([pick_port(27, worker_id="gw0") for _ in range(4)])
-            if len(given) == 1:
-                other.bind(("127.0.0.1", given[0][2]))
-                other.listen()
+            return given[-1]
+
+        def pick():
+            if given:
+                return four()
+            _listen_on_a_pick(other, lambda: four()[2])
             return given[-1]
 
         ports, said, rounds = _four_that_bind(pick)
@@ -588,6 +605,19 @@ def test_a_port_another_process_takes_after_the_pick_costs_a_round(tmp_path, exp
         ports, said, rounds = _four_that_bind(lambda: same)
         expect.text(f"{len(set(ports))} port, {rounds} round", "1 port, 1 round",
                     "one port handed out four times is reported at once, not tried again")
+
+
+def test_a_pick_skips_a_port_that_another_process_listens_on(tmp_path, expect, monkeypatch):
+    """The second pick has a folder of its own, so no reservation tells it of the port."""
+    import socket
+    from pgc_cluster import pick_port
+    monkeypatch.setenv("PGC_PORT_RESERVE_DIR", str(tmp_path / "first"))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
+        used = _listen_on_a_pick(other, lambda: pick_port(27, worker_id="gw0"))
+        monkeypatch.setenv("PGC_PORT_RESERVE_DIR", str(tmp_path / "second"))
+        got = pick_port(27, worker_id="gw0")
+        expect.text("another port" if isinstance(used, int) and got != used else f"{got}, in use: {used}",
+                    "another port", "a pick skips a port that another process listens on, with no reservation to tell it")
 
 
 def test_a_pick_waits_for_a_picker_that_holds_the_lock(tmp_path, expect):
