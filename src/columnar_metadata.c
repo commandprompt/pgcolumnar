@@ -2882,7 +2882,9 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 	bool		haveReplace = false;
 	bool		writtenThisCommand = false;
 
-	delete_vector_lock_chunk_group(storageId, rm->groupNumber, 0);
+	/* no other transaction can see a group of our own, so none can write to it (#2694) */
+	if (!rm->ownGroup)
+		delete_vector_lock_chunk_group(storageId, rm->groupNumber, 0);
 
 	/*
 	 * Phase F3b conflict detection. Having taken the chunk-group advisory lock,
@@ -5792,6 +5794,7 @@ row_group_from_tuple(HeapTuple tuple, TupleDesc tupdesc, uint64 storageId)
 		heap_getattr(tuple, Anum_row_group_byte_length, tupdesc, &isnull));
 	rg->firstRowNumber = (uint64) DatumGetInt64(
 		heap_getattr(tuple, Anum_row_group_first_row_number, tupdesc, &isnull));
+	rg->own = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data));
 	return rg;
 }
 

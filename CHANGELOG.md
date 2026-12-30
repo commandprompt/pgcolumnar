@@ -909,6 +909,10 @@ true until the next version shipped.
   20,000 one-row `DELETE`s took 18.5 s and now take 3.2 s. 20,000 one-row `INSERT`s took
   7.7 s and now take 2.2 s. On a table with a projection, each such `INSERT` also kept
   2.3 MB until the end of the transaction. 400 of them held 935 MB, and now hold 6 MB.
+- One row can now be updated many times in one transaction without filling the lock table
+  (#2694). Each `UPDATE` kept a lock on the row group that the one before it wrote. With
+  the default settings, 16,000 of them failed with `out of shared memory` (53200). A row
+  group that the transaction wrote itself no longer needs that lock.
 - `INSERT` and `UPDATE` on a table with an `AFTER ... FOR EACH ROW` trigger no longer read
   the whole list of row groups again for each row (#2675). It happened when the trigger
   function runs no query of its own. An `INSERT` of 20,000 rows into 2,000 row groups took

@@ -483,6 +483,29 @@ def _block_undo(dsn, am):
     return got
 
 
+def _group_locks(dsn):
+    """-> the row-group locks (class 101) a transaction holds after 40 UPDATEs of one row,
+    after a DELETE over 5 groups it inserted itself, and after one over 5 older groups. No one
+    else can see a group that the transaction wrote, so it needs no lock (#2694)."""
+    got = []
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("CREATE TABLE ugs_gl (id int, v int) USING pgcolumnar")
+        conn.execute("SELECT pgcolumnar.set_options('ugs_gl', stripe_row_limit => 1000)")
+        conn.execute("INSERT INTO ugs_gl SELECT g, 0 FROM generate_series(1, 5000) g")
+        for sql in (["UPDATE ugs_gl SET v = v + 1 WHERE id = 7"] * 40,
+                    ["INSERT INTO ugs_gl SELECT g, 1 FROM generate_series(10001, 13000) g", "SAVEPOINT s",
+                     "INSERT INTO ugs_gl SELECT g, 1 FROM generate_series(13001, 15000) g", "RELEASE s",
+                     "DELETE FROM ugs_gl WHERE id > 10000"],
+                    ["DELETE FROM ugs_gl WHERE id % 1000 = 500 AND id <= 5000"]):
+            with conn.transaction():
+                for s in sql:
+                    conn.execute(s)
+                got.append(conn.execute("SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() "
+                                        "AND locktype = 'advisory' AND objsubid = 101").fetchone()[0])
+        conn.execute("DROP TABLE ugs_gl")
+    return got
+
+
 def _own_function(dsn, am):
     """The UPDATE meets row 1 first. Its function deletes rows that the UPDATE comes to
     later. -> what the UPDATE gives after each of the two DELETEs."""
@@ -583,6 +606,7 @@ def ugs(pgc_cluster):
     r["own function"] = {am: _own_function(dsn, am) for am in ("heap", "pgcolumnar")}
     r["block 100"], r["block 400"] = _block_steps(dsn, 100), _block_steps(dsn, 400)
     r["block contexts"] = _block_contexts(dsn)
+    r["group locks"] = _group_locks(dsn)
     r["block undo"] = {am: _block_undo(dsn, am) for am in ("heap", "pgcolumnar")}
     r["block rows"] = {am: _block_rows(dsn, am) for am in ("heap", "pgcolumnar")}
     r["crashes"] = _logcount(pgc_cluster, "terminated by signal") - crashes
@@ -818,3 +842,18 @@ def test_a_failed_block_gives_back_the_rows_heap(ugs, expect):
 def test_a_failed_block_gives_back_the_rows(ugs, expect):
     expect.num(ugs["block undo"]["pgcolumnar"], 700,
                "a block that commits inside one that fails gives back every row its DELETEs took")
+
+
+def test_updates_of_one_row_hold_one_group_lock(ugs, expect):
+    expect.num(ugs["group locks"][0], 1,
+               "after 40 UPDATEs of one row in a transaction, the transaction holds one row-group lock, for the group that was there before")
+
+
+def test_own_row_groups_need_no_lock(ugs, expect):
+    expect.num(ugs["group locks"][1], 0,
+               "a DELETE over 5 row groups that the same transaction inserted, in a savepoint too, holds no row-group lock")
+
+
+def test_older_row_groups_are_locked(ugs, expect):
+    expect.num(ugs["group locks"][2], 5,
+               "control: a DELETE over 5 row groups of an earlier transaction holds 5 row-group locks")

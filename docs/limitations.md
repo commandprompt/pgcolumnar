@@ -1196,7 +1196,8 @@ locks many rows, or many versions of one row, can need a higher
 `max_locks_per_transaction`.
 
 A `DELETE` or `UPDATE` also takes one lock for each row group in which it changes a
-row. `pgcolumnar.compact_rewrite` takes two for each row group it rewrites. A table
+row. It takes none for a row group that the same transaction wrote.
+`pgcolumnar.compact_rewrite` takes two for each row group it rewrites. A table
 filled by many small `INSERT` statements can have tens of thousands of row groups. With
 the default settings, `compact_rewrite` failed at 12,000 row groups and a `DELETE` at
 24,000, with `out of shared memory` (53200). The table is unchanged. To avoid this, use

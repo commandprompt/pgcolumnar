@@ -498,6 +498,25 @@ block_undo() {	# block_undo AM -> the rows an index read sees after the outer bl
 check "heap control: a block that commits inside one that fails gives back every row its DELETEs took" "$(block_undo heap)" "700"
 check "a block that commits inside one that fails gives back every row its DELETEs took" "$(block_undo pgcolumnar)" "700"
 
+# ---- the lock of each row group a transaction marks rows in (#2694) ---------------------
+# It keeps two writers of one group apart until the first one ends. No one else can see a
+# group that this transaction wrote, so it needs none. It took one for each UPDATE of the
+# same row, and 16,000 of them ran out of shared memory.
+group_locks() {	# group_locks SQL -> the row-group locks (class 101) this transaction holds after SQL
+	q "BEGIN; $1; SELECT 'got ' || count(*) FROM pg_locks
+		WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 101; COMMIT;" | sed -n 's/^got //p'
+}
+psql_run "CREATE TABLE ugs_gl (id int, v int) USING pgcolumnar;
+	SELECT pgcolumnar.set_options('ugs_gl', stripe_row_limit => 1000);
+	INSERT INTO ugs_gl SELECT g, 0 FROM generate_series(1, 5000) g;" >/dev/null
+check "after 40 UPDATEs of one row in a transaction, the transaction holds one row-group lock, for the group that was there before" \
+	"$(group_locks "DO \$\$ BEGIN FOR i IN 1..40 LOOP UPDATE ugs_gl SET v = v + 1 WHERE id = 7; END LOOP; END \$\$")" "1"
+check "a DELETE over 5 row groups that the same transaction inserted, in a savepoint too, holds no row-group lock" \
+	"$(group_locks "INSERT INTO ugs_gl SELECT g, 1 FROM generate_series(10001, 13000) g; SAVEPOINT s;
+		INSERT INTO ugs_gl SELECT g, 1 FROM generate_series(13001, 15000) g; RELEASE s; DELETE FROM ugs_gl WHERE id > 10000")" "0"
+check "control: a DELETE over 5 row groups of an earlier transaction holds 5 row-group locks" \
+	"$(group_locks "DELETE FROM ugs_gl WHERE id % 1000 = 500 AND id <= 5000")" "5"
+
 check "no backend terminated by signal during the scenarios" \
 	"$(( $(logcount 'terminated by signal') - crashes_before ))" "0"
 
