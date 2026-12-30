@@ -22,7 +22,8 @@
 
 #include "columnar.h"
 
-extern void PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber);
+extern void PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber, List **freed);
+extern void PgColumnarRecordFreedRanges(uint64 storageId, List *freed);
 
 extern void PgColumnarLockChunkGroup(uint64 storageId, uint64 groupNumber);
 extern bool PgColumnarConditionalLockChunkGroup(uint64 storageId, uint64 groupNumber);

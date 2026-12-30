@@ -1027,139 +1027,152 @@ insert_free_space_row(Relation rel, TupleDesc td, uint64 storageId,
 	heap_freetuple(tuple);
 }
 
-/*
- * record_free_space
- *		Record a freed data range for later reuse (Phase F physical reclaim). The
- *		range is stored as its page-aligned footprint (the group's data rounded up
- *		to a whole page), so free ranges tile the file page-aligned and a split
- *		remnant or a coalesced union stays page-aligned.
- *
- *		When pgcolumnar.reclaim_coalesce is on, the new range is merged with any
- *		immediately adjacent existing free range (left neighbor ending at this
- *		offset, or right neighbor starting at this range's end) before insertion,
- *		so a later request larger than either neighbor can still be satisfied from
- *		contiguous free space. The merged freeing xid is the newest of the merged
- *		ranges, so reuse stays gated until every component is behind the horizon.
- */
-static void
-record_free_space(uint64 storageId, uint64 fileOffset, uint64 byteLength)
+/* one freed data range, as record_free_ranges sorts and joins them */
+typedef struct FreedRange
 {
-	Relation	rel = open_columnar_table("free_space", RowExclusiveLock);
-	TupleDesc	td = RelationGetDescr(rel);
-	uint64		off = fileOffset;
-	uint64		len = COLUMNAR_PAGE_ROUND_UP(byteLength);
-	uint64		origOff = off;
-	uint64		origEnd = off + len;
-	FullTransactionId freedXid = GetCurrentFullTransactionId();
+	uint64		off;
+	uint64		len;			/* whole pages */
+	ItemPointerData tid;		/* its free_space row, or invalid if it has none yet */
+} FreedRange;
 
-	if (pgcolumnar_reclaim_coalesce)
+static int
+freed_range_cmp(const void *a, const void *b)
+{
+	uint64		l = ((const FreedRange *) a)->off;
+	uint64		r = ((const FreedRange *) b)->off;
+
+	return l < r ? -1 : l > r;
+}
+
+/*
+ * PgColumnarRecordFreedRanges
+ *		Record the data ranges of retired row groups for later reuse (Phase F
+ *		physical reclaim), and free the list. PgColumnarRetireGroup collected them.
+ *
+ *		A range is stored as its page-aligned footprint (the group's data rounded
+ *		up to a whole page), so free ranges tile the file page-aligned and a split
+ *		remnant or a joined range stays page-aligned.
+ *
+ *		When pgcolumnar.reclaim_coalesce is on, ranges that touch are joined, so a
+ *		later request larger than each can still be met from contiguous space. This
+ *		transaction's earlier free_space rows take part. Ranges that another
+ *		transaction freed do not: the joined range would need the newest freeing
+ *		xid, because reuse waits until every part is behind the horizon, and that
+ *		would delay space that is reusable already.
+ *
+ *		A command calls this once, after it has retired its last group. Recording
+ *		one range at a time deleted and inserted the joined row again for every
+ *		group, and each search for a neighbour then read all those dead versions
+ *		(#2665). A writer may allocate space in between. It would not take these
+ *		ranges anyway, because this transaction has not ended yet.
+ */
+void
+PgColumnarRecordFreedRanges(uint64 storageId, List *freed)
+{
+	Relation	rel;
+	TupleDesc	td;
+	FullTransactionId freedXid;
+	FreedRange *r;
+	int			n = 0;
+	int			cap = list_length(freed);
+	int			i;
+	int			j;
+	ListCell   *lc;
+
+	if (freed == NIL)
+		return;
+
+	rel = open_columnar_table("free_space", RowExclusiveLock);
+	td = RelationGetDescr(rel);
+	freedXid = GetCurrentFullTransactionId();
+	r = MemoryContextAllocHuge(CurrentMemoryContext, sizeof(FreedRange) * cap);
+	foreach(lc, freed)
+		r[n++] = *(FreedRange *) lfirst(lc);
+
+	if (!pgcolumnar_reclaim_coalesce)
+	{
+		for (i = 0; i < n; i++)
+			insert_free_space_row(rel, td, storageId, r[i].off, r[i].len, freedXid);
+	}
+	else
 	{
 		Snapshot	snap = RegisterSnapshot(GetLatestSnapshot());
+		FullTransactionId next = ReadNextFullTransactionId();
+		Oid			fsIdx = pgcolumnar_scan_index_oid(rel, "free_space_pkey");
 		ScanKeyData key[1];
 		SysScanDesc scan;
 		HeapTuple	tuple;
-		ItemPointerData mergeTids[2];
-		int			nMerge = 0;
-		FullTransactionId next = ReadNextFullTransactionId();
+		int			nJoined = 0;
 
-		Oid			fsIdx = pgcolumnar_scan_index_oid(rel, "free_space_pkey");
-
+		/* storage_id leads free_space_pkey, so this is a prefix probe (#1207) */
 		ScanKeyInit(&key[0], Anum_free_space_storage_id, BTEqualStrategyNumber,
 					F_INT8EQ, Int64GetDatum((int64) storageId));
-		/*
-		 * storage_id leads free_space_pkey (storage_id, file_offset), so the
-		 * one key here is a prefix probe. The loop is order-independent: it
-		 * tests adjacency against the ORIGINAL range bounds, not against the
-		 * accumulating ones, and takes Min() of the offsets, so reading the
-		 * rows in index order rather than heap order cannot change which
-		 * neighbours merge (#1207).
-		 *
-		 * WHAT THAT ARGUMENT RESTS ON, said out loud because it is not
-		 * self-evident (@OffgridwithJD, #1213 review). Order-independence needs
-		 * `nMerge < 2` below to be a cap that never binds, and it never binds
-		 * only because there is AT MOST one left neighbour and one right
-		 * neighbour. With three matches `len` would absorb all three while only
-		 * two rows were deleted, leaving a double-counted extent. The invariant
-		 * that makes three impossible -- file_offset unique, no overlap -- is
-		 * enforced by PgColumnarCheckFreeSpaceNoOverlap, which is ASSERT-ONLY.
-		 * So the cap's safety and that checker are one argument, not two
-		 * independent ones, and a release build carries the invariant without
-		 * checking it. The invariant does hold; it is the independence that
-		 * does not.
-		 */
 		scan = systable_beginscan(rel, fsIdx, OidIsValid(fsIdx), snap, 1, key);
 		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 		{
 			bool		isnull;
-			uint64		noff = (uint64) DatumGetInt64(
-				heap_getattr(tuple, Anum_free_space_file_offset, td, &isnull));
-			uint64		nlen = (uint64) DatumGetInt64(
-				heap_getattr(tuple, Anum_free_space_byte_length, td, &isnull));
-			FullTransactionId nxid = free_space_freed_xid(tuple, td, next);
 
-			/*
-			 * Only coalesce ranges freed by THIS transaction (same freed_xid).
-			 * Merging a fresh free with an older, already-reusable neighbor would
-			 * force the union to the newer xid (required for safety: reuse must
-			 * wait until every merged component is behind the horizon), which would
-			 * delay reuse of space that was reusable a moment ago -- a net loss.
-			 * Same-xid coalescing still merges the many groups one maintenance
-			 * operation retires together, which is the fragmentation case that
-			 * matters, without poisoning older reusable ranges.
-			 *
-			 * Adjacency is tested against the ORIGINAL range bounds. The file is
-			 * already maximally coalesced before this insert, so there is at most
-			 * one left neighbor (ends at origOff) and one right neighbor (starts
-			 * at origEnd); testing against the accumulating bounds would be wrong.
-			 */
-			if (FullTransactionIdEquals(nxid, freedXid) && (noff + nlen == origOff || noff == origEnd))
-			{
-				off = Min(off, noff);
-				len += nlen;
-				if (nMerge < 2)
-					mergeTids[nMerge++] = tuple->t_self;
-			}
+			if (!FullTransactionIdEquals(free_space_freed_xid(tuple, td, next), freedXid))
+				continue;
+			if (n == cap)
+				r = repalloc_huge(r, sizeof(FreedRange) * (cap *= 2));
+			r[n].off = (uint64) DatumGetInt64(
+				heap_getattr(tuple, Anum_free_space_file_offset, td, &isnull));
+			r[n].len = (uint64) DatumGetInt64(
+				heap_getattr(tuple, Anum_free_space_byte_length, td, &isnull));
+			r[n++].tid = tuple->t_self;
 		}
 		systable_endscan(scan);
 
-		if (nMerge > 0)
+		/*
+		 * Join each run of ranges that touch into its first. A row that touches
+		 * nothing stays as it is; the rows of a longer run go.
+		 */
+		qsort(r, n, sizeof(FreedRange), freed_range_cmp);
+		for (i = 0; i < n; i = j)
 		{
-			int			i;
+			FreedRange	run = r[i];
 
-			for (i = 0; i < nMerge; i++)
-				CatalogTupleDelete(rel, &mergeTids[i]);
-			/* make the deletes visible before inserting the merged row so the
-			 * unique (storage_id, file_offset) key cannot collide with a just-
-			 * deleted neighbor, and so a later record in this command sees it */
-			CommandCounterIncrement();
+			for (j = i + 1; j < n && r[j].off == run.off + run.len; j++)
+				run.len += r[j].len;
+			if (j == i + 1 && ItemPointerIsValid(&run.tid))
+				continue;
+			for (; i < j; i++)
+				if (ItemPointerIsValid(&r[i].tid))
+					CatalogTupleDelete(rel, &r[i].tid);
+			r[nJoined++] = run;
 		}
+
+		/* a unique check passes over rows that its own transaction has deleted */
+		for (i = 0; i < nJoined; i++)
+			insert_free_space_row(rel, td, storageId, r[i].off, r[i].len, freedXid);
 		UnregisterSnapshot(snap);
+
+		/*
+		 * LOAD-BEARING FOR #84 IN THE DEFAULT CONFIGURATION, not an optimisation
+		 * detail (#1194). It makes the new rows visible to the next scan within
+		 * the same command, which is the same visibility the #84 fix provides in
+		 * PgColumnarAllocateFreeSpace -- so with coalescing on, this increment
+		 * masks #84 entirely.
+		 *
+		 * Measured on PG17. Remove BOTH increments and the SHIPPED configuration
+		 * breaks; the regression guard reaches the defect only because it sets
+		 * reclaim_coalesce off:
+		 *
+		 *     #84 fix removed, this one kept      12 passed + 0 failed  (masked)
+		 *     both removed, coalescing default     8 passed + 4 failed
+		 *       ERROR: tuple already updated by self
+		 *
+		 * So deleting this line is safe only while the #84 fix is present, and
+		 * nothing in the tree would catch it being deleted together with that fix.
+		 * test/native_reclaim_cycles.sh guards #84 with coalescing OFF, which is a
+		 * configuration no production cluster uses.
+		 */
+		CommandCounterIncrement();
 	}
 
-	insert_free_space_row(rel, td, storageId, off, len, freedXid);
-
-	/*
-	 * LOAD-BEARING FOR #84 IN THE DEFAULT CONFIGURATION, not an optimisation
-	 * detail (#1194). It makes the new free_space row visible to the next scan
-	 * within the same command, which is the same visibility the #84 fix provides
-	 * in PgColumnarAllocateFreeSpace -- so with coalescing on, this increment
-	 * masks #84 entirely.
-	 *
-	 * Measured on PG17. Remove BOTH increments and the SHIPPED configuration
-	 * breaks; the regression guard reaches the defect only because it sets
-	 * reclaim_coalesce off:
-	 *
-	 *     #84 fix removed, this one kept      12 passed + 0 failed  (masked)
-	 *     both removed, coalescing default     8 passed + 4 failed
-	 *       ERROR: tuple already updated by self
-	 *
-	 * So deleting this line is safe only while the #84 fix is present, and
-	 * nothing in the tree would catch it being deleted together with that fix.
-	 * test/native_reclaim_cycles.sh guards #84 with coalescing OFF, which is a
-	 * configuration no production cluster uses.
-	 */
-	if (pgcolumnar_reclaim_coalesce)
-		CommandCounterIncrement();
+	pfree(r);
+	list_free_deep(freed);
 	table_close(rel, RowExclusiveLock);
 }
 
@@ -1198,13 +1211,15 @@ PgColumnarRecordRetention(uint64 storageId, uint64 groupNumber, uint64 deletedCo
  *		Drop all catalog rows for one row group (row_group, column_chunk,
  *		zone_map, bloom, delete_vector) in the current transaction (Phase F3a). The
  *		storage row is left intact. Heap MVCC on these deletes keeps the group
- *		readable to older snapshots. The group's data byte range is recorded in
- *		free_space so a later reservation can reuse it once the oldest-xmin horizon
- *		passes this transaction (physical reclaim); the blocks are not freed here.
+ *		readable to older snapshots. The group's data byte range is added to *freed,
+ *		and the caller passes that list to PgColumnarRecordFreedRanges after its last
+ *		group. A later reservation can then reuse the range once the oldest-xmin
+ *		horizon passes this transaction (physical reclaim); the blocks are not freed
+ *		here.
  *		The caller must have verified the group is fully deleted as-of oldestXmin.
  */
 void
-PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber)
+PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber, List **freed)
 {
 	uint64		fileOffset = 0;
 	uint64		byteLength = 0;
@@ -1255,8 +1270,15 @@ PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber)
 	 */
 	PgColumnarExtentMarkRecompute(storageId);
 
+	/* the caller records the ranges of all its groups at once (#2665) */
 	if (haveRange && byteLength > 0)
-		record_free_space(storageId, fileOffset, byteLength);
+	{
+		FreedRange *range = palloc0(sizeof(FreedRange));
+
+		range->off = fileOffset;
+		range->len = COLUMNAR_PAGE_ROUND_UP(byteLength);
+		*freed = lappend(*freed, range);
+	}
 }
 
 /*
@@ -1791,13 +1813,15 @@ PgColumnarRetireFullyDeletedGroups(Relation rel)
 	TransactionId oldestXmin = PgColumnarOldestXmin(rel);
 	List	   *groups = PgColumnarComputeFullyDeletedGroups(storageId, oldestXmin);
 	ListCell   *lc;
+	List	   *freed = NIL;
 	int64		retired = 0;
 
 	foreach(lc, groups)
 	{
-		PgColumnarRetireGroup(storageId, *(uint64 *) lfirst(lc));
+		PgColumnarRetireGroup(storageId, *(uint64 *) lfirst(lc), &freed);
 		retired++;
 	}
+	PgColumnarRecordFreedRanges(storageId, freed);
 	return retired;
 }
 

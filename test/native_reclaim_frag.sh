@@ -154,4 +154,33 @@ check "the horizon report names a session that holds a snapshot" \
 [ -n "$holder_pid" ] && q "SELECT pg_terminate_backend($holder_pid);" >/dev/null
 wait "$holder_job" 2>/dev/null
 
+# ONE COMMAND RECORDS ITS RANGES ONCE (#2665). Each retired group used to delete and
+# insert the joined free_space row again, and each search for a neighbour then read all
+# those dead versions, so the time grew with the square of the number of groups. The
+# rows written are counted, not the time. compact_rewrite rewrites the groups that hold
+# a deleted row. A table of N groups of 4 rows, and one DELETE for each WHERE given:
+rewrite() {	# rewrite MODE N WHERE... -> per step "groups/rows written/ranges", then gaps, rows
+	local mode="$1" n="$2" w sql=""
+	shift 2
+	for w in "$@"; do
+		sql+="DELETE FROM n WHERE $w;
+SELECT pg_stat_get_xact_tuples_inserted('pgcolumnar.free_space'::regclass) AS was \\gset
+SELECT pgcolumnar.compact_rewrite('n') AS done \\gset
+SELECT :done || '/' || pg_stat_get_xact_tuples_inserted('pgcolumnar.free_space'::regclass) - :was
+       || '/' || count(*) FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('n');
+"
+	done
+	psql_run "DROP TABLE IF EXISTS n; CREATE TABLE n (id int, v int) USING pgcolumnar WITH (autovacuum_enabled = false);" >/dev/null 2>&1
+	psql_run "DO \$\$ BEGIN FOR i IN 0..$n - 1 LOOP INSERT INTO n SELECT i * 4 + k, k FROM generate_series(1, 4) k; END LOOP; END \$\$;" >/dev/null 2>&1
+	PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt \
+		<<<"SET pgcolumnar.reclaim_coalesce = $mode; BEGIN; $sql COMMIT;" 2>&1 | tr '\n' ' '
+	echo "$(gaps), $(q "SELECT count(*) || ' rows' FROM n;")"
+}
+check "compact_rewrite of many row groups writes their joined range once" \
+	"$(rewrite on 600 "id % 4 = 0")" "600/1/1 0 gaps of 0 bytes, 1800 rows"
+check "it joins its ranges with those that the same transaction freed before, on both sides" \
+	"$(rewrite on 300 "id % 8 = 0" "id % 8 = 4")" "150/150/150 150/1/1 0 gaps of 0 bytes, 900 rows"
+check "coalesce off: compact_rewrite records a range for each row group" \
+	"$(rewrite off 300 "id % 8 = 0" "id % 8 = 4")" "150/150/150 150/150/300 0 gaps of 0 bytes, 900 rows"
+
 pgc_summary
