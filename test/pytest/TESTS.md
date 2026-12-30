@@ -21401,7 +21401,7 @@ Two more arms come from jdatcmd's review of #2662. They hold what that forgettin
 
 ## 474. test_dead_index_entries.py: an index entry of a row that is dead to every transaction is marked
 
-The twin of `test/dead_index_entries.sh`, with the same 27 check names (#2645, #2647). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
+The twin of `test/dead_index_entries.sh`, with the same 29 check names (#2645, #2647, #2668). Each `UPDATE` leaves an index entry for the old version of the row. Heap marks the entry when a scan finds the version dead to everyone, and later scans skip it. Columnar never did, so a lookup of a key read the catalog for every old version of its row.
 
 The first arm updates one row in 800 transactions and compares the buffers of a lookup of its key with those of another key. nbtree removes marked entries from the page for good, so the other arms hold the ways in which that could lose a row. A repeatable read snapshot that is older than the updates looks for the first version. A `DELETE` looks for its own row and rolls back. One session looks for a row that another has inserted and not committed. The removal's WAL record must carry a conflict horizon as new as the newest version it removes, or a standby query with an older snapshot could lose the row. This is read from `pg_waldump`: on a real standby, the catalog's own pruning writes conflict records that hide a missing one. Two arms hold the cost of the marks that a session keeps for each row group. One goes through 20 groups in turn, more than a session keeps. Main reads 8,537 buffers there, and a session that replaces marks freely 17,538.
 
@@ -21410,6 +21410,8 @@ Two arms come from OffgridwithJD's review of #2646. A `SERIALIZABLE` lookup of a
 In the last arms one transaction updates its own row (#2647). The old versions are not dead to others, so no entry is marked. The transaction knows its own delete marks, and answers from memory. Main reads 1,238 buffers after 300 updates, and the fix 10. Two arms hold what that answer must not break. A cursor opened before the updates sees the first version. After `ROLLBACK TO SAVEPOINT`, the versions that the undone updates replaced are found again.
 
 One more arm comes from OffgridwithJD's review of #2655. In the transaction that created a table, `TRUNCATE` empties it in place, and columnar starts its row numbers again at 1. The marks of the old rows then answered for the new rows. The index missed them, and a duplicate of a primary key was accepted.
+
+The last arm drops and creates the extension, which starts the storage ids again (#2668). The new table gets the id of the dropped one. The session still had delete marks for that id. It called another transaction's uncommitted rows dead, and their index entries were lost for good. The arm needs a database of its own. Its control on heap drops and creates the table.
 
 Another session's snapshot, such as the one autovacuum's `ANALYZE` holds, delays the marks. So the two arms that need a mark ask again, for a limited time.
 
@@ -21432,6 +21434,7 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | hide a row from every snapshot once it is marked | the cursor |
 | keep the marks of an aborted subtransaction | the rollback to a savepoint |
 | keep the marks over an in-place `TRUNCATE` | the new rows after `TRUNCATE` |
+| keep a group's marks by storage id alone | the storage id that came back |
 
 ### Every test
 
@@ -21463,4 +21466,6 @@ Removal proof, on PG 18, with the same names red in both harnesses:
 | `test_heap_cursor_older_than_own_updates` | heap control: a cursor opened before a transaction updated the row still finds the first version through the index |
 | `test_heap_own_updates_rolled_back` | heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index |
 | `test_heap_new_rows_after_truncate_in_place` | heap control: after a TRUNCATE in the transaction that created a table, its new rows are found through the index and a duplicate key is refused |
+| `test_a_storage_id_that_came_back` | rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id |
+| `test_heap_a_table_made_again` | heap control: rows that a session looked for before their commit are found after it, in a table that has a dropped table's storage id |
 | `test_dead_index_entries_no_crash` | no backend was terminated by a signal |

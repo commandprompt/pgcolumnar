@@ -37,6 +37,7 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 - List every kind of snapshot that reaches the code: MVCC, `SnapshotSelf`, `SnapshotAny`, dirty and non-vacuumable. The planner uses a non-vacuumable one to look up the end of an index.
 - Test that the cache is not stale. In one statement, change the rows and read again. Then roll the change back and read once more.
 - `TRUNCATE` in the transaction that created the table reuses its storage id and row numbers. A memory of rows or delete marks must be dropped there. In #2655 it was not: index reads missed new rows, and a duplicate primary key was accepted.
+- `DROP EXTENSION` and `CREATE EXTENSION` start the storage ids again, so a new table can get the id of a dropped one. A memory that lasts longer than the transaction needs the table's file in its key. Without it, a new table lost index entries for good (#2668).
 - Remove each part of the cache's key as a mutant. If no test fails, that part is untested or not needed.
 
 ## Testing a speed fix
@@ -46,6 +47,7 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 - Never assert on a time rounded to milliseconds. Queries became fast enough to read 0, and CI went red (#2612).
 - Look at what is left behind. After the statement and before the commit, read the shared state, such as `pgcolumnar.row_lock_mark_usage()`. Then time the next statement, and one in another session. In #2626 every row was right, but the next `DELETE` took 9.8 s instead of 6 ms.
 - Time a fix that reads more versions at 1, 500, 2,000 and 4,000 changes in one transaction. One lookup hides the growth (#2615).
+- Check a plan with the default settings too. A check that turned parallel workers off hid a plan that read the whole table (#2663).
 - When a mutant survives and the counters do not change either, that code does nothing useful. Ask what harm it can do.
 - When a review finds a fault, run its new test on the faulty version. The first test for #2626 passed there, because a later flush cleaned up.
 - Try the same steps on main too. It can have an older form of the fault, as it did for #2626.
