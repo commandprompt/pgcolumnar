@@ -92,6 +92,17 @@ def _rows(dsn, sql, sep="|"):
     return "\n".join(sep.join("" if v is None else str(v) for v in row) for row in rows)
 
 
+def _rows_or_state(dsn, sql):
+    """-> single-cell result text, or 'error <SQLSTATE>' when the query fails."""
+    _wait_up(dsn)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            row = conn.execute(sql).fetchone()
+            return "" if row is None or row[0] is None else str(row[0])
+    except psycopg.Error as exc:
+        return f"error {exc.sqlstate}"
+
+
 def _explain(dsn, where, table="ev"):
     return _rows(dsn, f"EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
                       f"SELECT count(*) FROM {table} WHERE {where}")
@@ -224,6 +235,66 @@ def ppart(pgc_cluster, server_dir):
         r["volatile keeps"] = _rows(dsn, "SELECT count(*) FROM ev "
                                          "WHERE (dt = DATE '2026-01-02' OR vol_odd()) AND dt = DATE '2026-01-02'")
         r["stable"] = _pruned_for(dsn, "dt = (DATE '2026-01-02' + 0)")
+
+        # ---- partition pruning skips SubPlans and non-leakproof quals (#2625)
+        try:
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute("CREATE SEQUENCE pq_subplan_seq")
+                conn.execute("SELECT setval('pq_subplan_seq', 1, false)")
+        except psycopg.Error as exc:
+            r["pq subplan setup"] = query_error(_message(exc))
+        sub_where = ("EXISTS (SELECT 1 FROM (VALUES ('eu')) v(r) "
+                     "WHERE v.r = {alias}.region AND nextval('pq_subplan_seq') = 1)")
+        r["subplan fdw"] = _rows_or_state(
+            dsn,
+            f"SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') "
+            f"FROM ev WHERE {sub_where.format(alias='ev')}",
+        )
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SELECT setval('pq_subplan_seq', 1, false)")
+        r["subplan oracle"] = _rows_or_state(
+            dsn,
+            f"SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') "
+            f"FROM pgcolumnar.read_parquet('{root}', hive_partitioning => true) "
+            f"AS t(id int, v text, dt date, region text) "
+            f"WHERE {sub_where.format(alias='t')}",
+        )
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SELECT setval('pq_subplan_seq', 1, false)")
+        r["subplan pruned"] = _pruned_for(dsn, sub_where.format(alias="ev"))
+
+        r["cast rows"] = _rows_or_state(
+            dsn,
+            "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') "
+            "FROM ev WHERE id % 2 = 9 AND region::int = 42",
+        )
+        r["cast pruned"] = _pruned_for(dsn, "id % 2 = 9 AND region::int = 42")
+        r["div0 rows"] = _rows_or_state(
+            dsn,
+            "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') "
+            "FROM ev WHERE id % 2 = 9 AND 10 / (CASE WHEN region = 'eu' THEN 0 ELSE 1 END) > 0",
+        )
+        r["case guc rows"] = _rows_or_state(
+            dsn,
+            "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') "
+            "FROM ev WHERE id % 2 = 9 AND CASE WHEN region = 'eu' "
+            "THEN current_setting('pgcolumnar.no_such_guc') = 'x' ELSE true END",
+        )
+        r["current user pruned"] = _pruned_for(dsn, "region = CURRENT_USER")
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SET plan_cache_mode = force_generic_plan")
+            conn.execute("PREPARE pq_part_p(text) AS SELECT count(*) FROM ev WHERE region = $1")
+            plan_rows = conn.execute(
+                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE pq_part_p('eu')"
+            ).fetchall()
+            plan = "\n".join(row[0] for row in plan_rows)
+            if _counter(plan, "Files") is None:
+                r["param pruned"] = "no reading (no Files line)"
+            else:
+                r["param pruned"] = _counter(plan, "Files Pruned") or "0"
+            r["param rows"] = str(conn.execute("EXECUTE pq_part_p('eu')").fetchone()[0])
+            conn.execute("DEALLOCATE pq_part_p")
+            conn.execute("RESET plan_cache_mode")
 
         # ---- a tree that does not match the declaration fails loudly
         loose = root / "dt=2026-01-03"
@@ -528,3 +599,41 @@ def test_the_backend_survives_the_malformed_partition_values(request, expect):
         return
     r = request.getfixturevalue("ppart")
     expect.text(r["survived values"], "1", "backend survived the malformed partition values")
+
+
+def test_a_correlated_volatile_subplan_is_not_compiled_for_parquet_partition_pruning(request, expect):
+    if expect.require_module("pyarrow.parquet", name="pyarrow not available; partition suite needs it") is None:
+        return
+    r = request.getfixturevalue("ppart")
+    expect.text(r["subplan fdw"], "0",
+                "partition qual: correlated volatile SubPlan returns id 0 (#2625)")
+    expect.text(r["subplan fdw"], r["subplan oracle"],
+                "partition qual: correlated volatile SubPlan matches read_parquet (same oracle) (#2625)")
+    expect.text(r["subplan pruned"], "0",
+                "partition qual: correlated volatile SubPlan prunes no file (#2625)")
+
+
+def test_guarded_non_leakproof_parquet_partition_quals_do_not_error_during_pruning(request, expect):
+    if expect.require_module("pyarrow.parquet", name="pyarrow not available; partition suite needs it") is None:
+        return
+    r = request.getfixturevalue("ppart")
+    expect.text(r["cast rows"], "none",
+                "partition qual: guarded non-leakproof text::int cast returns no rows without error (#2625)")
+    expect.text(r["cast pruned"], "0",
+                "partition qual: guarded non-leakproof text::int cast prunes no file (#2625)")
+    expect.text(r["div0 rows"], "none",
+                "partition qual: guarded division by zero on partition value returns no rows without error (#2625)")
+    expect.text(r["case guc rows"], "none",
+                "partition qual: guarded CASE with non-leakproof current_setting returns no rows without error (#2625)")
+
+
+def test_sqlvaluefunction_and_generic_plan_param_still_parquet_partition_prune(request, expect):
+    if expect.require_module("pyarrow.parquet", name="pyarrow not available; partition suite needs it") is None:
+        return
+    r = request.getfixturevalue("ppart")
+    expect.text(r["current user pruned"], "4",
+                "partition qual: control: SQLValueFunction CURRENT_USER still prunes all four files (#2625)")
+    expect.text(r["param pruned"], "2",
+                "partition qual: control: generic-plan bound parameter still prunes two files (#2625)")
+    expect.text(r["param rows"], "2000",
+                "partition qual: control: generic-plan bound parameter returns 2000 rows (#2625)")

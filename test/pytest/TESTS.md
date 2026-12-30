@@ -14252,6 +14252,9 @@ Every test makes one check under the shell's name, on a private database. The wr
 | `test_a_byte_invalid_in_the_server_encoding_is_rejected` | a byte invalid in the server encoding is rejected |
 | `test_the_encoded_tree_reads_again_once_both_are_gone` | the tree reads again once both are gone |
 | `test_the_backend_survives_the_malformed_partition_values` | backend survived the malformed partition values |
+| `test_a_correlated_volatile_subplan_is_not_compiled_for_parquet_partition_pruning` | #2625: a correlated `EXISTS` with `nextval()` over `ev.region` returns id 0 (matching `read_parquet`) and prunes no file, rather than running the `SubPlan` twice and returning no rows |
+| `test_guarded_non_leakproof_parquet_partition_quals_do_not_error_during_pruning` | #2625: `id % 2 = 9` combined with `region::int = 42`, `10 / CASE ...`, or `CASE WHEN region = 'eu' THEN current_setting('pgcolumnar.no_such_guc') = 'x' ELSE true END` returns no rows with no error and prunes no file |
+| `test_sqlvaluefunction_and_generic_plan_param_still_parquet_partition_prune` | #2625's controls: `region = CURRENT_USER` (`SQLValueFunction`) still prunes all four files, and a `force_generic_plan` prepared statement `region = $1` still prunes two files and returns 2000 rows |
 
 ## 322. test_native_parquet_fdw.py: the Parquet FDW reads an exported file as a foreign table, prunes what it can, and refuses each misuse by its own guard
 
