@@ -251,13 +251,29 @@ alter_am_cleanup	alter_am_cleanup	premise: those rows are really there before th
 alter_am_cleanup	alter_am_cleanup	premise: with a columnar table carrying both relid-keyed catalog rows	15;16;17;18;19	never	-
 alter_am_cleanup	alter_am_cleanup	the pre-extension table's options row is gone	15;16;17;18;19	2026-10-16	columnar_tableam.c: the drop hook clears relid-keyed rows only for a table still on the columnar AM (the #304 shape);columnar_tableam.c: the drop hook does not delete the options row
 alter_am_cleanup	alter_am_cleanup	the table is heap after the conversion	15;16;17;18;19	never	-
+alter_column_type	alter_column_type	ORDER BY on a table sorted before an attribute was dropped gives the first rows	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	a DELETE finds its row after an attribute is added to a composite type	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
 alter_column_type	alter_column_type	a by-value row inserted after text becomes int8 in the same transaction is kept	15;16;17;18;19	2026-11-24	main d52f6e8c: write state reused after a same-transaction rewrite (#2067)
+alter_column_type	alter_column_type	a composite that contains a changed composite type finds its row	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	a domain over a changed composite type finds its row	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	a filter on an array without a composite is still pushed down	15;16;17;18;19	2026-12-30	PgColumnarTypeHasComposite says yes for every array (#2631)
+alter_column_type	alter_column_type	a filter that raises an error is not run early when no row reaches it	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
 alter_column_type	alter_column_type	a filtered read finds a row inserted after a collation change in the same transaction	15;16;17;18;19	2026-11-24	d88d505c without the descriptor comparison: write state reused after a type or collation change without a rewrite (#2067)
 alter_column_type	alter_column_type	a filtered read finds a row inserted after int4 becomes oid in the same transaction	15;16;17;18;19	2026-11-24	d88d505c without the descriptor comparison: write state reused after a type or collation change without a rewrite (#2067)
+alter_column_type	alter_column_type	a join finds its rows after an attribute is dropped from a composite type	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	a multirange over a changed composite type finds its row	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	a range over a changed composite type finds its rows	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	a range search finds its rows after an attribute is dropped from a composite type	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	an = ANY list finds its rows after an attribute is dropped from a composite type	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	an array of a changed composite type finds its row	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	an equality search finds its row after a column is added to the table whose row type it is	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
+alter_column_type	alter_column_type	an equality search finds its row after an attribute is added to a composite type	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
 alter_column_type	alter_column_type	an index scan finds every row after the rewrite	15;16;17;18;19	2026-10-20	index build: every other row left out of the index
 alter_column_type	alter_column_type	an index scan still finds a row after the rewrite	15;16;17;18;19	never	-
+alter_column_type	alter_column_type	approx_count_distinct does not count a value twice after an attribute is added to its type	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
 alter_column_type	alter_column_type	bigint to int	15;16;17;18;19	2026-10-20	scan: decode against the relation's descriptor, not the slot's (#178)
 alter_column_type	alter_column_type	bool to int	15;16;17;18;19	2026-10-20	scan: decode against the relation's descriptor, not the slot's (#178)
+alter_column_type	alter_column_type	column_extent gives no bound for a composite column, and still gives one for an integer	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
 alter_column_type	alter_column_type	date to timestamp	15;16;17;18;19	2026-10-20	scan: decode against the relation's descriptor, not the slot's (#178)
 alter_column_type	alter_column_type	every row survived the rewrite	15;16;17;18;19	never	-
 alter_column_type	alter_column_type	float4 to float8	15;16;17;18;19	2026-10-20	scan: decode against the relation's descriptor, not the slot's (#178)
@@ -266,6 +282,7 @@ alter_column_type	alter_column_type	int to bigint	15;16;17;18;19	2026-10-20	scan
 alter_column_type	alter_column_type	int to numeric	15;16;17;18;19	2026-10-20	scan: decode against the relation's descriptor, not the slot's (#178)
 alter_column_type	alter_column_type	int to smallint	15;16;17;18;19	2026-10-20	scan: decode against the relation's descriptor, not the slot's (#178)
 alter_column_type	alter_column_type	int to text	15;16;17;18;19	2026-10-20	scan: decode against the relation's descriptor, not the slot's (#178)
+alter_column_type	alter_column_type	min and max are right after an attribute is dropped from a composite type	15;16;17;18;19	2026-12-30	the source before the fix, which trusts a composite column's stored statistics (#2631)
 alter_column_type	alter_column_type	nulls stay on the same rows through a conversion	15;16;17;18;19	never	-
 alter_column_type	alter_column_type	numeric to text	15;16;17;18;19	never	-
 alter_column_type	alter_column_type	rows inserted after a rewrite released from a savepoint survive COMMIT	15;16;17;18;19	2026-11-24	main d52f6e8c: write state reused after a same-transaction rewrite (#2067)
