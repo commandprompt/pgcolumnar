@@ -115,10 +115,11 @@ sess_open b
 sess_open c
 
 N=0
-# scen AM BSQL BEND ASQL [APRE] [APOST] [ROW] [CSQL] [INDEX]
+# scen AM BSQL BEND ASQL [APRE] [APOST] [ROW] [CSQL] [INDEX] [AMID]
 #   -> "<a's wait while b is open>|<a's outcome>|<ROW after both>"
 #   APRE runs in a before b's statements (a REPEATABLE READ snapshot, a SET);
 #   CSQL runs in c and commits, after b's statements and before a's.
+#   AMID runs in a after b's statements, before ASQL; its outcome is not read.
 #   ROW is read with %s for the table; it defaults to key 7's count:value.
 scen() {
 	local am="$1" bsql="$2" bend="$3" asql="$4" apre="${5:-}" apost="${6:-}"
@@ -132,6 +133,7 @@ scen() {
 	send b "BEGIN; ${bsql//%s/$t}"
 	sess_sync b "bd$N" >/dev/null
 	[ -n "$csql" ] && { send c "${csql//%s/$t}"; sess_sync c "c$N" >/dev/null; }
+	[ -n "${10:-}" ] && { send a "${10//%s/$t}"; sess_sync a "m$N" >/dev/null; }
 	send a "\\echo <<a$N>>"
 	send a "${asql//%s/$t}"
 	send a "\\echo <<ad$N>>"
@@ -283,6 +285,33 @@ both "an INSERT of live key 8 waits for an open transaction that moves its row, 
 	"transactionid|23505|1:0" "transactionid|23505|1:0" "SELECT dfx_move('%s');" COMMIT "INSERT INTO %s VALUES (8, 9);" "$D7" "" "$K8"
 both "an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back" \
 	"transactionid|23505|1:0" "transactionid|23505|1:0" "SELECT dfx_move('%s');" ROLLBACK "INSERT INTO %s VALUES (8, 9);" "$D7" "" "$K8"
+
+# ---- the same waits, with the row's group found through the row group hint (#2634) --------
+# Above, each table is new to a, so a's unique check reads the whole row-group list. Here a
+# has read the list before, and finds the group with one catalog row, which must carry the
+# same two transactions. To know b's open row group, a first gives up its wait for another
+# key of b's (KNOW). The insert lock is off, as above.
+KNOW="SET lock_timeout = '100ms'; INSERT INTO %s VALUES (5001, 9); RESET lock_timeout;"
+both "row group hint: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back" \
+	"transactionid|23505|1:0" "transactionid|23505|1:0" "SELECT dfx_move('%s');" ROLLBACK "INSERT INTO %s VALUES (8, 9);" \
+	"$D7 SELECT count(*) FROM %s;" "" "$K8"
+both "row group hint: an INSERT of key 5000 waits for an open INSERT of it whose row group it already knows, and succeeds when it rolls back" \
+	"transactionid|ok|1" "transactionid|ok|1" "INSERT INTO %s VALUES (5000, 1), (5001, 1);" ROLLBACK "INSERT INTO %s VALUES (5000, 9);" \
+	"$NOLOCK" "RESET pgcolumnar.enable_unique_insert_lock;" "$K5" "" "" "$KNOW"
+both "row group hint: an INSERT of key 5000 waits for an open INSERT of it whose row group it already knows, and fails with 23505 when it commits" \
+	"transactionid|23505|1" "transactionid|23505|1" "INSERT INTO %s VALUES (5000, 1), (5001, 1);" COMMIT "INSERT INTO %s VALUES (5000, 9);" \
+	"$NOLOCK" "RESET pgcolumnar.enable_unique_insert_lock;" "$K5" "" "" "$KNOW"
+
+# Two row groups that cover one row are damage, and the unique check says so rather than
+# report the writers of one of them (#2391). Knowing the ranges must not hide it.
+fresh dmg pgcolumnar
+psql_run "INSERT INTO pgcolumnar.row_group SELECT (jsonb_populate_record(g, '{\"group_number\": 900}')).*
+            FROM pgcolumnar.row_group g WHERE storage_id = pgcolumnar.get_storage_id('dmg') AND group_number = 1;" >/dev/null
+check "a unique check of a row that two row groups cover reports the damage, after a read of the list and again" \
+	"$(printf '%s\n' "INSERT INTO dmg VALUES (7, 1);" "INSERT INTO dmg VALUES (7, 1);" |
+	   env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At -q 2>&1 |
+	   sed -n 's/^ERROR: .*is covered by row groups \(.*\) under a dirty snapshot.*/\1/p' | paste -sd '|')" \
+	"1 and 900|1 and 900"
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a

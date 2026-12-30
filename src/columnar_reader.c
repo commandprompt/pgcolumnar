@@ -5721,12 +5721,24 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 		(metaSnapshot->snapshot_type != SNAPSHOT_MVCC &&
 		 metaSnapshot->snapshot_type != SNAPSHOT_ANY))
 	{
-		List	   *rgList = PgColumnarReadRowGroupList(storageId, metaSnapshot);
+		List	   *rgList;
 		ListCell   *lc;
 		NativeRowGroupMetadata *found = NULL;
 		bool		dirty = metaSnapshot != NULL &&
 			metaSnapshot->snapshot_type == SNAPSHOT_DIRTY;
 
+		/*
+		 * The unique check asks this once for every old version of a key that its
+		 * index still holds, so it uses the hint rather than the whole list.
+		 */
+		if (dirty)
+		{
+			found = PgColumnarFindRowGroup(storageId, rowNumber, metaSnapshot);
+			if (found != NULL)
+				return found;
+		}
+
+		rgList = PgColumnarReadRowGroupList(storageId, metaSnapshot);
 		foreach(lc, rgList)
 		{
 			NativeRowGroupMetadata *g = (NativeRowGroupMetadata *) lfirst(lc);
