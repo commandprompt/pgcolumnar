@@ -3286,13 +3286,13 @@ fsst_verdict_cache	fsst_verdict_cache	an unbounded cache really does diverge on 
 fsst_verdict_cache	fsst_verdict_cache	and it still declines fsst	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	and it still keeps fsst, rather than silently dropping it	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	and the changing column still returns its values	15;16;17;18;19	2026-10-21	FSST decode writes symbol 1's bytes for symbol 0
-fsst_verdict_cache	fsst_verdict_cache	caching the verdict makes the load measurably faster	15;16;17;18;19	2026-10-21	the FSST verdict is never reused
 fsst_verdict_cache	fsst_verdict_cache	premise: and it spans several row groups, so caching has something to reuse	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: and the md5 corpus DROPS it, so the two arms are different branches	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the md5 fixture loaded	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the prose corpus KEEPS fsst, so the HELPS branch is exercised	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the prose fixture loaded	15;16;17;18;19	never	-
 fsst_verdict_cache	fsst_verdict_cache	premise: the three changing-column loads all produced bytes to compare	15;16;17;18;19	never	-
+fsst_verdict_cache	fsst_verdict_cache	six row groups take six FSST decisions without caching and one with it, for md5 and for prose	15;16;17;18;19	2026-12-30	columnar_write_state.c: the FSST verdict is never reused;columnar_write_state.c: a verdict that FSST hurts is not reused
 fsst_verdict_cache	fsst_verdict_cache	the cached load returns the same values as heap	15;16;17;18;19	2026-10-21	FSST decode writes symbol 1's bytes for symbol 0
 fuzz	fuzz	every iteration loaded all its rows	15;16;17;18;19	never	-
 fuzz	fuzz	every iteration's IS NULL count agrees with heap	15;16;17;18;19	never	-

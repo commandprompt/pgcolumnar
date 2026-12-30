@@ -10386,11 +10386,11 @@ Every test reads one value from a module fixture that builds a private database 
 
 ## 225. test_fsst_verdict_cache.py: the FSST keep/drop verdict is cached with an age bound
 
-The twin of `test/fsst_verdict_cache.sh` (#472). Cached HELPS and HURTS verdicts store byte-identical chunks, a bound of one row group re-decides every time, a bounded cache tracks a column that changes character more closely than an unbounded one, values match a heap loaded from the same generator, and caching makes an md5 load use at least 10% less CPU time. The load's cost is the CPU time of its own backend, not elapsed time, because a busy machine made one pair of loads look equal by the clock (#2559).
+The twin of `test/fsst_verdict_cache.sh` (#472). Cached HELPS and HURTS verdicts store byte-identical chunks, a bound of one row group re-decides every time, a bounded cache tracks a column that changes character more closely than an unbounded one, values match a heap loaded from the same generator, and a load of six row groups decides once instead of six times. The writer logs one `DEBUG2` line for each decision, and the test counts them. Comparing CPU time failed a correct build now and then, and two loads without caching could pass it (#2653).
 
 ### Every test
 
-Every test reads one value from a module fixture that builds a private database in the shell's order. A decline and a value comparison carry their row counts, and a timed load must have loaded.
+Every test reads one value from a module fixture that builds a private database in the shell's order. A decline and a value comparison carry their row counts.
 
 | test | what it holds |
 | --- | --- |
@@ -10409,7 +10409,7 @@ Every test reads one value from a module fixture that builds a private database 
 | `test_an_unbounded_cache_really_does_diverge` | an unbounded cache really does diverge on this fixture |
 | `test_a_bounded_cache_tracks_the_change_more_closely` | a bounded cache tracks the change more closely than an unbounded one |
 | `test_the_changing_column_still_returns_its_values` | and the changing column still returns its values |
-| `test_caching_the_verdict_makes_the_load_measurably_faster` | caching the verdict makes the load measurably faster |
+| `test_caching_takes_one_decision_for_six_row_groups` | six row groups take six FSST decisions without caching and one with it, for md5 and for prose |
 
 ## 226. test_import_exclusion.py: import_arrow enforces an exclusion constraint, and a rewrite does not
 
