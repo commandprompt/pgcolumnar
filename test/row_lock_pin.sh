@@ -616,6 +616,9 @@ pinorder() {
 	sess_sync b "pob4" >/dev/null
 	[ "$(sess_sync c "poce")" = yes ] || co="c never finished"
 	co="${co:-$(since c "poc")}"
+	# COMMIT frees b's locks in steps, so c can wake while b's pin is still held. It then
+	# skips the group and returns 0, as documented. b is done now: call it once more (#2640).
+	[ "$co" = "ok:f" ] && co="ok:$(qt "SELECT pgcolumnar.compact_rewrite('$t', 0.0) > 0" 2>&1)"
 	echo "c:$w b:$bo c:$co"
 }
 check "a FOR UPDATE by a writer that a waiting compact_rewrite waits for goes through at once, and the rewrite then finishes" \
