@@ -263,4 +263,21 @@ SQL
 )"
 check "an index scan that has read 3000 rows holds the decoded values of one row" "$RCW" "less than 64 kB"
 
+# A slot that is dropped takes its values with it. An exclusion constraint makes and drops
+# one for each conflicting row, inside one statement. A trigger that runs before the
+# statement ends counts what is left. The table's rows show that every row did conflict.
+psql_run "CREATE TABLE rcx (id int, k text, EXCLUDE USING hash (k WITH =)) USING pgcolumnar;
+	INSERT INTO rcx SELECT g, 'key-number-' || g FROM generate_series(1, 2000) g;
+	CREATE TABLE rcx_seen (n int);
+	CREATE FUNCTION rcx_count() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN
+		INSERT INTO rcx_seen SELECT count(*) FROM pg_backend_memory_contexts WHERE name = 'columnar slot values';
+		RETURN NULL; END \$\$;
+	CREATE TRIGGER rcx_after AFTER INSERT ON rcx FOR EACH STATEMENT EXECUTE FUNCTION rcx_count();
+	INSERT INTO rcx SELECT g, 'key-number-' || g FROM generate_series(1, 2000) g ON CONFLICT DO NOTHING;"
+check "premise: every one of the 2000 rows conflicted, so the insert wrote none" "$(q "SELECT count(*) || ' rows, highest ' || max(id) || ', ids ' || count(DISTINCT id) FROM rcx")" \
+	"2000 rows, highest 2000, ids 2000"
+check "after 2000 rows conflicted with an exclusion constraint, their slots hold no decoded values" \
+	"$(q "SELECT (SELECT count(*) FROM rcx) || ' rows, ' || CASE WHEN n < 10 THEN 'fewer than 10 left' ELSE n || ' left' END FROM rcx_seen")" \
+	"2000 rows, fewer than 10 left"
+
 pgc_summary
