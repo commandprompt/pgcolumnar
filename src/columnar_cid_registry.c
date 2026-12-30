@@ -55,6 +55,7 @@
 #include "storage/ipc.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
+#include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 #include "utils/snapmgr.h"
@@ -86,6 +87,29 @@ typedef struct CidMarkSet
 	char	   *bits;			/* dense: (span + 7) / 8 bytes */
 	uint32	   *offsets;		/* sparse: n entries */
 } CidMarkSet;
+
+/*
+ * The rows of the small mark sets again, by row number. An index scan asks about
+ * every old version of a row that this transaction updated many times, and each
+ * version's mark is a set of its own, so a walk of CidMarkSets for each version
+ * costs the square of their number. A set of more than CID_MARK_HASH_MAX rows is
+ * not in here: a miss means "not known", never "not marked".
+ */
+#define CID_MARK_HASH_MAX	64
+
+typedef struct CidMarkKey
+{
+	uint64		storageId;
+	uint64		rowNumber;
+} CidMarkKey;
+
+typedef struct CidMarkEntry
+{
+	CidMarkKey	key;			/* hash key, first */
+	CommandId	cid;
+} CidMarkEntry;
+
+static HTAB *CidMarkHash = NULL;
 
 static MemoryContext CidRegistryContext = NULL;
 static List *CidRowRuns = NIL;
@@ -238,9 +262,79 @@ PgColumnarCidRegisterMarkRows(uint64 storageId, const uint64 *rows, uint32 n,
 	CidMarkSets = lappend(CidMarkSets,
 						  cid_mark_set_make(storageId, rows, n, cid,
 											GetCurrentSubTransactionId()));
+	if (n <= CID_MARK_HASH_MAX)
+	{
+		uint32		i;
+
+		if (CidMarkHash == NULL)
+		{
+			HASHCTL		ctl;
+
+			memset(&ctl, 0, sizeof(ctl));
+			ctl.keysize = sizeof(CidMarkKey);
+			ctl.entrysize = sizeof(CidMarkEntry);
+			ctl.hcxt = CidRegistryContext;
+			CidMarkHash = hash_create("columnar own delete marks", 256, &ctl,
+									  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		}
+		for (i = 0; i < n; i++)
+		{
+			CidMarkKey	key;
+			CidMarkEntry *e;
+
+			key.storageId = storageId;
+			key.rowNumber = rows[i];
+			e = hash_search(CidMarkHash, &key, HASH_ENTER, NULL);
+			e->cid = cid;
+		}
+	}
 	MemoryContextSwitchTo(old);
 	cid_note_max(cid);
 	CidVersion++;
+}
+
+/*
+ * PgColumnarCidMarkSeen
+ *		Did this transaction flush a delete mark of the row that `snapshot`
+ *		sees? Then the row is gone for it, whatever the catalog holds. False
+ *		means "not known here": the caller asks the catalog. SnapshotAny sees
+ *		deleted rows too, so it always gets false, and so does a parallel
+ *		worker, which has no hash.
+ */
+bool
+PgColumnarCidMarkSeen(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
+{
+	CidMarkKey	key;
+	CidMarkEntry *e;
+
+	if (CidMarkHash == NULL || snapshot == NULL ||
+		(snapshot->snapshot_type != SNAPSHOT_MVCC &&
+		 snapshot->snapshot_type != SNAPSHOT_SELF &&
+		 snapshot->snapshot_type != SNAPSHOT_DIRTY))
+		return false;
+	key.storageId = storageId;
+	key.rowNumber = rowNumber;
+	e = hash_search(CidMarkHash, &key, HASH_FIND, NULL);
+	return e != NULL && PgColumnarCidVisible(snapshot, e->cid);
+}
+
+/*
+ * PgColumnarCidForgetMarkSeen
+ *		The storage was emptied in place and gives its row numbers out again, so
+ *		what PgColumnarCidMarkSeen knows is about rows that are gone.
+ */
+void
+PgColumnarCidForgetMarkSeen(uint64 storageId)
+{
+	HASH_SEQ_STATUS seq;
+	CidMarkEntry *e;
+
+	if (CidMarkHash == NULL)
+		return;
+	hash_seq_init(&seq, CidMarkHash);
+	while ((e = hash_seq_search(&seq)) != NULL)
+		if (e->key.storageId == storageId)
+			hash_search(CidMarkHash, &e->key, HASH_REMOVE, NULL);
 }
 
 static bool cid_mark_set_has(const CidMarkSet *m, uint64 rowNumber);
@@ -532,6 +626,20 @@ cid_registry_discard(SubTransactionId subid, uint64 storageId)
 
 		if (bySubid ? m->subid == subid : m->storageId == storageId)
 		{
+			if (CidMarkHash != NULL && m->n <= CID_MARK_HASH_MAX)
+			{
+				CidMarkKey	key;
+				uint32		i;
+
+				/* a dense set's span is short, a sparse one's need not be */
+				key.storageId = m->storageId;
+				for (i = 0; i < (m->dense ? m->span : m->n); i++)
+				{
+					key.rowNumber = m->base + (m->dense ? i : m->offsets[i]);
+					if (cid_mark_set_has(m, key.rowNumber))
+						hash_search(CidMarkHash, &key, HASH_REMOVE, NULL);
+				}
+			}
 			if (m->bits)
 				pfree(m->bits);
 			if (m->offsets)
@@ -599,6 +707,7 @@ PgColumnarCidRegistryReset(void)
 {
 	cid_published_detach_all();
 	CidRegistryContext = NULL;
+	CidMarkHash = NULL;
 	CidRowRuns = NIL;
 	CidMarkSets = NIL;
 	CidAny = false;
