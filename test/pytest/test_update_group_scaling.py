@@ -434,6 +434,37 @@ def _block_contexts(dsn):
     return got
 
 
+def _buffer_bytes(dsn):
+    """#2699 -> for each kind of round, the bytes in write buffers after 20 rounds and after
+    100, in one transaction. 200 failed blocks held 476 MB with a projection. 40 columns and
+    a sketch are there because those parts were kept even when the block committed."""
+    ins = "INSERT INTO ugs_buf (id, v) VALUES (i, i);"
+    alter = "EXECUTE 'ALTER TABLE ugs_buf ALTER {} TYPE ' || CASE i % 2 WHEN 0 THEN '{}' ELSE '{}' END;"
+    bodies = {
+        "commits": f"BEGIN {ins} EXCEPTION WHEN division_by_zero THEN NULL; END;",
+        "fails": f"BEGIN {ins} RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN NULL; END;",
+        "truncate": f"TRUNCATE ugs_buf; {ins}",
+        "alter": ins + alter.format("c1", "text", "varchar"),
+        "rewrite": ins + alter.format("v", "int", "bigint"),
+    }
+    got = {}
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        cols = ", ".join(f"c{i} text" for i in range(1, 41))
+        conn.execute(f"CREATE TABLE ugs_buf (id int, v int, {cols}) USING pgcolumnar")
+        conn.execute("SELECT pgcolumnar.set_options('ugs_buf', sketch_columns => '{v}')")
+        conn.execute("SELECT pgcolumnar.add_projection('ugs_buf', 'p1', ARRAY['v', 'id'], ARRAY['v'])")
+        for kind, body in bodies.items():
+            got[kind] = []
+            for n in (20, 100):
+                with conn.transaction(force_rollback=True):
+                    conn.execute(f"DO $$ BEGIN FOR i IN 1..{n} LOOP {body} END LOOP; END $$")
+                    got[kind].append(int(conn.execute(
+                        "SELECT sum(total_bytes) FROM pg_backend_memory_contexts "
+                        "WHERE name ~ '^columnar (write|stripe|proj)'").fetchone()[0]))
+        conn.execute("DROP TABLE ugs_buf")
+    return got
+
+
 def _block_rows(dsn, am):
     """-> count, sum of ids and sum of values, and that sum by the projection's column, after
     90 rounds of blocks that commit, fail and nest."""
@@ -606,6 +637,7 @@ def ugs(pgc_cluster):
     r["own function"] = {am: _own_function(dsn, am) for am in ("heap", "pgcolumnar")}
     r["block 100"], r["block 400"] = _block_steps(dsn, 100), _block_steps(dsn, 400)
     r["block contexts"] = _block_contexts(dsn)
+    r["buffer bytes"] = _buffer_bytes(dsn)
     r["group locks"] = _group_locks(dsn)
     r["block undo"] = {am: _block_undo(dsn, am) for am in ("heap", "pgcolumnar")}
     r["block rows"] = {am: _block_rows(dsn, am) for am in ("heap", "pgcolumnar")}
@@ -822,6 +854,32 @@ def test_inserts_in_exception_blocks(ugs, expect):
     few, many = ugs["block contexts"]
     expect.num(many, few,
                "200 INSERTs, each in an EXCEPTION block, leave as many columnar memory contexts as 20 on a table with a projection")
+
+
+def test_buffers_of_blocks_that_commit(ugs, expect):
+    few, many = ugs["buffer bytes"]["commits"]
+    expect.num(many, few, "100 INSERTs in EXCEPTION blocks that commit keep as many bytes of write buffers as 20")
+
+
+def test_buffers_of_blocks_that_fail(ugs, expect):
+    few, many = ugs["buffer bytes"]["fails"]
+    expect.num(many, few, "100 INSERTs in EXCEPTION blocks that fail keep as many bytes of write buffers as 20")
+
+
+def test_buffers_after_truncate(ugs, expect):
+    few, many = ugs["buffer bytes"]["truncate"]
+    expect.num(many, few, "100 rounds of TRUNCATE and INSERT keep as many bytes of write buffers as 20")
+
+
+def test_buffers_after_alter_column_type(ugs, expect):
+    few, many = ugs["buffer bytes"]["alter"]
+    expect.num(many, few, "100 rounds of INSERT and ALTER COLUMN TYPE keep as many bytes of write buffers as 20")
+
+
+def test_buffers_after_a_table_rewrite(ugs, expect):
+    few, many = ugs["buffer bytes"]["rewrite"]
+    expect.text(_ratio(many, few, 3), "within",
+                "100 rounds of INSERT and an ALTER that rewrites the table keep write buffers of at most 3 times the bytes of 20")
 
 
 def test_rows_of_exception_blocks_heap(ugs, expect):

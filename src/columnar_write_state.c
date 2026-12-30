@@ -448,7 +448,7 @@ struct PgColumnarWriteState
 	 */
 	uint8	  **sketchRegs;
 
-	MemoryContext writeContext;		/* lives for the transaction */
+	MemoryContext writeContext;		/* all that this state owns, itself included */
 	MemoryContext stripeContext;	/* reset after each stripe flush */
 
 	List	   *chunkGroups;		/* list of ChunkGroupBuffer* */
@@ -774,7 +774,7 @@ pgcolumnar_init_sketches(PgColumnarWriteState *writeState, Oid relid)
 	if (names == NIL)
 		return;
 
-	writeState->sketchRegs = MemoryContextAllocZero(PgColumnarWriteContext,
+	writeState->sketchRegs = MemoryContextAllocZero(writeState->writeContext,
 													sizeof(uint8 *) * writeState->natts);
 	foreach(lc, names)
 	{
@@ -792,10 +792,10 @@ pgcolumnar_init_sketches(PgColumnarWriteState *writeState, Oid relid)
 			{
 				tce = lookup_type_cache(att->atttypid, TYPECACHE_HASH_EXTENDED_PROC_FINFO);
 				fmgr_info_copy(&writeState->colDefs[c].sketchFn,
-							   &tce->hash_extended_proc_finfo, PgColumnarWriteContext);
+							   &tce->hash_extended_proc_finfo, writeState->writeContext);
 				writeState->colDefs[c].sketchCollation = att->attcollation;
 				writeState->sketchRegs[c] =
-					MemoryContextAllocZero(PgColumnarWriteContext, PGC_SKETCH_REGISTERS);
+					MemoryContextAllocZero(writeState->writeContext, PGC_SKETCH_REGISTERS);
 			}
 			break;
 		}
@@ -820,7 +820,7 @@ pgcolumnar_init_col_defs(PgColumnarWriteState *writeState)
 	{
 		Form_pg_attribute att = TupleDescAttr(writeState->tupdesc, c);
 
-		build_column_def(att, writeState->bloomEnabled, PgColumnarWriteContext,
+		build_column_def(att, writeState->bloomEnabled, writeState->writeContext,
 						 &writeState->colDefs[c]);
 	}
 }
@@ -899,6 +899,7 @@ PgColumnarGetWriteState(Relation rel)
 	SubTransactionId subid = GetCurrentSubTransactionId();
 	ListCell   *lc;
 	MemoryContext oldContext;
+	MemoryContext stateContext;
 	PgColumnarWriteState *writeState;
 
 	/*
@@ -959,9 +960,8 @@ PgColumnarGetWriteState(Relation rel)
 			flush_ws_projections(writeState);
 		}
 
-		oldContext = MemoryContextSwitchTo(PgColumnarWriteContext);
-		PgColumnarWriteStates = list_delete_ptr(PgColumnarWriteStates, writeState);
-		MemoryContextSwitchTo(oldContext);
+		PgColumnarWriteStates = foreach_delete_current(PgColumnarWriteStates, lc);
+		MemoryContextDelete(writeState->writeContext);
 		break;
 	}
 
@@ -985,9 +985,17 @@ PgColumnarGetWriteState(Relation rel)
 													 "columnar write",
 													 ALLOCSET_DEFAULT_SIZES);
 
-	oldContext = MemoryContextSwitchTo(PgColumnarWriteContext);
+	/*
+	 * All that the buffer owns is in a context of its own, so one that is dropped
+	 * at the end of its block leaves nothing until commit (#2690).
+	 */
+	stateContext = AllocSetContextCreate(PgColumnarWriteContext,
+										 "columnar write state",
+										 ALLOCSET_DEFAULT_SIZES);
+	oldContext = MemoryContextSwitchTo(stateContext);
 
 	writeState = palloc0(sizeof(PgColumnarWriteState));
+	writeState->writeContext = stateContext;
 	writeState->writerCid = InvalidCommandId;
 	writeState->relid = relid;
 	writeState->subid = subid;
@@ -1039,10 +1047,9 @@ PgColumnarGetWriteState(Relation rel)
 	pgcolumnar_init_col_defs(writeState);
 	pgcolumnar_init_sketches(writeState, relid);
 
-	writeState->stripeContext = AllocSetContextCreate(PgColumnarWriteContext,
+	writeState->stripeContext = AllocSetContextCreate(stateContext,
 													  "columnar stripe",
 													  ALLOCSET_DEFAULT_SIZES);
-	writeState->writeContext = PgColumnarWriteContext;
 	writeState->chunkGroups = NIL;
 	writeState->currentGroup = NULL;
 	writeState->stripeRowCount = 0;
@@ -1054,6 +1061,8 @@ PgColumnarGetWriteState(Relation rel)
 	writeState->nReservedStripeIds = 0;
 	writeState->reservedStripeIdsSize = 0;
 
+	/* the list outlives the buffer */
+	MemoryContextSwitchTo(PgColumnarWriteContext);
 	PgColumnarWriteStates = lappend(PgColumnarWriteStates, writeState);
 
 	MemoryContextSwitchTo(oldContext);
@@ -4669,23 +4678,24 @@ PgColumnarWriteStateProjStripeIds(PgColumnarWriteState *ws, int *n)
  *		storage id, not registered in PgColumnarWriteStates. Used for a
  *		projection's inner writer; carries the same per-chunk min/max and bloom
  *		skip metadata as the base writer so a sorted projection gives tight
- *		min/max ranges for the planner (gap 26).
+ *		min/max ranges for the planner (gap 26). Its memory is a child of parent.
  */
 static PgColumnarWriteState *
 pgcolumnar_build_write_state(Oid relid, TupleDesc srcTupdesc, uint64 storageId,
 						   int stripeRowLimit, int chunkGroupRowLimit,
-						   int compType, int compLevel)
+						   int compType, int compLevel, MemoryContext parent)
 {
 	MemoryContext oldContext;
+	MemoryContext stateContext;
 	PgColumnarWriteState *ws;
 
-	if (PgColumnarWriteContext == NULL)
-		PgColumnarWriteContext = AllocSetContextCreate(TopTransactionContext,
-													 "columnar write",
-													 ALLOCSET_DEFAULT_SIZES);
-	oldContext = MemoryContextSwitchTo(PgColumnarWriteContext);
+	stateContext = AllocSetContextCreate(parent,
+										 "columnar proj write state",
+										 ALLOCSET_DEFAULT_SIZES);
+	oldContext = MemoryContextSwitchTo(stateContext);
 
 	ws = palloc0(sizeof(PgColumnarWriteState));
+	ws->writeContext = stateContext;
 	ws->writerCid = InvalidCommandId;
 	ws->relid = relid;
 	ws->subid = GetCurrentSubTransactionId();
@@ -4717,10 +4727,9 @@ pgcolumnar_build_write_state(Oid relid, TupleDesc srcTupdesc, uint64 storageId,
 	}
 	ws->storageId = storageId;
 	pgcolumnar_init_col_defs(ws);	/* min/max + bloom skip metadata for projections */
-	ws->stripeContext = AllocSetContextCreate(PgColumnarWriteContext,
+	ws->stripeContext = AllocSetContextCreate(stateContext,
 											  "columnar proj stripe",
 											  ALLOCSET_DEFAULT_SIZES);
-	ws->writeContext = PgColumnarWriteContext;
 	ws->chunkGroups = NIL;
 	ws->currentGroup = NULL;
 	ws->stripeRowCount = 0;
@@ -4781,7 +4790,7 @@ flush_proj_writer(PgColumnarProjWriter *w, Relation tableRel, bool keep)
 												w->projTupdesc, w->projStorageId,
 												w->stripeRowLimit,
 												w->chunkGroupRowLimit,
-												w->compType, w->compLevel);
+												w->compType, w->compLevel, w->ctx);
 
 	for (i = 0; i < w->nrows; i++)
 		PgColumnarWriteRow(w->innerWs, tableRel, w->rows[i].values, w->rows[i].nulls);
@@ -4802,12 +4811,13 @@ flush_proj_writer(PgColumnarProjWriter *w, Relation tableRel, bool keep)
 
 /*
  * build_proj_writer
- *		Construct a PgColumnarProjWriter for one projection catalog row.
+ *		Construct a PgColumnarProjWriter for one projection catalog row. Its
+ *		memory is a child of parent.
  */
 static PgColumnarProjWriter *
 build_proj_writer(Relation rel, const PgColumnarProjection *proj,
 				  int stripeRowLimit, int chunkGroupRowLimit,
-				  int compType, int compLevel)
+				  int compType, int compLevel, MemoryContext parent)
 {
 	TupleDesc	tableDesc = RelationGetDescr(rel);
 	MemoryContext ctx;
@@ -4815,7 +4825,7 @@ build_proj_writer(Relation rel, const PgColumnarProjection *proj,
 	PgColumnarProjWriter *w;
 	int			i;
 
-	ctx = AllocSetContextCreate(PgColumnarWriteContext, "columnar proj writer",
+	ctx = AllocSetContextCreate(parent, "columnar proj writer",
 								ALLOCSET_DEFAULT_SIZES);
 	oldContext = MemoryContextSwitchTo(ctx);
 
@@ -4942,7 +4952,7 @@ PgColumnarProjectionFanoutRow(Relation rel, PgColumnarWriteState *baseWs,
 	if (!baseWs->projInited)
 	{
 		List	   *projs = PgColumnarListProjections(baseWs->storageId);
-		MemoryContext oldContext = MemoryContextSwitchTo(PgColumnarWriteContext);
+		MemoryContext oldContext = MemoryContextSwitchTo(baseWs->writeContext);
 		ListCell   *pc;
 
 		foreach(pc, projs)
@@ -4956,7 +4966,8 @@ PgColumnarProjectionFanoutRow(Relation rel, PgColumnarWriteState *baseWs,
 						build_proj_writer(rel, p, baseWs->stripeRowLimit,
 										  baseWs->chunkGroupRowLimit,
 										  baseWs->compressionType,
-										  baseWs->compressionLevel));
+										  baseWs->compressionLevel,
+										  baseWs->writeContext));
 		}
 		baseWs->projInited = true;
 		MemoryContextSwitchTo(oldContext);
@@ -5038,7 +5049,7 @@ PgColumnarBackfillProjection(Relation rel, const PgColumnarProjection *proj)
 	PgColumnarFlushDeleteVectorForRelation(rel);
 
 	w = build_proj_writer(rel, proj, stripeRowLimit, chunkGroupRowLimit,
-						  compType, compLevel);
+						  compType, compLevel, PgColumnarWriteContext);
 
 	/*
 	 * Taken after the caller's lock (#2273), and registered: PgColumnarBeginRead
@@ -5071,6 +5082,7 @@ PgColumnarBackfillProjection(Relation rel, const PgColumnarProjection *proj)
 	UnregisterSnapshot(snapshot);
 
 	flush_proj_writer(w, rel, false);
+	MemoryContextDelete(w->ctx);	/* w itself too */
 }
 
 /* Flush all projection writers hanging off a base write state. */
@@ -5258,24 +5270,18 @@ PgColumnarWriteStateAfterAppend(PgColumnarWriteState *writeState)
 void
 PgColumnarForgetWriteStateForRelation(Oid relid)
 {
-	List	   *kept = NIL;
 	ListCell   *lc;
-	MemoryContext oldContext;
 
-	if (PgColumnarWriteStates == NIL)
-		return;
-
-	oldContext = MemoryContextSwitchTo(PgColumnarWriteContext);
 	foreach(lc, PgColumnarWriteStates)
 	{
 		PgColumnarWriteState *writeState = (PgColumnarWriteState *) lfirst(lc);
 
-		if (writeState->relid != relid)
-			kept = lappend(kept, writeState);
+		if (writeState->relid == relid)
+		{
+			PgColumnarWriteStates = foreach_delete_current(PgColumnarWriteStates, lc);
+			MemoryContextDelete(writeState->writeContext);
+		}
 	}
-	MemoryContextSwitchTo(oldContext);
-
-	PgColumnarWriteStates = kept;
 }
 
 /*
@@ -5356,20 +5362,23 @@ PgColumnarDiscardAllPendingWrites(void)
 void
 PgColumnarWriteStateDiscardSubXact(SubTransactionId subid)
 {
-	List	   *kept = NIL;
 	ListCell   *lc;
-	MemoryContext oldContext;
 
-	if (PgColumnarWriteStates == NIL)
-		return;
-
-	oldContext = MemoryContextSwitchTo(PgColumnarWriteContext);
 	foreach(lc, PgColumnarWriteStates)
 	{
 		PgColumnarWriteState *writeState = (PgColumnarWriteState *) lfirst(lc);
 
+		/*
+		 * Its memory goes now, not at commit: a loop whose EXCEPTION blocks fail
+		 * kept 2.4 MB for each one with a projection (#2699). It goes out of the
+		 * list in place, as in PgColumnarWriteStatePromoteSubXact.
+		 */
 		if (writeState->subid == subid)
+		{
+			PgColumnarWriteStates = foreach_delete_current(PgColumnarWriteStates, lc);
+			MemoryContextDelete(writeState->writeContext);
 			continue;
+		}
 
 		/*
 		 * An enclosing statement's buffer this subtransaction wrote out (#1360):
@@ -5385,11 +5394,7 @@ PgColumnarWriteStateDiscardSubXact(SubTransactionId subid)
 		 */
 		if (write_state_busy(writeState) && writeState->busyUnder >= subid)
 			write_state_leave(writeState);
-		kept = lappend(kept, writeState);
 	}
-	MemoryContextSwitchTo(oldContext);
-
-	PgColumnarWriteStates = kept;
 }
 
 /*
@@ -5441,18 +5446,8 @@ PgColumnarWriteStatePromoteSubXact(SubTransactionId subid, SubTransactionId pare
 			writeState->flushedUnder == InvalidSubTransactionId &&
 			!write_state_busy(writeState) && !ws_has_projection_rows(writeState))
 		{
-			ListCell   *pc;
-
 			PgColumnarWriteStates = foreach_delete_current(PgColumnarWriteStates, lc);
-			foreach(pc, writeState->projWriters)
-			{
-				PgColumnarProjWriter *w = (PgColumnarProjWriter *) lfirst(pc);
-
-				if (w->innerWs != NULL)
-					MemoryContextDelete(w->innerWs->stripeContext);
-				MemoryContextDelete(w->ctx);	/* its row array, and w itself */
-			}
-			MemoryContextDelete(writeState->stripeContext);
+			MemoryContextDelete(writeState->writeContext);
 		}
 	}
 }

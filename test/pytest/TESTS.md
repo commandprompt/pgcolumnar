@@ -18808,6 +18808,8 @@ A list of the large writes is a walk too, and #2684 took it away: a large write 
 
 Six checks hold statements that each run in an `EXCEPTION` block (#2690). A block has buffers of its own. They pass to the parent, empty, and stayed in the lists that every later row walks. 100 one-row `DELETE`s in blocks took 30,296 steps and 400 took 481,196. They now take 596 and 2,396. With a projection, each block also kept memory until the transaction ended, so a check counts the memory contexts of the backend.
 
+Five checks measure the memory of write buffers that are done with (#2699): of a block that commits, of one that fails, before a `TRUNCATE`, before an `ALTER COLUMN TYPE`, and of an `ALTER` that rewrites the table and its projection. Each compares the bytes after 20 and after 100 rounds in one transaction. 200 failed blocks held 476 MB on a table with a projection. A rewrite still keeps the small empty buffer of its own new table, so its check has a bound.
+
 Removal proof, PG 18, both harnesses. Keeping the empty delete buffers, or walking all the transaction's marks at each block's end, fails `test_deletes_in_exception_blocks`. Keeping the empty write buffers, or their memory, fails `test_inserts_in_exception_blocks`. Passing on only the last of a block's marks fails `test_a_failed_block_gives_back_the_rows`: 2 of 700 rows stay deleted. Not forgetting the marks of a failed block fails `test_rows_of_exception_blocks`.
 
 Three checks count the row-group locks that a transaction holds (#2694). A writer keeps one for each group in which it marks a row, so that two writers of one group take turns. No one else can see a group that the transaction wrote itself. Each `UPDATE` of one row writes a new group, and 16,000 of them filled the lock table. 40 `UPDATE`s held 40 locks and now hold 1. A control holds that groups of an earlier transaction are still locked.
@@ -18852,6 +18854,11 @@ Removal proof, PG 18, both harnesses. Treating every group as the transaction's 
 | `test_index_cursor_older_than_the_deletes` | an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh |
 | `test_deletes_in_exception_blocks` | 400 one-row DELETEs, each in an EXCEPTION block, look for their own earlier marks in steps proportional to their number |
 | `test_inserts_in_exception_blocks` | 200 INSERTs, each in an EXCEPTION block, leave as many columnar memory contexts as 20 on a table with a projection |
+| `test_buffers_of_blocks_that_commit` | 100 INSERTs in EXCEPTION blocks that commit keep as many bytes of write buffers as 20 |
+| `test_buffers_of_blocks_that_fail` | 100 INSERTs in EXCEPTION blocks that fail keep as many bytes of write buffers as 20 |
+| `test_buffers_after_truncate` | 100 rounds of TRUNCATE and INSERT keep as many bytes of write buffers as 20 |
+| `test_buffers_after_alter_column_type` | 100 rounds of INSERT and ALTER COLUMN TYPE keep as many bytes of write buffers as 20 |
+| `test_buffers_after_a_table_rewrite` | 100 rounds of INSERT and an ALTER that rewrites the table keep write buffers of at most 3 times the bytes of 20 |
 | `test_rows_of_exception_blocks_heap` | heap control: statements in EXCEPTION blocks that commit, fail and nest leave the rows, and the projection's rows, that heap has |
 | `test_rows_of_exception_blocks` | statements in EXCEPTION blocks that commit, fail and nest leave the rows, and the projection's rows, that heap has |
 | `test_a_failed_block_gives_back_the_rows_heap` | heap control: a block that commits inside one that fails gives back every row its DELETEs took |
