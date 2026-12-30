@@ -2104,6 +2104,22 @@ pgcolumnar_merge_delete_vectors(List *maskList, uint32 want,
 	}
 }
 
+/* does mask, of len bytes, mark each of a group's first nrows rows? */
+static bool
+pgcolumnar_mask_is_full(const char *mask, uint32 len, uint64 nrows)
+{
+	uint64		whole = nrows / 8;
+	uint64		i;
+
+	if (mask == NULL || nrows == 0 || (nrows + 7) / 8 > len)
+		return false;
+	for (i = 0; i < whole; i++)
+		if ((unsigned char) mask[i] != 0xFF)
+			return false;
+	return nrows % 8 == 0 ||
+		((unsigned char) mask[whole] | (0xFF << (nrows % 8) & 0xFF)) == 0xFF;
+}
+
 /*
  * pgcolumnar_native_group_can_match
  *		Decide whether a native row group could hold a row satisfying every
@@ -3033,6 +3049,7 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 	 * counter every worker read every group and a parallel scan returned each row
 	 * once per participating backend (D6e).
 	 */
+next_group:
 	rg = NULL;
 	for (;;)
 	{
@@ -3114,6 +3131,22 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 										 rg->rowCount, rs->snapshot,
 										 &rs->nativeDeleteMask,
 										 &rs->nativeDeleteMaskLen);
+	}
+
+	/*
+	 * Every row is deleted for this scan, so it needs none of the group's
+	 * metadata or data (#2634). A row updated many times leaves a group like
+	 * that for each old version. An index build does need the rows that are
+	 * not dead to every transaction.
+	 */
+	if (rs->deadHorizon == NULL &&
+		pgcolumnar_mask_is_full(rs->nativeDeleteMask, rs->nativeDeleteMaskLen,
+								rg->rowCount))
+	{
+		rs->nativeGroup = NULL;
+		MemoryContextSwitchTo(oldContext);
+		CHECK_FOR_INTERRUPTS();
+		goto next_group;
 	}
 	rs->deadMask = NULL;
 	rs->deadMaskLen = 0;

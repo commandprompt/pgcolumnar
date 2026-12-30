@@ -7314,16 +7314,23 @@ native_decode_gating	native_decode_gating	the reader has no usable skip predicat
 native_decode_gating	native_decode_gating	the width gate is pinned off, so this narrow projection still gates	15;16;17;18;19	2026-10-23	columnar_tableam.c: pgcolumnar.qual_skipvec_min_payload_cols minimum 0 changed to 1
 native_decode_gating	native_decode_gating	the zero-match query removes every row by filter, counted once	15;16;17;18;19	never	-
 native_delete_visibility_paths	native_delete_visibility_paths	a DELETE whose qual deletes another row of the table succeeds and leaves heap's rows (#1394)	15;16;17;18;19	2026-10-16	PgColumnarUpsertDeleteVector without the command advance (main before #1394's fix);columnar_reader.c: the row-at-a-time scan reads a deleted row as live
+native_delete_visibility_paths	native_delete_visibility_paths	a cursor opened before every row is deleted returns them all	15;16;17;18;19	2026-12-30	mutant NOCID: a group is skipped before the scan's own command is considered (#2634)
 native_delete_visibility_paths	native_delete_visibility_paths	a deleted row is invisible via the index	15;16;17;18;19	2026-10-16	columnar_reader.c: pgcolumnar_fetch_row ignores the flushed delete vector
 native_delete_visibility_paths	native_delete_visibility_paths	a live row is visible via the index	15;16;17;18;19	never	-
 native_delete_visibility_paths	native_delete_visibility_paths	a row deleted in-transaction is invisible in the same transaction	15;16;17;18;19	2026-10-16	columnar_reader.c: pgcolumnar_fetch_row ignores the flushed delete vector
+native_delete_visibility_paths	native_delete_visibility_paths	a row group whose rows are all deleted but its last returns that row, by scan and by aggregate	15;16;17;18;19	2026-12-30	mutant TRAIL: the bits of a mask's last byte are not looked at (#2634)
+native_delete_visibility_paths	native_delete_visibility_paths	a scan reads at most three quarters of the buffers once every row of 39 of 40 row groups is deleted	15;16;17;18;19	2026-12-30	before #2634's second part: 396 buffers, and 357 with every row there
 native_delete_visibility_paths	native_delete_visibility_paths	aggregate over the whole table sees the live set	15;16;17;18;19	never	-
+native_delete_visibility_paths	native_delete_visibility_paths	an index built after every row is deleted still gives an older snapshot its rows	15;16;17;18;19	2026-12-30	mutant NOHORIZON: an index build skips a fully deleted group too (#2634)
+native_delete_visibility_paths	native_delete_visibility_paths	heap control: a cursor opened before every row is deleted returns them all	15;16;17;18;19	never	-
+native_delete_visibility_paths	native_delete_visibility_paths	heap control: an index built after every row is deleted still gives an older snapshot its rows	15;16;17;18;19	never	-
 native_delete_visibility_paths	native_delete_visibility_paths	index / bitmap scan sees the live set	15;16;17;18;19	2026-10-16	columnar_reader.c: pgcolumnar_fetch_row ignores the flushed delete vector
 native_delete_visibility_paths	native_delete_visibility_paths	index-only scan sees the live set	15;16;17;18;19	2026-10-16	columnar_reader.c: pgcolumnar_fetch_row ignores the flushed delete vector
 native_delete_visibility_paths	native_delete_visibility_paths	premise: the deletes span more than one row group	15;16;17;18;19	never	-
 native_delete_visibility_paths	native_delete_visibility_paths	premise: the index arm really plans an Index Scan	15;16;17;18;19	never	-
 native_delete_visibility_paths	native_delete_visibility_paths	premise: the index-only arm really plans an Index Only Scan	15;16;17;18;19	never	-
 native_delete_visibility_paths	native_delete_visibility_paths	premise: the sequential arm really plans a Seq Scan	15;16;17;18;19	never	-
+native_delete_visibility_paths	native_delete_visibility_paths	premise: the table has 40 row groups of 1001 rows	15;16;17;18;19	never	-
 native_delete_visibility_paths	native_delete_visibility_paths	premise: the table holds all 5000 rows	15;16;17;18;19	never	-
 native_delete_visibility_paths	native_delete_visibility_paths	premise: the whole-table aggregate stays on the columnar path	15;16;17;18;19	never	-
 native_delete_visibility_paths	native_delete_visibility_paths	sequential scan sees the live set (row-emitting path)	15;16;17;18;19	2026-10-16	columnar_reader.c: the row-at-a-time scan reads a deleted row as live

@@ -183,3 +183,99 @@ BEGIN EXECUTE format('DELETE FROM %s WHERE id = %s', t, i + 1); RETURN 1; END $$
             got[am] = f"{state}|{cur.fetchone()[0]}"
     expect.text(got["pgcolumnar"], got["heap"],
                 "a DELETE whose qual deletes another row of the table succeeds and leaves heap's rows (#1394)")
+
+
+def _scan_buffers(cur):
+    cur.execute("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) SELECT * FROM dg WHERE v >= 0")
+    plan = cur.fetchone()[0][0]["Plan"]
+    return plan["Shared Hit Blocks"] + plan["Shared Read Blocks"]
+
+
+def test_a_fully_deleted_row_group_is_not_read(pgc_conn, expect):
+    """A row group whose rows are all deleted needs neither its metadata nor its data
+    (#2634). The groups hold 1001 rows, so the last byte of a full mask is not 0xFF."""
+    with pgc_conn.cursor() as cur:
+        cur.execute("SET pgcolumnar.stripe_row_limit = 1001")
+        cur.execute("CREATE TABLE dg (id int, v int) USING pgcolumnar")
+        cur.execute("INSERT INTO dg SELECT g, g FROM generate_series(1, 40040) g")
+        cur.execute("SELECT count(*) || ':' || min(row_count) || ':' || max(row_count) FROM pgcolumnar.row_group "
+                    "WHERE storage_id = pgcolumnar.get_storage_id('dg')")
+        expect.text(cur.fetchone()[0], "40:1001:1001", "premise: the table has 40 row groups of 1001 rows")
+        _scan_buffers(cur)
+        full = _scan_buffers(cur)
+        cur.execute("DELETE FROM dg WHERE id <= 39039")
+        dead = _scan_buffers(cur)
+        print(f"-- a scan reads {full} buffers with every row there, {dead} with 39 groups deleted")
+        expect.text("at most three quarters" if 0 < dead * 4 <= full * 3 else f"{dead} of {full}", "at most three quarters",
+                    "a scan reads at most three quarters of the buffers once every row of 39 of 40 row groups is deleted")
+
+
+def test_a_group_with_one_row_left_returns_it(pgc_conn, expect):
+    with pgc_conn.cursor() as cur:
+        cur.execute("SET pgcolumnar.stripe_row_limit = 1001")
+        cur.execute("CREATE TABLE dl (id int, v int) USING pgcolumnar")
+        cur.execute("INSERT INTO dl SELECT g, g FROM generate_series(1, 3003) g")
+        cur.execute("DELETE FROM dl WHERE id <> 2002")
+        cur.execute("SELECT id FROM dl WHERE v >= 0")
+        rows = ",".join(str(r[0]) for r in cur.fetchall())
+        cur.execute("SELECT count(*) || ':' || sum(id) FROM dl")
+        expect.text(f"{rows}|{cur.fetchone()[0]}", "2002|1:2002",
+                    "a row group whose rows are all deleted but its last returns that row, by scan and by aggregate")
+
+
+def _cursor_over_a_delete(conn, am):
+    with conn.cursor() as cur:
+        cur.execute(f"CREATE TABLE dc_{am} (id int) USING {am}")
+        cur.execute(f"INSERT INTO dc_{am} SELECT generate_series(1, 5)")
+        with conn.transaction():
+            cur.execute(f"DECLARE c CURSOR FOR SELECT id FROM dc_{am}")
+            cur.execute(f"DELETE FROM dc_{am}")
+            cur.execute("FETCH ALL c")
+            rows = [r[0] for r in cur.fetchall()]
+            cur.execute(f"SELECT count(*) FROM dc_{am}")
+            return f"{rows} left {cur.fetchone()[0]}"
+
+
+def test_a_cursor_older_than_the_delete_heap(pgc_conn, expect):
+    expect.text(_cursor_over_a_delete(pgc_conn, "heap"), "[1, 2, 3, 4, 5] left 0",
+                "heap control: a cursor opened before every row is deleted returns them all")
+
+
+def test_a_cursor_older_than_the_delete(pgc_conn, expect):
+    expect.text(_cursor_over_a_delete(pgc_conn, "pgcolumnar"), "[1, 2, 3, 4, 5] left 0",
+                "a cursor opened before every row is deleted returns them all")
+
+
+def _index_built_after_the_delete(cluster, am):
+    """An index build does read a fully deleted group: a snapshot older than the DELETE
+    may use the index. -> its rows before | its plan after | its rows after, by the index"""
+    t = f"public.dx_{am}"
+    with psycopg.connect(cluster.dsn(), autocommit=True) as b, psycopg.connect(cluster.dsn(), autocommit=True) as a:
+        b.execute(f"DROP TABLE IF EXISTS {t}")
+        b.execute(f"CREATE TABLE {t} (id int) USING {am}")
+        try:
+            b.execute(f"INSERT INTO {t} SELECT generate_series(1, 5)")
+            for s in ("enable_seqscan", "enable_bitmapscan", "enable_indexonlyscan", "pgcolumnar.enable_custom_scan"):
+                a.execute(f"SET {s} = off")
+            a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            before = a.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+            b.execute(f"DELETE FROM {t}")
+            b.execute(f"CREATE INDEX ON {t} (id)")
+            q = f"SELECT count(*) FROM {t} WHERE id > 0"
+            types = [n["Node Type"] for n in _nodes(a.execute(f"EXPLAIN (FORMAT JSON, COSTS OFF) {q}").fetchone()[0])]
+            after = a.execute(q).fetchone()[0]
+            a.execute("COMMIT")
+            return f"{before}|{types[-1]}|{after}"
+        finally:
+            a.close()
+            b.execute(f"DROP TABLE IF EXISTS {t}")
+
+
+def test_an_index_built_after_the_delete_heap(pgc_cluster, expect):
+    expect.text(_index_built_after_the_delete(pgc_cluster, "heap"), "5|Index Scan|5",
+                "heap control: an index built after every row is deleted still gives an older snapshot its rows")
+
+
+def test_an_index_built_after_the_delete(pgc_cluster, pgc_conn, expect):
+    expect.text(_index_built_after_the_delete(pgc_cluster, "pgcolumnar"), "5|Index Scan|5",
+                "an index built after every row is deleted still gives an older snapshot its rows")
