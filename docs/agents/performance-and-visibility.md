@@ -15,6 +15,7 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 | #2647 | a key whose row one transaction updated many times | reading the catalog about delete marks that the transaction made itself and already had in memory |
 | #2656 | `max()` of an indexed column over many small row groups | reading every group's metadata, because the planner's cost took the groups to be full |
 | #2661 | `ANALYZE` over many small row groups | reading every group's metadata for each group sampled, because a reader of one group still read the whole list |
+| #2664 | one `DELETE` or `UPDATE` over many small row groups | walking two lists with an entry for each group, to find the group of each row and its delete marks |
 | #2651 | many one-row deletes in one transaction | walking every version of the group's delete marks that the transaction wrote, and every bit of the mask |
 
 ## Finding the next one

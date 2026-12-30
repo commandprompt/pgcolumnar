@@ -3390,4 +3390,5 @@ guard_tests 980
 # restated by jdatcmd onto 6dbd7141: 11954 + 4 (this branch's tests) = 11958.
 # restated by jdatcmd onto 5a9c95e1: 11958 + 6 (this branch's tests) = 11964.
 # #2668, jdatcmd: 11964 + 2 (test_dead_index_entries.py: a storage id that came back, and heap's control) = 11966.
-cluster_tests 11966
+# #2664, jdatcmd: 11966 + 3 (test_update_group_scaling.py: many small groups, and rows in reverse order with heap's control) = 11969.
+cluster_tests 11969

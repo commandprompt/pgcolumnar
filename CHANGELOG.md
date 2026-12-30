@@ -900,6 +900,10 @@ true until the next version shipped.
   the square of their number (#2661). For each group it sampled, it read the metadata of
   every group. With 4,000 groups of 4 rows it took 7.6 s and now takes 0.2 s.
   Autovacuum runs the same `ANALYZE`.
+- One `DELETE` or `UPDATE` over many small row groups no longer takes time that grows with
+  the square of their number (#2664). For each row, it walked a list of every row group to
+  find the row's group, and another to find its delete marks. In a table of 12,000 groups
+  of 4 rows, a `DELETE` of every row took 3 s and now takes about 0.5 s.
 - Many one-row `DELETE` or `UPDATE` statements in one transaction no longer get slower
   with each one (#2651). Each passed over every version of the row group's delete marks
   that the transaction had written, and over the whole mask, several times. 8,000
