@@ -3373,4 +3373,6 @@ guard_tests 980
 # #2609 (OffgridwithJD), restated onto 911fca19: 11842 + 22 (this branch's tests) = 11864.
 # restated by jdatcmd onto 44b06a79: 11864 + 0 (this branch's tests) = 11864.
 # restated by jdatcmd onto cd1955db: 11864 + 8 (this branch's tests) = 11872.
-cluster_tests 11872
+# restated by jdatcmd onto aba92814: 11872 + 2 (this branch's tests) = 11874.
+# #2633 review B1 (jdatcmd): 11874 + 3 (test_estimate_deleted.py: deleted rows spread over groups) = 11877.
+cluster_tests 11877

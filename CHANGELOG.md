@@ -898,6 +898,11 @@ true until the next version shipped.
   those of the table it is writing. An `UPDATE` of 128,000 rows in 10 partitions took
   163 s and now takes 0.5 to 0.7 s. Raising `pgcolumnar.row_lock_marks` is no longer
   needed for this.
+- Planning no longer slows down after many `DELETE`s in one transaction (#2622). When a
+  query's range reaches the deleted end of an indexed column, the planner steps over
+  each dead row. For each one it read every version of the group's delete record. Now
+  one statement reads them once. After 400 single-row `DELETE`s, such a plan took 3.9 s
+  and now takes about 0.02 s.
 - A statement's row marks no longer keep their shared places until the transaction ends
   (#2626). This happened when a function called for a row read the table being changed,
   inside a block with an `EXCEPTION` clause. If the marks filled the shared table, later

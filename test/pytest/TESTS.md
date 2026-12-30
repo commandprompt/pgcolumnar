@@ -10833,6 +10833,10 @@ One module fixture copies the warehouse into `server_dir` and reads both sides o
 
 The pytest twin of `test/estimate_deleted.sh` (ported for #1341), every check by the shell's name. After deleting 99% of a table and analysing it, EXPLAIN must estimate the live rows, as heap does, not the physical occupancy; with reltuples left stale on a table of several row groups, the estimate must still follow the deletes, while an undeleted table of the same shape estimates its full size.
 
+The last five are about planning at a deleted end of an index (#2622). When a range reaches the end of a column's histogram, the planner looks up the real minimum in the index and steps over the dead rows one at a time. Before the fix, each read the row-group list and every version of the group's marks: 1435 buffers after 100 DELETEs in one transaction, 223 now. On PG 18, the same check red in both harnesses: without the memo (NOMEMO) the first. With the memo kept whatever this backend changes (NOKEYS), or across a rolled-back DELETE (NOGEN), the second.
+
+The other three spread the deleted rows over ten row groups, so each is in another group than the one before it. The first version of the memo kept one group's marks and read them again for nearly every row. It reads 1897 buffers there, main `adae021a` reads 2297, and a memo that keeps the marks of each group met reads 301. On PG 18, in both harnesses, one kept group (ONESLOT) reddens the buffers check. The marks of the wrong group (ANYGROUP) redden the estimate check, which then says 90 rows.
+
 ### Every test
 
 A module fixture on a private database runs the shell's sequence; each test asserts one reading. An estimate that is not a number is a failed reading, never zero.
@@ -10850,6 +10854,11 @@ A module fixture on a private database runs the shell's sequence; each test asse
 | `test_the_estimate_follows_the_deletes_with_a_stale_reltuples` | the estimate follows the deletes with a stale reltuples and several groups |
 | `test_the_live_count_really_is_60000` | control: and the live count really is 60000 |
 | `test_an_undeleted_table_estimates_its_full_size` | control: an undeleted table of the same shape estimates its full size |
+| `test_planning_at_a_deleted_end_reads_the_marks_once` | planning a range at the deleted end of an index, after 100 DELETEs in one transaction, reads at most 500 buffers |
+| `test_the_estimate_at_a_deleted_end_is_not_stale` | in one statement, that range's estimate follows a DELETE of its rows, and the DELETE's rollback |
+| `test_the_spread_table_has_its_deleted_rows_in_ten_groups` | premise: the deleted rows of the spread table are in ten row groups |
+| `test_planning_at_a_deleted_end_spread_over_groups` | planning such a range when the deleted rows are spread over ten row groups reads at most 500 buffers |
+| `test_a_deleted_range_spread_over_groups_is_estimated_empty` | a range whose rows are all deleted, spread over ten row groups, is estimated at one row |
 
 ## 237. test_generated_columns.py: a columnar table with a generated column returns what heap does
 
