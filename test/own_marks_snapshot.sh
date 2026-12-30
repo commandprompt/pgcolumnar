@@ -201,10 +201,10 @@ many() {	# many AM -> "rows a cursor from before sees, rows left", and SCANS
 	send "SELECT 'scans=' || pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass);"
 	send "DO \$\$ BEGIN FOR i IN 201..300 LOOP DELETE FROM oms WHERE id = i; END LOOP; END \$\$;"
 	send "SELECT 'scans=' || pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass);"
-	send "MOVE ALL FROM c;"
+	send "FETCH ALL FROM c \\g | awk 'END { print \"old=\" NR }'"
 	send "SELECT 'left=' || count(v) FROM oms; COMMIT;"
 	sync || return
-	since "$m" | sed -n 's/^MOVE /old=/p;/^left=/p;/^scans=/p' | tr '\n' ' '
+	since "$m" | grep -E '^(old|left|scans)=[0-9]+$' | tr '\n' ' '
 }
 # 11. A deletes under a savepoint and rolls it back. B then deletes and commits, so A's
 #     next DELETE is built on B's version, which A's snapshot does not see
