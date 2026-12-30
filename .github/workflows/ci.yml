@@ -163,12 +163,12 @@ jobs:
   pytest-cluster:
     name: pytest (cluster tests, PG ${{ matrix.pg }})
     runs-on: ubuntu-latest
-    # 150, not 100. The run is serial and grows with every ported twin. From
+    # 150, not 100. The run was serial and grows with every ported twin. From
     # 2026-12-16 to 2026-12-22 the slowest job that passed took 95.7 minutes (PG 18,
     # run 50417738638, #2540). 150 is at least 1.5 times the slowest job and at most
     # twice it, which a guard test in test/pytest holds. It was 100 from 2026-12-05,
-    # after three PG 18 jobs were cancelled at 65. More workers (-n) would be faster,
-    # but a port race under -n 2 is known (#1635).
+    # after three PG 18 jobs were cancelled at 65. The tests now run on four workers.
+    # Lower this, and MEASURED_MAX_MINUTES with it, once that has been measured here.
     timeout-minutes: 150
     strategy:
       fail-fast: false
@@ -301,10 +301,20 @@ jobs:
           # which is why pytest-guards derives its list from the same place.
           FILES="$(python3 -c 'import sys, pathlib; sys.path.insert(0, "."); from test_harness_deps import NO_CLUSTER; print(" ".join(p.name for p in sorted(pathlib.Path(".").glob("test_*.py")) if p.name not in NO_CLUSTER))')"
           test -n "$FILES"
+          # THESE RUN AFTER THE REST, ONE AT A TIME. The twins of the suites in
+          # run_all_versions.sh's runs_alone() move the installed module, or are heavy.
+          # extension_upgrade and format_downgrade replace the installed library, and
+          # decline beside other workers. The queries of rollup, scan_self_visibility and
+          # unique_lock_table reach their time limit on a busy machine.
+          ALONE="$({ printf '%s\n' extension_upgrade format_downgrade rollup scan_self_visibility unique_lock_table
+                     sed -n '/^runs_alone()/,/^}/s/^[[:space:]]*\([a-z0-9_|]*\)) return 0.*/\1/p' ../run_all_versions.sh | tr '|' '\n'
+                   } | sort -u | while read -r s; do if [ -f "test_$s.py" ]; then echo "test_$s.py"; fi; done)"
+          # The control for that sed: a suite it must have found.
+          grep -qx test_objstore_stash_recovery.py <<<"$ALONE"
+          # What the first run leaves out: every file that is not in FILES, and ALONE.
+          SKIP="$(ls test_*.py | grep -vxF "$(tr ' ' '\n' <<<"$FILES" | grep -vxF "$ALONE")")"
           WANT="$(awk '$1=="cluster_tests"{print $2}' expected_tests.txt)"
           test -n "$WANT"
-          echo "running $(set -- $FILES; echo $#) cluster file(s): $FILES"
-          echo "expecting $WANT collected test(s)"
           # PYARROW IS REQUIRED HERE (#1215). A ported pyarrow test declines green on a
           # developer box without it; in CI that would be green forever, so CI proves
           # the module imports and sets PGC_REQUIRE, which turns a decline into a
@@ -325,10 +335,31 @@ jobs:
           # 1.82 against 1.8. Twins whose timing checks honour the flag declare them
           # unrunnable, and expected_unrunnable.txt lists them `if-env PGC_SKIP_TIMING=1`.
           export PGC_SKIP_TIMING=1
-          PYTHONPATH=. /tmp/pgcvenv/bin/pytest -q \
-            --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
+          PGC=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+          export PYTHONPATH=.
+          # The two runs must collect the tracked number between them. The harness exits 1
+          # on --collect-only, because no test reports an outcome. That status is ignored
+          # safely: a wrong count here fails the first run's --pgc-expect-tests.
+          WANT_ALONE="$({ /tmp/pgcvenv/bin/pytest --collect-only -q --pg-config "$PGC" $ALONE || true; } | grep -c '^test_[a-z0-9_]*\.py::')"
+          echo "expecting $WANT test(s), of which $WANT_ALONE alone, in:" $ALONE
+          WANT=$((WANT - WANT_ALONE))
+          # THE DIRECTORY, NOT A LIST OF FILES: pytest collects the directory again for
+          # each file named, which took about 6 seconds a file where it was measured.
+          # Each worker has its own cluster and its own block of ports (#1635, #2165).
+          # loadfile keeps a file on one worker. Without the reordering, each worker
+          # takes files in name order, as the serial run did: test_native_format.py
+          # leaves a function behind that test_entry_point_privilege.py must not meet.
+          RC=0
+          /tmp/pgcvenv/bin/pytest -q -n 4 --dist loadfile --no-loadscope-reorder \
+            --pg-config "$PGC" \
             --pgc-expect-tests "$WANT" \
-            $FILES
+            $(printf -- '--ignore=%s\n' $SKIP) . || RC=$?
+          # Run even when the first run failed, so that one push shows every failure.
+          /tmp/pgcvenv/bin/pytest -q \
+            --pg-config "$PGC" \
+            --pgc-expect-tests "$WANT_ALONE" \
+            $ALONE || RC=$?
+          exit "$RC"
 
       # THE BUILD WITHOUT libbrotlidec (#2124). Every other step links it, so only
       # here does test_parquet_brotli.py meet a build that refuses BROTLI by name.
