@@ -227,15 +227,20 @@ check_text "and the planner picks the columnar scan for it" \
 # them all where one index lookup answers. Now an index answer for min() and max() wins.
 q "CREATE TABLE zc_small (id int PRIMARY KEY, v int) USING pgcolumnar;
    DO \$\$ BEGIN FOR i IN 0..119 LOOP INSERT INTO zc_small SELECT i * 10 + k, k FROM generate_series(1, 10) k; END LOOP; END \$\$;
-   ANALYZE zc_small;" >/dev/null
-agg_node() {	# agg_node "max(id) FROM t" [SETS] -> the scan the planner picks
+   ANALYZE zc_small;
+   CREATE TABLE zc_sorted (id int, v int) USING pgcolumnar; INSERT INTO zc_sorted SELECT g, g FROM generate_series(1, 20000) g;" >/dev/null
+q "SELECT pgcolumnar.vacuum_sorted('zc_sorted', 'id');" >/dev/null
+q "ANALYZE zc_sorted;" >/dev/null
+agg_node() {	# agg_node "max(id) FROM t" [SETS] -> the scan the planner picks. The columnar
+	# node at the top of the plan is the metadata answer; under an aggregate, with "->"
+	# before it, it is an ordinary scan
 	psql_run "SET max_parallel_workers_per_gather=0; ${2:-} EXPLAIN (COSTS OFF) SELECT $1;" 2>/dev/null |
-		grep -oE 'Custom Scan \(PgColumnarScan\)|Index Only Scan|Index Scan|Seq Scan' | head -1
+		grep -oE '(->  )?(Custom Scan \(PgColumnarScan\)|Index Only Scan|Index Scan|Seq Scan)' | head -1
 }
 check_num "premise: 120 small inserts made 120 row groups" \
 	"$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('zc_small')")" "120"
 check_text "max() of an indexed column over 120 small row groups uses the index (#2656)" \
-	"$(agg_node "max(id) FROM zc_small")" "Index Only Scan"
+	"$(agg_node "max(id) FROM zc_small")" "->  Index Only Scan"
 check_num "and it returns the largest value" "$(q "SELECT max(id) FROM zc_small")" "1200"
 check_text "count(*) over the same groups is still answered from the metadata" \
 	"$(agg_node "count(*) FROM zc_small")" "Custom Scan (PgColumnarScan)"
@@ -243,6 +248,8 @@ check_text "max() of a column with no index over the same groups is still answer
 	"$(agg_node "max(v) FROM zc_small")" "Custom Scan (PgColumnarScan)"
 check_text "with index scans off, max() of an indexed column is answered from the metadata" \
 	"$(agg_node "max(id) FROM zc_small" "SET enable_indexscan=off; SET enable_indexonlyscan=off;")" "Custom Scan (PgColumnarScan)"
+check_text "min() of a sorted column with no index is answered from the metadata" \
+	"$(agg_node "min(id) FROM zc_sorted")" "Custom Scan (PgColumnarScan)"
 
 # ---- correctness, which the cost model may not change ----------------------
 check_text "the correlated query returns the same rows either way" \
