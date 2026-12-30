@@ -5281,13 +5281,15 @@ pgcolumnar_snapshot_same_read(Snapshot a, Snapshot b)
 	if (a->takenDuringRecovery != b->takenDuringRecovery ||
 		a->suboverflowed != b->suboverflowed)
 		return false;
-	if (a->xcnt != b->xcnt || a->subxcnt != b->subxcnt)
+	if (a->xcnt != b->xcnt ||
+		PgColumnarSnapshotSubxids(a) != PgColumnarSnapshotSubxids(b))
 		return false;
 	if (a->xcnt > 0 &&
 		memcmp(a->xip, b->xip, a->xcnt * sizeof(TransactionId)) != 0)
 		return false;
-	if (a->subxcnt > 0 &&
-		memcmp(a->subxip, b->subxip, a->subxcnt * sizeof(TransactionId)) != 0)
+	if (PgColumnarSnapshotSubxids(a) > 0 &&
+		memcmp(a->subxip, b->subxip,
+			   PgColumnarSnapshotSubxids(a) * sizeof(TransactionId)) != 0)
 		return false;
 	return true;
 }
@@ -5301,6 +5303,7 @@ pgcolumnar_snapshot_content_copy(Snapshot src, MemoryContext cx)
 	*copy = *src;
 	copy->xip = NULL;
 	copy->subxip = NULL;
+	copy->subxcnt = PgColumnarSnapshotSubxids(src);
 	copy->regd_count = 0;
 	copy->active_count = 0;
 	copy->copied = true;
@@ -5310,11 +5313,11 @@ pgcolumnar_snapshot_content_copy(Snapshot src, MemoryContext cx)
 			MemoryContextAlloc(cx, src->xcnt * sizeof(TransactionId));
 		memcpy(copy->xip, src->xip, src->xcnt * sizeof(TransactionId));
 	}
-	if (src->subxcnt > 0)
+	if (copy->subxcnt > 0)
 	{
 		copy->subxip = (TransactionId *)
-			MemoryContextAlloc(cx, src->subxcnt * sizeof(TransactionId));
-		memcpy(copy->subxip, src->subxip, src->subxcnt * sizeof(TransactionId));
+			MemoryContextAlloc(cx, copy->subxcnt * sizeof(TransactionId));
+		memcpy(copy->subxip, src->subxip, copy->subxcnt * sizeof(TransactionId));
 	}
 	return copy;
 }
