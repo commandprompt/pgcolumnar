@@ -317,6 +317,22 @@ check "under an AFTER ROW trigger, an INSERT and an UPDATE of 300 rows each read
 check "heap control: an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote" "$tr_heap" "300/45150 300/45195450"
 check "an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote" "$tr_got" "300/45150 300/45195450"
 
+# A backend keeps the row groups of the last 4 storages it fetched from. Rows that go to 6
+# partitions in turn find none of them kept, so each fetch starts from nothing. It must not
+# read the list then either.
+psql_run "CREATE TABLE ugs_six (p int, v int) PARTITION BY LIST (p);
+	DO \$\$ BEGIN FOR p IN 0..5 LOOP
+		EXECUTE format('CREATE TABLE ugs_six_%s PARTITION OF ugs_six FOR VALUES IN (%s) USING pgcolumnar', p, p);
+		FOR i IN 1..20 LOOP EXECUTE format('INSERT INTO ugs_six_%s SELECT %s, g FROM generate_series(1, 10) g', p, p); END LOOP;
+	END LOOP; END \$\$;
+	CREATE TRIGGER t AFTER INSERT ON ugs_six FOR EACH ROW EXECUTE FUNCTION ugs_sum();" >/dev/null
+six="$(q "SET ugs.n = 0; SET ugs.v = 0; BEGIN; SELECT 'a ' || $READS;
+	INSERT INTO ugs_six SELECT g % 6, g FROM generate_series(1, 300) g; SELECT 'b ' || $READS; COMMIT;
+	SELECT 'got ' || current_setting('ugs.n');" | awk '{r[$1] = $2} END {if (r["got"] == 300) print r["b"] - r["a"]}')"
+echo "-- under an AFTER ROW trigger, 300 rows into 6 partitions read ${six:-none} row_group tuples"
+check "under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each" \
+	"$([ -n "$six" ] && [ "$six" -lt 300 ] && echo yes || echo "no (${six:-none})")" "yes"
+
 # Every table numbers its rows from 1, and each later row group starts at a multiple of 291.
 # The first partition's new rows, from 2328, are in the write buffer while the second
 # one's old rows are fetched. A statement finds the first eight groups one at a time. It

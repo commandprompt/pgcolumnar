@@ -177,9 +177,33 @@ def _after_row(dsn, am):
                 reads.append(int(conn.execute(WORK).fetchone()[0] - before))
             got.append("{}/{}".format(*conn.execute(
                 "SELECT current_setting('ugs.n'), current_setting('ugs.v')").fetchone()))
+        if am == "pgcolumnar":
+            reads.append(_six_partitions(conn))
         conn.execute(f"DROP TABLE {t}")
         conn.execute("DROP FUNCTION ugs_sum()")
     return reads, " ".join(got)
+
+
+def _six_partitions(conn):
+    """A backend keeps the row groups of the last 4 storages it fetched from. Rows that go
+    to 6 partitions in turn find none of them kept, so each fetch starts from nothing. It
+    must not read the list then either. -> the row_group tuples an INSERT of 300 rows read,
+    or how many rows the trigger got."""
+    conn.execute("CREATE TABLE ugs_six (p int, v int) PARTITION BY LIST (p)")
+    for p in range(6):
+        conn.execute(f"CREATE TABLE ugs_six_{p} PARTITION OF ugs_six FOR VALUES IN ({p}) USING pgcolumnar")
+        for _ in range(20):
+            conn.execute(f"INSERT INTO ugs_six_{p} SELECT {p}, g FROM generate_series(1, 10) g")
+    conn.execute("CREATE TRIGGER t AFTER INSERT ON ugs_six FOR EACH ROW EXECUTE FUNCTION ugs_sum()")
+    conn.execute("SET ugs.n = 0")
+    conn.execute("SET ugs.v = 0")
+    with conn.transaction():
+        before = conn.execute(WORK).fetchone()[0]
+        conn.execute("INSERT INTO ugs_six SELECT g % 6, g FROM generate_series(1, 300) g")
+        read = int(conn.execute(WORK).fetchone()[0] - before)
+    rows = conn.execute("SELECT current_setting('ugs.n')").fetchone()[0]
+    conn.execute("DROP TABLE ugs_six")
+    return read if rows == "300" else f"the trigger got {rows} rows"
 
 
 def _two_parts(dsn, am):
@@ -573,7 +597,7 @@ def test_no_backend_crashed_in_the_scaling_scenarios(ugs, expect):
 
 
 def test_after_row_trigger_reads(ugs, expect):
-    ins, upd = ugs["after row"]["pgcolumnar"][0]
+    ins, upd = ugs["after row"]["pgcolumnar"][0][:2]
     expect.text("yes" if ins < 300 and upd < 300 else f"no ({ins}, {upd})", "yes",
                 "under an AFTER ROW trigger, an INSERT and an UPDATE of 300 rows each read fewer than 300 row-group catalog rows with 64 groups")
 
@@ -623,3 +647,9 @@ def test_update_of_a_row_its_function_deleted_heap(ugs, expect):
 def test_update_of_a_row_its_function_deleted(ugs, expect):
     expect.text(ugs["own function"]["pgcolumnar"], "27000 27000",
                 "an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row")
+
+
+def test_after_row_trigger_reads_over_six_partitions(ugs, expect):
+    read = ugs["after row"]["pgcolumnar"][0][2]
+    expect.text("yes" if isinstance(read, int) and read < 300 else f"no ({read})", "yes",
+                "under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each")
