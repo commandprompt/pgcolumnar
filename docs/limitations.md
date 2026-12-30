@@ -1291,6 +1291,14 @@ order, so the zone maps would not bound the rows. A `timestamptz` column compare
 with a `timestamp` constant still skips, and so does a comparison of two values of
 one type.
 
+A column of a composite type is filtered but does not skip (#2631). Nor does a
+column of a domain, an array or a range over a composite. `ALTER TYPE ... ADD
+ATTRIBUTE` or `DROP ATTRIBUTE` changes how PostgreSQL orders and hashes the stored
+values and rewrites no table, so the stored statistics cannot be trusted. For the
+same reason `min`, `max` and `approx_count_distinct` of such a column read its
+rows. A query that orders by such a column sorts the rows, even on a table sorted
+on it.
+
 Range overlap (`&&`) and containment (`@>`) are another exception. They prune through
 a second path. Those operators belong to GiST operator families rather than
 btree. The scan resolves them through the range type's default GiST opclass, and

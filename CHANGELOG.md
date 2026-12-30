@@ -898,6 +898,19 @@ true until the next version shipped.
   those of the table it is writing. An `UPDATE` of 128,000 rows in 10 partitions took
   163 s and now takes 0.5 to 0.7 s. Raising `pgcolumnar.row_lock_marks` is no longer
   needed for this.
+- Updating one row many times, such as a counter, is much faster (#2634). Each `UPDATE`
+  leaves an old version, and the unique check of the next one asks about them all. For
+  each, it read the table's whole list of row groups. Now it reads one catalog row. In
+  a test, 480 updates of one row took 9.0 s and now take about 1 s. An old version from
+  a rolled-back savepoint still costs a read of the whole list.
+- A scan no longer reads a row group whose rows are all deleted (#2634). It reads the
+  group's delete marks and goes on to the next one. Rows updated many times leave such
+  groups until the table is vacuumed.
+- Planning no longer slows down after many `DELETE`s in one transaction (#2622). When a
+  query's range reaches the deleted end of an indexed column, the planner steps over
+  each dead row. For each one it read every version of the group's delete record. Now
+  one statement reads them once. After 400 single-row `DELETE`s, such a plan took 3.9 s
+  and now takes about 0.02 s.
 - A statement's row marks no longer keep their shared places until the transaction ends
   (#2626). This happened when a function called for a row read the table being changed,
   inside a block with an `EXCEPTION` clause. If the marks filled the shared table, later
@@ -1959,6 +1972,15 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- `ALTER TYPE ... ADD ATTRIBUTE` or `DROP ATTRIBUTE` no longer makes a scan miss
+  rows of a column of that composite type (#2631). Nor does `ADD COLUMN` or
+  `DROP COLUMN` on a table whose row type the column has. An equality or range
+  filter, an `= ANY` list or a join could miss rows, and so could `UPDATE` and
+  `DELETE`. `min`, `max`, `ORDER BY` on a sorted table and
+  `approx_count_distinct` could be wrong. A scan now uses no stored statistic of
+  a composite column, or of a domain, array or range over one. So a filter on
+  such a column no longer skips row groups. Tables written before are right again
+  without a rewrite.
 - At REPEATABLE READ and SERIALIZABLE, a transaction's own DELETE or UPDATE on a
   columnar table no longer changes which other transactions' deletes it sees
   (#2609). It saw deletes committed after its snapshot, in the same row group as

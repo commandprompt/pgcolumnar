@@ -660,6 +660,7 @@ the same answer at a cost that grows with the table. That happens for:
 
 - a column added after some row groups were written;
 - a type with no ordering;
+- a composite type, or a type that contains one;
 - a table written by an earlier version, until its next recompute.
 
 The values are column data, so the caller needs `SELECT` on the table.

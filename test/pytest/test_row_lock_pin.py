@@ -239,6 +239,11 @@ def _pin_order(dsn):
         b.commit()
         th.join(60)
         co = "c never finished" if th.is_alive() else got.get("a", "no outcome")
+        # COMMIT frees b's locks in steps, so c can wake while b's pin is still held. It
+        # then skips the group and returns 0, as documented. b is done now: call it once
+        # more (#2640).
+        if co == "ok:False":
+            co = f"ok:{rl1._one(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0) > 0")}"
         co = {"ok:True": "ok:t", "ok:False": "ok:f"}.get(co, co)
         return f"c:{w} b:{bo} c:{co}"
     finally:

@@ -5643,6 +5643,7 @@ row_group_hint_learn(uint64 storageId, List *groups)
 	RowGroupHints *s;
 	ListCell   *lc;
 	bool		sorted = true;
+	int			i;
 
 	if (groups == NIL)
 		return;
@@ -5664,6 +5665,14 @@ row_group_hint_learn(uint64 storageId, List *groups)
 	}
 	if (!sorted)
 		qsort(s->h, s->n, sizeof(RowGroupHint), row_group_hint_cmp);
+
+	/* no two groups hold one row: keep nothing of a list where two do (#2391) */
+	for (i = 1; i < s->n; i++)
+		if (s->h[i].firstRowNumber - s->h[i - 1].firstRowNumber < s->h[i - 1].rowCount)
+		{
+			s->n = 0;
+			return;
+		}
 }
 
 /* add a group this backend wrote, when it follows the ones known */
@@ -5674,7 +5683,7 @@ row_group_hint_add(uint64 storageId, uint64 groupNumber, uint64 firstRowNumber,
 	RowGroupHints *s = row_group_hint_slot(storageId, false);
 
 	if (s == NULL || s->n == 0 ||
-		s->h[s->n - 1].firstRowNumber >= firstRowNumber ||
+		s->h[s->n - 1].firstRowNumber + s->h[s->n - 1].rowCount > firstRowNumber ||
 		!row_group_hint_room(s, s->n + 1))
 		return;
 	s->h[s->n].firstRowNumber = firstRowNumber;
@@ -5687,8 +5696,12 @@ row_group_hint_add(uint64 storageId, uint64 groupNumber, uint64 firstRowNumber,
  * PgColumnarFindRowGroup
  *		The group holding rowNumber, visible to snapshot, found through a hint and
  *		one catalog row. NULL means only that there is no usable hint: the caller
- *		must then read the list. Not for a dirty snapshot, whose caller checks
- *		that no second group covers the row (#2391).
+ *		must then read the list.
+ *
+ *		Under a dirty snapshot the group carries its own inserter and deleter, as
+ *		in the list (#2390). The hints hold no overlapping ranges, so a row that two
+ *		groups cover is still found by the caller's read of the list, which reports
+ *		it (#2391).
  */
 NativeRowGroupMetadata *
 PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
@@ -5726,7 +5739,14 @@ PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 	rgIdx = pgcolumnar_index_oid("row_group_pkey");
 	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 2, key);
 	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
 		rg = row_group_from_tuple(tuple, RelationGetDescr(rel), storageId);
+		if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
+		{
+			rg->dirtyXmin = snapshot->xmin;
+			rg->dirtyXmax = snapshot->xmax;
+		}
+	}
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
 

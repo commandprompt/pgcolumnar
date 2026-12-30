@@ -130,6 +130,30 @@ def _same_work(small, large):
     return "same" if small > 0 and small == large else f"16 groups: {small}, 64 groups: {large}"
 
 
+def _hot_row(dsn):
+    """One row updated many times (#2634). -> (the row_group tuples one more UPDATE
+    reads after 21 of them, after 80, the row's value and the table's row count)."""
+    one = "UPDATE ugs_hot SET v = v + 1 WHERE id = 5"
+    cost = {}
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(INDEX_ONLY)
+        conn.execute("CREATE TABLE ugs_hot (id int PRIMARY KEY, v int) USING pgcolumnar")
+        conn.execute("INSERT INTO ugs_hot SELECT g, 0 FROM generate_series(1, 1000) g")
+        conn.execute("ANALYZE ugs_hot")
+        conn.execute(f"PREPARE u AS {one}")
+        conn.execute("BEGIN")
+        for before, key in ((20, "few"), (58, "many")):
+            for _ in range(before):
+                conn.execute(one)
+            conn.execute("EXECUTE u")
+            at = conn.execute(WORK).fetchone()[0]
+            conn.execute("EXECUTE u")
+            cost[key] = int(conn.execute(WORK).fetchone()[0] - at)
+        conn.execute("COMMIT")
+        state = conn.execute("SELECT (SELECT v FROM ugs_hot WHERE id = 5) || ',' || count(*) FROM ugs_hot").fetchone()[0]
+    return cost["few"], cost["many"], state
+
+
 def _old_cursor(dsn, am):
     """-> (rows a lookup found, ids an older cursor returned). The cursor's scan starts
     after the lookup has read the range of the group the other session wrote."""
@@ -238,6 +262,7 @@ def ugs(pgc_cluster):
             conn.execute(f"ANALYZE {t}")
         r[("hint_update", size)] = _one_row(dsn, t, "EXECUTE u(2500)")
         r[("hint_select", size)] = _one_row(dsn, t, "EXECUTE s(7)")
+    r["hot"] = _hot_row(dsn)
     for am in ("heap", "pgcolumnar"):
         r[f"cursor {am}"] = _old_cursor(dsn, am)
     r["reuse"] = _reused_storage_id(dsn)
@@ -248,7 +273,7 @@ def ugs(pgc_cluster):
             for size in ("s", "l"):
                 conn.execute(f"DROP TABLE IF EXISTS ugs_{name}_{size}")
         conn.execute("DROP FUNCTION IF EXISTS ugs_noop()")
-        conn.execute("DROP TABLE IF EXISTS ugs_part, ugs_hint_s, ugs_hint_l")
+        conn.execute("DROP TABLE IF EXISTS ugs_part, ugs_hint_s, ugs_hint_l, ugs_hot")
 
 
 def test_the_fixture_has_the_intended_row_groups(ugs, expect):
@@ -312,6 +337,17 @@ def test_one_row_update_does_not_read_the_list(ugs, expect):
 def test_one_row_select_of_a_moved_row_does_not_read_the_list(ugs, expect):
     expect.text(_same_work(ugs[("hint_select", "s")], ugs[("hint_select", "l")]), "same",
                 "a prepared one-row SELECT of a row this session just moved reads as many row-group catalog rows with 64 groups as with 16")
+
+
+def test_an_update_of_a_row_updated_many_times(ugs, expect):
+    few, many, _state = ugs["hot"]
+    print(f"-- one more UPDATE of one row reads {few} row_group tuples after 21 of them, {many} after 80")
+    expect.text(_ratio(many, few, BOUND), "within",
+                "one more UPDATE of a row updated 80 times reads row-group catalog rows in proportion to the old versions")
+
+
+def test_many_updates_of_one_row_are_all_counted(ugs, expect):
+    expect.text(ugs["hot"][2], "82,1000", "82 UPDATEs of one row are all counted, and the table keeps its rows")
 
 
 def test_an_older_cursor_heap(ugs, expect):

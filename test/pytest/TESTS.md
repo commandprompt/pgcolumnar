@@ -4995,7 +4995,7 @@ psql as the same user.
 | `test_a_collatable_sort_column_is_not_claimed` | text order is collation-dependent, so a run sorted under one collation is not sorted under another |
 | `test_a_collation_alter_changes_the_order_without_rewriting` | the mechanism: ALTER COLLATION changes the ORDER while the bytes stay put |
 | `test_a_domain_and_an_array_carry_their_base_collation` | a domain over text and a text[] inherit the collatability, and the refusal with it |
-| `test_a_composite_is_claimed_and_postgres_closes_the_hole` | a composite of two texts, and where PostgreSQL itself refuses first |
+| `test_a_composite_is_refused_because_an_attribute_can_be_dropped` | a composite is not claimed, because `DROP ATTRIBUTE` changes its order (#2631). PostgreSQL itself refuses to change a field's collation |
 | `test_an_enum_add_value_before_does_not_renumber` | `ADD VALUE ... BEFORE` inserts a sort order without renumbering, so a sorted run stays sorted |
 | `test_a_cached_ordered_plan_is_retracted` | a plan cached while ordered must be retracted by INSERT, INSERT ... SELECT and a plain append |
 | `test_a_cached_plan_is_retracted_by_copy` | the same through COPY, which takes a different write path |
@@ -6016,12 +6016,20 @@ It also asserts what the shell suite assumes in a comment: that the deletes span
 one row group, since each group builds its own mask; and that the rolled-back delete left
 its row in place, so the in-transaction arm cannot be satisfied by a delete that persisted.
 
+A scan skips a row group whose rows are all deleted for it (#2634), before it reads the group's metadata or data. With 39 of 40 groups deleted, a scan reads 199 buffers. Without the skip it reads 396, more than the 357 with every row there. On PG 18, in both harnesses, each of these reddens the check it should. A mask whose last byte is not looked at (TRAIL) loses the last row of a group. A group skipped before the scan's own command is considered (NOCID) empties an older cursor. An index build that skips such a group (NOHORIZON) loses an older snapshot's rows.
+
 ### Every arm
 
 | test | what it holds |
 | --- | --- |
 | `test_native_delete_visibility_paths` | every arm: the row count and group span, then the live set through a Seq Scan, an Index Scan, an Index Only Scan and the columnar aggregate — each with its plan asserted — then one deleted and one live row through the index, and a delete read back inside its own transaction |
 | `test_a_delete_whose_qual_deletes_another_row_matches_heap` | a DELETE whose qual calls a function that deletes the next row of the same table succeeds and leaves heap's rows (#1394). Its inner DELETE writes the outer marks at scan start and its own at statement end, in one command, and the second write failed with "attempted to update invisible tuple" |
+| `test_a_fully_deleted_row_group_is_not_read` | premise: 40 row groups of 1001 rows. Then: a scan reads at most three quarters of the buffers once every row of 39 of 40 row groups is deleted |
+| `test_a_group_with_one_row_left_returns_it` | a row group whose rows are all deleted but its last returns that row, by scan and by aggregate |
+| `test_a_cursor_older_than_the_delete_heap` | heap control: a cursor opened before every row is deleted returns them all |
+| `test_a_cursor_older_than_the_delete` | a cursor opened before every row is deleted returns them all |
+| `test_an_index_built_after_the_delete_heap` | heap control: an index built after every row is deleted still gives an older snapshot its rows |
+| `test_an_index_built_after_the_delete` | an index built after every row is deleted still gives an older snapshot its rows |
 
 ## 66. test_temporal.py: a columnar table enforces temporal constraints like a heap
 
@@ -9479,6 +9487,23 @@ A module fixture on a private database runs every conversion in the shell's orde
 | `test_a_by_value_row_inserted_after_text_becomes_int8_in_the_same_transaction_is_kept` | one transaction inserts a row, changes `text` to `int8` and inserts another; both rows are there, and the backend does not crash (#2067). Runs after the other crash |
 | `test_a_filtered_read_finds_a_row_inserted_after_int4_becomes_oid_in_the_same_transaction` | one transaction inserts a row, changes the first column from `int4` to `oid` (no rewrite: the relfilenode stays the same) and inserts `4294967295`; a filtered read finds it, as heap does (#2067) |
 | `test_a_filtered_read_finds_a_row_inserted_after_a_collation_change_in_the_same_transaction` | the same with the last column changed from `text COLLATE "C"` to `"und-x-icu"`; a range filter finds `B`, as heap does. Unrunnable, not passed, on a server without that ICU collation (#2067) |
+| `test_an_equality_search_finds_its_row_after_an_attribute_is_added_to_a_composite_type` | `ALTER TYPE ... ADD ATTRIBUTE` changes a record's hash. `=` finds the row, as heap does. Before, the stored Bloom filter hid it: 0 (#2631) |
+| `test_an_equality_search_finds_its_row_after_a_column_is_added_to_the_table_whose_row_type_it_is` | the same through `ALTER TABLE ... ADD COLUMN` on the table whose row type the column has |
+| `test_a_range_search_finds_its_rows_after_an_attribute_is_dropped_from_a_composite_type` | `DROP ATTRIBUTE` changes the order. `<` finds 10 rows, as heap does. Before, the zone maps left 3 |
+| `test_a_delete_finds_its_row_after_an_attribute_is_added_to_a_composite_type` | `DELETE ... WHERE c = ...` deletes its row: 5999 of 6000 are left |
+| `test_a_domain_over_a_changed_composite_type_finds_its_row` | the same rule for a domain over the type |
+| `test_a_composite_that_contains_a_changed_composite_type_finds_its_row` | and for a composite that contains it |
+| `test_an_array_of_a_changed_composite_type_finds_its_row` | and for an array of it |
+| `test_a_range_over_a_changed_composite_type_finds_its_rows` | and for a range over it, with `@>` |
+| `test_a_multirange_over_a_changed_composite_type_finds_its_row` | and for a multirange over it |
+| `test_an_any_list_finds_its_rows_after_an_attribute_is_dropped_from_a_composite_type` | `= ANY` with an array of untyped rows, which builds its key in a function of its own |
+| `test_min_and_max_are_right_after_an_attribute_is_dropped_from_a_composite_type` | `min` and `max` of an array of the type read the rows, not the zone maps. An array, because PG 15 to 17 have no `min` of a record |
+| `test_a_join_finds_its_rows_after_an_attribute_is_dropped_from_a_composite_type` | a hash join does not skip row groups by the range of the build side |
+| `test_order_by_on_a_table_sorted_before_an_attribute_was_dropped_gives_the_first_rows` | a table sorted by `vacuum_sorted` before the change does not claim the order after it |
+| `test_approx_count_distinct_does_not_count_a_value_twice_after_an_attribute_is_added_to_its_type` | sketches stored before the change are not merged with new ones: 500 values, not about 1,000 |
+| `test_column_extent_gives_no_bound_for_a_composite_column_and_still_gives_one_for_an_integer` | no row for a composite column, and the right bound for an integer one |
+| `test_a_filter_that_raises_an_error_is_not_run_early_when_no_row_reaches_it` | the operand of a filter that can build no key is not evaluated early, so its error is not raised (#2065) |
+| `test_a_filter_on_an_array_without_a_composite_is_still_pushed_down` | control: an `int[]` column still prunes |
 
 ## 200. test_vector_agg_rescan_memory.py: rescanning a columnar aggregate does not grow query memory
 
@@ -10833,6 +10858,10 @@ One module fixture copies the warehouse into `server_dir` and reads both sides o
 
 The pytest twin of `test/estimate_deleted.sh` (ported for #1341), every check by the shell's name. After deleting 99% of a table and analysing it, EXPLAIN must estimate the live rows, as heap does, not the physical occupancy; with reltuples left stale on a table of several row groups, the estimate must still follow the deletes, while an undeleted table of the same shape estimates its full size.
 
+The last five are about planning at a deleted end of an index (#2622). When a range reaches the end of a column's histogram, the planner looks up the real minimum in the index and steps over the dead rows one at a time. Before the fix, each read the row-group list and every version of the group's marks: 1435 buffers after 100 DELETEs in one transaction, 223 now. On PG 18, the same check red in both harnesses: without the memo (NOMEMO) the first. With the memo kept whatever this backend changes (NOKEYS), or across a rolled-back DELETE (NOGEN), the second.
+
+The other three spread the deleted rows over ten row groups, so each is in another group than the one before it. The first version of the memo kept one group's marks and read them again for nearly every row. It reads 1897 buffers there, main `adae021a` reads 2297, and a memo that keeps the marks of each group met reads 301. On PG 18, in both harnesses, one kept group (ONESLOT) reddens the buffers check. The marks of the wrong group (ANYGROUP) redden the estimate check, which then says 90 rows.
+
 ### Every test
 
 A module fixture on a private database runs the shell's sequence; each test asserts one reading. An estimate that is not a number is a failed reading, never zero.
@@ -10850,6 +10879,11 @@ A module fixture on a private database runs the shell's sequence; each test asse
 | `test_the_estimate_follows_the_deletes_with_a_stale_reltuples` | the estimate follows the deletes with a stale reltuples and several groups |
 | `test_the_live_count_really_is_60000` | control: and the live count really is 60000 |
 | `test_an_undeleted_table_estimates_its_full_size` | control: an undeleted table of the same shape estimates its full size |
+| `test_planning_at_a_deleted_end_reads_the_marks_once` | planning a range at the deleted end of an index, after 100 DELETEs in one transaction, reads at most 500 buffers |
+| `test_the_estimate_at_a_deleted_end_is_not_stale` | in one statement, that range's estimate follows a DELETE of its rows, and the DELETE's rollback |
+| `test_the_spread_table_has_its_deleted_rows_in_ten_groups` | premise: the deleted rows of the spread table are in ten row groups |
+| `test_planning_at_a_deleted_end_spread_over_groups` | planning such a range when the deleted rows are spread over ten row groups reads at most 500 buffers |
+| `test_a_deleted_range_spread_over_groups_is_estimated_empty` | a range whose rows are all deleted, spread over ten row groups, is estimated at one row |
 
 ## 237. test_generated_columns.py: a columnar table with a generated column returns what heap does
 
@@ -18675,13 +18709,13 @@ Removal proof on PG 18, the same names red in both harnesses: main 946ff4bf, 4 (
 
 ## 419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list
 
-The twin of `test/update_group_scaling.sh`, with the same 17 check names (#2374, #2599). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 16,000 rows in 16 groups and 64,000 rows in 64, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
+The twin of `test/update_group_scaling.sh`, with the same 19 check names (#2374, #2599, #2634). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 16,000 rows in 16 groups and 64,000 rows in 64, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
 
 The row group hint (#2599) lets a one-row statement find its group with one catalog row. Two prepared statements must read the same number of `row_group` tuples with 64 groups as with 16. Their plans are generic and already made, because planning reads the list. Two more arms hold that a hint is never an answer: an older cursor must not return the rows of a group a later lookup learned, and a table that got a dropped table's storage id must be read by its own groups.
 
 Removal proof, in both harnesses on PG 18, with the same names red in each: main's source reddens the three re-fetch arms (UPDATE 17.08x, 376,096 against 22,024 tuples; DELETE ... RETURNING 15.99x; UPDATE under the trigger 16.44x), and the DELETE control stays green at 4.00x. The fixed source reads 112 against 28. A SnapshotAny slot that does not refresh on a miss reddens the trigger arm and its answer check (the AFTER trigger's fetch of NEW finds no group, XX000). A SnapshotAny slot that answers for any storage reddens the partition arm: the rows of the second partition come back with the first one's values.
 
-For #2599, on PG 18 in both harnesses: the base reads 74 and 266 tuples in the `UPDATE` arm. Making the memo, the delete buffer or the flush read the list again reddens that arm. Not adding the groups this backend writes reddens the `SELECT` arm. Reading the hinted group under SnapshotSelf reddens the cursor arm, and not checking its range reddens the storage id arm. The removal proof above was recorded with 4 and 16 groups; with 16 and 64, the old bug still reads about 16 times as many tuples.
+For #2599, on PG 18 in both harnesses: the base reads 74 and 266 tuples in the `UPDATE` arm. Making the memo, the delete buffer or the flush read the list again reddens that arm. Not adding the groups this backend writes reddens the `SELECT` arm. Reading the hinted group under SnapshotSelf reddens the cursor arm, and not checking its range reddens the storage id arm. For #2634, one row is updated 82 times in one transaction. One more UPDATE reads 55 `row_group` tuples after 21 of them and 175 after 80. Main `adae021a` reads 496 and 6,736, which reddens that arm in both harnesses. The removal proof above was recorded with 4 and 16 groups; with 16 and 64, the old bug still reads about 16 times as many tuples.
 
 ### Every test
 
@@ -18700,6 +18734,8 @@ For #2599, on PG 18 in both harnesses: the base reads 74 and 266 tuples in the `
 | `test_update_across_two_partitions_keeps_each_rows_values` | UPDATE across two columnar partitions keeps every row's id, tag and partition |
 | `test_one_row_update_does_not_read_the_list` | a prepared one-row UPDATE by key reads as many row-group catalog rows with 64 groups as with 16 |
 | `test_one_row_select_of_a_moved_row_does_not_read_the_list` | a prepared one-row SELECT of a row this session just moved reads as many row-group catalog rows with 64 groups as with 16 |
+| `test_an_update_of_a_row_updated_many_times` | one more UPDATE of a row updated 80 times reads row-group catalog rows in proportion to the old versions |
+| `test_many_updates_of_one_row_are_all_counted` | 82 UPDATEs of one row are all counted, and the table keeps its rows |
 | `test_an_older_cursor_heap` | heap control for the next test |
 | `test_an_older_cursor_does_not_see_the_new_group` | a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group |
 | `test_a_storage_id_given_out_again` | a new table with a dropped table's storage id is read by its own row groups |
@@ -18904,7 +18940,9 @@ Removal proof, in both harnesses on PG 18, with the same names red in each. Main
 
 ## 426. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers
 
-The twin of `test/dirty_fetch_xid.sh` (#2390). `_bt_check_unique` waits on the xmin or xmax that its dirty fetch of an existing row leaves in its snapshot. The columnar fetch left the ids of the last catalog row it had read, usually another transaction's row group, so an `UPDATE` of one key waited for every open writer of the table. Each of the 34 scenarios runs on heap as the control and on pgcolumnar with the same SQL: b writes and stays open, a runs one statement, and a's ungranted lock is read from `pg_locks` while b is open. The scenarios cover a different key (no wait, as on heap), the same row group (pinned: the documented delete-vector lock, class 101), and the same key (a waits for b, then ends as heap does or as `docs/limitations.md` documents), at READ COMMITTED, REPEATABLE READ and SERIALIZABLE, with savepoints, aborted writers, ON CONFLICT DO NOTHING, and the per-key insert lock off. The last two came from the review of #2391. b runs `compact_rewrite` on row group 1 and stays open, which moves the group's live rows in b's transaction. On heap, b updates the same rows. An insert of live key 8 waits on b and then fails with 23505.
+The twin of `test/dirty_fetch_xid.sh` (#2390). `_bt_check_unique` waits on the xmin or xmax that its dirty fetch of an existing row leaves in its snapshot. The columnar fetch left the ids of the last catalog row it had read, usually another transaction's row group, so an `UPDATE` of one key waited for every open writer of the table. Each of the 37 scenarios runs on heap as the control and on pgcolumnar with the same SQL: b writes and stays open, a runs one statement, and a's ungranted lock is read from `pg_locks` while b is open. The scenarios cover a different key (no wait, as on heap), the same row group (pinned: the documented delete-vector lock, class 101), and the same key (a waits for b, then ends as heap does or as `docs/limitations.md` documents), at READ COMMITTED, REPEATABLE READ and SERIALIZABLE, with savepoints, aborted writers, ON CONFLICT DO NOTHING, and the per-key insert lock off. The last two came from the review of #2391. b runs `compact_rewrite` on row group 1 and stays open, which moves the group's live rows in b's transaction. On heap, b updates the same rows. An insert of live key 8 waits on b and then fails with 23505.
+
+Three more scenarios and one check came with #2634, where the dirty fetch finds the row's group through the row group hint. In them a has read the table's row-group list before. One check adds a second `row_group` row for the same rows, and the unique check must report it both times. On PG 18, in both harnesses: a hinted group that does not report its open inserter reddens the two scenarios with key 5000. One that does not report its open deleter reddens the scenario with key 8, and the two older ones that move a row. A hint that keeps overlapping ranges reddens the damage check.
 
 ### Every test
 
@@ -18948,6 +18986,9 @@ Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `
 | `test_dirty_fetch_heap_control[arm31]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and fails with 23505 when it commits |
 | `test_dirty_fetch_heap_control[arm32]` | heap control: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it commits |
 | `test_dirty_fetch_heap_control[arm33]` | heap control: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back |
+| `test_dirty_fetch_heap_control[arm34]` | heap control: row group hint: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back |
+| `test_dirty_fetch_heap_control[arm35]` | heap control: row group hint: an INSERT of key 5000 waits for an open INSERT of it whose row group it already knows, and succeeds when it rolls back |
+| `test_dirty_fetch_heap_control[arm36]` | heap control: row group hint: an INSERT of key 5000 waits for an open INSERT of it whose row group it already knows, and fails with 23505 when it commits |
 | `test_dirty_fetch_pgcolumnar[arm00]` | an UPDATE of key 7 does not wait for an open UPDATE of a key in another row group |
 | `test_dirty_fetch_pgcolumnar[arm01]` | an UPDATE of key 7 does not wait for an open INSERT of a new key |
 | `test_dirty_fetch_pgcolumnar[arm02]` | an UPDATE of key 7 does not wait for an open transaction that inserted, updated and deleted in other row groups |
@@ -18982,7 +19023,11 @@ Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `
 | `test_dirty_fetch_pgcolumnar[arm31]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and fails with 23505 when it commits |
 | `test_dirty_fetch_pgcolumnar[arm32]` | an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it commits |
 | `test_dirty_fetch_pgcolumnar[arm33]` | an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm34]` | row group hint: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm35]` | row group hint: an INSERT of key 5000 waits for an open INSERT of it whose row group it already knows, and succeeds when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm36]` | row group hint: an INSERT of key 5000 waits for an open INSERT of it whose row group it already knows, and fails with 23505 when it commits |
 | `test_dirty_fetch_premise_rewrite_moves` | premise: compact_rewrite in an open transaction rewrites row group 1 once key 7 is deleted, and moves key 8 to a new row |
+| `test_dirty_fetch_reports_two_groups_for_one_row` | a unique check of a row that two row groups cover reports the damage, after a read of the list and again |
 | `test_dirty_fetch_no_backend_crashed` | no backend was terminated by a signal |
 
 ## 427. test_zlib_optional.py: zlib is optional, and a build without it refuses what needs inflating and still checks every CRC

@@ -118,4 +118,52 @@ dn_after() { q "SELECT count(*) || '|' || coalesce(sum(id), 0) FROM dn_$1"; }
 check "a DELETE whose qual deletes another row of the table succeeds and leaves heap's rows (#1394)" \
 	"$(dn pgcolumnar)|$(dn_after pgcolumnar)" "$(dn heap)|$(dn_after heap)"
 
+# A row group whose rows are all deleted needs neither its metadata nor its data (#2634). The
+# groups hold 1001 rows, so the last byte of a full mask is not 0xFF.
+q "SELECT set_config('pgcolumnar.stripe_row_limit', '1001', false);
+   CREATE TABLE dg (id int, v int) USING pgcolumnar;
+   INSERT INTO dg SELECT g, g FROM generate_series(1, 40040) g;" >/dev/null
+check "premise: the table has 40 row groups of 1001 rows" \
+	"$(q "SELECT count(*) || ':' || min(row_count) || ':' || max(row_count) FROM pgcolumnar.row_group
+	       WHERE storage_id = pgcolumnar.get_storage_id('dg')")" "40:1001:1001"
+dg_bufs() {	# the buffers a scan of dg reads, or nothing
+	q "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) SELECT * FROM dg WHERE v >= 0" |
+		awk -F'[:,]' '/"Shared Hit Blocks"/ && !h {h = $2 + 1} /"Shared Read Blocks"/ && !r {r = $2 + 1} END {if (h && r) print h + r - 2}'
+}
+dg_bufs >/dev/null
+dg_full="$(dg_bufs)"
+q "DELETE FROM dg WHERE id <= 39039;" >/dev/null
+dg_dead="$(dg_bufs)"
+echo "-- a scan reads ${dg_full:-none} buffers with every row there, ${dg_dead:-none} with 39 groups deleted"
+check "a scan reads at most three quarters of the buffers once every row of 39 of 40 row groups is deleted" \
+	"$(awk -v f="${dg_full:-0}" -v d="${dg_dead:-0}" 'BEGIN { print (d > 0 && d * 4 <= f * 3) ? "at most three quarters" : d " of " f }')" "at most three quarters"
+q "SELECT set_config('pgcolumnar.stripe_row_limit', '1001', false);
+   CREATE TABLE dl (id int, v int) USING pgcolumnar;
+   INSERT INTO dl SELECT g, g FROM generate_series(1, 3003) g; DELETE FROM dl WHERE id <> 2002;" >/dev/null
+check "a row group whose rows are all deleted but its last returns that row, by scan and by aggregate" \
+	"$(q "SELECT string_agg(id::text, ',') FROM (SELECT id FROM dl WHERE v >= 0 OFFSET 0) x")|$(q "SELECT count(*) || ':' || sum(id) FROM dl")" "2002|1:2002"
+dc() {	# dc AM -> the rows a cursor returns after a DELETE of them all, and how many are left
+	q "CREATE TABLE dc_$1 (id int) USING $1; INSERT INTO dc_$1 SELECT generate_series(1, 5);
+	   BEGIN; DECLARE c CURSOR FOR SELECT 'row ' || id FROM dc_$1; DELETE FROM dc_$1; FETCH ALL c;
+	   SELECT 'left ' || count(*) FROM dc_$1; COMMIT;" | grep -E '^(row|left) ' | tr '\n' ' '
+}
+check "heap control: a cursor opened before every row is deleted returns them all" "$(dc heap)" "row 1 row 2 row 3 row 4 row 5 left 0 "
+check "a cursor opened before every row is deleted returns them all" "$(dc pgcolumnar)" "row 1 row 2 row 3 row 4 row 5 left 0 "
+
+# An index build does read such a group: a snapshot older than the DELETE may use the index.
+dx() {	# dx AM -> the older snapshot's rows before | its plan after | its rows after, by the index
+	q "CREATE TABLE dx_$1 (id int) USING $1; INSERT INTO dx_$1 SELECT generate_series(1, 5);" >/dev/null
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX 2>&1 <<-SQL | grep -oE '^n [0-9]+|Index Scan|Seq Scan|ERROR.*' | tr '\n' '|'
+		SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_custom_scan = off;
+		BEGIN ISOLATION LEVEL REPEATABLE READ;
+		SELECT 'n ' || count(*) FROM dx_$1;
+		\\! env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -qAtX -c "DELETE FROM dx_$1" -c "CREATE INDEX ON dx_$1 (id)"
+		EXPLAIN (COSTS OFF) SELECT 'n ' || count(*) FROM dx_$1 WHERE id > 0;
+		SELECT 'n ' || count(*) FROM dx_$1 WHERE id > 0;
+		COMMIT;
+	SQL
+}
+check "heap control: an index built after every row is deleted still gives an older snapshot its rows" "$(dx heap)" "n 5|Index Scan|n 5|"
+check "an index built after every row is deleted still gives an older snapshot its rows" "$(dx pgcolumnar)" "n 5|Index Scan|n 5|"
+
 pgc_summary

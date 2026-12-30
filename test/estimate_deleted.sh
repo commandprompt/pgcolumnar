@@ -121,4 +121,65 @@ ed_n_est="$(plan_rows 'SELECT * FROM ed_n')"
 check "control: an undeleted table of the same shape estimates its full size" \
 	"$(awk -v v="$ed_n_est" 'BEGIN { print (v+0 >= 90000) ? "full" : "low " v }')" "full"
 
+# The planner looks up an indexed column's real minimum when a range reaches the end of its
+# histogram, and steps over the dead rows there one at a time (#2622). Each read the row-group
+# list, and every version of the group's marks that the transaction had made: 1433 buffers after
+# 100 DELETEs. Now one statement reads them once. It must read them again after a DELETE in the
+# same statement, and after that DELETE is rolled back.
+psql_run "CREATE TABLE ed_e (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO ed_e SELECT g, g FROM generate_series(1, 100000) g;"
+psql_run "VACUUM ANALYZE ed_e;"
+psql_run "$(cat <<'EOF'
+CREATE FUNCTION ed_plan(q text, OUT bufs int, OUT est int) LANGUAGE plpgsql AS $f$
+DECLARE j json;
+BEGIN
+  EXECUTE 'EXPLAIN (BUFFERS, FORMAT JSON) ' || q INTO j;
+  bufs := (j->0->'Planning'->>'Shared Hit Blocks')::int + (j->0->'Planning'->>'Shared Read Blocks')::int;
+  est := (j->0->'Plan'->>'Plan Rows')::int;
+END $f$;
+CREATE FUNCTION ed_end(OUT bufs int, OUT ests text) LANGUAGE plpgsql AS $f$
+DECLARE r record; q text := 'SELECT v FROM ed_e WHERE id BETWEEN 1 AND 500';
+BEGIN
+  FOR i IN 1..100 LOOP EXECUTE 'DELETE FROM ed_e WHERE id = ' || i; END LOOP;
+  PERFORM ed_plan(q);
+  r := ed_plan(q); bufs := r.bufs; ests := CASE WHEN r.est BETWEEN 200 AND 1000 THEN 'some' ELSE r.est::text END;
+  BEGIN
+    DELETE FROM ed_e WHERE id <= 2000;
+    r := ed_plan(q); ests := ests || CASE WHEN r.est < 10 THEN ' none' ELSE ' ' || r.est END;
+    RAISE EXCEPTION 'undo';
+  EXCEPTION WHEN raise_exception THEN NULL;
+  END;
+  r := ed_plan(q); ests := ests || CASE WHEN r.est BETWEEN 200 AND 1000 THEN ' some' ELSE ' ' || r.est END;
+END $f$;
+CREATE FUNCTION ed_spread(OUT grps int, OUT bufs int, OUT est int) LANGUAGE plpgsql AS $f$
+BEGIN
+  SELECT count(DISTINCT ((e.ctid::text::point)[0] * 291 + (e.ctid::text::point)[1] - 1)::bigint / 10000) INTO grps
+    FROM ed_g e WHERE id <= 100;
+  FOR i IN 1..100 LOOP EXECUTE 'DELETE FROM ed_g WHERE id = ' || i; END LOOP;
+  PERFORM ed_plan('SELECT v FROM ed_g WHERE id BETWEEN 1 AND 500');
+  SELECT p.bufs INTO bufs FROM ed_plan('SELECT v FROM ed_g WHERE id BETWEEN 1 AND 500') p;
+  SELECT p.est INTO est FROM ed_plan('SELECT v FROM ed_g WHERE id BETWEEN 1 AND 90') p;
+END $f$;
+EOF
+)"
+IFS='|' read -r ed_bufs ed_ests <<<"$(q "SELECT bufs, ests FROM ed_end()")"
+echo "-- planning buffers: ${ed_bufs:-none}; estimates: ${ed_ests:-none}"
+check "planning a range at the deleted end of an index, after 100 DELETEs in one transaction, reads at most 500 buffers" \
+	"$(awk -v v="${ed_bufs:-none}" 'BEGIN { print (v ~ /^[0-9]+$/ && v <= 500) ? "at most 500" : v }')" "at most 500"
+check "in one statement, that range's estimate follows a DELETE of its rows, and the DELETE's rollback" \
+	"${ed_ests:-none}" "some none some"
+
+# The same with the keys spread over ten row groups, so each dead row is in another group than
+# the one before it. Keeping one group's marks reads them again for nearly every row.
+psql_run "CREATE TABLE ed_g (id int PRIMARY KEY, v int) USING pgcolumnar;
+          SELECT pgcolumnar.set_options('ed_g', stripe_row_limit => 10000);
+          INSERT INTO ed_g SELECT (g::bigint * 7919) % 100003, g FROM generate_series(1, 100000) g;"
+psql_run "VACUUM ANALYZE ed_g;"
+IFS='|' read -r ed_grps ed_gbufs ed_gest <<<"$(q "SELECT grps, bufs, est FROM ed_spread()")"
+echo "-- keys 1 to 100 are in ${ed_grps:-none} row groups; planning buffers: ${ed_gbufs:-none}"
+check "premise: the deleted rows of the spread table are in ten row groups" "${ed_grps:-none}" "10"
+check "planning such a range when the deleted rows are spread over ten row groups reads at most 500 buffers" \
+	"$(awk -v v="${ed_gbufs:-none}" 'BEGIN { print (v ~ /^[0-9]+$/ && v <= 500) ? "at most 500" : v }')" "at most 500"
+check "a range whose rows are all deleted, spread over ten row groups, is estimated at one row" "${ed_gest:-none}" "1"
+
 pgc_summary

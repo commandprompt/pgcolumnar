@@ -138,8 +138,10 @@ def nf(pgc_cluster):
         c.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         c.execute(f"CREATE SCHEMA {schema}")
         c.execute(f"SET search_path = {schema}, public")
-        # the internal test hook, deliberately not in the shipped catalog
-        _run(c, "CREATE OR REPLACE FUNCTION pgcolumnar.debug_set_metapage_version("
+        # the internal test hook, deliberately not in the shipped catalog. Bound in this
+        # file's own schema: the database is shared with the worker's other files, and
+        # test_entry_point_privilege.py enumerates every function in pgcolumnar.
+        _run(c, "CREATE OR REPLACE FUNCTION debug_set_metapage_version("
                 "regclass, int, int) RETURNS void AS 'pgcolumnar', "
                 "'pgcolumnar_debug_set_metapage_version' LANGUAGE C")
 
@@ -158,9 +160,9 @@ def nf(pgc_cluster):
         _run(c, "CREATE TABLE bad (id int, v text) USING pgcolumnar")
         _run(c, "INSERT INTO bad SELECT s, md5(s::text) FROM generate_series(1, 2000) s")
         got["bad wrote"] = _one(db, "SELECT count(*) FROM bad")
-        _run(c, "SELECT pgcolumnar.debug_set_metapage_version('bad', 2, 2)")
+        _run(c, "SELECT debug_set_metapage_version('bad', 2, 2)")
         got["bad same major"] = _one(db, "SELECT count(*) FROM bad")
-        _run(c, "SELECT pgcolumnar.debug_set_metapage_version('bad', 99, 0)")
+        _run(c, "SELECT debug_set_metapage_version('bad', 99, 0)")
         got["bad bumped"] = _refusal(db, ["SELECT count(*) FROM bad"])
         got["bad alive"] = _alive(db)
 
