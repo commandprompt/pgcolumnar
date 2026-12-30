@@ -543,6 +543,35 @@ dv_row_deleted(const char *mask, uint32 maskLen, uint64 row)
 }
 
 /*
+ * The first marked row at or after `row`, or PG_UINT64_MAX. A group's mask has a
+ * bit for each of its rows, and a one-row DELETE sets one of them, so the walk
+ * passes over eight unmarked bytes at a time (#2651).
+ */
+static inline uint64
+dv_next_marked(const char *mask, uint32 maskLen, uint64 row)
+{
+	uint64		byte = row >> 3;
+	uint8		bits;
+
+	if (mask == NULL || byte >= maskLen)
+		return PG_UINT64_MAX;
+	bits = (uint8) mask[byte] & (uint8) (0xFF << (row & 7));
+	while (bits == 0)
+	{
+		uint64		word;
+
+		byte++;
+		while (byte + sizeof(word) <= maskLen &&
+			   (memcpy(&word, mask + byte, sizeof(word)), word == 0))
+			byte += sizeof(word);
+		if (byte >= maskLen)
+			return PG_UINT64_MAX;
+		bits = (uint8) mask[byte];
+	}
+	return (byte << 3) + pg_rightmost_one_pos32(bits);
+}
+
+/*
  * One columnar.projection row (gap 26, format 2.2). A projection is a named,
  * ordered column subset stored as its own columnar storage (projStorageId),
  * sorted on sortKey, sharing the table's row-number identity space.

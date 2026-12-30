@@ -2700,18 +2700,10 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 				(uint32) (VARSIZE(eb) - VARHDRSZ) : 0;
 			char	   *ebytes = VARDATA(eb);
 			uint32		i;
-			int			bit;
 
-			deletedCount = 0;
-			for (i = 0; i < rm->bitmapLen; i++)
-			{
-				if (i < elen)
-					rm->bitmap[i] |= ebytes[i];
-			}
-			for (i = 0; i < rm->bitmapLen; i++)
-				for (bit = 0; bit < 8; bit++)
-					if (rm->bitmap[i] & (1 << bit))
-						deletedCount++;
+			for (i = 0; i < Min(rm->bitmapLen, elen); i++)
+				rm->bitmap[i] |= ebytes[i];
+			deletedCount = (int) pg_popcount(rm->bitmap, (int) rm->bitmapLen);
 		}
 
 		/* and the stored kinds, which the same rows keep (#2095, section 7) */
