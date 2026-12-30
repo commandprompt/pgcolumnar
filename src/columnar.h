@@ -925,6 +925,7 @@ extern void PgColumnarAmOidCacheInit(void);
 extern Snapshot PgColumnarCatalogSnapshot(Snapshot base);
 
 /* delete_vector catalog access (spec 7.5) */
+extern void PgColumnarDvOwnForget(void);
 extern List *PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId,
 									 Snapshot snapshot);
 extern void PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm);
