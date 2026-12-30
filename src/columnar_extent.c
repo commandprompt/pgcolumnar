@@ -462,6 +462,9 @@ PgColumnarExtentBound(Relation rel, int columnIndex, Snapshot snapshot,
 		!PgColumnarExtentCatalogPresent())
 		return false;
 	att = TupleDescAttr(RelationGetDescr(rel), columnIndex);
+	/* a composite's bound can be in an order it no longer has (#2631) */
+	if (PgColumnarTypeHasComposite(att->atttypid))
+		return false;
 	storageId = PgColumnarStorageId(rel);
 	rows = PgColumnarReadExtentRows(storageId, columnIndex, snapshot);
 	*hasValues = false;

@@ -392,6 +392,9 @@ pgcolumnar_classify_aggref(Aggref *agg, int expectedVarno, bool allowExtended,
 		tce = lookup_type_cache(argVar->vartype, TYPECACHE_HASH_EXTENDED_PROC_FINFO);
 		if (!OidIsValid(tce->hash_extended_proc_finfo.fn_oid))
 			return false;
+		/* a sketch stored before ALTER TYPE holds other hashes (#2631) */
+		if (PgColumnarTypeHasComposite(argVar->vartype))
+			return false;
 		spec->attidx = argVar->varattno - 1;
 		spec->inputType = argVar->vartype;
 		spec->kind = COLUMNAR_AGG_APPROX_DISTINCT;
@@ -473,6 +476,10 @@ pgcolumnar_classify_aggref(Aggref *agg, int expectedVarno, bool allowExtended,
 												TYPECACHE_CMP_PROC_FINFO);
 
 		if (!OidIsValid(tce->cmp_proc_finfo.fn_oid))
+			return false;
+
+		/* a composite's zone maps can be in an order it no longer has (#2631) */
+		if (PgColumnarTypeHasComposite(spec->inputType))
 			return false;
 
 		/*

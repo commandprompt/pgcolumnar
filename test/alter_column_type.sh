@@ -246,6 +246,89 @@ else
 		MISSING_DEPENDENCY "this server has no ICU collation und-x-icu"
 fi
 
+# --- a composite type that changes under its columns (#2631) ------------------
+#
+# ALTER TYPE ... ADD or DROP ATTRIBUTE rewrites no table, but it changes how
+# PostgreSQL hashes and orders the records already stored. Bloom filters, zone
+# maps, the sorted mark and sketches were made with the type as it was, and the
+# scan trusted them: rows were missed without an error.
+#
+# Every z from 0 to 5999 is in one row of at_kc, and a runs the other way. So
+# each count below is known from the data, and heap must agree with it.
+psql_run "DROP TABLE IF EXISTS at_kc, at_kh, at_ks, at_kk, at_kd, at_oc, at_oh, at_o CASCADE;
+	DROP TYPE IF EXISTS at_ct, at_ca, at_ck CASCADE;
+	SET pgcolumnar.stripe_row_limit = 1000;
+	SET pgcolumnar.chunk_group_row_limit = 1000;
+	CREATE TYPE at_ct AS (a int, z int);
+	CREATE DOMAIN at_cd AS at_ct;
+	CREATE TYPE at_cn AS (i at_ct, j int);
+	CREATE TYPE at_cr AS RANGE (subtype = at_ct);
+	CREATE TYPE at_ca AS (a int, b text);
+	CREATE TYPE at_ck AS (a int, b text);
+	CREATE TABLE at_o (a int, b text);
+	CREATE TABLE at_kh (id int, c at_ct, d at_cd, n at_cn, l at_ct[], r at_cr, m at_cr_multirange, e at_ca, o at_o, p int[]);
+	CREATE TABLE at_kc (LIKE at_kh) USING pgcolumnar;
+	INSERT INTO at_kh SELECT g, v, v, ROW(v, 0)::at_cn, ARRAY[v], at_cr(v, NULL), at_cr_multirange(at_cr(v, NULL)),
+			ROW(g, 'b' || g)::at_ca, ROW(g, 'b' || g)::at_o, ARRAY[g]
+		FROM (SELECT g, ROW(-g, (g * 7919) % 6000)::at_ct AS v FROM generate_series(1, 6000) g) s;
+	INSERT INTO at_kc SELECT * FROM at_kh;
+	CREATE TABLE at_ks (c at_ct) USING pgcolumnar;
+	INSERT INTO at_ks SELECT c FROM at_kh;
+	CREATE TABLE at_kk (c at_ck) USING pgcolumnar;" >/dev/null 2>&1
+psql_run "SELECT pgcolumnar.vacuum_sorted('at_ks', 'c');" >/dev/null 2>&1
+psql_run "SELECT pgcolumnar.set_options('at_kk', sketch_columns => '{c}');" >/dev/null 2>&1
+psql_run "INSERT INTO at_kk SELECT ROW(g % 500, 'x')::at_ck FROM generate_series(1, 3000) g;" >/dev/null 2>&1
+psql_run "ALTER TYPE at_ct DROP ATTRIBUTE a CASCADE;" >/dev/null 2>&1
+psql_run "ALTER TYPE at_ca ADD ATTRIBUTE n int;" >/dev/null 2>&1
+psql_run "ALTER TYPE at_ck ADD ATTRIBUTE n int;" >/dev/null 2>&1
+psql_run "ALTER TABLE at_o ADD COLUMN n int;" >/dev/null 2>&1
+psql_run "INSERT INTO at_kk SELECT ROW(g % 500, 'x', NULL)::at_ck FROM generate_series(1, 3000) g;
+	CREATE TABLE at_kd AS SELECT ROW(g)::at_ct AS c, g AS x FROM generate_series(1, 14) g;
+	CREATE FUNCTION at_boom(int) RETURNS at_ct LANGUAGE plpgsql STABLE AS
+		'BEGIN RAISE EXCEPTION ''at_boom was called''; END';
+	ANALYZE at_kc; ANALYZE at_kh; ANALYZE at_ks; ANALYZE at_kd;" >/dev/null 2>&1
+
+# both SQL -> "<columnar>|<heap>": TBL stands for the table
+both() {
+	echo "$(q "${1//TBL/at_kc}" | tail -1)|$(q "${1//TBL/at_kh}" | tail -1)"
+}
+
+check "an equality search finds its row after an attribute is added to a composite type" \
+	"$(both "SELECT count(*) FROM TBL WHERE e = ROW(5, 'b5', NULL)::at_ca;")" "1|1"
+check "an equality search finds its row after a column is added to the table whose row type it is" \
+	"$(both "SELECT count(*) FROM TBL WHERE o = ROW(5, 'b5', NULL)::at_o;")" "1|1"
+check "a range search finds its rows after an attribute is dropped from a composite type" \
+	"$(both "SELECT count(*) FROM TBL WHERE c < ROW(10)::at_ct;")" "10|10"
+check "a DELETE finds its row after an attribute is added to a composite type" \
+	"$(both "BEGIN; DELETE FROM TBL WHERE e = ROW(7, 'b7', NULL)::at_ca; SELECT count(*) FROM TBL;")" "5999|5999"
+check "a domain over a changed composite type finds its row" \
+	"$(both "SELECT count(*) FROM TBL WHERE d = ROW(10)::at_ct;")" "1|1"
+check "a composite that contains a changed composite type finds its row" \
+	"$(both "SELECT count(*) FROM TBL WHERE n = ROW(ROW(10)::at_ct, 0)::at_cn;")" "1|1"
+check "an array of a changed composite type finds its row" \
+	"$(both "SELECT count(*) FROM TBL WHERE l = ARRAY[ROW(10)::at_ct];")" "1|1"
+check "a range over a changed composite type finds its rows" \
+	"$(both "SELECT count(*) FROM TBL WHERE r @> ROW(10)::at_ct;")" "11|11"
+check "a multirange over a changed composite type finds its row" \
+	"$(both "SELECT count(*) FROM TBL WHERE m = at_cr_multirange(at_cr(ROW(10)::at_ct, NULL));")" "1|1"
+check "an = ANY list finds its rows after an attribute is dropped from a composite type" \
+	"$(both "SELECT count(*) FROM TBL WHERE c = ANY (ARRAY[ROW(5), ROW(7)]);")" "2|2"
+check "min and max are right after an attribute is dropped from a composite type" \
+	"$(both "SELECT min(l)::text || max(l)::text FROM TBL;")" "{(0)}{(5999)}|{(0)}{(5999)}"
+check "ORDER BY on a table sorted before an attribute was dropped gives the first rows" \
+	"$(q "SELECT string_agg(s.c::text, '') FROM (SELECT c FROM at_ks ORDER BY at_ks.c LIMIT 3) s;" | tail -1)" "(0)(1)(2)"
+check "approx_count_distinct does not count a value twice after an attribute is added to its type" \
+	"$(q "SELECT pgcolumnar.approx_count_distinct(c) BETWEEN 450 AND 550 FROM at_kk;" | tail -1)" "t"
+check "a join finds its rows after an attribute is dropped from a composite type" \
+	"$(both "SELECT count(*) FROM TBL JOIN at_kd USING (c) WHERE at_kd.x < 15;")" "14|14"
+check "column_extent gives no bound for a composite column, and still gives one for an integer" \
+	"$(q "SELECT (SELECT count(*) FROM pgcolumnar.column_extent('at_kc', 'c')) || '|' ||
+		(SELECT minimum || '-' || maximum FROM pgcolumnar.column_extent('at_kc', 'id'));" | tail -1)" "0|1-6000"
+check "a filter that raises an error is not run early when no row reaches it" \
+	"$(both "SET plan_cache_mode = force_generic_plan; PREPARE p (int) AS SELECT count(*) FROM TBL WHERE id < 0 AND c = at_boom(\$1); EXECUTE p (1);")" "0|0"
+check "a filter on an array without a composite is still pushed down" \
+	"$(q "EXPLAIN (COSTS OFF) SELECT id FROM at_kc WHERE p = ARRAY[5];" | grep -c 'Pushed-Down Filters: 1')" "1"
+
 # --- the crash, deliberately last ---------------------------------------------
 #
 # The stored bytes are varlena, the new type is fixed width, and against the

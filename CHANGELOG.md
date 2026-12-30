@@ -1971,6 +1971,15 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- `ALTER TYPE ... ADD ATTRIBUTE` or `DROP ATTRIBUTE` no longer makes a scan miss
+  rows of a column of that composite type (#2631). Nor does `ADD COLUMN` or
+  `DROP COLUMN` on a table whose row type the column has. An equality or range
+  filter, an `= ANY` list or a join could miss rows, and so could `UPDATE` and
+  `DELETE`. `min`, `max`, `ORDER BY` on a sorted table and
+  `approx_count_distinct` could be wrong. A scan now uses no stored statistic of
+  a composite column, or of a domain, array or range over one. So a filter on
+  such a column no longer skips row groups. Tables written before are right again
+  without a rewrite.
 - At REPEATABLE READ and SERIALIZABLE, a transaction's own DELETE or UPDATE on a
   columnar table no longer changes which other transactions' deletes it sees
   (#2609). It saw deletes committed after its snapshot, in the same row group as

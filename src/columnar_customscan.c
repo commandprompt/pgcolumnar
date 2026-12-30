@@ -854,6 +854,8 @@ pgcolumnar_saop_scankey(ScalarArrayOpExpr *saop, Index scanrelid,
 		return 0;
 	if (con->constisnull)
 		return 0;
+	if (PgColumnarTypeHasComposite(var->vartype))	/* #2631 */
+		return 0;
 	if (saop->inputcollid !=
 		TupleDescAttr(tupdesc, var->varattno - 1)->attcollation)
 		return 0;
@@ -1046,6 +1048,10 @@ pgcolumnar_clause_to_scankey(Node *clause, Index scanrelid, TupleDesc tupdesc,
 	if (var->varattno < 1 || var->varattno > tupdesc->natts)
 		return 0;
 	if (con->constisnull)
+		return 0;
+
+	/* ALTER TYPE can change how a composite orders and hashes (#2631) */
+	if (PgColumnarTypeHasComposite(var->vartype))
 		return 0;
 
 	/*
@@ -1430,6 +1436,8 @@ pgcolumnar_operand_keyable(Node *clause, int argno, Index scanrelid,
 		var->varattno < 1 || var->varattno > tupdesc->natts)
 		return false;
 	if (inputcollid != TupleDescAttr(tupdesc, var->varattno - 1)->attcollation)
+		return false;
+	if (PgColumnarTypeHasComposite(var->vartype))	/* never a key (#2631) */
 		return false;
 
 	/*
@@ -1847,7 +1855,8 @@ pgcolumnar_sorted_pathkeys(PlannerInfo *root, RelOptInfo *rel, Oid relid)
 		 * at all, or by a collation PostgreSQL will not let change under a stored
 		 * value: a range or multirange fixes its collation at CREATE TYPE and no
 		 * DDL reaches pg_range.rngcollation, and a composite orders by its field
-		 * collations, which cannot be altered while any table stores the type.
+		 * collations, which cannot be altered while any table stores the type (but
+		 * see below: its attributes can be dropped).
 		 * That last protection follows dependencies THROUGH arrays and THROUGH
 		 * nesting composites: a column of ctype[] , or of a composite that merely
 		 * nests ctype, still makes "ALTER TYPE ctype ALTER ATTRIBUTE ..." fail
@@ -1869,6 +1878,13 @@ pgcolumnar_sorted_pathkeys(PlannerInfo *root, RelOptInfo *rel, Oid relid)
 		 * (pgcolumnar_forget_sorted_claim), and condition 1 refuses it above.
 		 */
 		if (OidIsValid(att->attcollation))
+			break;
+
+		/*
+		 * Nor a composite: ALTER TYPE ... DROP ATTRIBUTE changes its order and
+		 * clears nothing (#2631).
+		 */
+		if (PgColumnarTypeHasComposite(att->atttypid))
 			break;
 
 		var = makeVar(rel->relid, attno, att->atttypid, att->atttypmod,
@@ -4804,6 +4820,10 @@ PgColumnarAttachRuntimeRange(PlanState *scanState, AttrNumber attno, Oid subtype
 	if (state->css.methods != &pgcolumnar_exec_methods || state->projScan ||
 		state->readState == NULL)
 		elog(ERROR, "pgcolumnar runtime range expected a direct base scan");
+
+	/* the zone maps it would be tested against can be stale (#2631) */
+	if (PgColumnarTypeHasComposite(subtype))
+		return false;
 
 	state->runtimeRangeAttached =
 		PgColumnarReadSetRuntimeRange(state->readState, attno, subtype,

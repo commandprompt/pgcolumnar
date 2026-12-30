@@ -181,6 +181,116 @@ def _same_desc(dsn, old, first, clause, rows, where, read, place):
                        "FROM pg_class WHERE relname = 'at_d'")
 
 
+# #2631: ALTER TYPE ... ADD or DROP ATTRIBUTE rewrites no table, but it changes how
+# PostgreSQL hashes and orders the records already stored, and the scan trusted Bloom
+# filters, zone maps, the sorted mark and sketches made with the type as it was. The
+# shell's statements, in order. Every z from 0 to 5999 is in one row of at_kc, and a
+# runs the other way, so each count is known from the data, and heap must agree.
+COMPOSITE_SETUP = [
+    'DROP TABLE IF EXISTS at_kc, at_kh, at_ks, at_kk, at_kd, at_oc, at_oh, at_o CASCADE; DROP '
+    'TYPE IF EXISTS at_ct, at_ca, at_ck CASCADE; SET pgcolumnar.stripe_row_limit = 1000; SET '
+    'pgcolumnar.chunk_group_row_limit = 1000; CREATE TYPE at_ct AS (a int, z int); CREATE DOMAIN '
+    'at_cd AS at_ct; CREATE TYPE at_cn AS (i at_ct, j int); CREATE TYPE at_cr AS RANGE (subtype ='
+    ' at_ct); CREATE TYPE at_ca AS (a int, b text); CREATE TYPE at_ck AS (a int, b text); CREATE '
+    'TABLE at_o (a int, b text); CREATE TABLE at_kh (id int, c at_ct, d at_cd, n at_cn, l '
+    'at_ct[], r at_cr, m at_cr_multirange, e at_ca, o at_o, p int[]); CREATE TABLE at_kc (LIKE at_kh) USING '
+    'pgcolumnar; INSERT INTO at_kh SELECT g, v, v, ROW(v, 0)::at_cn, ARRAY[v], at_cr(v, NULL), at_cr_multirange(at_cr(v, NULL)), '
+    "ROW(g, 'b' || g)::at_ca, ROW(g, 'b' || g)::at_o, ARRAY[g] FROM (SELECT g, ROW(-g, (g * 7919)"
+    ' % 6000)::at_ct AS v FROM generate_series(1, 6000) g) s; INSERT INTO at_kc SELECT * FROM '
+    'at_kh; CREATE TABLE at_ks (c at_ct) USING pgcolumnar; INSERT INTO at_ks SELECT c FROM at_kh;'
+    ' CREATE TABLE at_kk (c at_ck) USING pgcolumnar;',
+    "SELECT pgcolumnar.vacuum_sorted('at_ks', 'c');",
+    "SELECT pgcolumnar.set_options('at_kk', sketch_columns => '{c}');",
+    "INSERT INTO at_kk SELECT ROW(g % 500, 'x')::at_ck FROM generate_series(1, 3000) g;",
+    'ALTER TYPE at_ct DROP ATTRIBUTE a CASCADE;',
+    'ALTER TYPE at_ca ADD ATTRIBUTE n int;',
+    'ALTER TYPE at_ck ADD ATTRIBUTE n int;',
+    'ALTER TABLE at_o ADD COLUMN n int;',
+    "INSERT INTO at_kk SELECT ROW(g % 500, 'x', NULL)::at_ck FROM generate_series(1, 3000) g; "
+    'CREATE TABLE at_kd AS SELECT ROW(g)::at_ct AS c, g AS x FROM generate_series(1, 14) g; '
+    "CREATE FUNCTION at_boom(int) RETURNS at_ct LANGUAGE plpgsql STABLE AS 'BEGIN RAISE EXCEPTION"
+    " ''at_boom was called''; END'; ANALYZE at_kc; ANALYZE at_kh; ANALYZE at_ks; ANALYZE at_kd;",
+]
+# label, query (TBL stands for the table), "<columnar>|<heap>": the shell's both() calls
+COMPOSITE_BOTH = [
+    ('an equality search finds its row after an attribute is added to a composite type',
+     "SELECT count(*) FROM TBL WHERE e = ROW(5, 'b5', NULL)::at_ca;",
+     '1|1'),
+    ('an equality search finds its row after a column is added to the table whose row type it is',
+     "SELECT count(*) FROM TBL WHERE o = ROW(5, 'b5', NULL)::at_o;",
+     '1|1'),
+    ('a range search finds its rows after an attribute is dropped from a composite type',
+     'SELECT count(*) FROM TBL WHERE c < ROW(10)::at_ct;',
+     '10|10'),
+    ('a DELETE finds its row after an attribute is added to a composite type',
+     "BEGIN; DELETE FROM TBL WHERE e = ROW(7, 'b7', NULL)::at_ca; SELECT count(*) FROM TBL;",
+     '5999|5999'),
+    ('a domain over a changed composite type finds its row',
+     'SELECT count(*) FROM TBL WHERE d = ROW(10)::at_ct;',
+     '1|1'),
+    ('a composite that contains a changed composite type finds its row',
+     'SELECT count(*) FROM TBL WHERE n = ROW(ROW(10)::at_ct, 0)::at_cn;',
+     '1|1'),
+    ('an array of a changed composite type finds its row',
+     'SELECT count(*) FROM TBL WHERE l = ARRAY[ROW(10)::at_ct];',
+     '1|1'),
+    ('a range over a changed composite type finds its rows',
+     'SELECT count(*) FROM TBL WHERE r @> ROW(10)::at_ct;',
+     '11|11'),
+    ('a multirange over a changed composite type finds its row',
+     'SELECT count(*) FROM TBL WHERE m = at_cr_multirange(at_cr(ROW(10)::at_ct, NULL));',
+     '1|1'),
+    ('an = ANY list finds its rows after an attribute is dropped from a composite type',
+     'SELECT count(*) FROM TBL WHERE c = ANY (ARRAY[ROW(5), ROW(7)]);',
+     '2|2'),
+    ('min and max are right after an attribute is dropped from a composite type',
+     'SELECT min(l)::text || max(l)::text FROM TBL;',
+     '{(0)}{(5999)}|{(0)}{(5999)}'),
+    ('a join finds its rows after an attribute is dropped from a composite type',
+     'SELECT count(*) FROM TBL JOIN at_kd USING (c) WHERE at_kd.x < 15;',
+     '14|14'),
+    ('a filter that raises an error is not run early when no row reaches it',
+     'SET plan_cache_mode = force_generic_plan; PREPARE p (int) AS SELECT count(*) FROM TBL WHERE'
+     ' id < 0 AND c = at_boom($1); EXECUTE p (1);',
+     '0|0'),
+]
+# label, query, the answer
+COMPOSITE_ONE = [
+    ('ORDER BY on a table sorted before an attribute was dropped gives the first rows',
+     "SELECT string_agg(s.c::text, '') FROM (SELECT c FROM at_ks ORDER BY at_ks.c LIMIT 3) s;",
+     '(0)(1)(2)'),
+    ('approx_count_distinct does not count a value twice after an attribute is added to its type',
+     'SELECT pgcolumnar.approx_count_distinct(c) BETWEEN 450 AND 550 FROM at_kk;',
+     'True'),
+    ('column_extent gives no bound for a composite column, and still gives one for an integer',
+     "SELECT (SELECT count(*) FROM pgcolumnar.column_extent('at_kc', 'c')) || '|' || (SELECT "
+     "minimum || '-' || maximum FROM pgcolumnar.column_extent('at_kc', 'id'));",
+     '0|1-6000'),
+]
+ARRAY_PUSHDOWN = "a filter on an array without a composite is still pushed down"
+
+
+def _last(dsn, sql):
+    """The last statement's answer of several run on one connection, as psql -c prints it."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            cur = conn.execute(sql.encode())
+            while cur.nextset():
+                pass
+            row = cur.fetchone()
+    except psycopg.Error as exc:
+        return query_error(_message(exc))
+    return "" if row is None or row[0] is None else str(row[0])
+
+
+def _plan(dsn, sql):
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            return "\n".join(r[0] for r in conn.execute(f"EXPLAIN (COSTS OFF) {sql}"))
+    except psycopg.Error as exc:
+        return query_error(_message(exc))
+
+
 @pytest.fixture(scope="module")
 def act(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -228,6 +338,15 @@ def act(pgc_cluster):
         r[OID_CASE[0]] = _same_desc(dsn, *OID_CASE[1:8])
         icu = _value(dsn, "SELECT count(*) FROM pg_collation WHERE collname = 'und-x-icu'")
         r[COLL_CASE[0]] = _same_desc(dsn, *COLL_CASE[1:8]) if icu == "1" else None
+
+        # a composite type that changes under its columns (#2631)
+        for sql in COMPOSITE_SETUP:
+            _run(dsn, sql)
+        for label, sql, _ in COMPOSITE_BOTH:
+            r[label] = f"{_last(dsn, sql.replace('TBL', 'at_kc'))}|{_last(dsn, sql.replace('TBL', 'at_kh'))}"
+        for label, sql, _ in COMPOSITE_ONE:
+            r[label] = _last(dsn, sql)
+        r[ARRAY_PUSHDOWN] = _plan(dsn, "SELECT id FROM at_kc WHERE p = ARRAY[5]")
 
         # the crash, deliberately last
         label, typ, expr, clause = CRASH
@@ -374,3 +493,104 @@ def test_a_filtered_read_finds_a_row_inserted_after_a_collation_change_in_the_sa
         return
     expect.text(got, "true|B|B",
                 "a filtered read finds a row inserted after a collation change in the same transaction")
+
+
+def test_an_equality_search_finds_its_row_after_an_attribute_is_added_to_a_composite_type(act, expect):
+    expect.text(act["an equality search finds its row after an attribute is added to a composite type"],
+                "1|1",
+                "an equality search finds its row after an attribute is added to a composite type")
+
+
+def test_an_equality_search_finds_its_row_after_a_column_is_added_to_the_table_whose_row_type_it_is(act, expect):
+    expect.text(act["an equality search finds its row after a column is added to the table whose row type it is"],
+                "1|1",
+                "an equality search finds its row after a column is added to the table whose row type it is")
+
+
+def test_a_range_search_finds_its_rows_after_an_attribute_is_dropped_from_a_composite_type(act, expect):
+    expect.text(act["a range search finds its rows after an attribute is dropped from a composite type"],
+                "10|10",
+                "a range search finds its rows after an attribute is dropped from a composite type")
+
+
+def test_a_delete_finds_its_row_after_an_attribute_is_added_to_a_composite_type(act, expect):
+    expect.text(act["a DELETE finds its row after an attribute is added to a composite type"],
+                "5999|5999",
+                "a DELETE finds its row after an attribute is added to a composite type")
+
+
+def test_a_domain_over_a_changed_composite_type_finds_its_row(act, expect):
+    expect.text(act["a domain over a changed composite type finds its row"],
+                "1|1",
+                "a domain over a changed composite type finds its row")
+
+
+def test_a_composite_that_contains_a_changed_composite_type_finds_its_row(act, expect):
+    expect.text(act["a composite that contains a changed composite type finds its row"],
+                "1|1",
+                "a composite that contains a changed composite type finds its row")
+
+
+def test_an_array_of_a_changed_composite_type_finds_its_row(act, expect):
+    expect.text(act["an array of a changed composite type finds its row"],
+                "1|1",
+                "an array of a changed composite type finds its row")
+
+
+def test_a_range_over_a_changed_composite_type_finds_its_rows(act, expect):
+    expect.text(act["a range over a changed composite type finds its rows"],
+                "11|11",
+                "a range over a changed composite type finds its rows")
+
+
+def test_a_multirange_over_a_changed_composite_type_finds_its_row(act, expect):
+    expect.text(act["a multirange over a changed composite type finds its row"],
+                "1|1",
+                "a multirange over a changed composite type finds its row")
+
+
+def test_an_any_list_finds_its_rows_after_an_attribute_is_dropped_from_a_composite_type(act, expect):
+    expect.text(act["an = ANY list finds its rows after an attribute is dropped from a composite type"],
+                "2|2",
+                "an = ANY list finds its rows after an attribute is dropped from a composite type")
+
+
+def test_min_and_max_are_right_after_an_attribute_is_dropped_from_a_composite_type(act, expect):
+    expect.text(act["min and max are right after an attribute is dropped from a composite type"],
+                "{(0)}{(5999)}|{(0)}{(5999)}",
+                "min and max are right after an attribute is dropped from a composite type")
+
+
+def test_a_join_finds_its_rows_after_an_attribute_is_dropped_from_a_composite_type(act, expect):
+    expect.text(act["a join finds its rows after an attribute is dropped from a composite type"],
+                "14|14",
+                "a join finds its rows after an attribute is dropped from a composite type")
+
+
+def test_a_filter_that_raises_an_error_is_not_run_early_when_no_row_reaches_it(act, expect):
+    expect.text(act["a filter that raises an error is not run early when no row reaches it"],
+                "0|0",
+                "a filter that raises an error is not run early when no row reaches it")
+
+
+def test_order_by_on_a_table_sorted_before_an_attribute_was_dropped_gives_the_first_rows(act, expect):
+    expect.text(act["ORDER BY on a table sorted before an attribute was dropped gives the first rows"],
+                "(0)(1)(2)",
+                "ORDER BY on a table sorted before an attribute was dropped gives the first rows")
+
+
+def test_approx_count_distinct_does_not_count_a_value_twice_after_an_attribute_is_added_to_its_type(act, expect):
+    expect.text(act["approx_count_distinct does not count a value twice after an attribute is added to its type"],
+                "True",
+                "approx_count_distinct does not count a value twice after an attribute is added to its type")
+
+
+def test_column_extent_gives_no_bound_for_a_composite_column_and_still_gives_one_for_an_integer(act, expect):
+    expect.text(act["column_extent gives no bound for a composite column, and still gives one for an integer"],
+                "0|1-6000",
+                "column_extent gives no bound for a composite column, and still gives one for an integer")
+
+
+def test_a_filter_on_an_array_without_a_composite_is_still_pushed_down(act, expect):
+    expect.text(str("Pushed-Down Filters: 1" in act[ARRAY_PUSHDOWN]), "True",
+                "a filter on an array without a composite is still pushed down")
