@@ -13063,6 +13063,8 @@ Every test makes one check under the shell's name, on a private database built o
 
 The twin of `test/native_fetch_group_memo.sh` (#709). 3000 index-probe fetches cost a bounded number of row_group index reads and no heap scan of row_group; scattered fetches are exact; and a group flushed under an aborted savepoint, or retired mid-statement by compact(), never resurrects through a stale memo; compact_rewrite() mid-statement is refused 55006 since #2319, while the statement's own scan holds the table. Unique checks, an AFTER UPDATE trigger's OLD row, a fresh DELETE and a same-transaction TRUNCATE keep their behaviour.
 
+Five more tests read and write by key while other sessions have open subtransactions, one of them more than 64 (#2696). A snapshot then has a count of subtransaction IDs but no list. The memo and the record cache copied the list by that count, and the server crashed. The two cost tests show that both caches still answer with such a snapshot. The long session is the third of five, because the count is above 0 only when a session with a few subtransactions comes before it.
+
 The compact() arm calls compact once, inside the checked statement, and compact retires nothing while a transaction older than the `DELETE` is open (#1993). So both harnesses first wait up to 30 s until nothing holds the horizon at that `DELETE`, and check the count of what still holds it, which must be 0. Table `fd` has autovacuum off, so an autovacuum cannot retire the group first.
 
 ### Every test
@@ -13086,6 +13088,11 @@ Every test makes one check under the shell's name, on a private database built o
 | `test_fgm_after_update_trigger_sees_the_old_row` | an AFTER UPDATE trigger still sees the OLD row (SnapshotAny re-fetch) |
 | `test_fgm_delete_visible_to_the_next_fetch` | a DELETE is visible to the very next fetch (delete vectors uncached) |
 | `test_fgm_same_transaction_truncate_then_fetch` | same-transaction TRUNCATE then fetch sees only the new rows |
+| `test_fgm_five_sessions_hold_open_subtransactions` | premise: five sessions hold open subtransactions, one of them 70 |
+| `test_fgm_reads_beside_an_overflowed_snapshot` | reads by key beside a session with 70 open subtransactions find each row once |
+| `test_fgm_writes_beside_an_overflowed_snapshot` | and so do an UPDATE and a DELETE by key, and the read after them |
+| `test_fgm_group_memo_answers_beside_an_overflowed_snapshot` | 500 fetches beside an overflowed snapshot read row_group at most 20 times |
+| `test_fgm_record_cache_answers_beside_an_overflowed_snapshot` | a DELETE of 500 rows beside it looks for lock records, and at most 20 times |
 | `test_fgm_backend_alive` | backend alive |
 
 ## 296. test_parallel_copy_dedup.py: pgcolumnar.parallel_copy can refuse a load it has already done

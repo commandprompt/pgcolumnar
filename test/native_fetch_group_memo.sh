@@ -276,6 +276,58 @@ check "same-transaction TRUNCATE then fetch sees only the new rows" \
 	COMMIT;" | grep -E '^[0-9]+$' | tr '\n' '/')" \
 	"50/100/100/"
 
+# --- a snapshot whose list of subtransactions overflowed (#2696) --------------
+# A session with more than 64 subtransactions makes every other session's snapshot
+# "suboverflowed". The count of those collected before that stays, and the list is
+# NULL. The memo and the record cache copied that many from it, and the server fell.
+# One long holder among four short ones: which is collected first depends on their
+# slots. Each has added rows with id 7, which nobody else may see, and holds a row
+# lock, so that a DELETE looks for lock records and fills the record cache.
+q "CREATE TABLE ovf (id int, v int) USING pgcolumnar;
+   INSERT INTO ovf SELECT g, g FROM generate_series(1,3000) g;
+   CREATE INDEX ovf_id ON ovf (id);" >/dev/null
+ovf_pids=""
+ovf_want=0
+for n in 3 3 70 3 3; do	# one after the other, so that the long one's slot is between short ones'
+	env PATH="$PGC_BINDIR:$PATH" PGAPPNAME=ovf_holder psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-c "BEGIN; SELECT id FROM ovf WHERE id = 3000 FOR KEY SHARE; DO \$\$ BEGIN FOR i IN 1..$n LOOP BEGIN INSERT INTO ovf VALUES (7, -1); EXCEPTION WHEN division_by_zero THEN NULL; END; END LOOP; END \$\$; SELECT pg_sleep(300);" >/dev/null 2>&1 &
+	ovf_pids="$ovf_pids $!"
+	ovf_want=$((ovf_want + 1))
+	for _ in $(seq 1 100); do
+		ovf_n="$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'ovf_holder' AND wait_event = 'PgSleep';")"
+		[ "$ovf_n" = "$ovf_want" ] && break
+		sleep 0.1
+	done
+done
+# a snapshot leaves out the transactions younger than the last one that ended
+q "SELECT txid_current();" >/dev/null
+check_num "premise: five sessions hold open subtransactions, one of them 70" "$ovf_n" "5"
+check_text "reads by key beside a session with 70 open subtransactions find each row once" \
+	"$(psql_c "$FORCE
+		SELECT string_agg(g || '=' || x.v, ',' ORDER BY g, x.v) FROM generate_series(5,9) g, LATERAL (SELECT v FROM ovf WHERE ovf.id = g) x;" | tail -1)" \
+	"5=5,6=6,7=7,8=8,9=9"
+check_text "and so do an UPDATE and a DELETE by key, and the read after them" \
+	"$(psql_c "$FORCE
+		UPDATE ovf SET v = v + 100 WHERE id IN (6, 7);
+		DELETE FROM ovf WHERE id = 8;
+		SELECT string_agg(g || '=' || x.v, ',' ORDER BY g, x.v) FROM generate_series(5,9) g, LATERAL (SELECT v FROM ovf WHERE ovf.id = g) x;" | tail -1)" \
+	"5=5,6=106,7=107,9=9"
+# both caches must still answer: a key that never matches costs a catalog read a row
+ovf_cost="$(psql_c "$FORCE
+	BEGIN;
+	SELECT count(x.v) FROM generate_series(1001,1500) g, LATERAL (SELECT v FROM ovf WHERE ovf.id = g) x;
+	SELECT 'groups', pg_stat_get_xact_numscans('pgcolumnar.row_group_pkey'::regclass);
+	DELETE FROM ovf WHERE id BETWEEN 1001 AND 1500;
+	SELECT 'records', pg_stat_get_xact_numscans('pgcolumnar.row_lock_record_pkey'::regclass);
+	COMMIT;")"
+echo "  (catalog reads beside the overflowed snapshot: $(echo $ovf_cost))"
+check_text "500 fetches beside an overflowed snapshot read row_group at most 20 times" \
+	"$(echo "$ovf_cost" | awk -F'|' '$1=="groups"{print ($2 ~ /^[0-9]+$/ && $2+0 <= 20) ? "yes" : "no: " $2}')" "yes"
+check_text "a DELETE of 500 rows beside it looks for lock records, and at most 20 times" \
+	"$(echo "$ovf_cost" | awk -F'|' '$1=="records"{print ($2 ~ /^[0-9]+$/ && $2+0 >= 1 && $2+0 <= 20) ? "yes" : "no: " $2}')" "yes"
+q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'ovf_holder';" >/dev/null
+for p in $ovf_pids; do wait "$p" 2>/dev/null; done
+
 check "backend alive" "$(survived "$CRASHES_BEFORE")" "1"
 
 pgc_summary
