@@ -1972,6 +1972,13 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- A `text` value, or any other value stored by reference, that a query reads through a
+  hash index is now always the stored one (#2648). The index makes the executor check
+  each row again, and the value was freed after that check while the row still used it.
+  A query could fail with `compressed pglz data is corrupt`, return wrong text with no
+  error, or crash the server. A bitmap scan that checks its rows again had the same
+  defect. Stored data was not damaged, but a statement that copied such a value, such
+  as `INSERT ... SELECT`, could store wrong text. Btree index scans were not affected.
 - `ALTER TYPE ... ADD ATTRIBUTE` or `DROP ATTRIBUTE` no longer makes a scan miss
   rows of a column of that composite type (#2631). Nor does `ADD COLUMN` or
   `DROP COLUMN` on a table whose row type the column has. An equality or range

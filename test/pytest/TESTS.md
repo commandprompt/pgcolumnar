@@ -6288,16 +6288,28 @@ awk. Neither file names the other.
 | `premise: the <am> predicate matches rows at all` | the comparison below is not two empty sets agreeing |
 | `<am> answers its operator with the same rows the scan returns` | the index path and the scan path agree |
 | `an overlap query reaches the row through a GiST index` | the plan, asserted, for the claim that ranges have an index path |
+| `premise: the lookup of a text key uses the hash index, by an index scan and by a bitmap scan` | the next arms take the two paths that check a row again |
+| `a text key read through a hash index is the stored text` | the check of the key does not free the value that the row still uses (#2648) |
+| `a text key read through a bitmap scan that checks each row again is the stored text` | the same, for a bitmap scan |
+| `a text key that INSERT ... SELECT reads through a hash index is stored unchanged` | a statement that copies the value stores the right one |
+| `3000 text keys looked up in turn through a hash index all come back as stored` | the slot moves from row to row; on PG 19 this gave wrong text with no error |
+| `an index scan that has read 3000 rows holds the decoded values of one row` | the slot frees a row's values when it moves on |
 
 ### Every test
 
 The arms above are the pair's, and they are the same on both sides. The pytest
-half spends them all in one function, because the page is read once and every
-method it names is probed in the loop that reading produces.
+half spends those about the page in one function, because the page is read once and
+every method it names is probed in the loop that reading produces. The arms of #2648
+have a function each.
 
 | test | what it holds |
 | --- | --- |
 | `test_every_access_method_the_page_claims_builds_and_answers` | the whole pair, in one function: the claim bullet is refused unless it is the one readable form, the page named at least one method, and each method named builds an index and answers its operator with the rows the scan returns |
+| `test_a_key_read_through_a_hash_index` | a text key that the index makes the executor check again is still the stored text |
+| `test_a_key_read_through_a_bitmap_recheck` | the same through a bitmap scan |
+| `test_a_key_that_insert_select_copies` | the same for `INSERT ... SELECT` |
+| `test_many_keys_in_turn` | the same for 3000 keys, one after another |
+| `test_a_scan_keeps_one_row_of_values` | an open index scan holds less than 64 kB of decoded values after 3000 rows of 1000 bytes |
 
 **THE NAMES PREMISE COUNTS, it does not flag.** It reads
 `expect.at_least(len(ams), 1, ...)` rather than a `"named"` string, for two
