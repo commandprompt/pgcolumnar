@@ -487,6 +487,7 @@ analyze_function	analyze_function	so the bottom bound is the smallest non-most-c
 analyze_function	analyze_function	the histogram honours the column's statistics target, not the global default	18;19	never	-
 analyze_function	analyze_function	the two routes agree which storage a WITH DATA matview owns	18;19	never	-
 analyze_stats	analyze_stats	ANALYZE now collects statistics at all	15;16;17;18;19	2026-10-20	columnar_tableam.c: the ANALYZE sampler maps no block to a slice of its row group, so nothing is offered
+analyze_stats	analyze_stats	ANALYZE of 60 small row groups reads fewer than 600 entries of the row group index (#2661)	15;16;17;18;19	2026-12-30	the source before #2661, whose sampler reads the metadata of every group for each group it samples
 analyze_stats	analyze_stats	ANALYZE on a wide table completes well inside its derived cap	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	a fast machine still gets the floor, not a bound that shrinks with it	15;16;17;18;19	2026-09-24	the cap loses its absolute floor, so the bound shrinks with the machine it runs on;the floor moved by one, so the boundary where floor and derived bound meet is off by one
 analyze_stats	analyze_stats	a late column's wide decode prefix costs it off the index (#363)	15;16;17;18;19	2026-10-20	columnar_customscan.c: the decode sized from the last referenced column alone, not the attribute prefix (#363)
@@ -499,6 +500,7 @@ analyze_stats	analyze_stats	a vacuumed columnar table can reach an index-only sc
 analyze_stats	analyze_stats	an early column's short decode prefix leaves it on the index (#363)	15;16;17;18;19	2026-10-20	columnar_tableam.c: the slot's heap copy drops the item pointer (tuple->t_self), so ANALYZE sorts an unordered sample
 analyze_stats	analyze_stats	and a slow one gets a budget proportional to its own insert	15;16;17;18;19	2026-09-24	the cap stops scaling with the run, so a slow machine gets the same budget as a fast one
 analyze_stats	analyze_stats	and an insert time past int64 yields the floor rather than a cap that cannot fail	15;16;17;18;19	2026-09-24	the input guard removed, so anything bash will not read as an int64 reaches `$(( ))`: a partially numeric token raises an arithmetic error and an overflowing one wraps to a cap that can never fail
+analyze_stats	analyze_stats	and it counts every row and every value of a column (#2661)	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	and one millisecond past it the derived bound takes over	15;16;17;18;19	2026-09-24	the cap stops scaling with the run, so a slow machine gets the same budget as a fast one
 analyze_stats	analyze_stats	correlation on an ascending column is near 1	15;16;17;18;19	2026-10-20	columnar_tableam.c: the slot's heap copy drops the item pointer (tuple->t_self), so ANALYZE sorts an unordered sample
 analyze_stats	analyze_stats	growth without vacuum does not inflate the all-visible saving (#507)	15;16;17;18;19	2026-10-20	columnar_tableam.c: the all-visible fraction divided by the catalog relpages, not the live block count (#507)
@@ -510,6 +512,7 @@ analyze_stats	analyze_stats	n_distinct on status matches heap	15;16;17;18;19	202
 analyze_stats	analyze_stats	n_distinct on v matches heap	15;16;17;18;19	2026-10-20	columnar_tableam.c: the ANALYZE sampler maps no block to a slice of its row group, so nothing is offered
 analyze_stats	analyze_stats	no row is offered to the sampler twice	15;16;17;18;19	2026-10-20	columnar_tableam.c: the ANALYZE sampler maps no block to a slice of its row group, so nothing is offered
 analyze_stats	analyze_stats	null_frac matches heap within 0.02	15;16;17;18;19	2026-10-20	columnar_tableam.c: the ANALYZE sampler offers every NULL as a value
+analyze_stats	analyze_stats	premise: 60 small inserts made 60 row groups (#2661)	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	premise: VACUUM recorded all-visible pages to price with (#507)	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	premise: both estimates were taken (#507)	15;16;17;18;19	never	-
 analyze_stats	analyze_stats	premise: the cap is exposed as a function, not written inline	15;16;17;18;19	never	-
@@ -15733,6 +15736,7 @@ tid_range_scan	tid_range_scan	UPDATE ... WHERE ctid = '(1,0)' changes no row, an
 tid_range_scan	tid_range_scan	UPDATE ... WHERE ctid = '(1,400)' changes no row, and every row is unchanged	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)
 tid_range_scan	tid_range_scan	a SCROLL cursor over a ctid range fetches backward as the filter's plan does	15;16;17;18;19	2026-10-12	no planner hook: a cursor over a TID range scan gets no Material
 tid_range_scan	tid_range_scan	a SCROLL cursor whose query has a subplan fetches backward as the filter's plan does	15;16;17;18;19	2026-10-12	the Material's node id from the main tree's largest, not above the subplans'
+tid_range_scan	tid_range_scan	a TID range scan over one row group finds its rows for a snapshot older than the rewrite that replaced the group (#2661)	15;16;17;18;19	2026-12-30	mutant SELFSNAP: the one group is looked up under SnapshotSelf, not the reader's snapshot (#2661)
 tid_range_scan	tid_range_scan	a TID range scan rescanned with new bounds returns what the filter returns	15;16;17;18;19	2026-10-12	getnextslot_tidrange without the boundary-row filter;scan_set_tidrange keeping the reader of the previous range
 tid_range_scan	tid_range_scan	a TID scan of ctid '(0,0)' in an array returns no row, as on heap	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)
 tid_range_scan	tid_range_scan	a TID scan of ctid '(0,0)', which no row has, returns no row, as on heap	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)
@@ -17202,8 +17206,13 @@ zonemap_cost	zonemap_cost	a correlated restriction picks the columnar scan (#434
 zonemap_cost	zonemap_cost	a demonstrably pruning restriction is discounted whatever its correlation (#461)	15;16;17;18;19	2026-10-19	a blanket discount: every restriction's survival is 0.2;the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
 zonemap_cost	zonemap_cost	an uncorrelated restriction gets no pruning discount (#434)	15;16;17;18;19	2026-10-19	a blanket discount: every restriction's survival is 0.2;the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
 zonemap_cost	zonemap_cost	and it is priced below the index scan it used to lose to (#434)	15;16;17;18;19	2026-10-19	the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
+zonemap_cost	zonemap_cost	and it returns the largest value	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	and priced close to the correlated arm it matches physically (#461)	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	and the planner picks the columnar scan for it	15;16;17;18;19	never	-
+zonemap_cost	zonemap_cost	count(*) over the same groups is still answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
+zonemap_cost	zonemap_cost	max() of a column with no index over the same groups is still answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
+zonemap_cost	zonemap_cost	max() of an indexed column over 120 small row groups uses the index (#2656)	15;16;17;18;19	2026-12-30	the source before #2656, which costs 120 small row groups as one and reads the metadata of each
+zonemap_cost	zonemap_cost	premise: 120 small inserts made 120 row groups	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	premise: and it prunes as hard as the correlated column, measured	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	premise: and the scattered arm removes none, so the two differ physically	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	premise: every row loaded	15;16;17;18;19	never	-
@@ -17217,6 +17226,7 @@ zonemap_cost	zonemap_cost	premise: the scattered key really is not	15;16;17;18;1
 zonemap_cost	zonemap_cost	the correlated arm actually removes chunk groups (#477)	15;16;17;18;19	2026-10-19	the reader skips a cross-type scan key again (#477)
 zonemap_cost	zonemap_cost	the correlated query returns the right count	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	the correlated query returns the same rows either way	15;16;17;18;19	never	-
+zonemap_cost	zonemap_cost	with index scans off, max() of an indexed column is answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
 zonemap_estimate_sample	zonemap_estimate_sample	CENSUS: planning reads one column across all 10 groups (n)	15;16;17;18;19	2026-10-19	the estimator fetches the whole group's zone-map rows per sampled group;the estimator's sample size ignores ngroups (nsample = sampleTarget);the estimator's sample stride is zero-based again (g = i*ngroups/nsample)
 zonemap_estimate_sample	zonemap_estimate_sample	CENSUS: planning reads one column across all 10 groups (w)	15;16;17;18;19	2026-10-19	the estimator fetches the whole group's zone-map rows per sampled group;the estimator's sample size ignores ngroups (nsample = sampleTarget);the estimator's sample stride is zero-based again (g = i*ngroups/nsample)
 zonemap_estimate_sample	zonemap_estimate_sample	MIRROR: the six newest groups cost what the six oldest cost	15;16;17;18;19	2026-10-19	the estimator's sample size ignores ngroups (nsample = sampleTarget);the estimator's sample stride is zero-based again (g = i*ngroups/nsample)

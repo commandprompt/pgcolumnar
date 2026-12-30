@@ -1532,6 +1532,29 @@ pgcolumnar_join_fold_drain(PgColumnarAggScanState *state)
 }
 
 /*
+ * pgcolumnar_core_answers_minmax
+ *		Has core already built its own answer for these min() and max()? It has when
+ *		every aggregate is one of them and an enabled index, or the table's own sort
+ *		order, gives the order.
+ *
+ *		Then the metadata path is not offered (#2656). It reads an entry for every
+ *		row group, and an index lookup a few pages. They are about equal at one
+ *		group, and at 3,000 small groups it is 25 ms against 0.08 ms. The cost cannot
+ *		settle this: it takes the groups to be full, and a plan made for one group
+ *		can be kept while thousands are added.
+ */
+static bool
+pgcolumnar_core_answers_minmax(RelOptInfo *output_rel)
+{
+	ListCell   *lc;
+
+	foreach(lc, output_rel->pathlist)
+		if (IsA(lfirst(lc), MinMaxAggPath))
+			return true;
+	return false;
+}
+
+/*
  * PgColumnarCreateUpperPaths
  *		create_upper_paths_hook: for a plain SELECT agg(col) FROM pgcolumnar_table
  *		[WHERE simple quals] with no grouping or HAVING, add a custom path that
@@ -1858,6 +1881,8 @@ PgColumnarCreateUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 	cheapest = factRel->cheapest_total_path;
 	if (cheapest == NULL)
+		return;
+	if (!needsScan && pgcolumnar_core_answers_minmax(output_rel))
 		return;
 
 	cpath = makeNode(CustomPath);

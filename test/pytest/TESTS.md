@@ -7469,6 +7469,7 @@ THE MATERIAL'S NODE ID. `set_plan_references` numbers the main tree and then the
 | `test_a_ctid_range_reads_only_its_row_groups` | the table has its rows and many groups; a ctid range plans a TID range scan; eleven ranges, including offsets 0, 291, 500 and 65535, return what the per-row filter returns; a rescanned scan does too; a SCROLL cursor and a plain cursor fetch backward correctly, and so does a SCROLL cursor whose query has a subplan; rows inserted earlier in the transaction are in the range; the tail range reads at least one block and under a fifth of the table; deleted rows stay deleted; after compaction moves rows, ranges over the old and new addresses return what the filter returns |
 | `test_a_parallel_tid_range_scan_returns_what_the_filter_returns` | PostgreSQL 19+: the range runs as a parallel TID range scan with two workers launched, and returns what the filter returns. Below 19, `UNSUPPORTED_MAJOR` |
 | `test_a_tid_scan_of_a_ctid_no_row_has_reaches_no_row` | the row after offset 291 sits at `(1,1)`; `(0,291)` returns its row, and `(1,4)` and `(0,5)` return theirs while `(0,295)` beside them adds none; for `(0,0)`, `(2,0)`, `(0,295)` and `(2,600)`, a SELECT, an `= ANY` array, an UPDATE and a DELETE reach the rows heap reaches (none) and leave the rows heap leaves (#2058) |
+| `test_tid_range_of_an_older_snapshot` | a range inside one row group, read by a REPEATABLE READ snapshot after `compact_rewrite` replaced the group, returns its 20 rows (#2661). A mutant that looks the group up under `SnapshotSelf` returns none |
 
 ## 93. test_partition_lifecycle.py: partition_create_ahead keeps a time-partitioned parent ahead of now
 
@@ -9158,6 +9159,8 @@ A module fixture builds `bfe_old` (50,000 rows before `ADD COLUMN v`, 10,000 aft
 
 The pytest twin of `test/zonemap_cost.sh` (ported for #1341), every check by the shell's name. The cost model used to quote a full columnar scan whatever the zone maps excluded, so an index scan priced at its best case won a plan it ran 11.6 times slower (#434). One 200,000-row table holds three keys over the same values: `seq` ascends with physical order and prunes 16 of 20 row groups; `scat` is scattered and prunes none, the control a blanket discount would fail; `saw` is uncorrelated globally but tight inside each group, so it prunes as hard as `seq` while its correlation says otherwise (#461). Pruning is measured from EXPLAIN ANALYZE's chunk-groups-removed counter before any price is compared (#477). Plans and cost relations only, never wall clock. On a private database, because `pg_stats` is read by table name.
 
+A second table holds 1,200 rows in 120 row groups, one for each small INSERT (#2656). The metadata answers an aggregate with one entry for each group, and the cost took the groups to be full. So `max()` of an indexed column read all 120 where one index lookup answers. Core offers its own answer for `min()` and `max()` when an index gives the order, and then the metadata answer is not offered. The source before the fix fails the index arm. A mutant that never offers the metadata answer fails the three arms where the index cannot help.
+
 ### Every test
 
 Each check is its own test over a module fixture that runs every step in the shell's order, each reading's SETs on the connection that runs it. A failed query is a `query_error()`, refused on either side by name.
@@ -9178,6 +9181,12 @@ Each check is its own test over a module fixture that runs every step in the she
 | `test_a_demonstrably_pruning_restriction_is_discounted` | `saw` costs under 0.8 of `scat` |
 | `test_it_is_priced_close_to_the_correlated_arm` | and under 1.5 times `seq` |
 | `test_the_planner_picks_the_columnar_scan_for_it` | the plan for `saw` is the columnar scan |
+| `test_small_inserts_made_a_group_each` | premise: 120 small inserts made 120 row groups |
+| `test_max_over_small_groups_uses_the_index` | `max()` of the indexed column over them uses the index (#2656) |
+| `test_max_over_small_groups_returns_the_largest` | and it returns the largest value |
+| `test_count_over_small_groups_reads_the_metadata` | `count(*)` over the same groups is answered from the metadata |
+| `test_max_with_no_index_reads_the_metadata` | so is `max()` of a column with no index |
+| `test_max_with_index_scans_off_reads_the_metadata` | and so is `max()` of the indexed column with index scans off |
 | `test_the_correlated_query_returns_the_same_rows_either_way` | the grouped counts agree with the custom scan on and off |
 | `test_the_correlated_query_returns_the_right_count` | 40,000 rows match `seq` |
 
@@ -9558,6 +9567,8 @@ For #717 the twin samples `pg_log_backend_memory_contexts()` from a second conne
 
 The pytest twin of `test/analyze_stats.sh` (ported for #1341), every check by the shell's name. The sampler maps each block core chooses to the slice of its row group that the block stands for, and offers that slice's live rows (#154). The statistics are compared with a heap table on identical data; reltuples discriminates against cluster sampling; correlation needs the sampled tuples' item pointers. The fetch-penalty (#355, #362, #376), decode-prefix (#363) and all-visible (#507) checks read plans and costs built from those statistics, and the ANALYZE time cap is checked as a function and on a wide table.
 
+A second table holds 240 rows in 60 row groups, one for each small INSERT (#2661). The sampler starts a reader for each group, and each reader read the metadata of all 60. The check counts the entries read from the index of `pgcolumnar.row_group`, not the time. The source before the fix reads 3,660 and fails.
+
 ### Every test
 
 A module fixture on a private database builds every table in the shell's order, each statement on a connection of its own; each test asserts one reading. A missing reading never agrees with another: survival also reads the server log's count of killed backends, a statistic ANALYZE did not record is a failed query, and each negative plan check first requires a plan of the table it names.
@@ -9606,6 +9617,9 @@ A module fixture on a private database builds every table in the shell's order, 
 | `test_both_all_visible_estimates_were_taken` | premise: both estimates were taken (#507) |
 | `test_the_all_visible_pages_buy_the_index_only_scan_a_saving` | the all-visible pages buy the index-only scan a saving (#507) -- the index scan's cost minus the index-only scan's is positive after VACUUM (a fraction hardcoded to zero, which still gets the index-only plan here, no longer passes) |
 | `test_growth_without_vacuum_does_not_inflate_the_saving` | growth without vacuum does not inflate the all-visible saving (#507) -- both estimates were taken (a missing grown estimate no longer passes) |
+| `test_sixty_small_inserts_made_sixty_groups` | premise: 60 small inserts made 60 row groups (#2661) |
+| `test_analyze_of_small_groups_reads_each_once` | ANALYZE of them reads fewer than 600 entries of the row group index (#2661) |
+| `test_analyze_of_small_groups_counts_everything` | and it counts every row and every value of a column (#2661) |
 
 ## 202. test_vacuum_stripe_count.py: pgcolumnar.vacuum refuses a stripe_count bound rather than ignoring it
 

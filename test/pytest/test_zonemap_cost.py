@@ -28,6 +28,9 @@ ROWS = 200000
 CUT = ROWS * 8 // 10
 QUERY = "SELECT tag, count(*) FROM zc WHERE {col} > %d GROUP BY tag" % CUT
 NODE = re.compile(r"Custom Scan \(PgColumnarScan\)|Index Scan|Seq Scan")
+# The columnar node at the top of a plan is the metadata answer. Under an aggregate, with
+# "->" before it, it is an ordinary scan.
+AGG_NODE = re.compile(r"(?:->  )?(?:Custom Scan \(PgColumnarScan\)|Index Only Scan|Index Scan|Seq Scan)")
 COST = re.compile(r"cost=[0-9.]+\.\.([0-9.]+)")
 REMOVED = re.compile(r"Columnar Chunk Groups Removed by Filter: ([0-9]+)")
 SERIAL = "SET max_parallel_workers_per_gather = 0"
@@ -110,7 +113,12 @@ def zc(pgc_cluster):
                         "CREATE INDEX zc_seq ON zc (seq)",
                         "CREATE INDEX zc_scat ON zc (scat)",
                         "CREATE INDEX zc_saw ON zc (saw)",
-                        "ANALYZE zc"):
+                        "ANALYZE zc",
+                        # 120 row groups of 10 rows (#2656)
+                        "CREATE TABLE zc_small (id int PRIMARY KEY, v int) USING pgcolumnar",
+                        "DO $$ BEGIN FOR i IN 0..119 LOOP INSERT INTO zc_small "
+                        "SELECT i * 10 + k, k FROM generate_series(1, 10) k; END LOOP; END $$",
+                        "ANALYZE zc_small"):
                 try:
                     c.execute(sql)
                 except psycopg.Error as exc:
@@ -136,6 +144,14 @@ def zc(pgc_cluster):
         print(f"-- |correlation|: seq = {r['corr seq']}, scat = {r['corr scat']}")
         r["seq removed"], r["scat removed"] = removed("seq"), removed("scat")
         print(f"-- groups removed: seq = {r['seq removed']}, scat = {r['scat removed']}")
+        r["groups"] = _value(dsn, "SELECT count(*) FROM pgcolumnar.row_group "
+                                  "WHERE storage_id = pgcolumnar.get_storage_id('zc_small')")
+        r["max value"] = _value(dsn, "SELECT max(id) FROM zc_small")
+        for key, agg in (("max small", "max(id) FROM zc_small"), ("count small", "count(*) FROM zc_small"),
+                         ("max noindex", "max(v) FROM zc_small")):
+            r[key] = _first(dsn, AGG_NODE, SERIAL, f"EXPLAIN (COSTS OFF) SELECT {agg}")
+        r["max off"] = _first(dsn, AGG_NODE, SERIAL, "SET enable_indexscan=off",
+                              "SET enable_indexonlyscan=off", "EXPLAIN (COSTS OFF) SELECT max(id) FROM zc_small")
         r["seq node"] = node("seq")
         r["seq col"], r["seq idx"] = cost("seq", NO_INDEX), cost("seq", INDEX_ONLY)
         print(f"-- correlated: chosen={r['seq node']}  columnar={r['seq col']}  index={r['seq idx']}")
@@ -252,6 +268,36 @@ def test_the_planner_picks_the_columnar_scan_for_it(zc, expect):
     expect.text(zc["saw node"], "Custom Scan (PgColumnarScan)",
                 "and the planner picks the columnar scan for it")
 
+
+# ---- #2656: an aggregate answered from the metadata costs one entry per row group ---
+
+def test_small_inserts_made_a_group_each(zc, expect):
+    expect.num(_count(zc["groups"]), 120, "premise: 120 small inserts made 120 row groups")
+
+
+def test_max_over_small_groups_uses_the_index(zc, expect):
+    """The cost took the groups to be full, so 120 small ones cost as one."""
+    expect.text(zc["max small"], "->  Index Only Scan",
+                "max() of an indexed column over 120 small row groups uses the index (#2656)")
+
+
+def test_max_over_small_groups_returns_the_largest(zc, expect):
+    expect.num(_count(zc["max value"]), 1200, "and it returns the largest value")
+
+
+def test_count_over_small_groups_reads_the_metadata(zc, expect):
+    expect.text(zc["count small"], "Custom Scan (PgColumnarScan)",
+                "count(*) over the same groups is still answered from the metadata")
+
+
+def test_max_with_no_index_reads_the_metadata(zc, expect):
+    expect.text(zc["max noindex"], "Custom Scan (PgColumnarScan)",
+                "max() of a column with no index over the same groups is still answered from the metadata")
+
+
+def test_max_with_index_scans_off_reads_the_metadata(zc, expect):
+    expect.text(zc["max off"], "Custom Scan (PgColumnarScan)",
+                "with index scans off, max() of an indexed column is answered from the metadata")
 
 # ---- correctness, which the cost model may not change ----------------------
 
