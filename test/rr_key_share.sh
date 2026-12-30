@@ -101,6 +101,19 @@ waiting() {	# waiting TAG -> waits|nowait
 # Each scenario runs in a command substitution, a subshell, so its tag counter
 # lives in a file: a variable would restart at every scenario and repeat tags.
 echo 0 >"$W/n"
+# merge_small_groups leaves a group that some running snapshot does not see. Another
+# session's, such as autovacuum's ANALYZE, can be older than the rows just inserted:
+# wait until none is, for at most about 60 s (#2649).
+older_snapshots_gone() {
+	local x
+	x="$(q "SELECT pg_current_xact_id()::xid;")"
+	for _ in $(seq 1 600); do
+		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+			AND pid <> pg_backend_pid()
+			AND greatest(age(backend_xmin), age(backend_xid)) >= age('$x'::xid);")" = 0 ] && return
+		sleep 0.1
+	done
+}
 fresh() {	# fresh AM: parent rks_p (id key, v) with ids 1 to 10, child rks_c
 	q "DROP TABLE IF EXISTS rks_c; DROP TABLE IF EXISTS rks_p;
 	   CREATE TABLE rks_p (id int PRIMARY KEY, v int) USING $1;" >/dev/null
@@ -111,6 +124,7 @@ fresh() {	# fresh AM: parent rks_p (id key, v) with ids 1 to 10, child rks_c
 		q "INSERT INTO rks_p SELECT g, g FROM generate_series(4, 7) g;" >/dev/null
 		q "INSERT INTO rks_p SELECT g, g FROM generate_series(8, 10) g;" >/dev/null
 		q "VACUUM rks_p;" >/dev/null
+		older_snapshots_gone
 	else
 		q "INSERT INTO rks_p SELECT g, g FROM generate_series(1, 10) g;" >/dev/null
 	fi

@@ -1407,8 +1407,15 @@ therefore still be cheaper as a scan.
 
 ## Indexes
 
-- Stale index entries left by deletes and updates are filtered on fetch and
-  reclaimed by `REINDEX`, not removed opportunistically. `REINDEX` keeps the entry
+- An index scan marks the entry of a deleted or updated row once no transaction can
+  see the row, as on heap (#2645). Later scans skip a marked entry, and a full btree
+  page drops its marked entries. `VACUUM` does not remove entries. An entry whose row
+  group `VACUUM` has already removed cannot be marked, and stays until `REINDEX`.
+  A `SERIALIZABLE` transaction skips marked entries but marks none itself. When the
+  primary removes marked entries, it can cancel an older query on a standby. The query's
+  snapshot is compared with the newest deletion marked in any table, not in this one.
+  With `hot_standby_feedback` on, the primary waits for the query instead.
+  `REINDEX` keeps the entry
   of a deleted row only while a transaction that began before the delete is still
   running, as it does on heap. `REINDEX CONCURRENTLY` and `CREATE INDEX
   CONCURRENTLY` keep none of them, also as on heap (#2379). They index the rows

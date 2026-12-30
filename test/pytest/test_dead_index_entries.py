@@ -1,0 +1,371 @@
+"""An index entry of a row that is dead to every transaction is marked, so later scans
+skip it (#2645).
+
+Each UPDATE leaves an index entry for the old version of the row. On heap, the first
+scan that finds the version dead to everyone marks the entry. Columnar never did, so
+each lookup of a key went through every old version of the row, with catalog reads
+for each.
+
+A marked entry is gone for good: nbtree removes it from the page. So the mark must
+wait until no snapshot can see the row, and the removal must tell a standby which
+snapshots it conflicts with. Each arm runs on heap too, as the control.
+
+Independent of test/dead_index_entries.sh: same public seam (what lookups return and
+read, and the WAL), own database, its own connections in place of the shell's fifo.
+"""
+
+import re
+import time
+
+import psycopg
+import pytest
+
+from pgc_cluster import _asroot
+from pgc_vacuity import query_error
+
+DB = "pgc_die"
+UPDATES = 800
+VIA = ("SET enable_seqscan = off", "SET enable_bitmapscan = off", "SET enable_indexonlyscan = off",
+       "SET pgcolumnar.enable_custom_scan = off")
+MANY = ("DO $$ BEGIN FOR i IN 1..%d LOOP UPDATE {} SET v = v + 1 WHERE id = 7; COMMIT; "
+        "END LOOP; END $$" % UPDATES)
+
+
+def _one(conn, sql):
+    return conn.execute(sql).fetchone()[0]
+
+
+def _look(conn, t, key):
+    return _one(conn, f"SELECT coalesce((SELECT id || '=' || v FROM {t} WHERE id = {key}), 'no row')")
+
+
+def _bufs(conn, t, key):
+    """-> the buffers one lookup of the key reads, the second time"""
+    conn.execute(f"SELECT v FROM {t} WHERE id = {key}")
+    plan = _one(conn, "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, FORMAT JSON) "
+                      f"SELECT v FROM {t} WHERE id = {key}")[0]["Plan"]
+    return plan["Shared Hit Blocks"] + plan["Shared Read Blocks"]
+
+
+def _range_bufs(conn, t, lo, hi):
+    plan = _one(conn, "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, FORMAT JSON) "
+                      f"SELECT count(v) FROM {t} WHERE id BETWEEN {lo} AND {hi}")[0]["Plan"]
+    return plan["Shared Hit Blocks"] + plan["Shared Read Blocks"]
+
+
+def _fresh(conn, t, am):
+    conn.execute(f"DROP TABLE IF EXISTS {t}")
+    conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+    conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 100) g")
+    conn.execute(f"CREATE INDEX ON {t} (v)")    # keeps heap's updates from being HOT
+
+
+def _horizon(cluster, node, start, end, x0):
+    """-> yes, or what is wrong with the conflict horizons of the index's DELETE records.
+    Each update is one transaction, so a removal of n entries in all covers a deleter
+    numbered at least x0 + n."""
+    dump = _asroot(["pg_waldump", "-r", "Btree", "-s", start, "-e", end, "-p", str(cluster.datadir / "pg_wal")],
+                   cluster.bindir, cluster.datadir, check=False)
+    n, seen, bad = 0, 0, []
+    for line in dump.splitlines():
+        if "desc: DELETE " not in line or not re.search(rf"/{node}[ ;,]", line):
+            continue
+        xid = re.search(r"(?:latestRemovedXid|snapshotConflictHorizon:?) (\d+)", line)
+        gone = re.search(r"ndeleted:? (\d+)", line)
+        if not xid or not gone:
+            bad.append(line)
+            continue
+        seen += 1
+        n += int(gone.group(1))
+        if int(xid.group(1)) < x0 + n:
+            bad.append(f"{xid.group(1)}<{x0 + n}")
+    return f"bad: {bad}" if bad else "yes" if seen else "no removal"
+
+
+def _arms(cluster, dsn, am):
+    r, t = {}, "d" + am[0]
+    with psycopg.connect(dsn, autocommit=True) as a, psycopg.connect(dsn, autocommit=True) as b:
+        for c in (a, b):
+            c.prepare_threshold = None
+            for s in VIA:
+                c.execute(s)
+        _fresh(b, t, am)
+        r["plan"] = " ".join(x[0] for x in b.execute(f"EXPLAIN (COSTS OFF) SELECT v FROM {t} WHERE id = 7"))
+        node = _one(b, f"SELECT pg_relation_filenode('{t}_pkey')")
+        lsn0 = str(_one(b, "SELECT pg_current_wal_insert_lsn()::text"))
+        x0 = int(_one(b, "SELECT pg_current_xact_id()::text"))
+        b.execute(MANY.format(t))
+        r["row"] = _look(b, t, 7)
+        lsn1 = str(_one(b, "SELECT pg_current_wal_insert_lsn()::text"))
+        b.execute("SELECT pg_switch_wal()")
+        r["horizon"] = _horizon(cluster, node, lsn0, lsn1, x0)
+        # another session's snapshot, such as autovacuum's, delays the marks: ask again
+        for _ in range(100):
+            r["touched"], r["plain"] = _bufs(b, t, 7), _bufs(b, t, 8)
+            if r["touched"] <= r["plain"] + 20:
+                break
+            time.sleep(0.1)
+            b.execute("SELECT pg_current_xact_id()")    # a kept answer holds until an xid is used
+
+        _fresh(b, t, am)
+        a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        a.execute(f"SELECT count(*) FROM {t} WHERE id = 1")
+        b.execute(MANY.format(t))
+        _look(b, t, 7)
+        b.execute(f"INSERT INTO {t} VALUES (7, 0) ON CONFLICT (id) DO NOTHING")
+        r["old"] = f"{_look(a, t, 7)}, new {_look(b, t, 7)}"
+        a.execute("COMMIT")
+
+        b.execute("BEGIN")
+        b.execute(f"DELETE FROM {t} WHERE id = 9")
+        _look(b, t, 9)
+        b.execute("ROLLBACK")
+        r["back"] = _look(b, t, 9)
+
+        a.execute("BEGIN")
+        a.execute(f"INSERT INTO {t} VALUES (500, 5)")
+        before = _look(b, t, 500)
+        a.execute("COMMIT")
+        r["new"] = f"before {before}, after {_look(b, t, 500)}"
+
+        # one session reads the group's marks, then more of its rows are deleted
+        _fresh(b, t, am)
+        b.execute(f"DELETE FROM {t} WHERE id <= 40")
+        b.execute(f"SELECT count(v) FROM {t} WHERE id <= 100")
+        b.execute(f"DELETE FROM {t} WHERE id BETWEEN 41 AND 90")
+        for _ in range(100):
+            b.execute(f"SELECT count(v) FROM {t} WHERE id <= 100")
+            r["later"] = (_range_bufs(b, t, 1, 100), _range_bufs(b, t, 91, 100))
+            if r["later"][0] <= r["later"][1] + 20:
+                break
+            time.sleep(0.1)
+            b.execute("SELECT pg_current_xact_id()")
+
+        # a lookup in a temporary table, whose horizon passes the other sessions' running
+        # transactions. With the system indexes off, its catalog scans read their rows too
+        _fresh(b, t, am)
+        a.execute("BEGIN")
+        a.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(101, 200) g")
+        a.execute(f"DELETE FROM {t} WHERE id <= 10")
+        with psycopg.connect(dsn, autocommit=True, options="-c ignore_system_indexes=on") as c:
+            for s in VIA:
+                c.execute(s)
+            c.execute(f"CREATE TEMP TABLE tt (id int PRIMARY KEY, v int) USING {am}")
+            c.execute("INSERT INTO tt SELECT g, 0 FROM generate_series(1, 30) g")
+            c.execute("DELETE FROM tt WHERE id = 2")
+            found = _one(c, "SELECT count(v) FROM tt WHERE id = 2")
+        a.execute("COMMIT")
+        r["temp"] = f"temporary table {found}, {_one(b, f'SELECT count(*) FROM {t}')} rows"
+
+        # one transaction updates a row many times (#2647): its old versions are not dead
+        # to others, so no entry is marked, but it knows its own delete marks
+        _fresh(b, t, am)
+        with b.transaction(force_rollback=True):
+            b.execute(f"DECLARE c CURSOR FOR SELECT id || '=' || v FROM {t} WHERE id = 7")
+            b.execute(f"DO $$ BEGIN FOR i IN 1..300 LOOP UPDATE {t} SET v = v + 1 WHERE id = 7; END LOOP; END $$")
+            r["own old"] = ",".join(x[0] for x in b.execute("FETCH ALL FROM c"))
+            r["own"] = (_look(b, t, 7), _bufs(b, t, 7), _bufs(b, t, 8))
+            b.execute("SAVEPOINT s")
+            for _ in range(2):
+                b.execute(f"UPDATE {t} SET v = v + 1 WHERE id IN (7, 8)")
+            _look(b, t, 7)
+            b.execute("ROLLBACK TO s")
+            r["own undone"] = f"{_look(b, t, 7)},{_look(b, t, 8)}"
+
+        # the keys are spread over 20 row groups, more than a session keeps the marks of
+        for i in range(20):
+            b.execute(f"INSERT INTO {t} SELECT g, 1 FROM generate_series({1001 + i}, 3000, 20) g")
+        a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        a.execute(f"SELECT count(*) FROM {t} WHERE id = 1")
+        b.execute(f"DELETE FROM {t} WHERE id BETWEEN 1001 AND 2500")
+        seen = f"SELECT count(v) FROM {t} WHERE id BETWEEN 1001 AND 3000"
+        b.execute(seen)
+        plan = _one(b, f"EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, FORMAT JSON) {seen}")[0]["Plan"]
+        r["scan"] = (_one(b, seen), _one(a, seen), plan["Shared Hit Blocks"] + plan["Shared Read Blocks"])
+        a.execute("COMMIT")
+    return r
+
+
+def _serializable(dsn, am):
+    """-> what a SERIALIZABLE lookup of a row deleted since an older snapshot finds. Core's
+    conflict checks assert that a snapshot is the transaction's own."""
+    t = "d" + am[0]
+    try:
+        with (psycopg.connect(dsn, autocommit=True) as a, psycopg.connect(dsn, autocommit=True) as b,
+              psycopg.connect(dsn, autocommit=True) as c):
+            _fresh(b, t, am)
+            b.execute(f"DELETE FROM {t} WHERE id = 1")
+            a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            a.execute(f"SELECT count(*) FROM {t} WHERE id = 5")
+            b.execute(f"DELETE FROM {t} WHERE id = 2")
+            for s in VIA + ("BEGIN ISOLATION LEVEL SERIALIZABLE",):
+                c.execute(s)
+            return f"found {_one(c, f'SELECT count(v) FROM {t} WHERE id = 2')}"
+    except psycopg.Error as e:
+        for _ in range(60):
+            try:
+                psycopg.connect(dsn).close()
+                break
+            except psycopg.Error:
+                time.sleep(0.5)
+        return query_error(str(e).splitlines()[0])
+
+
+@pytest.fixture(scope="module")
+def die(pgc_cluster):
+    log = pgc_cluster.datadir / "server.log"
+    crashes = log.read_text(errors="replace").count("terminated by signal")
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as c:
+        c.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        c.execute(f"CREATE DATABASE {DB}")
+    dsn = pgc_cluster.dsn(dbname=DB)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        r = {am: _arms(pgc_cluster, dsn, am) for am in ("pgcolumnar", "heap")}
+        for am in ("heap", "pgcolumnar"):    # last, because a crash ends every session
+            r[am]["serializable"] = _serializable(dsn, am)
+        r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as c:
+            c.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+
+
+def _cheap(r):
+    ok = r["touched"] <= r["plain"] + 20
+    return f"{r['row']}, " + ("yes" if ok else f"no ({r['touched']} buffers, another key {r['plain']})")
+
+
+def test_the_lookup_uses_the_index(die, expect):
+    expect.num(die["pgcolumnar"]["plan"].count("Index Scan using dp_pkey"), 1,
+               "premise: the lookup goes through the index")
+
+
+def test_lookup_stays_cheap(die, expect):
+    expect.text(_cheap(die["pgcolumnar"]), "7=800, yes",
+                "after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key")
+
+
+def test_removal_logs_a_horizon(die, expect):
+    expect.text(die["pgcolumnar"]["horizon"], "yes",
+                "the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes")
+
+
+def test_old_snapshot_keeps_its_version(die, expect):
+    expect.text(die["pgcolumnar"]["old"], "7=0, new 7=800",
+                "a snapshot older than the updates still finds its version through the index")
+
+
+def test_rolled_back_delete(die, expect):
+    expect.text(die["pgcolumnar"]["back"], "9=0",
+                "a row is found through the index after a DELETE that looked for it rolled back")
+
+
+def test_row_looked_for_before_its_commit(die, expect):
+    expect.text(die["pgcolumnar"]["new"], "before no row, after 500=5",
+                "a row that another session looked for before it was committed is found after the commit")
+
+
+def _later(r):
+    every, live = r["later"]
+    return "yes" if every <= live + 20 else f"no ({every} buffers, the live rows alone {live})"
+
+
+def test_rows_deleted_after_the_marks_were_read(die, expect):
+    expect.text(_later(die["pgcolumnar"]), "yes",
+                "a session that has read a row group's delete marks also marks the entries of rows deleted later")
+
+
+def test_scan_over_rows_an_older_snapshot_sees(die, expect):
+    new, old, bufs = die["pgcolumnar"]["scan"]
+    expect.text(f"{new} and {old} rows, " + ("yes" if bufs < 12000 else f"no ({bufs} buffers)"), "500 and 2000 rows, yes",
+                "a scan over 1500 deleted rows in 20 row groups that an older snapshot still sees reads fewer than 12000 buffers")
+
+
+def test_heap_lookup_stays_cheap(die, expect):
+    expect.text(_cheap(die["heap"]), "7=800, yes",
+                "heap control: after 800 transactions updated one row, a lookup of its key reads about as many buffers as a lookup of another key")
+
+
+def test_heap_removal_logs_a_horizon(die, expect):
+    expect.text(die["heap"]["horizon"], "yes",
+                "heap control: the removal of the marked entries logs a standby conflict horizon as new as the newest version it removes")
+
+
+def test_heap_old_snapshot_keeps_its_version(die, expect):
+    expect.text(die["heap"]["old"], "7=0, new 7=800",
+                "heap control: a snapshot older than the updates still finds its version through the index")
+
+
+def test_heap_rolled_back_delete(die, expect):
+    expect.text(die["heap"]["back"], "9=0",
+                "heap control: a row is found through the index after a DELETE that looked for it rolled back")
+
+
+def test_heap_row_looked_for_before_its_commit(die, expect):
+    expect.text(die["heap"]["new"], "before no row, after 500=5",
+                "heap control: a row that another session looked for before it was committed is found after the commit")
+
+
+def test_heap_rows_deleted_later(die, expect):
+    expect.text(_later(die["heap"]), "yes",
+                "heap control: a session that has read a row group's delete marks also marks the entries of rows deleted later")
+
+
+def test_serializable_lookup(die, expect):
+    expect.text(die["pgcolumnar"]["serializable"], "found 0",
+                "a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing")
+
+
+def test_temp_table_lookup(die, expect):
+    expect.text(die["pgcolumnar"]["temp"], "temporary table 0, 190 rows",
+                "a lookup in a temporary table leaves another session's uncommitted rows alone")
+
+
+def test_heap_serializable_lookup(die, expect):
+    expect.text(die["heap"]["serializable"], "found 0",
+                "heap control: a SERIALIZABLE lookup of a row that was deleted after an older snapshot finds nothing")
+
+
+def test_heap_temp_table_lookup(die, expect):
+    expect.text(die["heap"]["temp"], "temporary table 0, 190 rows",
+                "heap control: a lookup in a temporary table leaves another session's uncommitted rows alone")
+
+def _own(r):
+    seen, touched, plain = r["own"]
+    return f"{seen}, " + ("yes" if touched <= plain + 20 else f"no ({touched} buffers, another key {plain})")
+
+
+def test_own_updates_lookup(die, expect):
+    expect.text(_own(die["pgcolumnar"]), "7=300, yes",
+                "after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key")
+
+
+def test_cursor_older_than_own_updates(die, expect):
+    expect.text(die["pgcolumnar"]["own old"], "7=0",
+                "a cursor opened before a transaction updated the row still finds the first version through the index")
+
+
+def test_own_updates_rolled_back(die, expect):
+    expect.text(die["pgcolumnar"]["own undone"], "7=300,8=0",
+                "after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index")
+
+
+def test_heap_own_updates_lookup(die, expect):
+    expect.text(_own(die["heap"]), "7=300, yes",
+                "heap control: after one transaction updated a row 300 times, its own lookup of the key reads about as many buffers as a lookup of another key")
+
+
+def test_heap_cursor_older_than_own_updates(die, expect):
+    expect.text(die["heap"]["own old"], "7=0",
+                "heap control: a cursor opened before a transaction updated the row still finds the first version through the index")
+
+
+def test_heap_own_updates_rolled_back(die, expect):
+    expect.text(die["heap"]["own undone"], "7=300,8=0",
+                "heap control: after ROLLBACK TO SAVEPOINT a transaction finds the versions its undone updates replaced through the index")
+
+
+def test_dead_index_entries_no_crash(die, expect):
+    expect.num(die["crashes"], 0, "no backend was terminated by a signal")

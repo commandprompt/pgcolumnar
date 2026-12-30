@@ -97,6 +97,7 @@ SUITES=(
 	current_of
 	cursor_rewrite_in_use
 	cursor_table_in_use
+	dead_index_entries
 	debug_hook_privilege
 	decode_interrupts
 	decode_skip_interrupts

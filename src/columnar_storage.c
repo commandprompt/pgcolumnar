@@ -11,7 +11,6 @@
  *-------------------------------------------------------------------------
  */
 #include "columnar.h"
-
 #include "columnar_storage.h"
 #include "fmgr.h"
 #include "columnar_compat.h"
@@ -24,10 +23,14 @@
 #include "catalog/storage_xlog.h"
 #include "common/int.h"
 #include "miscadmin.h"
+#include "port/atomics.h"
 #include "storage/bufmgr.h"
+#include "storage/ipc.h"
 #include "storage/lmgr.h"
+#include "storage/lwlock.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
+#include "storage/shmem.h"
 #include "storage/smgr.h"
 #include "access/table.h"
 #include "access/transam.h"
@@ -354,6 +357,113 @@ PgColumnarStorageIdForSnapshot(Relation rel, Snapshot snapshot)
 			 errdetail("VACUUM FULL, CLUSTER and REPACK, like pgcolumnar.vacuum, vacuum_sorted, cluster and cluster_hilbert, write the table into new storage, and this snapshot cannot see the rows in it."),
 			 errhint("Retry the transaction.")));
 	return meta.storageId;		/* keep the compiler quiet */
+}
+
+/*
+ * THE NEWEST HORIZON THAT A DEAD ROW WAS JUDGED AT (#2645). An index entry is
+ * marked when its row is dead to every transaction, and nbtree, hash and GiST
+ * remove marked entries later, in any backend. The removal's WAL record names the
+ * newest transaction a standby query must have seen to do without them. The marks
+ * do not say who deleted the rows, and the horizon at the removal is no
+ * substitute: horizons go back, as when a standby's feedback starts again, and
+ * the deleter can then be newer. Asking the catalog is not safe either, because
+ * the caller holds the index page locked. So every backend first raises this value
+ * to the horizon it judges by, and a removal logs it: every deleter precedes it.
+ *
+ * A mark on disk can be older than the server's start, or come from the primary
+ * of a promoted standby. So the value starts at the newest transaction id given
+ * out by then. A value of 0 means that nobody has asked yet.
+ */
+static pg_atomic_uint64 *deadHorizon = NULL;
+static shmem_request_hook_type prev_dead_request_hook = NULL;
+static shmem_startup_hook_type prev_dead_startup_hook = NULL;
+
+static void
+dead_horizon_shmem_request(void)
+{
+	if (prev_dead_request_hook)
+		prev_dead_request_hook();
+	RequestAddinShmemSpace(sizeof(pg_atomic_uint64));
+}
+
+static void
+dead_horizon_shmem_startup(void)
+{
+	bool		found;
+
+	if (prev_dead_startup_hook)
+		prev_dead_startup_hook();
+	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+	deadHorizon = ShmemInitStruct("pgcolumnar dead horizon", sizeof(pg_atomic_uint64), &found);
+	if (!found)
+		pg_atomic_init_u64(deadHorizon, 0);
+	LWLockRelease(AddinShmemInitLock);
+}
+
+/* _PG_init, under shared_preload_libraries */
+void
+PgColumnarDeadHorizonShmemRegister(void)
+{
+	prev_dead_request_hook = shmem_request_hook;
+	shmem_request_hook = dead_horizon_shmem_request;
+	prev_dead_startup_hook = shmem_startup_hook;
+	shmem_startup_hook = dead_horizon_shmem_startup;
+}
+
+/* the value, after its first setting; not during recovery */
+static uint64
+dead_horizon_read(void)
+{
+	uint64		have = pg_atomic_read_u64(deadHorizon);
+
+	if (have == 0)
+	{
+		FullTransactionId newest = ReadNextFullTransactionId();
+
+		FullTransactionIdRetreat(&newest);
+		if (pg_atomic_compare_exchange_u64(deadHorizon, &have, U64FromFullTransactionId(newest)))
+			have = U64FromFullTransactionId(newest);
+	}
+	return have;
+}
+
+/* rows deleted by transactions before `horizon` are about to be called dead */
+void
+PgColumnarNoteDeadHorizon(TransactionId horizon)
+{
+	FullTransactionId newest = pgcolumnar_widen_snapshot_xmin(horizon);
+	uint64		want;
+	uint64		have;
+
+	if (deadHorizon == NULL)
+		return;					/* PgColumnarNewestDeadHorizon covers it */
+	FullTransactionIdRetreat(&newest);
+	want = U64FromFullTransactionId(newest);
+	have = dead_horizon_read();
+	while (have < want && !pg_atomic_compare_exchange_u64(deadHorizon, &have, want))
+		;
+}
+
+/*
+ * The newest transaction that can have deleted a row whose index entry is marked.
+ * Invalid when that is so long ago that every snapshot has seen it: the 32-bit
+ * number would then look like one from the future.
+ */
+TransactionId
+PgColumnarNewestDeadHorizon(void)
+{
+	FullTransactionId next = ReadNextFullTransactionId();
+	uint64		have;
+
+	if (deadHorizon == NULL)
+	{
+		FullTransactionIdRetreat(&next);
+		return XidFromFullTransactionId(next);
+	}
+	have = dead_horizon_read();
+	if (U64FromFullTransactionId(next) - have > (uint64) (MaxTransactionId / 2))
+		return InvalidTransactionId;
+	return XidFromFullTransactionId(FullTransactionIdFromU64(have));
 }
 
 /* the refusal of PgColumnarStorageIdForSnapshot, for a caller that has the id */
