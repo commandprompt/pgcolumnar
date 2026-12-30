@@ -128,6 +128,29 @@ def _one_row(dsn, table, statement):
             return int(conn.execute(WORK).fetchone()[0] - before)
 
 
+def _one_rows(dsn, table, rows):
+    """-> (what a one-row UPDATE reads, a one-row SELECT of a moved row, whether both were
+    counted under the lock). The counts also depend on other sessions. A lookup reads more
+    when it meets old versions of its row that some snapshot can still see, and an
+    autovacuum of the table makes the plan again. So a second session holds a transaction
+    older than the table, and a lock that keeps autovacuum away."""
+    with psycopg.connect(dsn) as holder:
+        holder.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        holder.execute("SELECT pg_current_xact_id()")
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(INDEX_ONLY)
+            conn.execute(f"CREATE TABLE {table} (id int PRIMARY KEY, v int) USING pgcolumnar")
+            conn.execute(f"INSERT INTO {table} SELECT g, g FROM generate_series(1, {rows}) g")
+            conn.execute(f"ANALYZE {table}")
+        holder.execute(f"LOCK TABLE {table} IN SHARE UPDATE EXCLUSIVE MODE")
+        update = _one_row(dsn, table, "EXECUTE u(2500)")
+        select = _one_row(dsn, table, "EXECUTE s(7)")
+        held = holder.execute("SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND granted "
+                              "AND mode = 'ShareUpdateExclusiveLock' AND relation = %s::regclass", (table,)).fetchone()[0]
+        holder.rollback()
+    return update, select, "yes" if held == 1 else "no"
+
+
 def _same_work(small, large):
     return "same" if small > 0 and small == large else f"16 groups: {small}, 64 groups: {large}"
 
@@ -292,14 +315,7 @@ def ugs(pgc_cluster):
             r["part_error"] = exc.sqlstate
         r["part_after"] = conn.execute(PART_ROWS).fetchone()[0]
     for size, rows in (("s", SMALL), ("l", LARGE)):
-        t = f"ugs_hint_{size}"
-        with psycopg.connect(dsn, autocommit=True) as conn:
-            conn.execute(INDEX_ONLY)
-            conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
-            conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, {rows}) g")
-            conn.execute(f"ANALYZE {t}")
-        r[("hint_update", size)] = _one_row(dsn, t, "EXECUTE u(2500)")
-        r[("hint_select", size)] = _one_row(dsn, t, "EXECUTE s(7)")
+        r[("hint_update", size)], r[("hint_select", size)], r[("held", size)] = _one_rows(dsn, f"ugs_hint_{size}", rows)
     r["hot"] = _hot_row(dsn)
     for am in ("heap", "pgcolumnar"):
         r[f"cursor {am}"] = _old_cursor(dsn, am)
@@ -367,6 +383,11 @@ def test_the_partitions_number_their_rows_alike(ugs, expect):
 def test_update_across_two_partitions_keeps_each_rows_values(ugs, expect):
     expect.text(ugs["part_after"], ugs["part_before"].split("|")[0] + "|6000",
                 "UPDATE across two columnar partitions keeps every row's id, tag and partition")
+
+
+def test_one_row_counts_are_held(ugs, expect):
+    expect.text(f"{ugs[('held', 's')]} {ugs[('held', 'l')]}", "yes yes",
+                "premise: a second session held an old transaction and a lock on the table while the one-row statements were counted")
 
 
 def test_one_row_update_does_not_read_the_list(ugs, expect):

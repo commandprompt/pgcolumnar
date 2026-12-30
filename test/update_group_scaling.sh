@@ -170,13 +170,32 @@ one_row() {	# one_row TABLE STATEMENT -> the row_group tuples it reads, its plan
 	   BEGIN; SELECT 'before ' || $READS; $2; SELECT 'after ' || $READS; COMMIT;" |
 		awk '$1 == "before" {b = $2} $1 == "after" {print $2 - b}'
 }
+# The counts also depend on other sessions. A lookup reads more when it meets old versions
+# of its row that some snapshot can still see, and an autovacuum of the table makes the
+# plan again. So a second session holds a transaction older than the table, and a lock
+# that keeps autovacuum away.
+hold() {	# hold SQL -> run SQL in the second session, and wait for it. Its answer is in SAID
+	[ -n "${HOLDER_IN:-}" ] || { coproc HOLDER { $OTHER -d "$PGC_DB" 2>&1; }; HOLDER_IN=${HOLDER[1]} HOLDER_OUT=${HOLDER[0]} HOLDER_JOB=$HOLDER_PID; }
+	SAID=""
+	echo "$1" >&"$HOLDER_IN"
+	read -r -t 60 SAID <&"$HOLDER_OUT" || true
+}
+HELD=""
 for t in s l; do
 	[ $t = s ] && n=$SMALL || n=$LARGE
+	hold "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_current_xact_id();"
 	q "$IDX CREATE TABLE ugs_hint_$t (id int PRIMARY KEY, v int) USING pgcolumnar;
 	   INSERT INTO ugs_hint_$t SELECT g, g FROM generate_series(1, $n) g; ANALYZE ugs_hint_$t;" >/dev/null
+	hold "LOCK TABLE ugs_hint_$t IN SHARE UPDATE EXCLUSIVE MODE;
+		SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND granted AND mode = 'ShareUpdateExclusiveLock' AND relation = 'ugs_hint_$t'::regclass;"
+	[ "$SAID" = 1 ] && HELD="${HELD}yes " || HELD="${HELD}no ($SAID) "
 	eval "hu_$t=\"\$(one_row ugs_hint_$t 'EXECUTE u(2500)')\"; hs_$t=\"\$(one_row ugs_hint_$t 'EXECUTE s(7)')\""
+	hold "ROLLBACK; SELECT 'free';"
 done
+echo "\\q" >&"$HOLDER_IN"
+wait "$HOLDER_JOB" 2>/dev/null || true
 same_work() { if [ "${1:-0}" -gt 0 ] && [ "$1" = "$2" ]; then echo same; else echo "16 groups: ${1:-none}, 64 groups: ${2:-none}"; fi; }
+check "premise: a second session held an old transaction and a lock on the table while the one-row statements were counted" "$HELD" "yes yes "
 check "a prepared one-row UPDATE by key reads as many row-group catalog rows with 64 groups as with 16" "$(same_work "$hu_s" "$hu_l")" "same"
 check "a prepared one-row SELECT of a row this session just moved reads as many row-group catalog rows with 64 groups as with 16" "$(same_work "$hs_s" "$hs_l")" "same"
 
