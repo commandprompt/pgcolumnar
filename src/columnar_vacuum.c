@@ -1081,11 +1081,11 @@ rewrite_map_end(RewriteMap *m)
 /*
  * Rewrite one group's live rows into a fresh group and retire the old group.
  * Returns the number of live rows moved. Caller holds ShareUpdateExclusiveLock
- * on rel and has opened the indexes in ris.
+ * on rel and has opened the indexes in ris. The old group's range goes to *freed.
  */
 static int64
 rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
-				  uint64 groupNumber, uint64 firstRow, uint64 rowCount)
+				  uint64 groupNumber, uint64 firstRow, uint64 rowCount, List **freed)
 {
 	Oid			relid = RelationGetRelid(rel);
 	int			natts = RelationGetDescr(rel)->natts;
@@ -1184,7 +1184,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	PgColumnarVMClearForRowRange(rel, firstRow, rowCount);
 	rewrite_map_write(&map, storageId, groupNumber, firstRow, rowCount, snap);
 	rewrite_map_end(&map);
-	PgColumnarRetireGroup(storageId, groupNumber);
+	PgColumnarRetireGroup(storageId, groupNumber, freed);
 
 	PopActiveSnapshot();
 	UnregisterSnapshot(snap);
@@ -1217,6 +1217,7 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 	List	   *rgList;
 	ListCell   *lc;
 	List	   *cands = NIL;
+	List	   *freed = NIL;
 	PgColumnarIndexInsertState *ris;
 	int64		rewritten = 0;
 
@@ -1300,9 +1301,10 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 		RewriteCandidate *c = (RewriteCandidate *) lfirst(lc);
 
 		rewrite_one_group(rel, ris, storageId, c->groupNumber,
-						  c->firstRow, c->rowCount);
+						  c->firstRow, c->rowCount, &freed);
 		rewritten++;
 	}
+	PgColumnarRecordFreedRanges(storageId, freed);
 	PgColumnarIndexInsertEnd(ris);
 
 	COLUMNAR_ASSERT_NO_OVERLAP(storageId);
@@ -1454,6 +1456,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	ListCell   *lc;
 	RetiredGroup *oldGroups;
 	RetiredGroup *byRow;
+	List	   *freed = NIL;
 	int			nGroups = 0;
 	int			i;
 	Snapshot	snap;
@@ -1722,8 +1725,9 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 									 oldGroups[i].rowCount);
 		rewrite_map_write(&map, storageId, oldGroups[i].groupNumber,
 						  oldGroups[i].firstRowNumber, oldGroups[i].rowCount, snap);
-		PgColumnarRetireGroup(storageId, oldGroups[i].groupNumber);
+		PgColumnarRetireGroup(storageId, oldGroups[i].groupNumber, &freed);
 	}
+	PgColumnarRecordFreedRanges(storageId, freed);
 	rewrite_map_end(&map);
 
 	/* record how far the reordered run reaches (#311) and BY WHAT (#415) */
@@ -2064,7 +2068,8 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
  *		Rewrite the live rows of a run of physically adjacent row groups into
  *		fresh, full row groups, and retire the old groups. The caller holds
  *		every group's chunk-group lock and the storage-row lock
- *		(lock_rewrite_groups). Returns the number of groups retired.
+ *		(lock_rewrite_groups). Returns the number of groups retired, and adds
+ *		their ranges to *freed.
  *
  *		The same path as rewrite_one_group, over several groups: rows read
  *		under a snapshot taken after the locks, written in row order through
@@ -2075,7 +2080,7 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
  */
 static int64
 merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
-		  uint64 *groups, uint64 *firstRows, uint64 *rowCounts, int k)
+		  uint64 *groups, uint64 *firstRows, uint64 *rowCounts, int k, List **freed)
 {
 	Oid			relid = RelationGetRelid(rel);
 	int			natts = RelationGetDescr(rel)->natts;
@@ -2134,7 +2139,7 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 	{
 		PgColumnarVMClearForRowRange(rel, firstRows[i], rowCounts[i]);
 		rewrite_map_write(&map, storageId, groups[i], firstRows[i], rowCounts[i], snap);
-		PgColumnarRetireGroup(storageId, groups[i]);
+		PgColumnarRetireGroup(storageId, groups[i], freed);
 	}
 	rewrite_map_end(&map);
 
@@ -2291,6 +2296,7 @@ pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
 		int			kept;
 		int			nr = 0;
 		int			ng = 0;
+		List	   *freed = NIL;
 		int		   *oldStart = palloc(sizeof(int) * (nruns + 1));
 
 		memcpy(sorted, groups, sizeof(uint64) * ngroups);
@@ -2337,7 +2343,8 @@ pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
 		for (r = 0; r < nruns; r++)
 			retired += merge_run(rel, ris, storageId, groups + runStart[r],
 								 firstRows + runStart[r], rowCounts + runStart[r],
-								 runStart[r + 1] - runStart[r]);
+								 runStart[r + 1] - runStart[r], &freed);
+		PgColumnarRecordFreedRanges(storageId, freed);
 		PgColumnarIndexInsertEnd(ris);
 	}
 
@@ -4103,6 +4110,7 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	Datum		missingVal;
 	bool		missingNull;
 	ListCell   *lc;
+	List	   *freed = NIL;
 	int64		retired = 0;
 	bool		storagePinTried = false;
 	bool		storagePinned = false;
@@ -4479,11 +4487,13 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 				deleted += (uint64) ((DeleteVectorMetadata *) lfirst(dc))->deletedCount;
 
 			PgColumnarVMClearForRowRange(rel, rg->firstRowNumber, rg->rowCount);
-			PgColumnarRetireGroup(storageId, rg->groupNumber);
+			PgColumnarRetireGroup(storageId, rg->groupNumber, &freed);
 			PgColumnarRecordRetention(storageId, rg->groupNumber, deleted);
 			retired++;
 		}
 	}
+
+	PgColumnarRecordFreedRanges(storageId, freed);
 
 	if (liveRecords != NULL)
 		pfree(liveRecords);

@@ -659,6 +659,21 @@ PgColumnarCidRegistryDiscardStorage(uint64 storageId)
 	cid_registry_discard(InvalidSubTransactionId, storageId);
 }
 
+/* has this transaction flushed rows or marks of this storage? */
+bool
+PgColumnarCidRegistryHasStorage(uint64 storageId)
+{
+	ListCell   *lc;
+
+	foreach(lc, CidRowRuns)
+		if (((CidRowRun *) lfirst(lc))->storageId == storageId)
+			return true;
+	foreach(lc, CidMarkSets)
+		if (((CidMarkSet *) lfirst(lc))->storageId == storageId)
+			return true;
+	return false;
+}
+
 /* a subtransaction committed: its flushes now belong to the parent */
 void
 PgColumnarCidRegistryPromoteSubXact(SubTransactionId subid, SubTransactionId parent)

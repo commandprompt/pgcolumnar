@@ -202,3 +202,46 @@ def test_native_reclaim_frag(pgc_conn, expect):
         "named",
         "the horizon report names a session that holds a snapshot",
     )
+
+
+def _rewrite(conn, mode, groups, *wheres):
+    """One DELETE and one compact_rewrite for each WHERE, all in one transaction, on a
+    table of `groups` row groups of 4 rows. -> per step "groups/rows written/ranges", then
+    the gaps and the rows. The free_space rows written are counted, not the time (#2665)."""
+    written = "SELECT pg_stat_get_xact_tuples_inserted('pgcolumnar.free_space'::regclass)"
+    out = ""
+    with conn.cursor() as cur:
+        def one(sql):
+            cur.execute(sql)
+            return cur.fetchone()
+
+        cur.execute(f"SET pgcolumnar.reclaim_coalesce = {mode}")
+        cur.execute("DROP TABLE IF EXISTS n")
+        cur.execute("CREATE TABLE n (id int, v int) USING pgcolumnar "
+                    "WITH (autovacuum_enabled = false)")
+        cur.execute(f"DO $$ BEGIN FOR i IN 0..{groups} - 1 LOOP INSERT INTO n "
+                    "SELECT i * 4 + k, k FROM generate_series(1, 4) k; END LOOP; END $$")
+        with conn.transaction():
+            for where in wheres:
+                cur.execute(f"DELETE FROM n WHERE {where}")
+                was = one(written)[0]
+                done = one("SELECT pgcolumnar.compact_rewrite('n')")[0]
+                ranges = one("SELECT count(*) FROM pgcolumnar.free_space "
+                             "WHERE storage_id = pgcolumnar.get_storage_id('n')")[0]
+                out += f"{done}/{one(written)[0] - was}/{ranges} "
+        gaps, unowned = one(GAPS)
+        rows = one("SELECT count(*) FROM n")[0]
+        cur.execute("RESET pgcolumnar.reclaim_coalesce")
+    return f"{out}{gaps} gaps of {int(unowned)} bytes, {rows} rows"
+
+
+def test_one_command_records_its_ranges_once(pgc_conn, expect):
+    expect.text(_rewrite(pgc_conn, "on", 600, "id % 4 = 0"),
+                "600/1/1 0 gaps of 0 bytes, 1800 rows",
+                "compact_rewrite of many row groups writes their joined range once")
+    expect.text(_rewrite(pgc_conn, "on", 300, "id % 8 = 0", "id % 8 = 4"),
+                "150/150/150 150/1/1 0 gaps of 0 bytes, 900 rows",
+                "it joins its ranges with those that the same transaction freed before, on both sides")
+    expect.text(_rewrite(pgc_conn, "off", 300, "id % 8 = 0", "id % 8 = 4"),
+                "150/150/150 150/150/300 0 gaps of 0 bytes, 900 rows",
+                "coalesce off: compact_rewrite records a range for each row group")

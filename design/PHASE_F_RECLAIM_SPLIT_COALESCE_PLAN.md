@@ -1,9 +1,12 @@
 # Phase F reclaim: free-space splitting and coalescing (design, for review)
 
 Status: IMPLEMENTED (2026-07-23), behind the `pgcolumnar.reclaim_coalesce` GUC
-(default on; off reverts to whole-range reuse). Two refinements were made during
+(default on; off reverts to whole-range reuse). Three refinements were made during
 implementation and are worth recording:
 
+- **A command records all its ranges at once (#2665).** `PgColumnarRetireGroup` collects
+  them and `PgColumnarRecordFreedRanges` joins them in memory. It took the place of
+  `record_free_space`, which this document names and which recorded one range at a time.
 - **Store the page-rounded footprint, not the exact byte length.** `record_free_space`
   now rounds a freed range up to a whole page (`COLUMNAR_PAGE_ROUND_UP`), so free
   ranges tile the file page-aligned in both offset and length. This is what makes

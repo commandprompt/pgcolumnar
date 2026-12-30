@@ -1195,6 +1195,17 @@ Each lock takes a slot in PostgreSQL's shared lock table. A transaction that
 locks many rows, or many versions of one row, can need a higher
 `max_locks_per_transaction`.
 
+A `DELETE` or `UPDATE` also takes one lock for each row group in which it changes a
+row. `pgcolumnar.compact_rewrite` takes two for each row group it rewrites. A table
+filled by many small `INSERT` statements can have tens of thousands of row groups. With
+the default settings, `compact_rewrite` failed at 12,000 row groups and a `DELETE` at
+24,000, with `out of shared memory` (53200). The table is unchanged. To avoid this, use
+one of these:
+
+- Pass `max_groups => 4000` to `compact_rewrite`, and call it again until it returns 0.
+- Run `pgcolumnar.vacuum`, which writes full row groups. It locks the table meanwhile.
+- Raise `max_locks_per_transaction` and restart PostgreSQL.
+
 ## Positioned updates (WHERE CURRENT OF)
 
 `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a columnar

@@ -5912,10 +5912,22 @@ session that holds a snapshot` holds a snapshot in a second session, runs a wait
 cannot reach its count (`SELECT 0`, 2 calls), and checks that what the wait printed
 names the holder's pid.
 
+One command records the ranges of all its row groups at once (#2665). Before, each
+retired group deleted the joined `free_space` row and inserted a longer one, and each
+search for a neighbour read those dead versions. The rows that `compact_rewrite` writes
+are counted, not the time: 1 for 600 groups, where the source before the fix writes 600.
+A second `compact_rewrite` in the same transaction must join its ranges with the first
+one's, on both sides. With coalescing off, each group keeps a range of its own. After
+each run no byte is without an owner. Removal proof, in both harnesses on PG 18: the old
+source reddens the first two checks. A command that passes over the transaction's earlier
+rows, or does not delete them, reddens the second. One that does not join reddens the
+first two, and one that loses a range reddens all three.
+
 ### Every arm
 
 | test | what it holds |
 | --- | --- |
+| `test_one_command_records_its_ranges_once` | `compact_rewrite of many row groups writes their joined range once`; `it joins its ranges with those that the same transaction freed before, on both sides`; `coalesce off: compact_rewrite records a range for each row group` |
 | `test_native_reclaim_frag` | every arm: the row counts per mode before and after the block delete, `coalesce on: parity with heap`, `coalesce off: parity with heap`, `coalesce on: compact retired every dead group`, `coalesce off: compact retired every dead group`, `coalesce off: compact leaves more than one free_space row`, `coalesce merges adjacent frees (fewer free_space rows)`, `coalesce never larger than whole-range reuse`, `coalesce on: reuse splits an oversized freed range, so no byte between ranges is lost`, and `the horizon report names a session that holds a snapshot` |
 
 ## 63. test_native_vacuum_race.py: compaction must not drop a concurrent commit
@@ -21368,6 +21380,8 @@ The `refilled` arm is a transaction that creates a table, changes rows, truncate
 
 Two more arms come from jdatcmd's review of #2662. They hold what that forgetting must cover, and no more. In `other table`, a cursor on a second table is older than a `DELETE` or an `INSERT` there. If the `TRUNCATE` drops the marks of every table, the cursor loses 5 rows. If it drops the inserted runs of every table, the cursor sees 20 more. In `twice`, one upsert proposes a key twice. If the runs from before the `TRUNCATE` are kept, it updates the row instead of failing with 21000.
 
+The last arms drop and create the extension in the transaction, which starts the storage ids again (#2669). In `recreated`, a new table must not get an id that the transaction has marks under. It also covers a first table with only inserted rows (`twice`), and one with only deleted rows (`filled before`). In `undropped`, `ROLLBACK TO SAVEPOINT` brings the first table back with its changes. Removal proof, in both harnesses on PG 18: the old source, a check of only the inserted rows, a check of only the marks, and a fix that forgets the marks each redden `recreated`. No mutant has reddened `undropped` yet.
+
 ### Every test
 
 | test | what it holds |
@@ -21385,6 +21399,8 @@ Two more arms come from jdatcmd's review of #2662. They hold what that forgettin
 | `test_own_marks[refilled]` | after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked |
 | `test_own_marks[other_table]` | after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others |
 | `test_own_marks[twice]` | after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000 |
+| `test_own_marks[recreated]` | after DROP and CREATE EXTENSION in a transaction that changed a table, the rows of a new table can be updated, deleted, upserted and locked |
+| `test_own_marks[undropped]` | after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes |
 | `test_own_marks_heap[rr]` | heap control: at REPEATABLE READ a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[ser]` | heap control: at SERIALIZABLE a transaction's own DELETE does not show it a delete committed after its snapshot |
 | `test_own_marks_heap[pre]` | heap control: at REPEATABLE READ a transaction sees its own DELETE in a row group that already had a committed delete |
@@ -21403,6 +21419,8 @@ Two more arms come from jdatcmd's review of #2662. They hold what that forgettin
 | `test_own_marks_heap[refilled]` | heap control: after TRUNCATE in the transaction that created the table, the new rows can be updated, deleted, upserted and locked |
 | `test_own_marks_heap[other_table]` | heap control: after TRUNCATE in the transaction that created a table, a cursor on another table still sees the rows of its snapshot and no others |
 | `test_own_marks_heap[twice]` | heap control: after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000 |
+| `test_own_marks_heap[recreated]` | heap control: after DROP and CREATE EXTENSION in a transaction that changed a table, the rows of a new table can be updated, deleted, upserted and locked |
+| `test_own_marks_heap[undropped]` | heap control: after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes |
 | `test_own_marks_compact_rewrite_count` | compact_rewrite counts the committed deletes and the transaction's own once each |
 | `test_own_marks_no_crash` | no backend was terminated by a signal |
 

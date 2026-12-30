@@ -285,6 +285,56 @@ check "heap control: after TRUNCATE in the transaction that created the table, a
 	"$(twice heap)" "21000"
 check "after TRUNCATE in the transaction that created the table, an upsert that proposes one key twice fails with 21000" \
 	"$(twice pgcolumnar)" "21000"
+# 13. DROP and CREATE EXTENSION start the storage ids again (#2669). A new table must not
+#     get an id that the transaction has marks under. It creates the extension twice, so
+#     that both tables would get the first id. All of it is rolled back.
+omx() {	# omx DATABASE SQL -> output and errors. "postgres" stands for the test's database
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$([ "$1" = postgres ] && echo "$PGC_DB" || echo "$1")" \
+		-XqAt -v VERBOSITY=sqlstate -f - <<<"$2" 2>&1
+}
+changed() {	# changed AM -> the SQL that makes a table and changes it
+	echo "CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1; INSERT INTO omt SELECT g, 0 FROM generate_series(1, 3000) g;
+		UPDATE omt SET v = 1 WHERE id = 4; DELETE FROM omt WHERE id BETWEEN 5 AND 20;"
+}
+again() {	# again AM -> the SQL that drops the table and lets the storage ids start again
+	[ "$1" = heap ] && echo "DROP TABLE IF EXISTS omt;" || echo "DROP EXTENSION pgcolumnar CASCADE; CREATE EXTENSION pgcolumnar;"
+}
+recreated() {	# recreated AM -> how many rows each write of row 5 found, or its error
+	local w name sql got out=""
+	for w in "update:UPDATE omt SET v = v + 1 WHERE id = 5 RETURNING id" "delete:DELETE FROM omt WHERE id = 5 RETURNING id" \
+		"upsert:INSERT INTO omt VALUES (5, 1) ON CONFLICT (id) DO UPDATE SET v = 99 RETURNING id" "lock:SELECT id FROM omt WHERE id = 5 FOR UPDATE"; do
+		name=${w%%:*} sql=${w#*:}
+		got="$(q "BEGIN; $(again "$1") $(changed "$1") $(again "$1") CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1;
+			INSERT INTO omt SELECT g, 7 FROM generate_series(1, 30) g; $sql; ROLLBACK;" 2>&1)"
+		out="$out${out:+, }$name $(grep -cx 5 <<<"$got")"
+	done
+	# the first table has only inserted rows, and an upsert proposes one key twice
+	got="$(omx postgres "SET pgcolumnar.stripe_row_limit = 1000; BEGIN; $(again "$1") CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1;
+		INSERT INTO omt SELECT g, 0 FROM generate_series(1, 6000) g; $(again "$1") CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1;
+		INSERT INTO omt SELECT 1 + (g - 1) % 2500, g FROM generate_series(1, 5000) g ON CONFLICT (id) DO UPDATE SET v = excluded.v; ROLLBACK;")"
+	out="$out, twice $(sed -n 's/^.*ERROR: *//p' <<<"$got")"
+	# the first table was filled by an earlier transaction, so this one has only deleted rows
+	omx postgres "DROP DATABASE IF EXISTS omx WITH (FORCE);" >/dev/null
+	omx postgres "CREATE DATABASE omx;" >/dev/null
+	omx omx "CREATE EXTENSION pgcolumnar; CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1; INSERT INTO omt SELECT g, 0 FROM generate_series(1, 30) g;" >/dev/null
+	got="$(omx omx "BEGIN; DELETE FROM omt WHERE id = 5; $(again "$1") CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1;
+		INSERT INTO omt SELECT g, 7 FROM generate_series(1, 30) g; UPDATE omt SET v = 1 WHERE id = 5 RETURNING id; ROLLBACK;")"
+	omx postgres "DROP DATABASE omx WITH (FORCE);" >/dev/null
+	echo "$out, filled before $(grep -cx 5 <<<"$got")"
+}
+undropped() {	# undropped AM -> the rows and the changed rows of the first table
+	q "BEGIN; $(again "$1") $(changed "$1") SAVEPOINT s; $(again "$1") CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1;
+		INSERT INTO omt SELECT g, 7 FROM generate_series(1, 30) g; DELETE FROM omt WHERE id > 25; ROLLBACK TO s;
+		SELECT 'rows=' || count(*) || ' changed=' || sum(v) FROM omt; ROLLBACK;" 2>&1 | grep '^rows='
+}
+check "heap control: after DROP and CREATE EXTENSION in a transaction that changed a table, the rows of a new table can be updated, deleted, upserted and locked" \
+	"$(recreated heap)" "update 1, delete 1, upsert 1, lock 1, twice 21000, filled before 1"
+check "after DROP and CREATE EXTENSION in a transaction that changed a table, the rows of a new table can be updated, deleted, upserted and locked" \
+	"$(recreated pgcolumnar)" "update 1, delete 1, upsert 1, lock 1, twice 21000, filled before 1"
+check "heap control: after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes" \
+	"$(undropped heap)" "rows=2984 changed=1"
+check "after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes" \
+	"$(undropped pgcolumnar)" "rows=2984 changed=1"
 
 send "\\q"
 exec {AFD}>&-

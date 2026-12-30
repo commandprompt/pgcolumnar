@@ -899,6 +899,14 @@ true until the next version shipped.
   the square of their number (#2661). For each group it sampled, it read the metadata of
   every group. With 4,000 groups of 4 rows it took 7.6 s and now takes 0.2 s.
   Autovacuum runs the same `ANALYZE`.
+- After `DROP EXTENSION` and `CREATE EXTENSION` in a transaction that had changed a
+  columnar table, a new table works as it should (#2669). It could get the storage id of
+  the old one, and with it the transaction's record of deleted rows. `UPDATE` and `DELETE`
+  then failed with 27000, and `SELECT ... FOR UPDATE` returned no row.
+- `compact_rewrite`, `merge_small_groups`, `expire`, `recluster` and `VACUUM` record the
+  space of all the row groups they retire at once (#2665). They joined each group's space
+  with that of the group before it, one at a time, so the time grew with the square of the
+  number of groups. `compact_rewrite` of 6,000 small groups took 8 s and now takes 1 s.
 - One `DELETE` or `UPDATE` over many small row groups no longer takes time that grows with
   the square of their number (#2664). For each row, it walked a list of every row group to
   find the row's group, and another to find its delete marks. In a table of 12,000 groups
