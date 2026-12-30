@@ -11,6 +11,7 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 | #2611 | index fetches in an order unlike the table's, over more than 4 row groups | decoding a group |
 | #2619 | one statement marks more than `pgcolumnar.row_lock_marks` rows across two or more columnar tables or partitions | a catalog write for almost every row |
 | #2622 | a query range reaches the deleted end of an indexed column, after many `DELETE`s in one transaction | reading every version of the group's delete record, while planning |
+| #2645 | a key whose row many transactions updated | looking up every old version, because index entries of dead rows were never marked |
 
 ## Finding the next one
 
@@ -19,6 +20,13 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 - Go past each limit. A test that stays below 65,536 marks or 4 row groups shows nothing.
 - Time planning and execution separately before you name a cause. #2622 first looked like slow reading, and it was planning.
 - State the trigger only after you have varied it. #2619 first looked like a limit of about 70 partitions, and the trigger was the number of rows.
+
+## Letting PostgreSQL remove something for good
+
+- The horizon can go back, as when a standby's feedback starts again. A removal must log a transaction at least as new as the newest deleter, not the horizon of that moment (#2646).
+- Code that core calls while it holds an index page locked must not open a catalog. A lock wait there has no deadlock check.
+- Core's `SERIALIZABLE` checks take an MVCC snapshot to be the transaction's own. A snapshot made by hand fails an assertion there.
+- The horizon of a temporary table passes other sessions' running transactions. Do not read shared tables with it.
 
 ## Adding a cache
 
@@ -54,3 +62,13 @@ The suites are not enough for these changes. Run each check on the base as well 
 - Read the first failure before you run it again. #2624 passed on its second try, and had a real cause: two locks look the same to the test about once in 1,024 tables.
 - A backend drops its temporary tables after its client has gone. Before a test counts catalog rows in the whole database, it must wait for the other sessions to end (#2620).
 - Force the rare state. Show that the old test fails in it and the new one passes.
+
+## A test that fails now and then
+
+Find the cause before you run the job again. Run the test's own steps in a loop on main's code, with many sessions at once. If main fails too, the pull request is not the cause. Then run the old and the new test under the same load.
+
+Causes found so far:
+
+- `COMMIT` frees its locks one after another. A waiter that wakes up can still find one held (#2640).
+- Any other session's snapshot stops `VACUUM (FREEZE)`, and delays the marking of index entries. Autovacuum's `ANALYZE` holds one. Repeat the step until the premise holds, for a limited time (#2643, #2645).
+- An object that a test leaves in the extension's schema breaks another test file on the same worker (#2639).

@@ -27,6 +27,7 @@ PRIVATE CLUSTERS, three of them: the standby and the restore need a primary they
 back up, with end truncation on for its database.
 """
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -34,6 +35,7 @@ import time
 
 import psycopg
 
+from pgc_cluster import _asroot
 from pgc_horizon import freed_range_blockers, retry_past_horizon
 from pgc_vacuity import query_error
 
@@ -412,6 +414,70 @@ def _old_snapshot_arm(pri, sb, t, cols, vals, comp, sel):
     return reused, _verdict(before, after)
 
 
+def _dead_entries_arm(pri, sb, sb_dir, t, am):
+    """The primary marks the entries of deleted rows while the standby sends no feedback.
+    Then the feedback starts, with an xmin older than the DELETE, and the primary removes
+    the entries. The removal must still name the deleter in its WAL record: the horizon
+    of that moment is older, and the standby would lose rows it still sees. Recovery may
+    wait 60 s for the snapshot, so the read comes while it waits, or once it has replayed
+    everything without waiting.
+    -> (premise, verdict)."""
+    via = ("SET enable_seqscan = off", "SET enable_bitmapscan = off", "SET enable_indexonlyscan = off",
+           "SET pgcolumnar.enable_custom_scan = off")
+    sel = f"SELECT count(v), sum(v::bigint) FROM {t} WHERE id <= 400"
+    _conf(sb_dir, "hot_standby_feedback = off", "wal_receiver_status_interval = 1",
+          "max_standby_streaming_delay = 60s")
+    _q(sb, "SELECT pg_reload_conf()")
+    _db(pri, t)
+    _rund(pri, t, f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am} WITH (autovacuum_enabled = false)",
+          f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 400) g")
+    assert _caught_up(pri, sb), f"the standby did not catch up ({t} load)"
+    for _ in range(60):
+        if _q(pri, "SELECT count(*) FROM pg_replication_slots WHERE xmin IS NOT NULL") == 0:
+            break
+        time.sleep(0.5)
+    dd = _reader(sb, t, "dd")
+    held = "no"
+    try:
+        for s in via:
+            dd.execute(s)
+        dd.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        before = _row(dd, sel)
+        node = _qd(pri, t, f"SELECT pg_relation_filenode('{t}_pkey')")
+        lsn0 = _q(pri, "SELECT pg_current_wal_insert_lsn()::text")
+        _rund(pri, t, f"DELETE FROM {t} WHERE id <= 400")
+        for _ in range(10):
+            _rund(pri, t, *via, sel, "SELECT pg_current_xact_id()")
+            time.sleep(0.1)
+        _conf(sb_dir, "hot_standby_feedback = on")
+        _q(sb, "SELECT pg_reload_conf()")
+        fx = _q(sb, "SELECT backend_xmin::text FROM pg_stat_activity WHERE application_name = 'rp_dd'")
+        for _ in range(60):
+            if _q(pri, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'pgc_standby' "
+                       f"AND xmin IS NOT NULL AND age(xmin) >= age('{fx}'::xid)") == 1:
+                held = "yes"
+                break
+            time.sleep(0.5)
+        _rund(pri, t, f"INSERT INTO {t} SELECT g, 0 FROM generate_series(401, 1200) g")
+        lsn1 = _q(pri, "SELECT pg_current_wal_flush_lsn()::text")
+        dump = _asroot(["pg_waldump", "-r", "Btree", "-s", lsn0, "-e", lsn1, "-p", str(pri.datadir / "pg_wal")],
+                       pri.bindir, pri.datadir, check=False)
+        gone = sum("desc: DELETE " in ln and re.search(rf"/{node}[ ;,]", ln) is not None for ln in dump.splitlines())
+        for _ in range(120):
+            if _q(sb, f"SELECT pg_last_wal_replay_lsn() >= '{lsn1}'::pg_lsn OR EXISTS (SELECT 1 FROM pg_stat_activity "
+                      "WHERE backend_type = 'startup' AND wait_event = 'RecoveryConflictSnapshot')") is True:
+                break
+            time.sleep(0.25)
+        after = _row(dd, sel)
+    finally:
+        dd.close()
+    _conf(sb_dir, "max_standby_streaming_delay = 1s")
+    _q(sb, "SELECT pg_reload_conf()")
+    assert _caught_up(pri, sb), f"the standby did not catch up ({t} removal)"
+    print(f"-- {t} before [{before}] after [{after}], removals {gone}")
+    return f"feedback {held}, removals {'yes' if gone else 'none'}", _verdict(before, after)
+
+
 def _reuse_conflict_arms(pri, sb, sb_dir, expect):
     _conf(sb_dir, "max_standby_streaming_delay = 1s")
     _q(sb, "SELECT pg_reload_conf()")
@@ -596,6 +662,18 @@ def _reuse_conflict_arms(pri, sb, sb_dir, expect):
     expect.text(reused, "reused", "premise: the second rewrite of rp_ord wrote into the range the first freed")
     expect.text(_verdict(before, after), OLD_OR_40001,
                 "while recovery waits to cancel an old standby snapshot, the snapshot still reads its old rows")
+
+    # marked index entries, removed after the horizon went back (#2645)
+    removed, verdict = _dead_entries_arm(pri, sb, sb_dir, "rp_dead", "pgcolumnar")
+    expect.text(removed, "feedback yes, removals yes",
+                "premise: the primary removed marked index entries of rows that the standby snapshot sees (columnar)")
+    expect.text(verdict, OLD_OR_40001,
+                "a standby snapshot reads its old rows by index or gets 40001 after the primary's horizon went back and marked entries were removed")
+    removed, verdict = _dead_entries_arm(pri, sb, sb_dir, "rp_deadh", "heap")
+    expect.text(removed, "feedback yes, removals yes",
+                "premise: the primary removed marked index entries of rows that the standby snapshot sees (heap)")
+    expect.text(verdict, OLD_OR_40001,
+                "heap control: a standby snapshot reads its old rows by index or gets 40001 after the primary's horizon went back and marked entries were removed")
 
     # with hot_standby_feedback on, the reuse waits for the standby
     _conf(sb_dir, "hot_standby_feedback = on", "wal_receiver_status_interval = 1")
