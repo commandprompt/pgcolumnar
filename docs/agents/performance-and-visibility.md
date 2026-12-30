@@ -85,3 +85,4 @@ Causes found so far:
 - `COMMIT` frees its locks one after another. A waiter that wakes up can still find one held (#2640).
 - Any other session's snapshot stops `VACUUM (FREEZE)`, and delays the marking of index entries. Autovacuum's `ANALYZE` holds one. Repeat the step until the premise holds, for a limited time (#2643, #2645).
 - An object that a test leaves in the extension's schema breaks another test file on the same worker (#2639).
+- A table that a test leaves behind gives the maintenance daemon other work first. A later test that waits for the daemon then fails (#2690). Drop every table that a test makes. To check, run both files in one cluster, on the branch and on main.

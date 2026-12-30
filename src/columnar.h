@@ -420,6 +420,12 @@ typedef struct NativeRowGroupMetadata
 	 */
 	TransactionId dirtyXmin;
 	TransactionId dirtyXmax;
+
+	/*
+	 * This transaction wrote the group, so no other one can see it before the
+	 * commit (#2694). A row_group row is inserted and deleted, never updated.
+	 */
+	bool		own;
 } NativeRowGroupMetadata;
 
 typedef struct NativeColumnChunkMetadata
@@ -524,6 +530,7 @@ typedef struct DeleteVectorMetadata
 	char	   *key_updated;
 	/* under a dirty snapshot: the transaction still writing this version (#2390) */
 	TransactionId dirtyXmin;
+	bool		ownGroup;		/* a mark to write: NativeRowGroupMetadata.own of its group */
 } DeleteVectorMetadata;
 
 /*

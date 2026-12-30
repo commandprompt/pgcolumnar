@@ -45,6 +45,7 @@ typedef struct DeleteVectorChunkBuffer
 	uint64		rowCount;
 	char	   *mask;			/* maskLen bytes */
 	uint32		maskLen;
+	bool		own;			/* this transaction wrote the group (#2694) */
 
 	/*
 	 * Which deletes were an UPDATE's or a partition move's (#2095, section 7),
@@ -428,6 +429,7 @@ PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
 	endRowNumber = startRowNumber + rg->rowCount - 1;
 	chunk = delete_vector_get_chunk(buf, rg->groupNumber, 0,
 							  startRowNumber, endRowNumber, rg->rowCount);
+	chunk->own = rg->own;
 	bitIndex = rowNumber - startRowNumber;
 	chunk->mask[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
 
@@ -543,6 +545,7 @@ PgColumnarMarkRowForward(Relation rel, uint64 oldRow, uint64 newRow)
 	chunk = delete_vector_get_chunk(buf, rg->groupNumber, 0, rg->firstRowNumber,
 									rg->firstRowNumber + rg->rowCount - 1,
 									rg->rowCount);
+	chunk->own = rg->own;
 	if (chunk->nForward == chunk->maxForward)
 	{
 		uint32		n = chunk->maxForward == 0 ? 16 : chunk->maxForward * 2;
@@ -804,12 +807,16 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 	 * serializes two writers of one row, so the check never waits on a
 	 * row-identity lock (#2184): see PgColumnarSerializeFlushRows. The upsert
 	 * below takes each lock again, which the lock manager makes a no-op.
+	 *
+	 * Not for a group that this transaction wrote (#2694). No one else can see
+	 * it, and one lock for each UPDATE of the same row filled the lock table.
 	 */
 	foreach(lc, buf->chunks)
 	{
 		DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(lc);
 
-		PgColumnarLockChunkGroup(buf->storageId, chunk->stripeId);
+		if (!chunk->own)
+			PgColumnarLockChunkGroup(buf->storageId, chunk->stripeId);
 	}
 
 	/*
@@ -868,6 +875,7 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		DeleteVectorMetadata rm;
 
 		rm.groupNumber = chunk->stripeId;
+		rm.ownGroup = chunk->own;
 		rm.deletedCount = (int) pg_popcount(chunk->mask, (int) chunk->maskLen);
 		rm.bitmap = chunk->mask;
 		rm.bitmapLen = chunk->maskLen;
