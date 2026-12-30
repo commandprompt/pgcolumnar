@@ -209,4 +209,58 @@ check "an overlap query reaches the row through a GiST index" \
 		grep -cE 'Index (Only )?Scan using iam_probe|Bitmap Index Scan on iam_probe')" \
 	"1"
 
+# ---- a row that the index asks to check again (#2648) -----------------------------------
+#
+# A hash index, and a bitmap scan of one, ask the executor to check the key again on the
+# row itself. The key is decoded for that check, in memory that is freed right after it.
+# The row's other output expressions then reuse that memory. So each query below builds a
+# new string first and reads the key after it. An error counts as the answer. No query
+# reads a column behind the key: that decodes the whole row again, and hides the defect.
+rchk() {	# rchk SETTINGS QUERY -> the last line of its output, or its error
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -AtqX \
+		-c "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; $1" -c "$2" 2>&1 | grep -v '^$' | tail -n 1
+}
+psql_run "CREATE TABLE rck (id int, k text) USING pgcolumnar;
+	INSERT INTO rck SELECT g, 'key-number-' || g FROM generate_series(1, 3000) g;
+	CREATE INDEX rck_k ON rck USING hash (k); ANALYZE rck;
+	CREATE TABLE rck_copy (x text, k text);"
+BY_INDEX="SET enable_bitmapscan = off;"
+BY_BITMAP="SET enable_indexscan = off;"
+LOOK="SELECT repeat('Z', 11) || id, k FROM rck WHERE k = 'key-number-26'"
+check "premise: the lookup of a text key uses the hash index, by an index scan and by a bitmap scan" \
+	"$(for s in "$BY_INDEX" "$BY_BITMAP"; do
+		env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -AtqX \
+			-c "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; $s" -c "EXPLAIN (COSTS OFF) $LOOK" |
+			grep -oE 'Index Scan using rck_k|Bitmap Index Scan on rck_k'
+	   done | tr '\n' ',')" "Index Scan using rck_k,Bitmap Index Scan on rck_k,"
+check "a text key read through a hash index is the stored text" \
+	"$(rchk "$BY_INDEX" "$LOOK")" "ZZZZZZZZZZZ26|key-number-26"
+check "a text key read through a bitmap scan that checks each row again is the stored text" \
+	"$(rchk "$BY_BITMAP" "$LOOK")" "ZZZZZZZZZZZ26|key-number-26"
+check "a text key that INSERT ... SELECT reads through a hash index is stored unchanged" \
+	"$(rchk "$BY_INDEX" "INSERT INTO rck_copy SELECT repeat('Z', 11) || id, k FROM rck WHERE k = 'key-number-26' RETURNING x || '|' || k")" \
+	"ZZZZZZZZZZZ26|key-number-26"
+check "3000 text keys looked up in turn through a hash index all come back as stored" \
+	"$(rchk "$BY_INDEX SET enable_hashjoin = off; SET enable_mergejoin = off;" \
+		"SELECT count(*) || ':' || count(*) FILTER (WHERE s.x = 'ZZZZZZZZZZZ' || g AND s.k = 'key-number-' || g)
+		   FROM generate_series(1, 3000) g, LATERAL (SELECT repeat('Z', 11) || id AS x, k FROM rck WHERE k = 'key-number-' || g OFFSET 0) s")" \
+	"3000:3000"
+
+# The slot keeps a row's decoded values until its next row, and no longer. One session reads
+# 3000 rows of 1000 bytes and then asks what its open scan still holds.
+psql_run "CREATE TABLE rcw (id int, w text) USING pgcolumnar;
+	INSERT INTO rcw SELECT g, repeat(md5(g::text), 32) FROM generate_series(1, 3000) g;
+	CREATE INDEX rcw_id ON rcw (id); ANALYZE rcw;"
+RCW="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -AtqX 2>&1 <<-'SQL' | tail -n 1
+	SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; SET enable_bitmapscan = off;
+	BEGIN;
+	DECLARE c NO SCROLL CURSOR FOR SELECT length(w) FROM rcw WHERE id > 0;
+	MOVE 2999 IN c;
+	SELECT CASE WHEN count(*) = 0 THEN 'no such memory' WHEN sum(total_bytes) < 65536 THEN 'less than 64 kB'
+	            ELSE sum(total_bytes)::text END
+	  FROM pg_backend_memory_contexts WHERE name = 'columnar slot values';
+SQL
+)"
+check "an index scan that has read 3000 rows holds the decoded values of one row" "$RCW" "less than 64 kB"
+
 pgc_summary
