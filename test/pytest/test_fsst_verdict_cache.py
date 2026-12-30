@@ -6,11 +6,11 @@ hurts) loads at pgcolumnar.fsst_verdict_reuse 16 store the same chunks as at 0, 
 from the catalog rather than the relation file. A bound of one row group re-decides
 every time. On a column that changes character mid-load, a bounded cache tracks the
 uncached decision more closely than an unbounded one. Values match a heap loaded from
-the same generator, and caching makes an md5 load use at least 10% less CPU time.
+the same generator, and a load of six row groups decides once instead of six times.
 
 ON A PRIVATE DATABASE, built once by a module fixture in the shell's order; each test
 asserts one reading (#1339). A decline and a value comparison carry their row counts,
-and a timed load must have loaded, so an empty or failed load cannot pass.
+so an empty or failed load cannot pass.
 """
 import psycopg
 import pytest
@@ -44,29 +44,26 @@ def _value(dsn, sql):
     return query_error(f"no value from {sql}") if row is None or row[0] is None else row[0]
 
 
-# The CPU ticks this backend has used, user and system. A load has its own session, so
-# the session's total is the load's cost. Elapsed time also counts waiting for a CPU, and
-# one pair of loads on a busy machine read 0.95 by the clock, 0.60 by CPU time (#2559).
-CPU_TICKS = ("SELECT f[12]::bigint + f[13]::bigint FROM (SELECT string_to_array("
-             "regexp_replace(pg_read_file('/proc/self/stat'), '^.*[)] ', ''), ' ') AS f) s")
-
-
 def _load(dsn, tbl, expr, reuse):
-    """-> the CPU ticks the loading backend used, as the shell reads them; 0 if not read."""
+    """-> how many times the load decided whether FSST helps the column, or its error.
+
+    The writer logs one DEBUG2 line for each decision. CPU time, which this compared
+    before, failed a correct build now and then, and two loads without caching could
+    pass it (#2653)."""
+    seen = []
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute(f"DROP TABLE IF EXISTS {tbl}")
             conn.execute(f"CREATE TABLE {tbl} (t text) USING pgcolumnar")
             conn.execute(f"SELECT pgcolumnar.set_options('{tbl}', stripe_row_limit => {ROWS // NGROUPS})")
-    except psycopg.Error:
-        return 0
-    try:
         with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.add_notice_handler(lambda d: seen.append(d.message_primary or ""))
             conn.execute(f"SET pgcolumnar.fsst_verdict_reuse = {reuse}")
+            conn.execute("SET client_min_messages = debug2")
             conn.execute(f"INSERT INTO {tbl} SELECT {expr} FROM generate_series(1,{ROWS}) g")
-            return conn.execute(CPU_TICKS).fetchone()[0]
-    except psycopg.Error:
-        return 0
+    except psycopg.Error as exc:
+        return query_error(_message(exc))
+    return sum(1 for m in seen if m.startswith("pgcolumnar: FSST decision for column"))
 
 
 def _fingerprint(dsn, tbl):
@@ -118,20 +115,20 @@ def fv(pgc_cluster):
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
         r = {}
-        _load(dsn, "fv_prose_off", PROSE, 0)
+        r["decided prose_off"] = _load(dsn, "fv_prose_off", PROSE, 0)
         r["prose rows"] = _rows(dsn, "fv_prose_off")
         r["prose groups"] = _value(dsn, "SELECT count(DISTINCT group_number) FROM pgcolumnar.column_chunk c "
                                         "JOIN pgcolumnar.storage s ON s.storage_id = c.storage_id "
                                         "WHERE s.relation_oid = 'fv_prose_off'::regclass")
-        _load(dsn, "fv_md5_off", MD5, 0)
+        r["decided md5_off"] = _load(dsn, "fv_md5_off", MD5, 0)
         r["md5 rows"] = _rows(dsn, "fv_md5_off")
         r["prose fsst"] = _fsst(dsn, "fv_prose_off")
         r["md5 off"] = f"{_rows(dsn, 'fv_md5_off')}/{_fsst(dsn, 'fv_md5_off')}"
 
-        _load(dsn, "fv_prose_on", PROSE, 16)
+        r["decided prose_on"] = _load(dsn, "fv_prose_on", PROSE, 16)
         r["prose fp"] = (_fingerprint(dsn, "fv_prose_on"), _fingerprint(dsn, "fv_prose_off"))
         r["prose on fsst"] = _fsst(dsn, "fv_prose_on")
-        _load(dsn, "fv_md5_on", MD5, 16)
+        r["decided md5_on"] = _load(dsn, "fv_md5_on", MD5, 16)
         r["md5 fp"] = (_fingerprint(dsn, "fv_md5_on"), _fingerprint(dsn, "fv_md5_off"))
         r["md5 on"] = f"{_rows(dsn, 'fv_md5_on')}/{_fsst(dsn, 'fv_md5_on')}"
 
@@ -153,10 +150,6 @@ def fv(pgc_cluster):
             c.execute(f"INSERT INTO fv_chg_heap SELECT {CHANGING} FROM generate_series(1,{ROWS}) g")
         r["chg values"] = _counted_hash(dsn, "SELECT t FROM fv_chg_bounded")
         r["chg values want"] = _expected(dsn, "SELECT t FROM fv_chg_heap")
-
-        t_off = _load(dsn, "fv_time_off", MD5, 0)
-        t_on = _load(dsn, "fv_time_on", MD5, 16)
-        r["time"] = (t_on, t_off, _rows(dsn, "fv_time_on"), _rows(dsn, "fv_time_off"))
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -244,12 +237,8 @@ def test_the_changing_column_still_returns_its_values(fv, expect):
     expect.text(str(fv["chg values"]), str(fv["chg values want"]), "and the changing column still returns its values")
 
 
-def test_caching_the_verdict_makes_the_load_measurably_faster(fv, expect):
-    t_on, t_off, rows_on, rows_off = fv["time"]
-    if rows_on != ROWS or rows_off != ROWS:
-        got = f"a timed load did not load ({rows_on} / {rows_off} rows)"
-    elif t_on <= 0 or t_off <= 0:
-        got = f"the CPU time of a load was not read ({t_on} / {t_off} ticks)"
-    else:
-        got = "yes" if t_on < t_off * 90 // 100 else f"no ({t_on} vs {t_off} CPU ticks)"
-    expect.text(got, "yes", "caching the verdict makes the load measurably faster")
+def test_caching_takes_one_decision_for_six_row_groups(fv, expect):
+    n = {k: fv[f"decided {k}"] for k in ("md5_off", "md5_on", "prose_off", "prose_on")}
+    expect.text(f"md5 {n['md5_off']} then {n['md5_on']}, prose {n['prose_off']} then {n['prose_on']}",
+                "md5 6 then 1, prose 6 then 1",
+                "six row groups take six FSST decisions without caching and one with it, for md5 and for prose")
