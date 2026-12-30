@@ -20,6 +20,7 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 | #2651 | many one-row deletes in one transaction | walking every version of the group's delete marks that the transaction wrote, and every bit of the mask |
 | #2675 | an `AFTER ROW` trigger whose function runs no query, on a table with many row groups | reading every group's metadata for each new row, because the row was still in the write buffer and so in no group |
 | #2676 | many one-row writes in one transaction | walking a list of the transaction's earlier writes, although a hash of the same marks existed |
+| #2684 | many writes of more than 64 rows in one transaction | the same walk, over the writes that are too large for that hash |
 
 ## Finding the next one
 

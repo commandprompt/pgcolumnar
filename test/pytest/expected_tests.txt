@@ -3400,4 +3400,5 @@ guard_tests 981
 # restated by jdatcmd onto 08092229: 11996 + 5 (this branch's tests) = 12001.
 # restated by jdatcmd onto ab16d9bb: 12001 + 5 (this branch's tests) = 12006.
 # #2675, jdatcmd: 12006 + 1 (test_update_group_scaling.py: a trigger's rows in more partitions than the lookup keeps) = 12007.
-cluster_tests 12007
+# restated by jdatcmd onto 49b4f7a5: 12007 + 3 (this branch's tests) = 12010.
+cluster_tests 12010

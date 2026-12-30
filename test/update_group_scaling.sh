@@ -352,11 +352,12 @@ check "an UPDATE of two partitions changes every row, while the first one's new 
 # ---- many one-row writes in one transaction (#2676) ------------------------------------
 # Before a write marks a row, it asks whether this transaction marked it already. That was
 # a walk over a list with an entry for each earlier write.
-one_steps() {	# one_steps N -> the lookup steps of N one-row DELETEs in one transaction
-	psql_run "CREATE TABLE ugs_one_$1 (id int, v int) USING pgcolumnar;
-		INSERT INTO ugs_one_$1 SELECT g, 0 FROM generate_series(1, $1) g;" >/dev/null
+one_steps() {	# one_steps N [ROWS] -> the lookup steps of N DELETEs of one or ROWS rows in one transaction
+	local r="${2:-1}"
+	psql_run "DROP TABLE IF EXISTS ugs_one_$1; CREATE TABLE ugs_one_$1 (id int, v int) USING pgcolumnar;
+		INSERT INTO ugs_one_$1 SELECT g, 0 FROM generate_series(1, $1 * $r) g;" >/dev/null
 	psql_run "SET client_min_messages = debug2;
-		DO \$\$ BEGIN FOR i IN 1..$1 LOOP DELETE FROM ugs_one_$1 WHERE id = i; END LOOP; END \$\$;" 2>&1 |
+		DO \$\$ BEGIN FOR i IN 1..$1 LOOP DELETE FROM ugs_one_$1 WHERE id > (i - 1) * $r AND id <= i * $r; END LOOP; END \$\$;" 2>&1 |
 		sed -n 's/.*delete marks in 1 row groups, \([0-9]*\) lookup steps.*/\1/p' |
 		awk -v n="$1" '{s += $1} END {if (NR == n) print s; else print NR " lines"}'
 }
@@ -364,6 +365,13 @@ one_s="$(one_steps 200)" one_l="$(one_steps 800)"
 echo "-- 200 one-row DELETEs in one transaction take ${one_s:-none} lookup steps, 800 take ${one_l:-none}"
 check_ratio "800 one-row DELETEs in one transaction look for their own earlier marks in steps proportional to their number" \
 	"$one_l" "$one_s" 6
+
+# A DELETE of more than 64 rows is not in the hash of single rows (#2684). Its marks must
+# not be found by a walk over all the large writes before it either.
+big_s="$(one_steps 40 100)" big_l="$(one_steps 160 100)"
+echo "-- 40 DELETEs of 100 rows in one transaction take ${big_s:-none} lookup steps, 160 take ${big_l:-none}"
+check_ratio "160 DELETEs of 100 rows in one transaction look for their own earlier marks in steps proportional to their number" \
+	"$big_l" "$big_s" 6
 
 # A DELETE of 100 rows and one of a single row are remembered in different ways. An index
 # fetch by a cursor that is older than both must still find their rows. The next
@@ -385,6 +393,25 @@ index_cursor() {	# index_cursor AM -> rows a cursor sees, then deleted, then del
 }
 check "heap control: an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh" "$(index_cursor heap)" "400/299/1"
 check "an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh" "$(index_cursor pgcolumnar)" "400/299/1"
+
+# A large write is found by the 1,024 row numbers around each row (#2684). So the DELETEs
+# are wider than that, one of rows close together and one of rows far apart. The second
+# table has the same row numbers, and none of its rows is deleted yet.
+wide_deletes() {	# wide_deletes AM -> rows a cursor sees, rows of the two DELETEs, rows of the other table's, or the error
+	psql_run "CREATE TABLE ugs_wa_$1 (id int PRIMARY KEY) USING $1; CREATE TABLE ugs_wb_$1 (id int PRIMARY KEY) USING $1;
+		INSERT INTO ugs_wa_$1 SELECT generate_series(1, 8000); INSERT INTO ugs_wb_$1 SELECT generate_series(1, 8000);" >/dev/null
+	psql_run "DO \$\$ DECLARE c refcursor; r record; seen int := 0; a int; b int; o int; BEGIN
+		SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;
+		OPEN c FOR SELECT id FROM ugs_wa_$1 WHERE id > 0 ORDER BY id;
+		DELETE FROM ugs_wa_$1 WHERE id <= 3000; GET DIAGNOSTICS a = ROW_COUNT;
+		DELETE FROM ugs_wa_$1 WHERE id > 3000 AND id % 40 = 0; GET DIAGNOSTICS b = ROW_COUNT;
+		LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; seen := seen + 1; END LOOP;
+		DELETE FROM ugs_wb_$1 WHERE id > 0; GET DIAGNOSTICS o = ROW_COUNT;
+		RAISE NOTICE 'got %/%/%/%', seen, a, b, o; END \$\$;" 2>&1 |
+		sed -n 's/.*NOTICE: *got \(.*\)/\1/p; s/^.*\(ERROR.*\)/\1/p'
+}
+check "heap control: an index cursor older than wide DELETEs of one table sees every row, and a DELETE of another table with the same row numbers takes all of its rows" "$(wide_deletes heap)" "8000/3000/125/8000"
+check "an index cursor older than wide DELETEs of one table sees every row, and a DELETE of another table with the same row numbers takes all of its rows" "$(wide_deletes pgcolumnar)" "8000/3000/125/8000"
 
 # The UPDATE meets row 1 first. Its function deletes rows that the UPDATE comes to later.
 own_function() {	# own_function AM -> what the UPDATE gives after each of the two DELETEs

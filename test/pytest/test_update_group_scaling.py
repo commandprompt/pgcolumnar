@@ -330,17 +330,18 @@ def _steps(dsn, groups):
     return int(got[0]) if len(got) == 1 else f"{len(got)} lines"
 
 
-def _one_row_steps(dsn, n):
-    """-> the lookup steps of n one-row DELETEs in one transaction. Before a write marks a
-    row, it asks whether this transaction marked it already (#2676)."""
-    said = []
+def _own_mark_steps(dsn, n, rows=1):
+    """-> the lookup steps of n DELETEs of `rows` rows each, in one transaction. Before a
+    write marks a row, it asks whether this transaction marked it already (#2676, #2684)."""
+    said, t = [], f"ugs_one_{n}_{rows}"
     with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute(f"CREATE TABLE ugs_one_{n} (id int, v int) USING pgcolumnar")
-        conn.execute(f"INSERT INTO ugs_one_{n} SELECT g, 0 FROM generate_series(1, {n}) g")
+        conn.execute(f"CREATE TABLE {t} (id int, v int) USING pgcolumnar")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, {n * rows}) g")
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.add_notice_handler(lambda d: said.append(d.message_primary or ""))
         conn.execute("SET client_min_messages = debug2")
-        conn.execute(f"DO $$ BEGIN FOR i IN 1..{n} LOOP DELETE FROM ugs_one_{n} WHERE id = i; END LOOP; END $$")
+        conn.execute(f"DO $$ BEGIN FOR i IN 1..{n} LOOP DELETE FROM {t} "
+                     f"WHERE id > (i - 1) * {rows} AND id <= i * {rows}; END LOOP; END $$")
     got = re.findall(r"delete marks in 1 row groups, (\d+) lookup steps", "\n".join(said))
     return sum(map(int, got)) if len(got) == n else f"{len(got)} lines"
 
@@ -373,6 +374,28 @@ def _index_cursor(dsn, am):
             return exc.sqlstate
         conn.execute(f"DROP TABLE {t}")
     return f"{seen}/{got}/{after}"
+
+
+def _wide_deletes(dsn, am):
+    """-> "rows an older cursor sees/rows of two wide DELETEs/rows of another table's DELETE", or
+    the error. A large write is found by the 1,024 row numbers around each row (#2684), so one
+    DELETE is wide and dense and one wide and sparse. Both tables number their rows alike."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for t in ("a", "b"):
+            conn.execute(f"CREATE TABLE ugs_w{t}_{am} (id int PRIMARY KEY) USING {am}")
+            conn.execute(f"INSERT INTO ugs_w{t}_{am} SELECT generate_series(1, 8000)")
+        for guc in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            conn.execute(f"SET {guc} = off")
+        try:
+            with conn.transaction():
+                conn.execute(f"DECLARE c CURSOR FOR SELECT id FROM ugs_wa_{am} WHERE id > 0 ORDER BY id")
+                dense = conn.execute(f"DELETE FROM ugs_wa_{am} WHERE id <= 3000").rowcount
+                sparse = conn.execute(f"DELETE FROM ugs_wa_{am} WHERE id > 3000 AND id % 40 = 0").rowcount
+                seen = len(conn.execute("FETCH ALL FROM c").fetchall())
+                other = conn.execute(f"DELETE FROM ugs_wb_{am} WHERE id > 0").rowcount
+        except psycopg.Error as e:
+            return f"{e.sqlstate} {e}"
+    return f"{seen}/{dense}/{sparse}/{other}"
 
 
 def _own_function(dsn, am):
@@ -468,8 +491,10 @@ def ugs(pgc_cluster):
     r["reverse"] = {am: _reverse(dsn, am) for am in ("heap", "pgcolumnar")}
     r["after row"] = {am: _after_row(dsn, am) for am in ("heap", "pgcolumnar")}
     r["two parts"] = {am: _two_parts(dsn, am) for am in ("heap", "pgcolumnar")}
-    r["one row 200"], r["one row 800"] = _one_row_steps(dsn, 200), _one_row_steps(dsn, 800)
+    r["one row 200"], r["one row 800"] = _own_mark_steps(dsn, 200), _own_mark_steps(dsn, 800)
+    r["large 40"], r["large 160"] = _own_mark_steps(dsn, 40, 100), _own_mark_steps(dsn, 160, 100)
     r["index cursor"] = {am: _index_cursor(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["wide"] = {am: _wide_deletes(dsn, am) for am in ("heap", "pgcolumnar")}
     r["own function"] = {am: _own_function(dsn, am) for am in ("heap", "pgcolumnar")}
     r["crashes"] = _logcount(pgc_cluster, "terminated by signal") - crashes
     yield r
@@ -629,6 +654,14 @@ def test_one_row_deletes_in_one_transaction(ugs, expect):
                 "800 one-row DELETEs in one transaction look for their own earlier marks in steps proportional to their number")
 
 
+def test_large_deletes_in_one_transaction(ugs, expect):
+    # a DELETE of more than 64 rows is not in the hash of single rows (#2684)
+    few, many = ugs["large 40"], ugs["large 160"]
+    print(f"-- 40 DELETEs of 100 rows in one transaction take {few} lookup steps, 160 take {many}")
+    expect.text(_ratio(many, few, BOUND), "within",
+                "160 DELETEs of 100 rows in one transaction look for their own earlier marks in steps proportional to their number")
+
+
 def test_index_cursor_older_than_the_deletes_heap(ugs, expect):
     expect.text(ugs["index cursor"]["heap"], "400/299/1",
                 "heap control: an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh")
@@ -637,6 +670,16 @@ def test_index_cursor_older_than_the_deletes_heap(ugs, expect):
 def test_index_cursor_older_than_the_deletes(ugs, expect):
     expect.text(ugs["index cursor"]["pgcolumnar"], "400/299/1",
                 "an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh")
+
+
+def test_wide_deletes_heap(ugs, expect):
+    expect.text(ugs["wide"]["heap"], "8000/3000/125/8000",
+                "heap control: an index cursor older than wide DELETEs of one table sees every row, and a DELETE of another table with the same row numbers takes all of its rows")
+
+
+def test_wide_deletes(ugs, expect):
+    expect.text(ugs["wide"]["pgcolumnar"], "8000/3000/125/8000",
+                "an index cursor older than wide DELETEs of one table sees every row, and a DELETE of another table with the same row numbers takes all of its rows")
 
 
 def test_update_of_a_row_its_function_deleted_heap(ugs, expect):
