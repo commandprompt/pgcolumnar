@@ -401,9 +401,13 @@ def test_the_row_identity_lock_cannot_be_reached_from_sql(pgc_cluster, pgc_conn,
                            (_int4(classid), _int4(objid)))
             hc.execute("SELECT pg_backend_pid()")
             hpid = hc.fetchone()[0]
+        # The SQL form keeps two of a tag's three fields, and two of these locks can
+        # differ in the class alone (row bucket 1 and row group 1 of one storage, about
+        # one table in 1,024), so count the pairs, not the tags (#2624).
+        keys = {(classid, objid) for classid, objid, _f in tags}
         expect.num(_one(pgc_conn, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
                                   "AND granted AND objsubid = 2 AND pid = %s", (hpid,)),
-                   len(tags),
+                   len(keys),
                    "premise: the other session holds every one of those tags through the SQL functions")
         verdict = "ok"
         try:
