@@ -13,6 +13,7 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 | #2622 | a query range reaches the deleted end of an indexed column, after many `DELETE`s in one transaction | reading every version of the group's delete record, while planning |
 | #2645 | a key whose row many transactions updated | looking up every old version, because index entries of dead rows were never marked |
 | #2647 | a key whose row one transaction updated many times | reading the catalog about delete marks that the transaction made itself and already had in memory |
+| #2656 | `max()` of an indexed column over many small row groups | reading every group's metadata, because the planner's cost took the groups to be full |
 | #2651 | many one-row deletes in one transaction | walking every version of the group's delete marks that the transaction wrote, and every bit of the mask |
 
 ## Finding the next one

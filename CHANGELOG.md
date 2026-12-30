@@ -892,6 +892,10 @@ true until the next version shipped.
   takes 0.4 ms. A read of the row by its key took 19 ms and now takes 0.2 ms. A btree
   index also reuses the space of the marked entries. An entry whose row group `VACUUM`
   has already removed stays until `REINDEX`.
+- `min()` and `max()` of an indexed column use the index again when a table has many
+  small row groups (#2656). The planner took the groups to be full, and read the
+  metadata of every one. A table filled by 3,000 one-row `INSERT`s took 25 ms for a
+  `max()` and now takes less than 0.1 ms.
 - Many one-row `DELETE` or `UPDATE` statements in one transaction no longer get slower
   with each one (#2651). Each passed over every version of the row group's delete marks
   that the transaction had written, and over the whole mask, several times. 8,000

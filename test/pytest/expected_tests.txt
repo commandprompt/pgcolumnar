@@ -3383,4 +3383,5 @@ guard_tests 980
 # restated by jdatcmd onto 8f52c0c6: 11914 + 19 (this branch's tests) = 11933.
 # #2647: 11933 + 6 (dead_index_entries) = 11939.
 # #2651: 11939 + 5 (own_marks_snapshot) = 11944.
-cluster_tests 11944
+# #2656: 11944 + 6 (zonemap_cost) = 11950.
+cluster_tests 11950

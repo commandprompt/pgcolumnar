@@ -17192,8 +17192,13 @@ zonemap_cost	zonemap_cost	a correlated restriction picks the columnar scan (#434
 zonemap_cost	zonemap_cost	a demonstrably pruning restriction is discounted whatever its correlation (#461)	15;16;17;18;19	2026-10-19	a blanket discount: every restriction's survival is 0.2;the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
 zonemap_cost	zonemap_cost	an uncorrelated restriction gets no pruning discount (#434)	15;16;17;18;19	2026-10-19	a blanket discount: every restriction's survival is 0.2;the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
 zonemap_cost	zonemap_cost	and it is priced below the index scan it used to lose to (#434)	15;16;17;18;19	2026-10-19	the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
+zonemap_cost	zonemap_cost	and it returns the largest value	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	and priced close to the correlated arm it matches physically (#461)	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	and the planner picks the columnar scan for it	15;16;17;18;19	never	-
+zonemap_cost	zonemap_cost	count(*) over the same groups is still answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
+zonemap_cost	zonemap_cost	max() of a column with no index over the same groups is still answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
+zonemap_cost	zonemap_cost	max() of an indexed column over 120 small row groups uses the index (#2656)	15;16;17;18;19	2026-12-30	the source before #2656, which costs 120 small row groups as one and reads the metadata of each
+zonemap_cost	zonemap_cost	premise: 120 small inserts made 120 row groups	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	premise: and it prunes as hard as the correlated column, measured	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	premise: and the scattered arm removes none, so the two differ physically	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	premise: every row loaded	15;16;17;18;19	never	-
@@ -17207,6 +17212,7 @@ zonemap_cost	zonemap_cost	premise: the scattered key really is not	15;16;17;18;1
 zonemap_cost	zonemap_cost	the correlated arm actually removes chunk groups (#477)	15;16;17;18;19	2026-10-19	the reader skips a cross-type scan key again (#477)
 zonemap_cost	zonemap_cost	the correlated query returns the right count	15;16;17;18;19	never	-
 zonemap_cost	zonemap_cost	the correlated query returns the same rows either way	15;16;17;18;19	never	-
+zonemap_cost	zonemap_cost	with index scans off, max() of an indexed column is answered from the metadata	15;16;17;18;19	2026-12-30	mutant ALWAYS: the metadata path is withheld whether or not core has an answer (#2656)
 zonemap_estimate_sample	zonemap_estimate_sample	CENSUS: planning reads one column across all 10 groups (n)	15;16;17;18;19	2026-10-19	the estimator fetches the whole group's zone-map rows per sampled group;the estimator's sample size ignores ngroups (nsample = sampleTarget);the estimator's sample stride is zero-based again (g = i*ngroups/nsample)
 zonemap_estimate_sample	zonemap_estimate_sample	CENSUS: planning reads one column across all 10 groups (w)	15;16;17;18;19	2026-10-19	the estimator fetches the whole group's zone-map rows per sampled group;the estimator's sample size ignores ngroups (nsample = sampleTarget);the estimator's sample stride is zero-based again (g = i*ngroups/nsample)
 zonemap_estimate_sample	zonemap_estimate_sample	MIRROR: the six newest groups cost what the six oldest cost	15;16;17;18;19	2026-10-19	the estimator's sample size ignores ngroups (nsample = sampleTarget);the estimator's sample stride is zero-based again (g = i*ngroups/nsample)
