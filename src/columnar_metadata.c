@@ -6041,29 +6041,6 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 }
 
 /*
- * PgColumnarCountRowGroups
- *		How many row groups a storage has, counting no further than `limit`.
- */
-int
-PgColumnarCountRowGroups(uint64 storageId, Snapshot snapshot, int limit)
-{
-	Relation	rel = open_columnar_table("row_group", AccessShareLock);
-	Oid			rgIdx = pgcolumnar_index_oid("row_group_pkey");
-	ScanKeyData key[1];
-	SysScanDesc scan;
-	int			n = 0;
-
-	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum((int64) storageId));
-	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
-	while (n < limit && HeapTupleIsValid(systable_getnext(scan)))
-		n++;
-	systable_endscan(scan);
-	table_close(rel, AccessShareLock);
-	return n;
-}
-
-/*
  * PgColumnarRowGroupXmin
  *		The transaction that inserted the row group holding rowNumber, or
  *		InvalidTransactionId when no row group holds it.

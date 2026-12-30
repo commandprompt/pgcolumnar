@@ -919,9 +919,6 @@ static bool pgcolumnar_groupagg_simple_key(Oid typ);
  */
 #define COLUMNAR_GROUPAGG_JUMP	64
 
-/* how far the planner counts row groups for min() and max() (#2656) */
-#define COLUMNAR_MINMAX_COUNT_LIMIT 256
-
 static int pgcolumnar_groupagg_size_hint(CustomScanState *node, int maxGroups);
 static void pgcolumnar_groupagg_flush(PgColumnarGroupAggScanState *state);
 static void pgcolumnar_groupagg_merge_put_all(PgColumnarGroupAggScanState *state);
@@ -1535,6 +1532,52 @@ pgcolumnar_join_fold_drain(PgColumnarAggScanState *state)
 }
 
 /*
+ * pgcolumnar_index_answers_minmax
+ *		Has core already built an index answer for these min() and max()? It has
+ *		when every aggregate is one of them and an index gives its order.
+ *
+ *		Then the metadata path is not offered (#2656). It reads an entry for every
+ *		row group, the index a few pages. They are about equal at one group, and at
+ *		3,000 small groups it is 25 ms against 0.08 ms. A cost cannot settle this: the
+ *		planner does not know how many groups there are, and a plan made for one
+ *		group can be kept while thousands are added.
+ *
+ *		A path that costs more than a scan is one the user has disabled, or a poor
+ *		one, and does not count.
+ */
+static bool
+pgcolumnar_index_answers_minmax(RelOptInfo *output_rel, Path *scan)
+{
+	ListCell   *lc;
+
+	foreach(lc, output_rel->pathlist)
+	{
+		MinMaxAggPath *mm = (MinMaxAggPath *) lfirst(lc);
+		ListCell   *ac;
+		bool		indexed = true;
+
+		if (!IsA(mm, MinMaxAggPath) || mm->path.total_cost >= scan->total_cost)
+			continue;
+#if PG_VERSION_NUM >= 180000
+		if (mm->path.disabled_nodes > scan->disabled_nodes)
+			continue;
+#endif
+		foreach(ac, mm->mmaggregates)
+		{
+			Path	   *sub = lfirst_node(MinMaxAggInfo, ac)->path;
+
+			if (IsA(sub, ProjectionPath))
+				sub = ((ProjectionPath *) sub)->subpath;
+			if (!IsA(sub, IndexPath))
+				indexed = false;
+		}
+		if (indexed)
+			return true;
+	}
+	return false;
+}
+
+/*
  * PgColumnarCreateUpperPaths
  *		create_upper_paths_hook: for a plain SELECT agg(col) FROM pgcolumnar_table
  *		[WHERE simple quals] with no grouping or HAVING, add a custom path that
@@ -1862,6 +1905,8 @@ PgColumnarCreateUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 	cheapest = factRel->cheapest_total_path;
 	if (cheapest == NULL)
 		return;
+	if (!needsScan && pgcolumnar_index_answers_minmax(output_rel, cheapest))
+		return;
 
 	cpath = makeNode(CustomPath);
 	cpath->path.pathtype = T_CustomScan;
@@ -1947,13 +1992,7 @@ PgColumnarCreateUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 		double		ngroups;
 		double		dirtyFraction = 0.0;
 		Snapshot	snap = GetActiveSnapshot();
-		bool		minmax = false;
-		Cost		groupCost;
 		Cost		cost;
-
-		for (i = 0; i < naggs; i++)
-			if (specs[i].kind == COLUMNAR_AGG_MIN || specs[i].kind == COLUMNAR_AGG_MAX)
-				minmax = true;
 
 		/*
 		 * Row groups are governed by stripe_row_limit, not chunk_group_row_limit:
@@ -2000,35 +2039,14 @@ PgColumnarCreateUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 			if (PgColumnarStorageHasDeleteVector(PgColumnarStorageId(frel),
 											   PgColumnarCatalogSnapshot(snap)))
 				dirtyFraction = 0.25;
-
-			/*
-			 * An index can answer min() or max() too, so here the number of
-			 * groups decides the plan, and many small inserts make far more
-			 * groups than full ones would be (#2656). Past the limit the index
-			 * has won long ago, and planning need not count on.
-			 */
-			if (minmax && input_rel->indexlist != NIL &&
-				ngroups < COLUMNAR_MINMAX_COUNT_LIMIT)
-				ngroups = Max(ngroups, (double)
-							  PgColumnarCountRowGroups(PgColumnarStorageId(frel),
-													   PgColumnarCatalogSnapshot(snap),
-													   COLUMNAR_MINMAX_COUNT_LIMIT));
 			table_close(frel, AccessShareLock);
 		}
 		else
 			dirtyFraction = 0.25;
 
 		cost = cpu_tuple_cost * 10;		/* getting to the catalog */
-		groupCost = cpu_tuple_cost + cpu_operator_cost * (double) naggs;
-
-		/*
-		 * A bound is read from the group's zone map, a catalog row of its own.
-		 * Measured, a group then takes 7 us where a whole index lookup, priced at
-		 * about 0.33, takes 50 us.
-		 */
-		if (minmax)
-			groupCost += 3 * cpu_tuple_cost;
-		cost += ngroups * groupCost;
+		cost += ngroups * (cpu_tuple_cost +
+						   cpu_operator_cost * (double) naggs);
 		cost += dirtyFraction * cheapest->total_cost;
 
 		/* reading metadata is never dearer than reading the table */

@@ -224,14 +224,12 @@ check_text "and the planner picks the columnar scan for it" \
 # ---- #2656: an aggregate answered from the metadata costs one entry per row group ---
 #
 # The cost took the groups to be full, so 120 small ones cost as one, and max(id) read
-# them all where one index lookup answers.
+# them all where one index lookup answers. Now an index answer for min() and max() wins.
 q "CREATE TABLE zc_small (id int PRIMARY KEY, v int) USING pgcolumnar;
    DO \$\$ BEGIN FOR i IN 0..119 LOOP INSERT INTO zc_small SELECT i * 10 + k, k FROM generate_series(1, 10) k; END LOOP; END \$\$;
-   CREATE TABLE zc_one (id int PRIMARY KEY, v int) USING pgcolumnar;
-   INSERT INTO zc_one SELECT g, g FROM generate_series(1, 1200) g;" >/dev/null
-q "ANALYZE zc_small, zc_one;" >/dev/null
-agg_node() {	# agg_node "max(id) FROM t" -> the scan the planner picks
-	psql_run "SET max_parallel_workers_per_gather=0; EXPLAIN (COSTS OFF) SELECT $1;" 2>/dev/null |
+   ANALYZE zc_small;" >/dev/null
+agg_node() {	# agg_node "max(id) FROM t" [SETS] -> the scan the planner picks
+	psql_run "SET max_parallel_workers_per_gather=0; ${2:-} EXPLAIN (COSTS OFF) SELECT $1;" 2>/dev/null |
 		grep -oE 'Custom Scan \(PgColumnarScan\)|Index Only Scan|Index Scan|Seq Scan' | head -1
 }
 check_num "premise: 120 small inserts made 120 row groups" \
@@ -243,8 +241,8 @@ check_text "count(*) over the same groups is still answered from the metadata" \
 	"$(agg_node "count(*) FROM zc_small")" "Custom Scan (PgColumnarScan)"
 check_text "max() of a column with no index over the same groups is still answered from the metadata" \
 	"$(agg_node "max(v) FROM zc_small")" "Custom Scan (PgColumnarScan)"
-check_text "max() of an indexed column over one row group is still answered from the metadata" \
-	"$(agg_node "max(id) FROM zc_one")" "Custom Scan (PgColumnarScan)"
+check_text "with index scans off, max() of an indexed column is answered from the metadata" \
+	"$(agg_node "max(id) FROM zc_small" "SET enable_indexscan=off; SET enable_indexonlyscan=off;")" "Custom Scan (PgColumnarScan)"
 
 # ---- correctness, which the cost model may not change ----------------------
 check_text "the correlated query returns the same rows either way" \

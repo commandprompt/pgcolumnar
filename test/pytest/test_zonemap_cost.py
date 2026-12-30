@@ -112,13 +112,11 @@ def zc(pgc_cluster):
                         "CREATE INDEX zc_scat ON zc (scat)",
                         "CREATE INDEX zc_saw ON zc (saw)",
                         "ANALYZE zc",
-                        # 120 row groups of 10 rows, and one of 1,200 (#2656)
+                        # 120 row groups of 10 rows (#2656)
                         "CREATE TABLE zc_small (id int PRIMARY KEY, v int) USING pgcolumnar",
                         "DO $$ BEGIN FOR i IN 0..119 LOOP INSERT INTO zc_small "
                         "SELECT i * 10 + k, k FROM generate_series(1, 10) k; END LOOP; END $$",
-                        "CREATE TABLE zc_one (id int PRIMARY KEY, v int) USING pgcolumnar",
-                        "INSERT INTO zc_one SELECT g, g FROM generate_series(1, 1200) g",
-                        "ANALYZE zc_small", "ANALYZE zc_one"):
+                        "ANALYZE zc_small"):
                 try:
                     c.execute(sql)
                 except psycopg.Error as exc:
@@ -148,8 +146,10 @@ def zc(pgc_cluster):
                                   "WHERE storage_id = pgcolumnar.get_storage_id('zc_small')")
         r["max value"] = _value(dsn, "SELECT max(id) FROM zc_small")
         for key, agg in (("max small", "max(id) FROM zc_small"), ("count small", "count(*) FROM zc_small"),
-                         ("max noindex", "max(v) FROM zc_small"), ("max one", "max(id) FROM zc_one")):
+                         ("max noindex", "max(v) FROM zc_small")):
             r[key] = _first(dsn, AGG_NODE, SERIAL, f"EXPLAIN (COSTS OFF) SELECT {agg}")
+        r["max off"] = _first(dsn, AGG_NODE, SERIAL, "SET enable_indexscan=off",
+                              "SET enable_indexonlyscan=off", "EXPLAIN (COSTS OFF) SELECT max(id) FROM zc_small")
         r["seq node"] = node("seq")
         r["seq col"], r["seq idx"] = cost("seq", NO_INDEX), cost("seq", INDEX_ONLY)
         print(f"-- correlated: chosen={r['seq node']}  columnar={r['seq col']}  index={r['seq idx']}")
@@ -293,9 +293,9 @@ def test_max_with_no_index_reads_the_metadata(zc, expect):
                 "max() of a column with no index over the same groups is still answered from the metadata")
 
 
-def test_max_over_one_group_reads_the_metadata(zc, expect):
-    expect.text(zc["max one"], "Custom Scan (PgColumnarScan)",
-                "max() of an indexed column over one row group is still answered from the metadata")
+def test_max_with_index_scans_off_reads_the_metadata(zc, expect):
+    expect.text(zc["max off"], "Custom Scan (PgColumnarScan)",
+                "with index scans off, max() of an indexed column is answered from the metadata")
 
 
 # ---- correctness, which the cost model may not change ----------------------
