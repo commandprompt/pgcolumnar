@@ -6016,12 +6016,20 @@ It also asserts what the shell suite assumes in a comment: that the deletes span
 one row group, since each group builds its own mask; and that the rolled-back delete left
 its row in place, so the in-transaction arm cannot be satisfied by a delete that persisted.
 
+A scan skips a row group whose rows are all deleted for it (#2634), before it reads the group's metadata or data. With 39 of 40 groups deleted, a scan reads 199 buffers. Without the skip it reads 396, more than the 357 with every row there. On PG 18, in both harnesses, each of these reddens the check it should. A mask whose last byte is not looked at (TRAIL) loses the last row of a group. A group skipped before the scan's own command is considered (NOCID) empties an older cursor. An index build that skips such a group (NOHORIZON) loses an older snapshot's rows.
+
 ### Every arm
 
 | test | what it holds |
 | --- | --- |
 | `test_native_delete_visibility_paths` | every arm: the row count and group span, then the live set through a Seq Scan, an Index Scan, an Index Only Scan and the columnar aggregate — each with its plan asserted — then one deleted and one live row through the index, and a delete read back inside its own transaction |
 | `test_a_delete_whose_qual_deletes_another_row_matches_heap` | a DELETE whose qual calls a function that deletes the next row of the same table succeeds and leaves heap's rows (#1394). Its inner DELETE writes the outer marks at scan start and its own at statement end, in one command, and the second write failed with "attempted to update invisible tuple" |
+| `test_a_fully_deleted_row_group_is_not_read` | premise: 40 row groups of 1001 rows. Then: a scan reads at most three quarters of the buffers once every row of 39 of 40 row groups is deleted |
+| `test_a_group_with_one_row_left_returns_it` | a row group whose rows are all deleted but its last returns that row, by scan and by aggregate |
+| `test_a_cursor_older_than_the_delete_heap` | heap control: a cursor opened before every row is deleted returns them all |
+| `test_a_cursor_older_than_the_delete` | a cursor opened before every row is deleted returns them all |
+| `test_an_index_built_after_the_delete_heap` | heap control: an index built after every row is deleted still gives an older snapshot its rows |
+| `test_an_index_built_after_the_delete` | an index built after every row is deleted still gives an older snapshot its rows |
 
 ## 66. test_temporal.py: a columnar table enforces temporal constraints like a heap
 

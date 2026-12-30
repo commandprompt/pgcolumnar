@@ -901,7 +901,11 @@ true until the next version shipped.
 - Updating one row many times, such as a counter, is much faster (#2634). Each `UPDATE`
   leaves an old version, and the unique check of the next one asks about them all. For
   each, it read the table's whole list of row groups. Now it reads one catalog row. In
-  a test, 480 updates of one row took 9.0 s and now take about 1 s.
+  a test, 480 updates of one row took 9.0 s and now take about 1 s. An old version from
+  a rolled-back savepoint still costs a read of the whole list.
+- A scan no longer reads a row group whose rows are all deleted (#2634). It reads the
+  group's delete marks and goes on to the next one. Rows updated many times leave such
+  groups until the table is vacuumed.
 - Planning no longer slows down after many `DELETE`s in one transaction (#2622). When a
   query's range reaches the deleted end of an indexed column, the planner steps over
   each dead row. For each one it read every version of the group's delete record. Now
