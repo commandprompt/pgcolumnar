@@ -6933,10 +6933,11 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 		 * row stays live, as it was when the group was read. An index scan may
 		 * have passed the place of its new entry already. If the group had no
 		 * marks at all when they were read, the row was live, and there is
-		 * nothing more to ask.
+		 * nothing more to ask. An older installed SQL has no map to ask: the
+		 * row stays live then, because a false conflict is the lesser harm.
 		 */
 		if (visible && dirty != NULL && maskList == NIL && sawEntry && !rg->own &&
-			!PgColumnarRowGroupStillThere(rg))
+			PgColumnarRowForwardPresent() && !PgColumnarRowGroupStillThere(rg))
 		{
 			SnapshotData now;
 			PgColumnarRowForwardFate fate;
