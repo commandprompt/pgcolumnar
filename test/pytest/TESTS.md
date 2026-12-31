@@ -8108,7 +8108,7 @@ The protection has two parts, and an arm pins each:
 | no lock in `PgColumnarBeginReadWithStorage` | the lock arm, and the four one-row-group delete arms |
 | no lock in the index fetch | the lock arm, and the index arm |
 | no lock in the row-version fetch | the lock arm |
-| no conflict check in `pgcolumnar_tuple_delete` | the four one-row-group delete arms, and the index arm |
+| no conflict check in `pgcolumnar_tuple_delete` | the four one-row-group delete arms, and the index arm. Since #2733 nothing: the check after the marks are written finds the same readers |
 | main's two source files | the lock arm, the four one-row-group delete arms, and the index arm |
 | no conflict check in `pgcolumnar_tuple_update`, or in the two insert paths | nothing |
 
@@ -8116,10 +8116,24 @@ A fetch-free index-only read takes no relation lock. Core locks the page of each
 
 The last row survives because an update or insert always adds a new row group. Its `row_group` catalog insert conflicts with the other reader's catalog lock, so heap SSI on the catalog catches it even without the check. The checks stay, as heap has them.
 
+**Reads and writes that only the catalog connected (#2733).** In the arms above each writer first reads the table it writes to, or the catalog's locks catch the pair. Here A reads the table and writes to a second one, and B does the reverse. An ordinary transaction deletes another row of the row group in between. B's delete then replaces a version of the group's marks that A never read. Each arm runs on heap too, except the last two. The fixes, and the arm that fails when only that one is removed, on PG 19:
+
+| removed | the arm that fails |
+| --- | --- |
+| the lock on the table for an answer from the metadata | a `count(*)` |
+| the report of every writer of the marks that the read does not see | a scan after the delete committed, under an older snapshot |
+| the check for readers after the marks are written | a scan while the `DELETE` still runs |
+| the lock on the table for a bitmap heap scan | a bitmap heap scan |
+| the transfer of page locks in an online rewrite | a fetch-free index-only read of a row that `recluster` then moves |
+| the check for readers in `pgcolumnar.expire` | the same read of a row whose group `expire` then drops |
+
+The last two arms run a prepared plan, because planning reads the catalog and leaves locks there. The `DELETE` pauses in its `RETURNING` list: in its `WHERE` clause it would pause before it marked the row.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
+| `test_serializable_sees_a_delete_behind_another` | the six arms of #2733: SSI refuses one of the two transactions with 40001, as on heap |
 | `test_serializable_refuses_a_write_skew` | the catalog and relation SIRead locks, the update, insert and delete write skews refused by SSI with 40001 against heap, and the REPEATABLE READ controls |
 
 ## 125. test_rls_direct_storage.py: the direct-storage paths refuse a caller a policy restricts
