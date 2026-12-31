@@ -516,6 +516,15 @@ static MemoryContext PgColumnarWriteContext = NULL;
 static List *PgColumnarWriteStates = NIL;
 
 /*
+ * Counts the entries that left that list. A flush runs the column types'
+ * comparison functions, and one that runs SQL can remove any entry. A walk that
+ * flushes compares this after each entry and starts again if it changed: its
+ * position is no longer right, and an entry already written has no rows left.
+ */
+static uint64 PgColumnarWriteStateRemovals = 0;
+static void write_state_removed(PgColumnarWriteState *ws);
+
+/*
  * #445 slice 3 GUC: dispatch the per-column flush across background workers.
  * Off by default so the merged behaviour is unchanged; the parallel path is
  * opt-in for testing (slice 4 makes it the measured, eventually-default
@@ -960,8 +969,12 @@ PgColumnarGetWriteState(Relation rel)
 			flush_ws_projections(writeState);
 		}
 
-		PgColumnarWriteStates = foreach_delete_current(PgColumnarWriteStates, lc);
-		MemoryContextDelete(writeState->writeContext);
+		/* by pointer: the flush may have run SQL that changed the list */
+		if (list_member_ptr(PgColumnarWriteStates, writeState))
+		{
+			PgColumnarWriteStates = list_delete_ptr(PgColumnarWriteStates, writeState);
+			write_state_removed(writeState);
+		}
 		break;
 	}
 
@@ -1384,6 +1397,20 @@ static void
 write_state_leave(PgColumnarWriteState *ws)
 {
 	ws->busyUnder = InvalidSubTransactionId;
+}
+
+/*
+ * write_state_removed
+ *		To call for each entry taken out of PgColumnarWriteStates: count it, and
+ *		free the buffer. One whose change is still running keeps its memory until
+ *		the transaction ends, because that change goes on using it.
+ */
+static void
+write_state_removed(PgColumnarWriteState *ws)
+{
+	PgColumnarWriteStateRemovals++;
+	if (!write_state_busy(ws))
+		MemoryContextDelete(ws->writeContext);
 }
 
 static void
@@ -4203,6 +4230,15 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 		return;
 	write_state_enter(writeState);
 
+	/*
+	 * Open before the encoding below, which runs the column types' comparison
+	 * functions. While it is open, SQL that such a function runs cannot TRUNCATE,
+	 * rewrite or drop this table (55006), as heap's write refuses it. It could
+	 * otherwise: a flush at the end of the statement or at commit has no executor
+	 * that holds the table open, and the rows went to storage already replaced.
+	 */
+	rel = table_open(writeState->relid, RowExclusiveLock);
+
 	if (!ActiveSnapshotSet())
 	{
 		PushActiveSnapshot(GetTransactionSnapshot());
@@ -4341,8 +4377,6 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 	}
 
 	dataLength = data->len;
-
-	rel = table_open(writeState->relid, RowExclusiveLock);
 
 	/*
 	 * Physical reclaim (Phase F): an online compaction (which holds
@@ -5179,15 +5213,20 @@ PgColumnarResetProjectionWritersForRelation(Oid relid)
 {
 	ListCell   *lc;
 
+restart:
 	foreach(lc, PgColumnarWriteStates)
 	{
 		PgColumnarWriteState *writeState = (PgColumnarWriteState *) lfirst(lc);
+		uint64		removals = PgColumnarWriteStateRemovals;
 
 		if (writeState->relid != relid)
 			continue;
 		flush_ws_projections(writeState);
 		writeState->projWriters = NIL;
 		writeState->projInited = false;
+
+		if (removals != PgColumnarWriteStateRemovals)
+			goto restart;
 	}
 }
 
@@ -5213,9 +5252,11 @@ PgColumnarFlushWriteStateForRelation(Oid relid)
 	SubTransactionId current = GetCurrentSubTransactionId();
 	ListCell   *lc;
 
+restart:
 	foreach(lc, PgColumnarWriteStates)
 	{
 		PgColumnarWriteState *writeState = (PgColumnarWriteState *) lfirst(lc);
+		uint64		removals = PgColumnarWriteStateRemovals;
 		bool		keep = (writeState->subid != current);
 
 		if (writeState->relid != relid)
@@ -5236,6 +5277,9 @@ PgColumnarFlushWriteStateForRelation(Oid relid)
 			writeState->flushedUnder = current;
 			writeState->eagerFlush = true;
 		}
+
+		if (removals != PgColumnarWriteStateRemovals)
+			goto restart;
 	}
 }
 
@@ -5279,7 +5323,7 @@ PgColumnarForgetWriteStateForRelation(Oid relid)
 		if (writeState->relid == relid)
 		{
 			PgColumnarWriteStates = foreach_delete_current(PgColumnarWriteStates, lc);
-			MemoryContextDelete(writeState->writeContext);
+			write_state_removed(writeState);
 		}
 	}
 }
@@ -5293,14 +5337,19 @@ PgColumnarFlushAllPendingWrites(void)
 {
 	ListCell   *lc;
 
+restart:
 	foreach(lc, PgColumnarWriteStates)
 	{
 		PgColumnarWriteState *writeState = (PgColumnarWriteState *) lfirst(lc);
+		uint64		removals = PgColumnarWriteStateRemovals;
 
 		/* every subtransaction has resolved by now, and with it every kept buffer */
 		Assert(writeState->flushedUnder == InvalidSubTransactionId);
 		pgcolumnar_flush_row_group(writeState);
 		flush_ws_projections(writeState);
+
+		if (removals != PgColumnarWriteStateRemovals)
+			goto restart;
 	}
 }
 
@@ -5321,9 +5370,11 @@ PgColumnarFlushPendingWritesOfSubXact(SubTransactionId subid)
 {
 	ListCell   *lc;
 
+restart:
 	foreach(lc, PgColumnarWriteStates)
 	{
 		PgColumnarWriteState *writeState = (PgColumnarWriteState *) lfirst(lc);
+		uint64		removals = PgColumnarWriteStateRemovals;
 
 		if (writeState->subid != subid)
 			continue;
@@ -5337,6 +5388,9 @@ PgColumnarFlushPendingWritesOfSubXact(SubTransactionId subid)
 		pgcolumnar_flush_row_group(writeState);
 		flush_ws_projections(writeState);
 		writeState->eagerFlush = false;
+
+		if (removals != PgColumnarWriteStateRemovals)
+			goto restart;
 	}
 }
 
@@ -5370,13 +5424,14 @@ PgColumnarWriteStateDiscardSubXact(SubTransactionId subid)
 
 		/*
 		 * Its memory goes now, not at commit: a loop whose EXCEPTION blocks fail
-		 * kept 2.4 MB for each one with a projection (#2699). It goes out of the
-		 * list in place, as in PgColumnarWriteStatePromoteSubXact.
+		 * kept 2.4 MB for each one with a projection (#2699). A flush further
+		 * up that walks the list starts again (PgColumnarWriteStateRemovals).
 		 */
 		if (writeState->subid == subid)
 		{
 			PgColumnarWriteStates = foreach_delete_current(PgColumnarWriteStates, lc);
-			MemoryContextDelete(writeState->writeContext);
+			write_state_leave(writeState);	/* the abort unwound its change */
+			write_state_removed(writeState);
 			continue;
 		}
 
@@ -5439,15 +5494,15 @@ PgColumnarWriteStatePromoteSubXact(SubTransactionId subid, SubTransactionId pare
 		/*
 		 * A block that wrote its rows out hands over an empty buffer. Kept, one
 		 * stays for each EXCEPTION block of a loop, and every later row walks
-		 * them all (#2690). It goes out of the list in place: a flush further up
-		 * may be walking that list, at an earlier entry.
+		 * them all (#2690). A flush further up that walks the list starts again
+		 * (PgColumnarWriteStateRemovals).
 		 */
 		if (mine && writeState->stripeRowCount == 0 && !writeState->haveReservation &&
 			writeState->flushedUnder == InvalidSubTransactionId &&
 			!write_state_busy(writeState) && !ws_has_projection_rows(writeState))
 		{
 			PgColumnarWriteStates = foreach_delete_current(PgColumnarWriteStates, lc);
-			MemoryContextDelete(writeState->writeContext);
+			write_state_removed(writeState);
 		}
 	}
 }

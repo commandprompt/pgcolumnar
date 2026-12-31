@@ -2037,6 +2037,11 @@ true until the next version shipped.
   for each block, so 200 failed blocks held 476 MB. `TRUNCATE` and `INSERT` in turn, and
   `ALTER TABLE` after an `INSERT`, kept as much or more. Blocks that commit now also free
   the rest of theirs, about 26 KB each on a table with 62 columns.
+- A comparison function that rewrites the table being flushed no longer loses that table's
+  rows (#2702). When the btree comparison function of a column's type ran `ALTER TABLE`,
+  `TRUNCATE` or `pgcolumnar.vacuum` on the table while its rows were written out, the rows
+  went to storage already replaced, and the statement committed without them. It is now
+  refused with 55006, as in heap's write.
 - A read, `UPDATE` or `DELETE` by key on a columnar table no longer crashes the server
   while another session has more than 64 open subtransactions (#2696). `SAVEPOINT` and
   PL/pgSQL `EXCEPTION` blocks make them, on any table. It needed a second session with
