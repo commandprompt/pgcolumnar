@@ -480,6 +480,46 @@ def _moved(pgc_cluster, conn, schema, stem):
         b.close()
 
 
+
+def _expired(pgc_cluster, conn, schema, stem):
+    """A reads id 1500 as in `_moved`, and B then drops its row group with
+    `pgcolumnar.expire`, which writes no mark (#2733).
+    -> '<Heap Fetches: 0 seen> <groups expired> <errors>'
+    """
+    t, o = f"{stem}_pgcolumnar", f"{stem}o"
+    conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, ts timestamptz) USING pgcolumnar")
+    conn.execute(f"INSERT INTO {t} SELECT g, now() - interval '30 days' FROM generate_series(1, 3000) g")
+    conn.execute(f"INSERT INTO {t} SELECT g, now() FROM generate_series(3001, 6000) g")
+    conn.execute(f"CREATE TABLE {o} (x int)")
+    conn.execute(f"SELECT pgcolumnar.set_options('{t}', ttl_column => 'ts', ttl_interval => '1 day')")
+    conn.execute(f"VACUUM ANALYZE {t}")
+    a, b = (psycopg.connect(pgc_cluster.dsn(), autocommit=True, prepare_threshold=None) for _ in range(2))
+    try:
+        for c in (a, b):
+            c.execute(f'SET search_path TO "{schema}", public')
+        for name in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            a.execute(f"SET {name} = off")
+        a.execute("SET plan_cache_mode = force_generic_plan")
+        a.execute(f"PREPARE q AS SELECT id FROM {t} WHERE id = 1500")
+        plan = "\n".join(r[0] for r in a.execute(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE q").fetchall())
+        errs = []
+        for c in (a, b):
+            c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        a.execute("EXECUTE q")
+        b.execute(f"SELECT count(*) FROM {o}")
+        groups = b.execute(f"SELECT pgcolumnar.expire('{t}')").fetchone()[0]
+        for c, sql, tag in ((b, "COMMIT", "b"), (a, f"INSERT INTO {o} VALUES (1)", "a"), (a, "COMMIT", "a")):
+            if not any(e.startswith(tag) for e in errs):
+                st = _error(c, sql, tag)
+                if st:
+                    errs.append(st)
+        return f"{int('Heap Fetches: 0' in plan)} {groups} {' '.join(errs) or 'all commit'}"
+    finally:
+        a.close()
+        b.close()
+
+
 def test_serializable_sees_a_delete_behind_another(pgc_cluster, pgc_conn, expect):
     schema = _one(pgc_conn, "SELECT current_schema()")
     refused = "a:40001:ssi  a:40001:ssi"
@@ -497,3 +537,6 @@ def test_serializable_sees_a_delete_behind_another(pgc_cluster, pgc_conn, expect
     expect.text(_moved(pgc_cluster, pgc_conn, schema, "mv"), "1 1 a:40001:ssi",
                 "a fetch-free index-only read of a row, which an online recluster then moves, and a delete of the row at "
                 "its new place: SSI refuses one with 40001 (#2733)")
+    expect.text(_expired(pgc_cluster, pgc_conn, schema, "ex"), "1 1 a:40001:ssi",
+                "a fetch-free index-only read of a row, and pgcolumnar.expire of its row group: SSI refuses one with "
+                "40001 (#2733)")
