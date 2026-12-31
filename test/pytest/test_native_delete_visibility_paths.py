@@ -210,6 +210,35 @@ def test_a_fully_deleted_row_group_is_not_read(pgc_conn, expect):
                     "a scan reads at most three quarters of the buffers once every row of 39 of 40 row groups is deleted")
 
 
+def test_explain_counts_deleted_row_groups_apart(pgc_conn, expect):
+    """Before #2704 a row group skipped because all its rows are deleted was counted as
+    read. A scan, an aggregate and a grouped aggregate are three plan nodes."""
+    names = {"Total": "total", "Read": "read", "Removed by Filter": "removed", "Skipped, All Rows Deleted": "deleted"}
+
+    def groups(sql):
+        cur.execute("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + sql)
+        lines = [r[0].strip().removeprefix("Columnar Chunk Groups ").split(": ") for r in cur.fetchall()
+                 if r[0].strip().startswith("Columnar Chunk Groups ")]
+        return " ".join(f"{names.get(k, k)} {v}" for k, v in lines)
+
+    with pgc_conn.cursor() as cur:
+        cur.execute("SET pgcolumnar.stripe_row_limit = 1001")
+        cur.execute("SET max_parallel_workers_per_gather = 0")
+        cur.execute("CREATE TABLE dgx (id int, v int) USING pgcolumnar")
+        cur.execute("INSERT INTO dgx SELECT g, g FROM generate_series(1, 40040) g")
+        expect.text(groups("SELECT * FROM dgx WHERE v >= 0"), "total 40 read 40 removed 0",
+                    "EXPLAIN has no line for deleted row groups when there are none")
+        cur.execute("DELETE FROM dgx WHERE id <= 39039")
+        expect.text(groups("SELECT * FROM dgx WHERE v >= 0"), "total 40 read 1 removed 0 deleted 39",
+                    "EXPLAIN counts a row group whose rows are all deleted apart from those a scan read")
+        expect.text(groups("SELECT sum(v) FROM dgx WHERE v >= 0"), "total 40 read 1 removed 0 deleted 39",
+                    "EXPLAIN counts a row group whose rows are all deleted apart from those an aggregate read")
+        expect.text(groups("SELECT v, count(*) FROM dgx WHERE v >= 0 GROUP BY v"), "total 40 read 1 removed 0 deleted 39",
+                    "EXPLAIN counts a row group whose rows are all deleted apart from those a grouped aggregate read")
+        expect.text(groups("SELECT * FROM dgx WHERE v > 20020"), "total 40 read 1 removed 20 deleted 19",
+                    "EXPLAIN counts a deleted row group that the filter removes only as removed by the filter")
+
+
 def test_a_group_with_one_row_left_returns_it(pgc_conn, expect):
     with pgc_conn.cursor() as cur:
         cur.execute("SET pgcolumnar.stripe_row_limit = 1001")

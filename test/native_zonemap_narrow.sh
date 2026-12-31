@@ -13,7 +13,7 @@
 # of zone_map tuples whether the table has 2 columns or 30, because it fetches only
 # the predicate column's zone map. Before the change the wide table read about
 # width-times more. The instrument is pg_stat_all_tables.idx_tup_fetch for
-# pgcolumnar.zone_map, made readable with pg_stat_force_next_flush.
+# pgcolumnar.zone_map, read once the scan's session has ended (pgc_stats_settle).
 #
 # Removal proof: reverting to the whole-group read makes the wide table's zone_map
 # fetches scale with its column count, so the wide-vs-narrow check fails.
@@ -40,11 +40,13 @@ q "SET pgcolumnar.stripe_row_limit=2000;
 
 # zone_map tuples fetched by a one-predicate scan of TABLE, examining every group.
 zm_fetch() {
+	pgc_stats_settle	# or the last session's counts arrive after the reset
 	q "SELECT pg_stat_reset();" >/dev/null
 	q "SELECT count(*) FROM $1 WHERE c1 >= 0;" >/dev/null
-	q "SELECT pg_stat_force_next_flush();" >/dev/null
-	q "SELECT coalesce(idx_tup_fetch,0) FROM pg_stat_all_tables WHERE relname='zone_map' AND schemaname='pgcolumnar';"
+	pgc_stats_settle
+	zm_fetched
 }
+zm_fetched() { q "SELECT coalesce(idx_tup_fetch,0) FROM pg_stat_all_tables WHERE relname='zone_map' AND schemaname='pgcolumnar';"; }
 
 WF="$(zm_fetch w)"
 NF="$(zm_fetch n)"
@@ -55,8 +57,23 @@ echo "-- zone_map idx_tup_fetch: wide(30 col)=$WF narrow(2 col)=$NF"
 # about 15x NF (30 columns vs 2), so this fails on the whole-group read.
 # Both readings must be numbers: an unread one is "no reading", never compared (#1341).
 check "zone_map reads scale with predicates, not table width (wide ~= narrow)" \
-	"$(if ! [[ "$WF" =~ ^[0-9]+$ && "$NF" =~ ^[0-9]+$ ]]; then echo "no reading (wide [$WF], narrow [$NF])"
+	"$(if ! [[ "$WF" =~ ^[1-9][0-9]*$ && "$NF" =~ ^[1-9][0-9]*$ ]]; then echo "no reading (wide [$WF], narrow [$NF])"
 	   elif [ "$WF" -le $((NF * 2)) ]; then echo yes; else echo no; fi)" "yes"
+
+# A session that counts and then stays for a second: its counts arrive only when it ends (#2706).
+pgc_stats_settle
+q "SELECT pg_stat_reset();" >/dev/null
+q "SELECT count(*) FROM w WHERE c1 >= 0; SELECT pg_sleep(1.5) /* zm-late */;" >/dev/null &
+late=$!
+for _ in $(seq 100); do
+	seen="$(q "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%/* zm-late%' AND wait_event = 'PgSleep';")"
+	[ "$seen" = 1 ] && break
+	sleep 0.05
+done
+check_num "premise: a session has scanned the wide table and still runs" "$seen" "1"
+pgc_stats_settle
+check_num "the zone map tuples of a session that ends late are all counted" "$(zm_fetched)" "$WF"
+wait "$late"
 
 # Correctness: skipping unread columns' zone maps must not change results.
 check "wide scan result is correct" "$(q 'SELECT count(*) FROM w WHERE c1 >= 0;')" "20000"

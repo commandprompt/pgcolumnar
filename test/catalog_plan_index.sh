@@ -70,9 +70,10 @@ q "CREATE TABLE noise_a (id int) USING pgcolumnar;
 check_num "premise: the measured table holds its rows" \
 	"$(q "SELECT count(*) FROM plan_cat;")" "800"
 
+pgc_stats_settle
 q "SELECT pg_stat_reset();" >/dev/null
 q "SELECT count(*) FROM plan_cat WHERE id > 0;" >/dev/null
-q "SELECT pg_stat_force_next_flush();" >/dev/null
+pgc_stats_settle
 
 check_num "premise: the filtered scan returned every row" \
 	"$(q "SELECT count(*) FROM plan_cat WHERE id > 0;")" "800"
@@ -135,9 +136,10 @@ storage_stat() {	# -> "idx_scan seq_scan"
 		WHERE schemaname = 'pgcolumnar' AND relname = 'storage';"
 }
 
+pgc_stats_settle
 q "SELECT pg_stat_reset();" >/dev/null
 q "SELECT count(*) FROM plan_cat;" >/dev/null
-q "SELECT pg_stat_force_next_flush();" >/dev/null
+pgc_stats_settle
 st="$(storage_stat)"
 st_idx="${st%% *}"
 st_seq="${st##* }"
@@ -148,9 +150,10 @@ check_num "premise: a no-qual count over a columnar table touched storage at all
 check_num "a no-qual count did not sequentially scan pgcolumnar.storage" \
 	"$st_seq" "0"
 
+pgc_stats_settle
 q "SELECT pg_stat_reset();" >/dev/null
 q "SELECT count(*) FROM plan_cat a JOIN plan_cat_j b ON a.id = b.id WHERE a.id > 0;" >/dev/null
-q "SELECT pg_stat_force_next_flush();" >/dev/null
+pgc_stats_settle
 sj="$(storage_stat)"
 sj_idx="${sj%% *}"
 sj_seq="${sj##* }"
@@ -402,6 +405,7 @@ storage_blks() {	# storage_blks RELNAME -> blocks of pgcolumnar.storage per plan
 # statement here reads no catalog itself; inside it, COPY ... TO PROGRAM runs a
 # second session that scans pgcolumnar.storage and exits. The reading must be zero.
 OTHER_SESSION="COPY (SELECT 1) TO PROGRAM '$PGC_BINDIR/psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -Atqc \"SET enable_indexscan = off; SET enable_bitmapscan = off; SELECT count(*) FROM pgcolumnar.storage\" >/dev/null';"
+pgc_stats_settle
 q "SELECT pg_stat_reset();" >/dev/null
 q "$OTHER_SESSION" >/dev/null
 for _ in $(seq 50); do
@@ -415,9 +419,10 @@ check_num "premise: the second session's reads of pgcolumnar.storage reach the s
 check "a reading takes in none of another session's reads of pgcolumnar.storage (#1298)" \
 	"$(stor_blocks "$OTHER_SESSION")" "0"
 
+pgc_stats_settle
 q "SELECT pg_stat_reset();" >/dev/null
 q "EXPLAIN (BUFFERS, COSTS OFF) SELECT a, b FROM stor_new WHERE a BETWEEN 3 AND 900;" >/dev/null
-q "SELECT pg_stat_force_next_flush();" >/dev/null
+pgc_stats_settle
 sn="$(storage_stat)"
 sn_idx="${sn%% *}"
 sn_seq="${sn##* }"

@@ -132,7 +132,22 @@ dg_bufs() {	# the buffers a scan of dg reads, or nothing
 }
 dg_bufs >/dev/null
 dg_full="$(dg_bufs)"
+dg_groups() {	# dg_groups QUERY -> the row groups that its plan reports, "total N read N ..."
+	q "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $1" |
+		sed -n 's/^ *Columnar Chunk Groups Total: /total /p; s/^ *Columnar Chunk Groups Read: /read /p; s/^ *Columnar Chunk Groups Removed by Filter: /removed /p; s/^ *Columnar Chunk Groups Skipped, All Rows Deleted: /deleted /p' | paste -sd' '
+}
+check "EXPLAIN has no line for deleted row groups when there are none" \
+	"$(dg_groups "SELECT * FROM dg WHERE v >= 0")" "total 40 read 40 removed 0"
 q "DELETE FROM dg WHERE id <= 39039;" >/dev/null
+# A scan, an aggregate and a grouped aggregate are three plan nodes. Before #2704 each said read 40.
+check "EXPLAIN counts a row group whose rows are all deleted apart from those a scan read" \
+	"$(dg_groups "SELECT * FROM dg WHERE v >= 0")" "total 40 read 1 removed 0 deleted 39"
+check "EXPLAIN counts a row group whose rows are all deleted apart from those an aggregate read" \
+	"$(dg_groups "SELECT sum(v) FROM dg WHERE v >= 0")" "total 40 read 1 removed 0 deleted 39"
+check "EXPLAIN counts a row group whose rows are all deleted apart from those a grouped aggregate read" \
+	"$(dg_groups "SELECT v, count(*) FROM dg WHERE v >= 0 GROUP BY v")" "total 40 read 1 removed 0 deleted 39"
+check "EXPLAIN counts a deleted row group that the filter removes only as removed by the filter" \
+	"$(dg_groups "SELECT * FROM dg WHERE v > 20020")" "total 40 read 1 removed 20 deleted 19"
 dg_dead="$(dg_bufs)"
 echo "-- a scan reads ${dg_full:-none} buffers with every row there, ${dg_dead:-none} with 39 groups deleted"
 check "a scan reads at most three quarters of the buffers once every row of 39 of 40 row groups is deleted" \

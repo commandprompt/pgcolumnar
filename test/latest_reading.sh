@@ -64,6 +64,7 @@ check_num "premise: the table holds every row" "$(q "SELECT count(*) FROM readin
 ORACLE="$(q "SELECT DISTINCT ON (device) device, ts FROM readings ORDER BY device, ts DESC;" | md5sum | cut -c1-12)"
 
 blocks() {	# blocks SQL -> readings blocks read by SQL, in its own session
+	pgc_stats_settle
 	q "SELECT pg_stat_reset();" >/dev/null
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
 		-d "$PGC_DB" -At -c "$1" -c "SELECT pg_stat_force_next_flush()" >/dev/null 2>&1

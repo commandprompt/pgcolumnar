@@ -279,6 +279,81 @@ check "seen: a read inside a hash function sees none of its statement's buffered
 	"$(q "SELECT 'c=' || string_agg(n::text, ',' ORDER BY id) FILTER (WHERE am = 'c') || ' h=' || string_agg(n::text, ',' ORDER BY id) FILTER (WHERE am = 'h') FROM seen_log")" \
 	"c=0,0,0,0,0,0 h=1,2,3,4,5,6"
 
+# ---- a comparison function that changes tables while a flush calls it -------
+
+# The flush at a statement's end, and at commit, calls the comparison function
+# too, and no executor holds the table open then. fl_cmp runs fl.act1 at the first
+# comparison after the trigger set the step to 1, and fl.act2 at the first after a 2.
+# The statement's end leaves nothing for the commit to flush, so fl.act2 must not run.
+#   - Taking an earlier buffer out of the list made the walk over the pending
+#     buffers skip the next one, and its rows were lost at commit (#2700 review).
+#   - The table being flushed could be rewritten under its flush, whose rows then
+#     went to the replaced storage (#2702). Heap's write holds the table open.
+# Two chunk groups or more, or the flush does not compare. The step is set by an
+# assignment: the end of a nested query would flush the other buffers first.
+q "CREATE TYPE fl_t AS (v int);
+CREATE FUNCTION fl_cmp(fl_t, fl_t) RETURNS int LANGUAGE plpgsql AS \$\$
+DECLARE s text := current_setting('fl.step', true); act text;
+BEGIN
+	IF s IN ('1', '2') THEN
+		s := set_config('fl.step', CASE s WHEN '1' THEN 'wait' ELSE 'done' END, false);
+		act := current_setting(CASE s WHEN 'wait' THEN 'fl.act1' ELSE 'fl.act2' END);
+		IF act <> '' THEN EXECUTE act; END IF;
+	END IF;
+	RETURN btint4cmp((\$1).v, (\$2).v);
+END \$\$;
+CREATE FUNCTION fl_lt(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT (\$1).v < (\$2).v';
+CREATE FUNCTION fl_le(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT (\$1).v <= (\$2).v';
+CREATE FUNCTION fl_eq(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT (\$1).v = (\$2).v';
+CREATE FUNCTION fl_ge(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT (\$1).v >= (\$2).v';
+CREATE FUNCTION fl_gt(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT (\$1).v > (\$2).v';
+CREATE OPERATOR <<< (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_lt);
+CREATE OPERATOR <<= (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_le);
+CREATE OPERATOR === (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_eq);
+CREATE OPERATOR >>= (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_ge);
+CREATE OPERATOR >>> (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_gt);
+CREATE OPERATOR CLASS fl_btree DEFAULT FOR TYPE fl_t USING btree AS OPERATOR 1 <<<, OPERATOR 2 <<=, OPERATOR 3 ===, OPERATOR 4 >>=, OPERATOR 5 >>>, FUNCTION 1 fl_cmp(fl_t, fl_t);
+CREATE FUNCTION fl_arm() RETURNS trigger LANGUAGE plpgsql AS \$\$
+DECLARE s text; BEGIN s := set_config('fl.step', '1', false); RETURN NULL; END \$\$;
+CREATE TABLE fl_u (i int) USING pgcolumnar;
+CREATE TABLE fl_s1 (i int) USING pgcolumnar;
+CREATE TABLE fl_s2 (i int) USING pgcolumnar;
+CREATE TABLE fl_c (k int, c fl_t) PARTITION BY LIST (k);
+CREATE TABLE fl_c1 PARTITION OF fl_c FOR VALUES IN (1) USING pgcolumnar;
+CREATE TABLE fl_c2 PARTITION OF fl_c FOR VALUES IN (2) USING pgcolumnar;
+CREATE TABLE fl_c3 PARTITION OF fl_c FOR VALUES IN (3) USING pgcolumnar;
+SELECT pgcolumnar.set_options('fl_c1', chunk_group_row_limit => 1000);
+SELECT pgcolumnar.set_options('fl_c2', chunk_group_row_limit => 1000);
+SELECT pgcolumnar.set_options('fl_c3', chunk_group_row_limit => 1000);
+CREATE TRIGGER fl_arm AFTER INSERT ON fl_c FOR EACH STATEMENT EXECUTE FUNCTION fl_arm();
+CREATE TABLE fl_h (k int, c fl_t) PARTITION BY LIST (k);
+CREATE TABLE fl_h1 PARTITION OF fl_h FOR VALUES IN (1);
+CREATE TABLE fl_h2 PARTITION OF fl_h FOR VALUES IN (2);
+CREATE TABLE fl_h3 PARTITION OF fl_h FOR VALUES IN (3);
+CREATE INDEX ON fl_h USING btree (c);" >/dev/null
+fl_two="$(hq_run "SET fl.act1 = 'TRUNCATE fl_s1, fl_s2'; SET fl.act2 = 'TRUNCATE fl_u'; BEGIN; INSERT INTO fl_u VALUES (1); INSERT INTO fl_s1 VALUES (1); INSERT INTO fl_s2 VALUES (1); INSERT INTO fl_c SELECT g % 3 + 1, ROW(g)::fl_t FROM generate_series(1, 9000) g; SET fl.step = '2'; COMMIT;")"
+check "flush: a comparison function that truncates other tables during the flushes loses no row of the tables being written" \
+	"$fl_two/$(q "SELECT concat_ws(',', (SELECT count(*) FROM fl_c1), (SELECT count(*) FROM fl_c2), (SELECT count(*) FROM fl_c3))")/$(q "SELECT concat_ws(',', (SELECT count(*) FROM fl_s1), (SELECT count(*) FROM fl_u))")" "ok/3000,3000,3000/0,1"
+fl_c=""
+fl_h=""
+for act in 'TRUNCATE fl_%2' 'ALTER TABLE fl_% ADD COLUMN z float8 DEFAULT random()' 'DROP TABLE fl_%2'; do
+	q "TRUNCATE fl_c, fl_h" >/dev/null
+	got="$(hq_run "SET fl.act1 = '${act//%/c}'; INSERT INTO fl_c SELECT g % 3 + 1, ROW(g)::fl_t FROM generate_series(1, 9000) g;")"
+	fl_c="$fl_c ${got%% *}"
+	got="$(hq_run "SET fl.act1 = '${act//%/h}'; SET fl.step = '1'; INSERT INTO fl_h SELECT g % 3 + 1, ROW(g)::fl_t FROM generate_series(1, 9000) g;")"
+	fl_h="$fl_h ${got%% *}"
+done
+check "flush: TRUNCATE, ALTER TABLE and DROP TABLE of the table being flushed are refused with 55006, as in heap's write" "$fl_c/$fl_h" " 55006 55006 55006/ 55006 55006 55006"
+# columnar only: heap calls the function under a page lock, where an EXCEPTION
+# block is not allowed, and an assertion build ends there
+q "TRUNCATE fl_c" >/dev/null
+fl_c="$(hq_run "SET fl.act1 = 'DO \$z\$ BEGIN TRUNCATE fl_c2; EXCEPTION WHEN object_in_use THEN NULL; END \$z\$'; INSERT INTO fl_c SELECT g % 3 + 1, ROW(g)::fl_t FROM generate_series(1, 9000) g;")"
+check "flush: where the function catches that refusal, every row is kept" \
+	"$fl_c $(q "SELECT concat_ws(',', (SELECT count(*) FROM fl_c1), (SELECT count(*) FROM fl_c2), (SELECT count(*) FROM fl_c3))")" "ok 3000,3000,3000"
+now="$(hq_crashes)"
+check "flush: no backend terminated by signal and no TRAP" \
+	"$(pgc_is_number "$now" && pgc_is_number "$CRASH0" && echo $(( now - CRASH0 )) || echo "$now")" "0"
+
 # ---- cancellation ----------------------------------------------------------
 
 # wait's hash proc sleeps 50 ms a row, so 200 rows take 10 s; the timeout must

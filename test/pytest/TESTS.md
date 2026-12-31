@@ -6055,6 +6055,7 @@ A scan skips a row group whose rows are all deleted for it (#2634), before it re
 | `test_native_delete_visibility_paths` | every arm: the row count and group span, then the live set through a Seq Scan, an Index Scan, an Index Only Scan and the columnar aggregate — each with its plan asserted — then one deleted and one live row through the index, and a delete read back inside its own transaction |
 | `test_a_delete_whose_qual_deletes_another_row_matches_heap` | a DELETE whose qual calls a function that deletes the next row of the same table succeeds and leaves heap's rows (#1394). Its inner DELETE writes the outer marks at scan start and its own at statement end, in one command, and the second write failed with "attempted to update invisible tuple" |
 | `test_a_fully_deleted_row_group_is_not_read` | premise: 40 row groups of 1001 rows. Then: a scan reads at most three quarters of the buffers once every row of 39 of 40 row groups is deleted |
+| `test_explain_counts_deleted_row_groups_apart` | `EXPLAIN` has no line for deleted row groups when there are none. With 39 of 40 groups deleted, a scan, an aggregate and a grouped aggregate each report 1 read and 39 deleted. A group that the filter removes counts only as removed (#2704) |
 | `test_a_group_with_one_row_left_returns_it` | a row group whose rows are all deleted but its last returns that row, by scan and by aggregate |
 | `test_a_cursor_older_than_the_delete_heap` | heap control: a cursor opened before every row is deleted returns them all |
 | `test_a_cursor_older_than_the_delete` | a cursor opened before every row is deleted returns them all |
@@ -13912,7 +13913,7 @@ Every test makes one check under the shell's name, on a private database built o
 
 ## 312. test_native_zonemap_narrow.py: group skipping reads only the predicate columns' zone maps, and still prunes
 
-The twin of `test/native_zonemap_narrow.sh`. A one-predicate scan of a 30-column table reads about as many pgcolumnar.zone_map tuples as the same scan of a 2-column table (pg_stat_all_tables.idx_tup_fetch, flushed with pg_stat_force_next_flush); both answer correctly; and c1 > 19000 removes nine of the ten groups on each table, read from the scan's own counter.
+The twin of `test/native_zonemap_narrow.sh`. A one-predicate scan of a 30-column table reads about as many pgcolumnar.zone_map tuples as the same scan of a 2-column table (pg_stat_all_tables.idx_tup_fetch, read once the scan's session has ended, #2706); both answer correctly; and c1 > 19000 removes nine of the ten groups on each table, read from the scan's own counter.
 
 ### Every test
 
@@ -13921,6 +13922,8 @@ Every test makes one check under the shell's name, on a private database. Each r
 | test | what it holds |
 | --- | --- |
 | `test_zone_map_reads_scale_with_predicates_not_table_width` | zone_map reads scale with predicates, not table width (wide ~= narrow) |
+| `test_a_session_is_still_running_after_its_scan` | premise: a session has scanned the wide table and still runs |
+| `test_a_session_that_ends_late_is_counted` | the zone map tuples of a session that ends late are all counted (#2706) |
 | `test_the_wide_scan_result_is_correct` | wide scan result is correct |
 | `test_the_narrow_scan_result_is_correct` | narrow scan result is correct |
 | `test_a_pruning_predicate_still_prunes_on_the_wide_table` | a pruning predicate still prunes on the wide table |
@@ -18811,6 +18814,8 @@ A list of the large writes is a walk too, and #2684 took it away: a large write 
 
 Six checks hold statements that each run in an `EXCEPTION` block (#2690). A block has buffers of its own. They pass to the parent, empty, and stayed in the lists that every later row walks. 100 one-row `DELETE`s in blocks took 30,296 steps and 400 took 481,196. They now take 596 and 2,396. With a projection, each block also kept memory until the transaction ended, so a check counts the memory contexts of the backend.
 
+Five checks measure the memory of write buffers that are done with (#2699): of a block that commits, of one that fails, before a `TRUNCATE`, before an `ALTER COLUMN TYPE`, and of an `ALTER` that rewrites the table and its projection. Each compares the bytes after 20 and after 100 rounds in one transaction. 200 failed blocks held 476 MB on a table with a projection. A rewrite still keeps the small empty buffer of its own new table, so its check has a bound.
+
 Removal proof, PG 18, both harnesses. Keeping the empty delete buffers, or walking all the transaction's marks at each block's end, fails `test_deletes_in_exception_blocks`. Keeping the empty write buffers, or their memory, fails `test_inserts_in_exception_blocks`. Passing on only the last of a block's marks fails `test_a_failed_block_gives_back_the_rows`: 2 of 700 rows stay deleted. Not forgetting the marks of a failed block fails `test_rows_of_exception_blocks`.
 
 Three checks count the row-group locks that a transaction holds (#2694). A writer keeps one for each group in which it marks a row, so that two writers of one group take turns. No one else can see a group that the transaction wrote itself. Each `UPDATE` of one row writes a new group, and 16,000 of them filled the lock table. 40 `UPDATE`s held 40 locks and now hold 1. A control holds that groups of an earlier transaction are still locked.
@@ -18855,6 +18860,11 @@ Removal proof, PG 18, both harnesses. Treating every group as the transaction's 
 | `test_index_cursor_older_than_the_deletes` | an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh |
 | `test_deletes_in_exception_blocks` | 400 one-row DELETEs, each in an EXCEPTION block, look for their own earlier marks in steps proportional to their number |
 | `test_inserts_in_exception_blocks` | 200 INSERTs, each in an EXCEPTION block, leave as many columnar memory contexts as 20 on a table with a projection |
+| `test_buffers_of_blocks_that_commit` | 100 INSERTs in EXCEPTION blocks that commit keep as many bytes of write buffers as 20 |
+| `test_buffers_of_blocks_that_fail` | 100 INSERTs in EXCEPTION blocks that fail keep as many bytes of write buffers as 20 |
+| `test_buffers_after_truncate` | 100 rounds of TRUNCATE and INSERT keep as many bytes of write buffers as 20 |
+| `test_buffers_after_alter_column_type` | 100 rounds of INSERT and ALTER COLUMN TYPE keep as many bytes of write buffers as 20 |
+| `test_buffers_after_a_table_rewrite` | 100 rounds of INSERT and an ALTER that rewrites the table keep write buffers of at most 3 times the bytes of 20 |
 | `test_rows_of_exception_blocks_heap` | heap control: statements in EXCEPTION blocks that commit, fail and nest leave the rows, and the projection's rows, that heap has |
 | `test_rows_of_exception_blocks` | statements in EXCEPTION blocks that commit, fail and nest leave the rows, and the projection's rows, that heap has |
 | `test_a_failed_block_gives_back_the_rows_heap` | heap control: a block that commits inside one that fails gives back every row its DELETEs took |
@@ -19915,11 +19925,13 @@ Ledger: 46 rows, all on 15;16;17;18;19, 11 dated 2026-12-14 and 35 `never`. The 
 
 ## 447. test_hash_fn_query.py: a column type whose hash or comparison function runs a query
 
-The twin of `test/hash_fn_query.sh`, with the same 167 check names (#2486). The writer calls a column type's own support functions while it buffers a row: the hash proc for the per-chunk bloom filter and the btree comparison proc for the chunk's min/max. The flush calls the comparison too. When one of them runs a query (plpgsql `PERFORM`, a SQL function with a subquery), that query is a nested statement, and `pgcolumnar_executor_end` flushed every write buffer of the current subtransaction. That included the buffer the row was half-way into. `reset_stripe` reset the stripe context under `PgColumnarWriteRow`, which went on writing through the freed chunk group. A release build died with signal 11 on the second row (the first is safe because a flush of an empty buffer is a no-op). An assert build spun at 100% CPU and ignored cancel. With a comparison proc, the nested flush re-entered the flush and wrote the row group twice (duplicate `column_chunk_pkey`). Diagnosed with tagged `elog(LOG)` probes: `reset_stripe` ran with the append in progress, called from `PgColumnarFlushPendingWritesOfSubXact`. A hash function whose query ran inside an `EXCEPTION` block (a child subtransaction, which that flush skips) did not crash.
+The twin of `test/hash_fn_query.sh`, with the same 171 check names (#2486). The writer calls a column type's own support functions while it buffers a row: the hash proc for the per-chunk bloom filter and the btree comparison proc for the chunk's min/max. The flush calls the comparison too. When one of them runs a query (plpgsql `PERFORM`, a SQL function with a subquery), that query is a nested statement, and `pgcolumnar_executor_end` flushed every write buffer of the current subtransaction. That included the buffer the row was half-way into. `reset_stripe` reset the stripe context under `PgColumnarWriteRow`, which went on writing through the freed chunk group. A release build died with signal 11 on the second row (the first is safe because a flush of an empty buffer is a no-op). An assert build spun at 100% CPU and ignored cancel. With a comparison proc, the nested flush re-entered the flush and wrote the row group twice (duplicate `column_chunk_pkey`). Diagnosed with tagged `elog(LOG)` probes: `reset_stripe` ran with the append in progress, called from `PgColumnarFlushPendingWritesOfSubXact`. A hash function whose query ran inside an `EXCEPTION` block (a child subtransaction, which that flush skips) did not crash.
 
 The fix marks a buffer busy while a row goes in or the buffer is flushed (`busyUnder`, the subtransaction the change began in). Every flush from outside the change skips a busy buffer, and the change's own statement flushes it at its end. A support function that writes to the table its own write is buffering is refused with SQLSTATE 55000 rather than allowed to interleave a second row with the half-written one.
 
 Heap is the oracle, with a hash (or btree) index on the column, so heap calls the SAME function at the same point of its insert. That is the heap behaviour a bloom filter has to match: PostgreSQL already calls an opclass's support function from inside a write, safely. Five types: `perform` (plpgsql `PERFORM 1`), `subq` (a SQL function with a subquery), `self` (reads the very columnar table being written, schema-qualified because `VACUUM FULL` runs index support functions under a `pg_catalog` search_path), `exc` (catches an error in an `EXCEPTION` block, then runs `PERFORM 1`) and `cmp` (a btree comparison proc running `PERFORM 1`). Each runs ten arms in order on the columnar table and its heap twin: two single-row INSERTs, a 20-row INSERT, `merge_small_groups`, an INSERT crossing chunk-group and row-group flushes, COPY, UPDATE, a DELETE then `compact_rewrite`, `VACUUM FULL`, and a read back by equality. Each arm checks that both statements succeed, that the rows match, and that the server log gained no "terminated by signal" and no `TRAP:`. The maintenance verbs divide by zero unless they rewrote a row group, so an arm that did nothing fails rather than passing vacuously. A sixth type, `wait`, sleeps in its hash: a `statement_timeout` of 1 s must cancel a 10 s write from inside it, and the table must be usable after.
+
+Four checks have a comparison function that changes tables while a flush calls it (#2700 review, #2702). At a statement's end no executor holds the table open. When the function truncates other tables, the walk over the pending buffers must start again, or it skips a buffer whose rows are then lost. When it changes the table being flushed, the statement is refused with 55006, as in heap's write, because the flush opens the table before it encodes. The arm that catches the refusal has no heap twin: heap calls the function under a page lock, where an `EXCEPTION` block ends an assertion build.
 
 Every statement runs under a watchdog that SIGKILLs its backend after 30 s and waits out the crash restart, so a red run on an assert build reports instead of hanging.
 
@@ -19958,6 +19970,7 @@ Ledger: 158 rows, all on 15;16;17;18;19, 93 dated 2026-12-14 and 65 `never`. The
 | `test_a_statement_timeout_cancels_the_write` | a 1 s `statement_timeout` cancels a write whose hash sleeps, within 10 s, and the table takes a row and reads it back afterwards, with no crash |
 | `test_a_read_inside_the_write_misses_the_buffered_rows` | the documented limit: a hash function's read of the table being written sees none of its statement's buffered rows, where heap's sees every row so far; with a premise that both inserts succeed and the function ran once a row on each side |
 | `test_a_support_function_that_writes_to_its_own_table` | the 55000 refusal of a hash function that inserts into its own columnar table, the empty table after it, heap taking the same write, and the same write succeeding inside an `EXCEPTION` block with heap's rows; premise: both functions are VOLATILE |
+| `test_a_comparison_function_that_changes_tables_during_the_flush` | flush: a comparison function that truncates other tables during the flushes loses no row of the tables being written; flush: TRUNCATE, ALTER TABLE and DROP TABLE of the table being flushed are refused with 55006, as in heap's write; flush: where the function catches that refusal, every row is kept; flush: no backend terminated by signal and no TRAP |
 
 ## 448. test_temp_table_orphan.py: another backend's columnar temp table can be dropped
 

@@ -79,6 +79,58 @@ ARMS = [
 ROWS = ("SELECT count(*) || ':' || md5(coalesce(string_agg((k).a || '/' || id, ',' "
         "ORDER BY id, (k).a), '')) FROM {}")
 
+# A comparison function that changes tables while a flush calls it. The flush at a
+# statement's end, and at commit, has no executor that holds the table open. fl_cmp
+# runs fl.act1 at the first comparison after the trigger set the step to 1, and
+# fl.act2 at the first after a 2. The step is set by an assignment: the end of a
+# nested query would flush the other buffers first. The statement's end leaves nothing
+# for the commit to flush, so fl.act2 must not run.
+FLUSH_SETUP = r"""
+CREATE TYPE fl_t AS (v int);
+CREATE FUNCTION fl_cmp(fl_t, fl_t) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE s text := current_setting('fl.step', true); act text;
+BEGIN
+	IF s IN ('1', '2') THEN
+		s := set_config('fl.step', CASE s WHEN '1' THEN 'wait' ELSE 'done' END, false);
+		act := current_setting(CASE s WHEN 'wait' THEN 'fl.act1' ELSE 'fl.act2' END);
+		IF act <> '' THEN EXECUTE act; END IF;
+	END IF;
+	RETURN btint4cmp(($1).v, ($2).v);
+END $$;
+CREATE FUNCTION fl_lt(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT ($1).v < ($2).v';
+CREATE FUNCTION fl_le(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT ($1).v <= ($2).v';
+CREATE FUNCTION fl_eq(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT ($1).v = ($2).v';
+CREATE FUNCTION fl_ge(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT ($1).v >= ($2).v';
+CREATE FUNCTION fl_gt(fl_t, fl_t) RETURNS bool LANGUAGE sql AS 'SELECT ($1).v > ($2).v';
+CREATE OPERATOR <<< (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_lt);
+CREATE OPERATOR <<= (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_le);
+CREATE OPERATOR === (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_eq);
+CREATE OPERATOR >>= (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_ge);
+CREATE OPERATOR >>> (LEFTARG = fl_t, RIGHTARG = fl_t, FUNCTION = fl_gt);
+CREATE OPERATOR CLASS fl_btree DEFAULT FOR TYPE fl_t USING btree AS OPERATOR 1 <<<, OPERATOR 2 <<=, OPERATOR 3 ===, OPERATOR 4 >>=, OPERATOR 5 >>>, FUNCTION 1 fl_cmp(fl_t, fl_t);
+CREATE FUNCTION fl_arm() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE s text; BEGIN s := set_config('fl.step', '1', false); RETURN NULL; END $$;
+CREATE TABLE fl_u (i int) USING pgcolumnar;
+CREATE TABLE fl_s1 (i int) USING pgcolumnar;
+CREATE TABLE fl_s2 (i int) USING pgcolumnar;
+CREATE TABLE fl_c (k int, c fl_t) PARTITION BY LIST (k);
+CREATE TABLE fl_c1 PARTITION OF fl_c FOR VALUES IN (1) USING pgcolumnar;
+CREATE TABLE fl_c2 PARTITION OF fl_c FOR VALUES IN (2) USING pgcolumnar;
+CREATE TABLE fl_c3 PARTITION OF fl_c FOR VALUES IN (3) USING pgcolumnar;
+SELECT pgcolumnar.set_options('fl_c1', chunk_group_row_limit => 1000);
+SELECT pgcolumnar.set_options('fl_c2', chunk_group_row_limit => 1000);
+SELECT pgcolumnar.set_options('fl_c3', chunk_group_row_limit => 1000);
+CREATE TRIGGER fl_arm AFTER INSERT ON fl_c FOR EACH STATEMENT EXECUTE FUNCTION fl_arm();
+CREATE TABLE fl_h (k int, c fl_t) PARTITION BY LIST (k);
+CREATE TABLE fl_h1 PARTITION OF fl_h FOR VALUES IN (1);
+CREATE TABLE fl_h2 PARTITION OF fl_h FOR VALUES IN (2);
+CREATE TABLE fl_h3 PARTITION OF fl_h FOR VALUES IN (3);
+CREATE INDEX ON fl_h USING btree (c);
+"""
+FLUSH_INSERT = "INSERT INTO fl_%s SELECT g %% 3 + 1, ROW(g)::fl_t FROM generate_series(1, 9000) g"
+FLUSH_ROWS = ("SELECT concat_ws(',', (SELECT count(*) FROM fl_{0}1), (SELECT count(*) FROM fl_{0}2), "
+              "(SELECT count(*) FROM fl_{0}3))")
+
 
 def _await_server(dsn):
     """After a crash the server restarts: wait until it accepts a query again."""
@@ -259,6 +311,36 @@ def hq(pgc_cluster):
                                   "FROM seen_log")}
 
         # cancellation: 200 rows at 50 ms a row is 10 s; the timeout ends it in about one
+        # ---- a comparison function that changes tables while a flush calls it
+        flush = {}
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(FLUSH_SETUP)
+        flush["two"] = _run(dsn, [
+            "SET fl.act1 = 'TRUNCATE fl_s1, fl_s2'", "SET fl.act2 = 'TRUNCATE fl_u'", "BEGIN",
+            "INSERT INTO fl_u VALUES (1)", "INSERT INTO fl_s1 VALUES (1)", "INSERT INTO fl_s2 VALUES (1)",
+            FLUSH_INSERT % "c", "SET fl.step = '2'", "COMMIT"])
+        flush["two rows"] = _one(dsn, FLUSH_ROWS.format("c")) + "/" + _one(
+            dsn, "SELECT concat_ws(',', (SELECT count(*) FROM fl_s1), (SELECT count(*) FROM fl_u))")
+        # the trigger arms the columnar side for the flush; heap compares in the insert
+        arm = {"c": [], "h": ["SET fl.step = '1'"]}
+        for side in "ch":
+            got = []
+            for act in ("TRUNCATE fl_%2", "ALTER TABLE fl_% ADD COLUMN z float8 DEFAULT random()",
+                        "DROP TABLE fl_%2"):
+                _run(dsn, [f"TRUNCATE fl_{side}"])
+                got.append(_run(dsn, ["SET fl.act1 = '" + act.replace("%", side) + "'", *arm[side],
+                                      FLUSH_INSERT % side]).split(" ")[0])
+            flush[f"refused {side}"] = " ".join(got)
+        # columnar only: heap calls the function under a page lock, where an EXCEPTION
+        # block is not allowed, and an assertion build ends there
+        _run(dsn, ["TRUNCATE fl_c"])
+        flush["caught"] = _run(dsn, [
+            "SET fl.act1 = 'DO $z$ BEGIN TRUNCATE fl_c2; EXCEPTION WHEN object_in_use THEN NULL; END $z$'",
+            FLUSH_INSERT % "c"]) + " " + _one(dsn, FLUSH_ROWS.format("c"))
+        now = crashes()
+        flush["crashes"] = now - crash0 if isinstance(now, int) and isinstance(crash0, int) else now
+        crash0 = now
+
         started = time.monotonic()
         cancel = _run(dsn, ["SET statement_timeout = '1s'",
                             "INSERT INTO wait_c SELECT ROW(g)::wait_t, g FROM generate_series(1, 200) g"])
@@ -268,7 +350,8 @@ def hq(pgc_cluster):
         now = crashes()
         wait_crashes = now - crash0 if isinstance(now, int) and isinstance(crash0, int) else now
         yield {"results": results, "bloom": bloom, "cancel": cancel, "elapsed": elapsed,
-               "after": after, "wait_crashes": wait_crashes, "seen": seen, "write": write}
+               "after": after, "wait_crashes": wait_crashes, "seen": seen, "write": write,
+               "flush": flush}
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
             a.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
@@ -319,3 +402,16 @@ def test_a_support_function_that_writes_to_its_own_table(hq, expect):
                 "write: inside an EXCEPTION block the same write succeeds on columnar, as on heap")
     expect.text(w["wx_c ids"], w["wx_h ids"], "write: inside an EXCEPTION block the columnar rows match heap's")
     expect.text(str(w["crashes"]), "0", "write: no backend terminated by signal and no TRAP")
+
+
+def test_a_comparison_function_that_changes_tables_during_the_flush(hq, expect):
+    f = hq["flush"]
+    expect.text(f'{f["two"]}/{f["two rows"]}', "ok/3000,3000,3000/0,1",
+                "flush: a comparison function that truncates other tables during the fl"
+                "ushes loses no row of the tables being written")
+    expect.text(f'{f["refused c"]}/{f["refused h"]}', "55006 55006 55006/55006 55006 55006",
+                "flush: TRUNCATE, ALTER TABLE and DROP TABLE of the table being flushed"
+                " are refused with 55006, as in heap's write")
+    expect.text(f["caught"], "ok 3000,3000,3000",
+                "flush: where the function catches that refusal, every row is kept")
+    expect.text(str(f["crashes"]), "0", "flush: no backend terminated by signal and no TRAP")
