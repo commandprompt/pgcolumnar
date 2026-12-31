@@ -1214,6 +1214,9 @@ extern bool PgColumnarRowsInGap(Relation rel, uint64 storageId, uint64 firstRow,
 extern void PgColumnarRowsLive(Relation rel, Snapshot snapshot, uint64 storageId,
 							   const uint64 *rows, int nrows, bool *live,
 							   PgColumnarGroupMarks *memo);
+extern bool PgColumnarReadOpenRowCols(Relation rel, TransactionId openWriter,
+									  uint64 rowNumber, Datum *values, bool *nulls,
+									  Bitmapset *needed);
 extern bool PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot,
 										uint64 storageId, uint64 rowNumber,
 										Datum *values, bool *nulls,
@@ -1533,6 +1536,7 @@ extern void PgColumnarRowLockHold(void);
 #define PGCOLUMNAR_COUNT_HOLD_MARKS		15	/* a dirty read, between a row's group and its delete marks (#2721) */
 #define PGCOLUMNAR_COUNT_HOLD_MARKROW	16	/* a dirty read, between a marks row's index entry and the row (#2721) */
 #define PGCOLUMNAR_COUNT_HOLD_ENTRY		17	/* a dirty read, between an index entry and its row (#2723) */
+#define PGCOLUMNAR_COUNT_HOLD_DECODE	18	/* a dirty read, between finding a row and decoding it (#2727) */
 extern int	pgcolumnar_row_lock_count_hold;
 extern void PgColumnarRowCountHold(int point);
 extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,

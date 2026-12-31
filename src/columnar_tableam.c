@@ -150,6 +150,7 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"marks", PGCOLUMNAR_COUNT_HOLD_MARKS, false},
 	{"markrow", PGCOLUMNAR_COUNT_HOLD_MARKROW, false},
 	{"entry", PGCOLUMNAR_COUNT_HOLD_ENTRY, false},
+	{"decode", PGCOLUMNAR_COUNT_HOLD_DECODE, false},
 	{NULL, 0, false}
 };
 
@@ -600,6 +601,13 @@ typedef struct PgColumnarSlot
 	uint64		settledStorageId;
 
 	/*
+	 * #2727: the transaction that was still inserting the row when a dirty read
+	 * found it. It can roll back before the decode, and the row is gone then.
+	 * Invalid when the row had no open writer.
+	 */
+	TransactionId openWriter;
+
+	/*
 	 * #2648: the values a deferred decode made. The executor may ask for them
 	 * in memory it frees while it still uses the row, as for the recheck of a
 	 * lossy index, so they live here until the slot moves on. NULL until the
@@ -701,23 +709,46 @@ pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts, bool all)
 		elog(DEBUG2, "pgcolumnar: deferred fetch decodes %d of %d columns",
 			 ndecode, natts);
 
+	if (cslot->snapshot == SnapshotAny)
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_DECODE);	/* a test pauses here */
+
 	/*
 	 * Visibility was settled when the slot was filled, so this cannot fail for a
-	 * row that was live then. It can still miss a row held only in an unflushed
-	 * write buffer, which is where the buffered reader comes in; that path
-	 * reconstructs the whole row, which is correct if not lazy, and it is bounded
-	 * by what one transaction has buffered.
+	 * row that was live then, with one exception. A dirty read also finds a row
+	 * whose writer is still open, and that writer can roll back before this
+	 * (#2727). The row is gone then, and its columns read as NULL. That is the
+	 * right answer for core's exclusion check: its recheck takes NULL as "no
+	 * conflict", and without a recheck it waits for the writer and starts again.
+	 *
+	 * The decode can still miss a row held only in an unflushed write buffer,
+	 * which is where the buffered reader comes in; that path reconstructs the
+	 * whole row, which is correct if not lazy, and it is bounded by what one
+	 * transaction has buffered. A row that is in neither place must not leave
+	 * the slot unfilled and marked as filled: a caller would use null pointers.
 	 */
-	if (cslot->settledStorageId != 0 ?
-		!PgColumnarDecodeLiveRowCols(cslot->rel, cslot->snapshot,
-									 cslot->settledStorageId, cslot->rowNumber,
-									 slot->tts_values, slot->tts_isnull, needed) :
-		!PgColumnarReadRowByNumberCols(cslot->rel, cslot->snapshot,
-									 cslot->rowNumber, slot->tts_values,
-									 slot->tts_isnull, needed))
-		(void) PgColumnarBufferedRowByNumber(cslot->rel, cslot->rowNumber,
-										   cslot->snapshot,
-										   slot->tts_values, slot->tts_isnull);
+	if (TransactionIdIsValid(cslot->openWriter))
+	{
+		if (!PgColumnarReadOpenRowCols(cslot->rel, cslot->openWriter,
+									   cslot->rowNumber, slot->tts_values,
+									   slot->tts_isnull, needed))
+			for (i = 0; i < slot->tts_tupleDescriptor->natts; i++)
+			{
+				slot->tts_values[i] = (Datum) 0;
+				slot->tts_isnull[i] = true;
+			}
+	}
+	else if (!(cslot->settledStorageId != 0 ?
+			   PgColumnarDecodeLiveRowCols(cslot->rel, cslot->snapshot,
+										   cslot->settledStorageId, cslot->rowNumber,
+										   slot->tts_values, slot->tts_isnull, needed) :
+			   PgColumnarReadRowByNumberCols(cslot->rel, cslot->snapshot,
+											 cslot->rowNumber, slot->tts_values,
+											 slot->tts_isnull, needed)) &&
+			 !PgColumnarBufferedRowByNumber(cslot->rel, cslot->rowNumber,
+											cslot->snapshot,
+											slot->tts_values, slot->tts_isnull))
+		elog(ERROR, "row " UINT64_FORMAT " of relation \"%s\" is gone before its columns were read",
+			 cslot->rowNumber, RelationGetRelationName(cslot->rel));
 
 	MemoryContextSwitchTo(oldContext);
 	MemoryContextDelete(scratch);
@@ -798,6 +829,7 @@ pgcolumnar_slot_init(TupleTableSlot *slot)
 	cslot->wanted = NULL;
 	cslot->sparse = false;
 	cslot->settledStorageId = 0;
+	cslot->openWriter = InvalidTransactionId;
 	cslot->valueCx = NULL;
 	cslot->scanRel = NULL;
 	cslot->scanSnapshot = NULL;
@@ -825,6 +857,7 @@ pgcolumnar_slot_clear(TupleTableSlot *slot)
 	cslot->xmax = InvalidTransactionId;
 	cslot->sparse = false;		/* narrowed and wanted describe the slot: kept */
 	cslot->settledStorageId = 0;
+	cslot->openWriter = InvalidTransactionId;
 	cslot->scanRel = NULL;		/* the gx cache describes the scan: kept */
 	cslot->scanSnapshot = NULL;
 	TTSOpsVirtual.clear(slot);
@@ -1143,6 +1176,7 @@ PgColumnarSlotStoreDeferred(TupleTableSlot *slot, Relation rel,
 	cslot->snapshot = snapshot;
 	cslot->rowNumber = rowNumber;
 	cslot->settledStorageId = 0;
+	cslot->openWriter = InvalidTransactionId;
 
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
 	slot->tts_nvalid = 0;
@@ -3090,6 +3124,8 @@ follow:
 
 		PgColumnarSlotStoreDeferred(slot, rel, dirty ? SnapshotAny : snapshot,
 									rowNumber);
+		if (dirty)
+			((PgColumnarSlot *) slot)->openWriter = snapshot->xmin;
 	}
 	else if (PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
 										 slot->tts_values, slot->tts_isnull))
@@ -3124,6 +3160,7 @@ follow:
 		 * the caller already knows the fate of.
 		 */
 		PgColumnarSlotStoreDeferred(slot, rel, SnapshotAny, rowNumber);
+		((PgColumnarSlot *) slot)->openWriter = snapshot->xmin;
 	}
 	else
 	{

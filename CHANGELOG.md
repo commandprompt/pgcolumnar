@@ -2050,6 +2050,10 @@ true until the next version shipped.
 - `INSERT ... ON CONFLICT` no longer fails with `XX001`, "row group has no column chunks",
   when a `compact_rewrite` of the table commits at the same moment (#2718). The table was
   never damaged.
+- The server no longer crashes when an exclusion constraint checks a row whose `INSERT` rolls
+  back at the same moment (#2727). It needed an operator class that rechecks, such as
+  `circle_ops` or `poly_ops`, and a vacuum of the extension's catalog in between. The check
+  could also fail with `XX001`, "row group has no column chunks".
 - An exclusion constraint no longer lets a conflicting row in when
   `pgcolumnar.compact_rewrite` moves the existing row at the same moment (#2723). Before, an
   `INSERT` could then leave two rows that the constraint forbids.
