@@ -768,10 +768,25 @@ def _run_without_psycopg(args, expect, pg_config=None):
     return proc
 
 
+def _guard_half_args():
+    """The database-free files, as the directory less every other file, on four workers.
+
+    NOT NAMED ONE BY ONE: pytest collects the directory again for each file named,
+    which took about 6 seconds a file on one machine, and this one test then took ten
+    minutes. `--pgc-expect-tests` holds the run to the tracked count, so a file that
+    `--ignore` dropped by mistake fails it.
+    """
+    want = [line.split()[1] for line in (HERE / "expected_tests.txt").read_text().splitlines()
+            if line.split()[:1] == ["guard_tests"]]
+    others = [f"--ignore={p.name}" for p in sorted(HERE.glob("test_*.py"))
+              if p.name not in NO_CLUSTER]
+    return ["-n", "4", "--dist", "loadfile", "--pgc-expect-tests", *want, *others, "."]
+
+
 def test_the_guard_half_of_the_corpus_runs_without_a_database_driver(expect):
     """The database-free files need no database, so they must not need its driver
-    either. The count is not written down here: the run prints it."""
-    proc = _run_without_psycopg(NO_CLUSTER, expect)
+    either. The count is not written down here: the run is held to the tracked one."""
+    proc = _run_without_psycopg(_guard_half_args(), expect)
     out = proc.stdout + proc.stderr
     # Collection surviving is the first thing to establish: without it, a green
     # exit code would only mean pytest never got as far as running anything.

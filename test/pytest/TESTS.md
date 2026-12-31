@@ -2224,7 +2224,7 @@ fixtures are read off `conftest.py` rather than named in the classifier.
 
 | test | asserts |
 | --- | --- |
-| `test_the_guard_half_of_the_corpus_runs_without_a_database_driver` | the no-cluster files collect and pass with `import psycopg` shimmed to raise |
+| `test_the_guard_half_of_the_corpus_runs_without_a_database_driver` | the no-cluster files collect and pass with `import psycopg` shimmed to raise, on four workers, and as many tests run as `expected_tests.txt` states |
 | `test_a_cluster_test_still_needs_the_driver` | **control**: deferring made the IMPORT lazy, not the database optional; its premise checks the `pg_config` it hands the child resolves to an executable, a bare name looked up on `PATH` (#1933) |
 | `test_conftest_imports_no_database_driver_at_module_scope` | the regression named in one line, for whoever edits conftest next |
 | `test_the_declaration_is_exactly_the_database_free_half` | `NO_CLUSTER` equals the property, both ways, so an undeclared database-free file is named |
