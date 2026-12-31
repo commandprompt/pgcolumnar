@@ -129,6 +129,20 @@ for cs in on off; do
 		         FETCH ALL FROM k; ROLLBACK;")" "same"
 done
 
+# The first rows of such a group are visible to a cursor that the function itself
+# opens, and later ones are not. A count from the group's metadata must look at
+# every command that wrote into the group: looking at the first one only answered
+# 40 for heap's 24 (jdatcmd, review of #2713).
+psql_run "CREATE OR REPLACE FUNCTION open_then_ins(t regclass, g int) RETURNS int VOLATILE LANGUAGE plpgsql AS \$\$
+          DECLARE k refcursor := 'kk'; BEGIN
+          IF g = 5 THEN OPEN k FOR EXECUTE format('SELECT count(*) || '':'' || min(v) || '':'' || max(v) FROM %s', t); END IF;
+          EXECUTE format('INSERT INTO %s VALUES (%s, %s)', t, -g, -g); RETURN g; END \$\$;"
+fresh 0
+check "a cursor that a function opens while an INSERT writes, before the function's own INSERTs, counts the rows it sees only, as heap does" \
+	"$(same "BEGIN; SET pgcolumnar.enable_custom_scan = on; SET max_parallel_workers_per_gather = 0;
+	         INSERT INTO %t SELECT g, open_then_ins('%t', g) FROM generate_series(1, 20) g;
+	         FETCH ALL FROM kk; ROLLBACK;")" "same"
+
 # ---- shape 1 through a projection scan -------------------------------------------
 #
 # A projection scan reads the projection's storage and asks the base table's
