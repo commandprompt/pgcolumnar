@@ -3426,4 +3426,5 @@ guard_tests 982
 # #2721 review, OffgridwithJD: 12077 + 1 (test_unique_conc.py: compact_rewrite without a map beside a check) = 12078.
 # #2733, OffgridwithJD: 12078 + 1 (test_serializable.py: reads and writes that only the catalog connected) = 12079.
 # restated by jdatcmd onto eb399cf4: 12079 + 3 (this branch's tests) = 12082.
-cluster_tests 12082
+# 12082 -> 12083: arm 28 of unique_conc, from the review of #2738.
+cluster_tests 12083

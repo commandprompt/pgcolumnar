@@ -787,3 +787,25 @@ def test_a_withdrawn_insert_keeps_the_locks_of_nested_rows(race, expect):
     expect.text(f"{seen},{'yes' if rows > 1 else rows},{left}", "yes,yes,5",
                 "premise: 27 the index expression inserted rows of its own while T2's insert was tried and withdrawn")
     expect.num(locks, rows, "27 a withdrawn insert gives back no key lock of the rows that its index expression inserted")
+
+
+def test_a_delete_under_a_savepoint_can_roll_back_alone(race, expect):
+    """#2736, review of #2738: a mark that a later subtransaction made can roll back alone, so a
+    row that T1 inserted and then deleted under a savepoint is not gone yet: T2 has to wait. The
+    key's lock is off in both sessions, because it makes T2 wait anyway."""
+    race.watch.execute("CREATE TABLE s_sp (k int, n int, CONSTRAINT s_sp_u UNIQUE (k)) USING pgcolumnar")
+    for s in (race.s1, race.s2):
+        race.run(s, "SET pgcolumnar.enable_unique_insert_lock = off")
+    for sql in ("BEGIN", "INSERT INTO s_sp VALUES (1, 1)", "SAVEPOINT s", "DELETE FROM s_sp WHERE k = 1",
+                "SELECT count(*) FROM s_sp"):    # the count writes the mark
+        race.run(race.s1, sql)
+    race.s2.start("INSERT INTO s_sp VALUES (1, 99)")
+    race.wait_blocked("cc_s2", asserted=True)
+    waits = race.waiting("cc_s2")
+    race.run(race.s1, "ROLLBACK TO s")
+    race.run(race.s1, "COMMIT")
+    err = race.finish(race.s2)
+    left = race.one("SELECT string_agg(n::text, ',' ORDER BY n) FROM s_sp")
+    expect.text(f"{waits}|{_refused(err, '23505', 's_sp_u')}|{left}", "1|yes|1",
+                "28 an INSERT waits for a transaction that deleted its own row under a savepoint, and is refused when "
+                "only the delete rolls back")

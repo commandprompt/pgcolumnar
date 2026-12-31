@@ -1010,6 +1010,22 @@ check "premise: 27 the index expression inserted rows of its own while T2's inse
 	"$NX_SEEN,$([ "$NX_ROWS" -gt 1 ] && echo yes || echo "no ($NX_ROWS)"),$(ctl_q "SELECT string_agg(n::text, ',') FROM s_nx;")" "yes,yes,5"
 check "27 a withdrawn insert gives back no key lock of the rows that its index expression inserted" "$NX_LOCKS" "$NX_ROWS"
 
+# 28 (#2736, review of #2738): a mark that a later subtransaction made can roll back alone, so a
+# row that T1 inserted and then deleted under a savepoint is not gone yet: T2 has to wait. The
+# key's lock is off in both sessions, because it makes T2 wait anyway. The count writes the mark.
+ctl_q "CREATE TABLE s_sp (k int, n int, CONSTRAINT s_sp_u UNIQUE (k)) USING pgcolumnar;" >/dev/null
+send_wait s1 "sp1" "SET pgcolumnar.enable_unique_insert_lock = off; BEGIN; INSERT INTO s_sp VALUES (1, 1); SAVEPOINT s; DELETE FROM s_sp WHERE k = 1; SELECT count(*) FROM s_sp;"
+send s2 "SET pgcolumnar.enable_unique_insert_lock = off;"
+send s2 "INSERT INTO s_sp VALUES (1, 99);"
+send s2 "\\echo <<sp2>>"
+wait_blocked cc_s2 asserted
+SP_WAITS="$(ctl_q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'cc_s2' AND wait_event_type = 'Lock';")"
+send_wait s1 "sp3" "ROLLBACK TO s; COMMIT; RESET pgcolumnar.enable_unique_insert_lock;"
+wait_sentinel s2 "sp2"
+send_wait s2 "sp_reset" "RESET pgcolumnar.enable_unique_insert_lock;"
+check "28 an INSERT waits for a transaction that deleted its own row under a savepoint, and is refused when only the delete rolls back" \
+	"$SP_WAITS|$(violated s2 s_sp_u)|$(ctl_q "SELECT string_agg(n::text, ',' ORDER BY n) FROM s_sp;")" "1|yes|1"
+
 send s1 "\\q"
 send s2 "\\q"
 send sh "\\q"

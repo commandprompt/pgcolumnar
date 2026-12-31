@@ -8331,6 +8331,7 @@ The shapes: one key, with the lock off in T2 as the control that shows the bug; 
 | `test_a_withdrawn_upsert_gives_the_keys_lock_back` | an `UPDATE` replaces the live row while T2's `ON CONFLICT DO UPDATE` holds its old index entry, so T2 inserts and is withdrawn: T1's `UPDATE` of the same row and T2 both finish, without 40P01 (#2736) |
 | `test_a_withdrawn_insert_leaves_no_lock_and_no_wait` | the same with `DO NOTHING` in an open transaction: T2 holds no lock of class 103 or 104, and another session inserts the key without waiting (#2736) |
 | `test_a_withdrawn_insert_keeps_the_locks_of_nested_rows` | an index expression inserts rows into another table during the attempt: the locks of their keys stay after the withdrawal (#2736) |
+| `test_a_delete_under_a_savepoint_can_roll_back_alone` | with the key lock off, T1 inserts a row and deletes it under a savepoint: T2's `INSERT` of the key waits, and gets 23505 when only the delete rolls back (#2736) |
 
 ## 135. test_update_conc.py: two writers of one row serialize
 
