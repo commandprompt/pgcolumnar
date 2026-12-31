@@ -16906,7 +16906,7 @@ Removal proof, in both harnesses: on main's source 15 checks are red on PG 17 an
 
 ## 382. test_bitmap_scan.py: bitmap heap scans on a columnar table
 
-The twin of `test/bitmap_scan.sh`, with the same 50 check names (#2108). The access method set no bitmap-scan callback, so the planner never built a Bitmap Heap Scan on a columnar table: GIN and BRIN indexes built but were never read, and btree conditions joined by `OR` or `AND` could not combine. The callbacks are now set for every major. A bitmap block is 291 row numbers; the scan settles a block's visibility at once with `PgColumnarRowsLive` and decodes live rows through the statement's fetch cache. BRIN is told the table's synthetic block count, the blocks of its row numbers, while it builds a bitmap, and through PG 17 the executor's prefetch of bitmap blocks is off for columnar tables.
+The twin of `test/bitmap_scan.sh`, with the same 52 check names (#2108, #2717). The access method set no bitmap-scan callback, so the planner never built a Bitmap Heap Scan on a columnar table: GIN and BRIN indexes built but were never read, and btree conditions joined by `OR` or `AND` could not combine. The callbacks are now set for every major. A bitmap block is 291 row numbers; the scan settles a block's visibility at once with `PgColumnarRowsLive` and decodes live rows through the statement's fetch cache. BRIN is told the table's synthetic block count, the blocks of its row numbers, while it builds a bitmap, and through PG 17 the executor's prefetch of bitmap blocks is off for columnar tables.
 
 Every answer is compared with a heap copy by md5, and each plan a comparison relies on is asserted first. The buffer arms count buffers, never time.
 
@@ -16965,6 +16965,8 @@ Removal proof, the same failing checks in both harnesses, each mutant a `make cl
 | `test_bitmap_last_block_plan` | the query for the last block, which holds rows only to 200,000 of its row numbers up to 200,207, is one lossy block returning 84 rows |
 | `test_bitmap_last_block_buffers` | it reads at most twice the buffers of a full block: a row number no row group holds skips to the next group's first row instead of a catalog read per row |
 | `test_bitmap_per_group_buffers` | 291 rows of one group read at most twice the buffers of one row of it; decoding per row instead of per group fails it |
+| `test_bitmap_emptied_buffers` | a BRIN query on a temporary table that used 3,000,000 row numbers before a commit emptied it reads at most twice the buffers of the same query on a new table. On main before #2717 about 20,000 against 10: two for each block without rows |
+| `test_bitmap_cursor_inside_an_insert` | a cursor that a function opens inside an `INSERT`, read 700 rows at a time while the `INSERT` goes on, finds every row from 1 to 4,099, the same as before #2717. 200 rows are missing when a gap between row groups is still trusted after a flush, and when the write buffer is not looked in |
 | `test_bitmap_no_crash` | no `terminated by signal` in the server log during the module |
 
 ## 383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults

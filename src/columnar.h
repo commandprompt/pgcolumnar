@@ -1186,6 +1186,15 @@ typedef struct PgColumnarGroupMarks
 	uint64		firstRowNumber;
 	uint64		rowCount;
 	List	   *marks;			/* DeleteVectorMetadata *, in cx */
+
+	/*
+	 * No row group holds a row in [gapFrom, gapBelow) of the storage (#2717), as
+	 * found when the registry of this transaction's writes was at gapVersion.
+	 */
+	uint64		gapStorageId;	/* 0: no gap is known */
+	uint64		gapFrom;
+	uint64		gapBelow;
+	uint64		gapVersion;
 } PgColumnarGroupMarks;
 
 extern bool PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber);
@@ -1195,6 +1204,8 @@ extern void PgColumnarDeadHorizonShmemRegister(void);
 extern void PgColumnarForgetGoneRows(Relation rel);
 extern bool PgColumnarRowKnownGone(Relation rel, uint64 rowNumber);
 extern bool PgColumnarRowGone(Relation rel, uint64 rowNumber, Snapshot horizon);
+extern bool PgColumnarRowsInGap(Relation rel, uint64 storageId, uint64 firstRow,
+								uint64 lastRow, const PgColumnarGroupMarks *memo);
 extern void PgColumnarRowsLive(Relation rel, Snapshot snapshot, uint64 storageId,
 							   const uint64 *rows, int nrows, bool *live,
 							   PgColumnarGroupMarks *memo);

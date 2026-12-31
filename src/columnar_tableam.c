@@ -1311,6 +1311,7 @@ pgcolumnar_scan_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 	/* a bitmap rescan starts again from a new bitmap (#2108) */
 	scan->bmHaveBlock = false;
 	scan->bmMarks.valid = false;
+	scan->bmMarks.gapStorageId = 0;
 #if PG_VERSION_NUM >= 180000
 	scan->bmDone = false;
 #endif
@@ -7155,8 +7156,17 @@ pgcolumnar_bitmap_begin_block(PgColumnarScanDesc scan, BlockNumber block,
 		}
 	}
 
-	PgColumnarRowsLive(rel, scan->rs_base.rs_snapshot, scan->bmStorageId,
-					   scan->bmRows, n, scan->bmLive, &scan->bmMarks);
+	/*
+	 * A block without rows costs nothing more (#2717). BRIN hands over every range
+	 * without a summary, and a table emptied in place many times has only such
+	 * blocks before its first row group.
+	 */
+	if (n > 0 && PgColumnarRowsInGap(rel, scan->bmStorageId, scan->bmRows[0],
+									 scan->bmRows[n - 1], &scan->bmMarks))
+		n = 0;
+	else
+		PgColumnarRowsLive(rel, scan->rs_base.rs_snapshot, scan->bmStorageId,
+						   scan->bmRows, n, scan->bmLive, &scan->bmMarks);
 	scan->bmCount = n;
 	scan->bmNext = 0;
 	scan->bmHaveBlock = true;

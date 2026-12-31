@@ -1380,7 +1380,8 @@ PgColumnarReadLogicalData(Relation rel, uint64 logicalOffset,
  *
  *		Past half of the row numbers they start again at 1, or a session that fills
  *		and empties such a table for long enough would run out of them. So the caches
- *		that forget a storage emptied in place still have to.
+ *		that forget a storage emptied in place still have to. And the fault of #2714
+ *		can still occur there, if dead rows with low numbers are still in sight.
  */
 void
 PgColumnarResetMetapage(Relation rel)

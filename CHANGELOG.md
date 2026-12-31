@@ -885,6 +885,10 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- A BRIN bitmap scan no longer reads the catalog for blocks without rows (#2717). A table
+  that is emptied in place many times, as with `ON COMMIT DELETE ROWS`, has many of them,
+  because its row numbers go on. With 300 million used, a query on 10,000 rows took 5.4 s
+  and now takes 0.2 s.
 - A loop that reads a columnar table by an index and writes in the same transaction no
   longer gets slower with every write (#2711). For each row that it read, the code looked
   through a list of every write of the transaction, to any table. A loop that read 80,000

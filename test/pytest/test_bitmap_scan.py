@@ -138,12 +138,49 @@ def _found(lines, pattern):
 
 def _top_buffers(lines):
     for line in lines:
-        m = re.search(r"Buffers: shared([^|]*)", line)
+        m = re.search(r"Buffers: shared((?:(?!, local )[^|])*)", line)
         if m:
             hit = re.search(r"hit=(\d+)", m.group(1))
             read = re.search(r"read=(\d+)", m.group(1))
             return (int(hit.group(1)) if hit else 0) + (int(read.group(1)) if read else 0)
     return None
+
+
+# A cursor opened inside the INSERT that writes the table, read a part at a time while the
+# INSERT goes on. The outer rows are visible to it, those too that are written later. The
+# first read is late, because the bitmap ends at the row numbers reserved then, and through
+# PG 16 there are fewer of them when the cursor opens.
+GC_F = """CREATE OR REPLACE FUNCTION gc_f(g int) RETURNS int VOLATILE LANGUAGE plpgsql AS $$
+DECLARE k refcursor := 'gck'; i int; a int[]; BEGIN
+IF g = 1500 THEN OPEN k FOR SELECT id FROM gc WHERE id > 0; END IF;
+IF g >= 3100 AND (g - 3100) % 200 = 0 THEN
+    FOR n IN 1..700 LOOP FETCH k INTO i; EXIT WHEN NOT FOUND; a := a || i; END LOOP; INSERT INTO gclog VALUES (a);
+END IF; RETURN g; END $$"""
+
+
+def _emptied(dsn, used):
+    """EXPLAIN ANALYZE's lines for a BRIN query on 10,000 rows of a table that was emptied in
+    place after `used` row numbers; no lines when the plan is not a bitmap scan."""
+    q = "SELECT count(*) FROM br WHERE id < 50"
+    try:
+        with psycopg.connect(dsn, autocommit=True, options=BM) as conn:
+            conn.execute("CREATE TEMP TABLE br (id int, v int) USING pgcolumnar ON COMMIT DELETE ROWS")
+            conn.execute("CREATE INDEX ON br USING brin (id)")
+            conn.execute("BEGIN")
+            conn.execute("INSERT INTO br VALUES (1, 1)")
+            if used:
+                conn.execute(f"SELECT pgcolumnar.reserve_row_numbers_test('br', {used})")
+            conn.execute("COMMIT")
+            conn.execute("BEGIN")
+            conn.execute("INSERT INTO br SELECT g, g FROM generate_series(1, 10000) g")
+            conn.execute(q)
+            lines = [r[0] for r in conn.execute(
+                f"EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) {q}").fetchall()]
+            conn.execute("ROLLBACK")
+    except psycopg.Error as exc:
+        print(f"-- emptied({used}): {_err(exc)}")
+        return []
+    return lines if any("Bitmap Heap Scan on br" in line for line in lines) else []
 
 
 def _both(dsn, options, template, col="bm", heap="bmh"):
@@ -375,6 +412,16 @@ def bmc(pgc_cluster):
         f"no: bitmap=[{b_block}] full=[{b_full}]"
     r["per group"] = "yes" if b_block is not None and b_row is not None and b_block <= 2 * b_row else \
         f"no: 291 rows=[{b_block}] one row=[{b_row}]"
+    # blocks without rows (#2717)
+    b_none, b_used = _top_buffers(_emptied(dsn, 0)), _top_buffers(_emptied(dsn, 3000000))
+    print(f"buffers: no row numbers used before={b_none}, 3,000,000 used={b_used}")
+    r["emptied"] = "yes" if b_none is not None and b_used is not None and b_used <= 2 * b_none else \
+        f"no: used=[{b_used}] none=[{b_none}]"
+    _run(dsn, ["DROP TABLE IF EXISTS gc, gclog", "CREATE TABLE gc (id int, v int) USING pgcolumnar",
+               "CREATE INDEX ON gc USING brin (id)", "CREATE TABLE gclog (ids int[])", GC_F])
+    r["gap cursor"] = _in_xact(dsn, [
+        "SET pgcolumnar.stripe_row_limit = 3000", "INSERT INTO gc SELECT g, gc_f(g) FROM generate_series(1, 9000) g",
+        "SELECT count(DISTINCT i) || ' of ' || count(i) || ' up to ' || max(i) FROM gclog, unnest(ids) i"], BM)
     after = _crashes(pgc_cluster)
     r["crashes"] = str(after - crashes_before) if isinstance(after, int) and isinstance(crashes_before, int) \
         else query_error(f"crash count unreadable: {after}")
@@ -630,6 +677,18 @@ def test_bitmap_last_block_buffers(bmc, expect):
 def test_bitmap_per_group_buffers(bmc, expect):
     expect.text(bmc["per group"], "yes",
                 "291 rows of one row group read at most twice the buffers one row of it reads")
+
+
+def test_bitmap_emptied_buffers(bmc, expect):
+    expect.text(bmc["emptied"], "yes",
+                "a BRIN scan of a table emptied in place after 3,000,000 row numbers reads at most twice the buffers "
+                "of a table that used none")
+
+
+def test_bitmap_cursor_inside_an_insert(bmc, expect):
+    expect.text(bmc["gap cursor"], "4099 of 4099 up to 4099",
+                "a bitmap cursor that a function opens inside an INSERT still finds the rows that the INSERT writes "
+                "behind those it has read")
 
 
 def test_bitmap_no_crash(bmc, expect):
