@@ -2047,6 +2047,9 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- Single `INSERT ... ON CONFLICT DO UPDATE` statements for the same rows no longer deadlock
+  with each other, or with an `UPDATE` of those rows (#2736). Now and then one of them failed
+  with `40P01`. No update was lost.
 - `INSERT ... ON CONFLICT` no longer fails with `XX001`, "row group has no column chunks",
   when a `compact_rewrite` of the table commits at the same moment (#2718). The table was
   never damaged.

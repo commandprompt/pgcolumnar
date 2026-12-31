@@ -3424,4 +3424,4 @@ guard_tests 982
 # #2727, jdatcmd: 12072 + 2 (test_unique_conc.py: a conflicting row rolls back before the exclusion check reads it) = 12074.
 # #2719, OffgridwithJD, restated onto 2ee3a724: 12074 + 3 (test_rc_follow.py: a row lock reads the row under the snapshot that found it live, with its heap control and premise) = 12077.
 # #2721 review, OffgridwithJD: 12077 + 1 (test_unique_conc.py: compact_rewrite without a map beside a check) = 12078.
-cluster_tests 12078
+cluster_tests 12081

@@ -838,6 +838,11 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 	 * serialization_failure on a committed conflict. Collect the row numbers from
 	 * the sorted chunks first, so the batch is ordered the same way for every
 	 * transaction, exactly like the chunk-group locks above.
+	 *
+	 * Not the rows of a group that this transaction wrote, for the reason above:
+	 * no one else can write them. Their buckets are shared with other rows, so to
+	 * hold one could close a cycle: a withdrawn ON CONFLICT row's bucket was held
+	 * while the statement went on to wait for the existing row (#2736).
 	 */
 	{
 		uint64		nrows = 0;
@@ -849,7 +854,8 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		{
 			DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(cc);
 
-			nrows += pg_popcount(chunk->mask, (int) chunk->maskLen);
+			if (!chunk->own)
+				nrows += pg_popcount(chunk->mask, (int) chunk->maskLen);
 		}
 		if (nrows > 0)
 		{
@@ -859,6 +865,8 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 				DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(cc);
 				uint64		bit;
 
+				if (chunk->own)
+					continue;
 				for (bit = dv_next_marked(chunk->mask, chunk->maskLen, 0);
 					 bit != PG_UINT64_MAX;
 					 bit = dv_next_marked(chunk->mask, chunk->maskLen, bit + 1))

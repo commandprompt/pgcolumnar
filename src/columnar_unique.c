@@ -474,6 +474,21 @@ pgcolumnar_hash_finalize(uint64 h)
 static uint64 uniqueLockGranted = 0;
 static LocalTransactionId uniqueLockLxid = InvalidLocalTransactionId;
 
+/*
+ * THE BUCKETS OF ONE ATTEMPT (#2736). INSERT ... ON CONFLICT inserts a row that
+ * looked free, and withdraws it when the arbiter index then reports a conflict.
+ * uniqueTaken holds the buckets the last PgColumnarLockUniqueKeys call took and the
+ * transaction did not hold before. uniqueCalls counts those calls, so an attempt can
+ * tell that user code (an index expression, a type's comparison) locked other keys
+ * since: such a key may rely on a bucket of the attempt, so all of them stay held.
+ */
+static LOCKTAG *uniqueTaken = NULL;
+static int	uniqueTakenN = 0;
+static int	uniqueTakenCap = 0;
+static uint64 uniqueCalls = 0;
+static uint64 uniqueAttemptCall = 0;	/* the call the open attempt makes; 0: none */
+static uint64 uniqueAttemptRow = 0;
+
 #if PG_VERSION_NUM >= 170000
 #define PGC_UNIQUE_MY_LXID (MyProc->vxid.lxid)
 #else
@@ -622,6 +637,21 @@ pgcolumnar_unique_lock_hold(void)
 }
 
 static void
+unique_lock_note_taken(const LOCKTAG *tag)
+{
+	if (uniqueTakenN == uniqueTakenCap)
+	{
+		int			cap = uniqueTakenCap == 0 ? 8 : uniqueTakenCap * 2;
+
+		uniqueTaken = uniqueTaken == NULL
+			? MemoryContextAlloc(TopMemoryContext, sizeof(LOCKTAG) * cap)
+			: repalloc(uniqueTaken, sizeof(LOCKTAG) * cap);
+		uniqueTakenCap = cap;
+	}
+	uniqueTaken[uniqueTakenN++] = *tag;
+}
+
+static void
 pgcolumnar_acquire_key_lock(Oid indexOid, uint32 bucket)
 {
 	LOCKTAG		tag;
@@ -651,6 +681,7 @@ pgcolumnar_acquire_key_lock(Oid indexOid, uint32 bucket)
 			{
 				LockRelease(&indexTag, RowShareLock, false);
 				(*unique_lock_granted())++;
+				unique_lock_note_taken(&tag);
 				return;
 			}
 
@@ -826,6 +857,8 @@ PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot)
 	uint32		numBuckets;
 	int			i;
 
+	uniqueCalls++;
+	uniqueTakenN = 0;
 	if (!pgcolumnar_enable_unique_lock)
 		return;
 
@@ -861,6 +894,53 @@ PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot)
 		pgcolumnar_unique_release();
 	}
 	PG_END_TRY();
+}
+
+/*
+ * PgColumnarUniqueAttemptStart, PgColumnarUniqueAttemptRow
+ *		Around the insert of a row that ON CONFLICT may withdraw: the insert's own
+ *		PgColumnarLockUniqueKeys call is the next one.
+ */
+void
+PgColumnarUniqueAttemptStart(void)
+{
+	uniqueAttemptCall = uniqueCalls + 1;
+	uniqueAttemptRow = 0;
+}
+
+void
+PgColumnarUniqueAttemptRow(uint64 rowNumber)
+{
+	uniqueAttemptRow = rowNumber;
+}
+
+/*
+ * PgColumnarUniqueAttemptWithdraw
+ *		The attempt's row was withdrawn: give back the buckets it took (#2736).
+ *
+ *		The bucket keeps others from the key while this transaction's row is out
+ *		of their sight. The withdrawn row is dead whichever way the transaction
+ *		ends, so it needs no such cover. Kept, the bucket closed a cycle: ON
+ *		CONFLICT DO UPDATE goes on to lock the existing row, whose holder needs
+ *		the bucket for the row's next version.
+ *
+ *		Past the budget the attempt took no bucket but the index's lock, which
+ *		can cover other keys too. That one stays held.
+ */
+void
+PgColumnarUniqueAttemptWithdraw(uint64 rowNumber)
+{
+	bool		mine = (uniqueAttemptCall == uniqueCalls &&
+						uniqueAttemptRow == rowNumber);
+
+	uniqueAttemptCall = 0;
+	if (!mine)
+		return;
+	while (uniqueTakenN > 0)
+	{
+		LockRelease(&uniqueTaken[--uniqueTakenN], ExclusiveLock, false);
+		(*unique_lock_granted())--;
+	}
 }
 
 /*

@@ -691,3 +691,99 @@ def test_without_a_map_a_moved_row_stays_live(race, expect):
                 "premise: 24 compact_rewrite moves a live row without a map while T2's exclusion check has yet to read its delete marks")
     expect.text(f"{_refused(err, '23P01', 's_nm_x')}|{race.one('SELECT count(*) FROM s_nm WHERE lower(k) = 7')}", "yes|1",
                 "24 an exclusion constraint still refuses an overlapping row when compact_rewrite moves the live one and there is no map")
+
+
+def test_a_withdrawn_upsert_gives_the_keys_lock_back(race, expect):
+    """#2736: T2's upsert misses the live row, because an UPDATE replaces it between the index
+    entry and the row, so T2 tries its insert and takes the key's lock. T1 then updates the row
+    and needs that lock for the new version. T2's insert meets the conflict and is withdrawn,
+    and T2 goes to lock the row that T1 holds. T2 kept the key's lock: each waited for the other."""
+    race.watch.execute("CREATE TABLE s_up (k int, n int, CONSTRAINT s_up_u UNIQUE (k)) USING pgcolumnar")
+    race.watch.execute("INSERT INTO s_up VALUES (1, 0)")
+    race.run(race.s2, "SET pgcolumnar.row_lock_hold_ms = 1500")
+    race.run(race.s2, "SET pgcolumnar.row_lock_count_hold = 'entry'")
+    race.run(race.s2, "SET pgcolumnar.unique_lock_hold_ms = 1500")
+    race.s2.start("INSERT INTO s_up VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET n = s_up.n + 1")
+    seen = _held(race)
+    race.watch.execute("UPDATE s_up SET n = 1 WHERE k = 1")
+    locked = "no"
+    for _ in range(200):
+        if race.one("SELECT count(*) FROM pg_locks WHERE pid = %d AND locktype = 'advisory' AND objsubid = 103 AND granted"
+                    % race.s2.conn.info.backend_pid):
+            locked = "yes"
+            break
+        time.sleep(0.05)
+    race.s1.start("UPDATE s_up SET n = n + 1 WHERE k = 1")
+    errs = [race.finish(race.s1), race.finish(race.s2)]
+    expect.text(f"{seen},{locked}", "yes,yes",
+                "premise: 25 T2's upsert takes the key's lock for its insert although the row is there")
+    expect.text(",".join(e.sqlstate for e in errs if e) or race.one("SELECT count(*) || ':' || max(n) FROM s_up"), "1:3",
+                "25 an upsert whose insert is withdrawn does not deadlock with an UPDATE of the same row")
+
+
+def _withdrawn(race, t, insert):
+    """T2 opens a transaction whose ON CONFLICT DO NOTHING misses the live row of t, because an
+    UPDATE replaces it between the index entry and the row. T2's insert is then withdrawn.
+    -> whether T2 was paused at the index entry"""
+    race.run(race.s2, "SET pgcolumnar.row_lock_hold_ms = 1500")
+    race.run(race.s2, "SET pgcolumnar.row_lock_count_hold = 'entry'")
+    race.run(race.s2, "BEGIN")
+    race.s2.start(insert)
+    seen = _held(race)
+    race.watch.execute(f"UPDATE {t} SET n = 5 WHERE k = 1")
+    race.finish(race.s2)
+    return seen
+
+
+def _advisory(race, cls, more=""):
+    return race.one("SELECT count(*) FROM pg_locks WHERE pid = %d AND locktype = 'advisory' AND objsubid = %d AND granted %s"
+                    % (race.s2.conn.info.backend_pid, cls, more))
+
+
+def test_a_withdrawn_insert_leaves_no_lock_and_no_wait(race, expect):
+    """#2736: the withdrawn row is dead whichever way T2 ends. So T2 holds neither the key's
+    lock (class 103) nor the row's own (class 104), and nobody waits for the row."""
+    race.watch.execute("CREATE TABLE s_wd (k int, n int, CONSTRAINT s_wd_u UNIQUE (k)) USING pgcolumnar")
+    race.watch.execute("INSERT INTO s_wd VALUES (1, 0)")
+    seen = _withdrawn(race, "s_wd", "INSERT INTO s_wd VALUES (1, 1) ON CONFLICT DO NOTHING")
+    xid = race.one("SELECT count(*) FROM pg_stat_activity WHERE pid = %d AND backend_xid IS NOT NULL"
+                   % race.s2.conn.info.backend_pid)
+    rows = "SELECT string_agg(n::text, ',') FROM s_wd"
+    expect.text(f"{seen},{xid},{race.one(rows)}", "yes,1,5",
+                "premise: 26 T2's insert was withdrawn: its transaction has an id, and only the updated row is there")
+    expect.text(f"{_advisory(race, 103)}|{_advisory(race, 104)}", "0|0",
+                "26 a transaction holds no key lock and no row lock for an insert that ON CONFLICT withdrew")
+    race.watch.execute("DELETE FROM s_wd WHERE k = 1")
+    race.watch.execute("SET statement_timeout = '5s'")
+    try:
+        race.watch.execute("INSERT INTO s_wd VALUES (1, 9)")
+    except psycopg.errors.QueryCanceled:
+        pass    # the row count below is the check
+    race.watch.execute("RESET statement_timeout")
+    expect.text(race.one(rows) or "none", "9",
+                "26 another session inserts the key without waiting for the transaction whose insert was withdrawn")
+    race.run(race.s2, "ROLLBACK")
+
+
+def test_a_withdrawn_insert_keeps_the_locks_of_nested_rows(race, expect):
+    """#2736: an index expression can insert rows into another table while the attempt runs.
+    Those rows stay, so the locks of their keys must stay when the attempt is withdrawn."""
+    w = race.watch
+    w.execute("CREATE TABLE s_log (id int, CONSTRAINT s_log_u UNIQUE (id)) USING pgcolumnar")
+    w.execute("CREATE SEQUENCE s_seq")
+    w.execute("CREATE FUNCTION nx_w(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $f$BEGIN "
+              "IF current_setting('nx.go', true) = '1' THEN INSERT INTO s_log VALUES (nextval('s_seq')); END IF; "
+              "RETURN x; END$f$")
+    w.execute("CREATE FUNCTION nx_i(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$BEGIN RETURN nx_w(x); END$f$")
+    w.execute("CREATE TABLE s_nx (k int, n int) USING pgcolumnar")
+    w.execute("CREATE UNIQUE INDEX s_nx_u ON s_nx (nx_i(k))")
+    w.execute("INSERT INTO s_nx VALUES (1, 0)")
+    race.run(race.s2, "SET nx.go = '1'")
+    seen = _withdrawn(race, "s_nx", "INSERT INTO s_nx VALUES (1, 1) ON CONFLICT DO NOTHING")
+    locks = _advisory(race, 103, "AND classid = 's_log_u'::regclass")
+    race.run(race.s2, "COMMIT")
+    rows = race.one("SELECT count(*) FROM s_log")
+    left = race.one("SELECT string_agg(n::text, ',') FROM s_nx")
+    expect.text(f"{seen},{'yes' if rows > 1 else rows},{left}", "yes,yes,5",
+                "premise: 27 the index expression inserted rows of its own while T2's insert was tried and withdrawn")
+    expect.num(locks, rows, "27 a withdrawn insert gives back no key lock of the rows that its index expression inserted")

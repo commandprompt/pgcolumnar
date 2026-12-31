@@ -3134,6 +3134,21 @@ follow:
 		pgcolumnar_slot_note_buffered(slot, rel, rowNumber);
 	}
 	else if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY &&
+			 TransactionIdIsValid(snapshot->xmin) &&
+			 snapshot->xmin == snapshot->xmax)
+	{
+		/*
+		 * One open (sub)transaction both inserted the row and marked it, so the
+		 * row is gone whichever way that one ends, and a unique check has nobody
+		 * to wait for (#2736). ON CONFLICT withdraws a row this way. The ids must
+		 * be equal: a mark that a later subtransaction made can roll back alone.
+		 * This is asked here and not in the reader, because a row locker that
+		 * follows an open transaction's versions does have to wait for it.
+		 */
+		snapshot->xmin = snapshot->xmax = InvalidTransactionId;
+		return false;
+	}
+	else if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY &&
 			 (TransactionIdIsValid(snapshot->xmin) ||
 			  TransactionIdIsValid(snapshot->xmax)) &&
 			 PgColumnarRowIsLive(rel, SnapshotAny, rowNumber))
@@ -3812,8 +3827,9 @@ pgcolumnar_index_delete_tuples(Relation rel, TM_IndexDeleteOp *delstate)
  * with the mark. So no other session can ever see it, and this one never does
  * either, since the executor does not return a withdrawn row.
  *
- * DO UPDATE is still refused, and not here: a conflict sends the executor to
- * lock the existing row, and row locking is unsupported (0A000).
+ * After a withdrawal DO UPDATE goes on to lock the existing row (#2095). So the
+ * withdrawn row must hold no lock that the existing row's writer can need, and
+ * nobody must wait for it: see pgcolumnar_tuple_complete_speculative (#2736).
  */
 static void
 pgcolumnar_tuple_insert_speculative(Relation rel, TupleTableSlot *slot,
@@ -3821,7 +3837,9 @@ pgcolumnar_tuple_insert_speculative(Relation rel, TupleTableSlot *slot,
 								  struct BulkInsertStateData *bistate,
 								  uint32 specToken)
 {
+	PgColumnarUniqueAttemptStart();
 	pgcolumnar_tuple_insert(rel, slot, cid, options, bistate);
+	PgColumnarUniqueAttemptRow(PgColumnarItemPointerToRowNumber(&slot->tts_tid));
 }
 
 static void
@@ -3839,6 +3857,14 @@ pgcolumnar_tuple_complete_speculative(Relation rel, TupleTableSlot *slot,
 	PgColumnarFlushWriteStateForRelation(RelationGetRelid(rel));
 	PgColumnarMarkRowDeleted(rel, PgColumnarItemPointerToRowNumber(&slot->tts_tid),
 							 GetCurrentCommandId(false), PGCOLUMNAR_ROW_MARK_DELETE);
+
+	/*
+	 * Give the key's buckets back (#2736). The mark goes to the catalog first:
+	 * another session's check finds the row's index entry, and without the mark
+	 * it would wait for this transaction to end.
+	 */
+	PgColumnarFlushDeleteVectorForRelation(rel);
+	PgColumnarUniqueAttemptWithdraw(PgColumnarItemPointerToRowNumber(&slot->tts_tid));
 }
 
 /*
