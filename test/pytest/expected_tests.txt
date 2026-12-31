@@ -3413,4 +3413,5 @@ guard_tests 982
 # #2705, OffgridwithJD: 12036 + 2 (test_autovacuum.py: a pass that does nothing, and row groups with every row deleted) = 12038.
 # #2700 review, OffgridwithJD: 12038 + 1 (test_hash_fn_query.py: a failed flush keeps no memory) = 12039.
 # #2707 review, OffgridwithJD: 12039 + 2 (test_autovacuum_yield.py: a cancelled first step ends the work on the table) = 12041.
-cluster_tests 12041
+# #2711, OffgridwithJD: 12041 + 6 (test_update_group_scaling.py: own rows are found by a search, in two loops, out of order and after TRUNCATE) = 12047.
+cluster_tests 12047

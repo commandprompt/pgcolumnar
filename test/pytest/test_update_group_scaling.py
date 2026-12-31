@@ -346,6 +346,92 @@ def _own_mark_steps(dsn, n, rows=1):
     return sum(map(int, got)) if len(got) == n else f"{len(got)} lines"
 
 
+def _loop_steps(dsn, n, own=False):
+    """-> the lookup steps of a loop that reads n rows by index and writes each to another
+    table. For each row that it reads, it asks whether a later command of this transaction
+    wrote it. That was a walk over an entry for each write, to any table (#2711). With
+    `own`, the transaction itself wrote the n rows first, one by one."""
+    said = []
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("DROP TABLE IF EXISTS ugs_from, ugs_to")
+        conn.execute("CREATE TABLE ugs_from (id int PRIMARY KEY, v int) USING pgcolumnar")
+        conn.execute("CREATE TABLE ugs_to (id int, v int) USING pgcolumnar")
+        if not own:
+            conn.execute(f"INSERT INTO ugs_from SELECT g, 0 FROM generate_series(1, {n}) g")
+    first = f"FOR i IN 1..{n} LOOP INSERT INTO ugs_from VALUES (i, 0); END LOOP;" if own else ""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.add_notice_handler(lambda d: said.append(d.message_primary or ""))
+        for guc in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            conn.execute(f"SET {guc} = off")
+        conn.execute("SET client_min_messages = debug2")
+        conn.execute(f"""DO $$ DECLARE r record; n int := 0; BEGIN {first}
+            FOR r IN SELECT id, v FROM ugs_from WHERE id <= {n} ORDER BY id LOOP
+                INSERT INTO ugs_to VALUES (r.id, r.v); n := n + 1; END LOOP;
+            DELETE FROM ugs_from WHERE id = 1; RAISE NOTICE 'rows %', n; END $$""")
+        conn.execute("SET client_min_messages = notice")
+        conn.execute("DROP TABLE ugs_from, ugs_to")
+    got = re.findall(r"delete marks in 1 row groups, (\d+) lookup steps", "\n".join(said))
+    return int(got[0]) if len(got) == 1 and f"rows {n}" in said else f"{len(got)} lines"
+
+
+def _row_runs(dsn, am):
+    """-> "rows/sum" that three cursors see by the index and three by a scan, or the error. The
+    rows of one write are found by their row numbers (#2711). An INSERT whose function writes
+    the same table in a block takes its numbers first, and is written out last."""
+    t = f"ugs_rr_{am}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 50) g")
+        conn.execute(f"""CREATE FUNCTION {t}(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN
+            BEGIN INSERT INTO {t} VALUES (1000 + i, 0); EXCEPTION WHEN unique_violation THEN NULL; END;
+            BEGIN INSERT INTO {t} VALUES (2000 + i, 0); RAISE division_by_zero;
+                EXCEPTION WHEN division_by_zero THEN NULL; END;
+            RETURN i; END $$""")
+        got = []
+        try:
+            with conn.transaction():
+                for k in (1, 2, 3):
+                    for guc, v in (("enable_seqscan", "off"), ("enable_bitmapscan", "off"), ("enable_indexscan", "on"),
+                                   ("pgcolumnar.enable_custom_scan", "off")):
+                        conn.execute(f"SET LOCAL {guc} = {v}")
+                    conn.execute(f"DECLARE i{k} CURSOR FOR SELECT id, v FROM {t} WHERE id > 0 ORDER BY id")
+                    for guc, v in (("enable_seqscan", "on"), ("enable_indexscan", "off"),
+                                   ("pgcolumnar.enable_custom_scan", "on")):
+                        conn.execute(f"SET LOCAL {guc} = {v}")
+                    conn.execute(f"DECLARE s{k} CURSOR FOR SELECT id, v FROM {t}")
+                    conn.execute(f"INSERT INTO {t} SELECT {t}(100 * {k} + g) + 5000, 0 "
+                                 f"FROM generate_series(1, 5 * {k}) g")
+                for c in ("i1", "i2", "i3", "s1", "s2", "s3"):
+                    ids = [r[0] for r in conn.execute(f"FETCH ALL FROM {c}").fetchall()]
+                    got.append(f"{len(ids)}/{sum(ids)}")
+        except psycopg.Error as e:
+            return f"{e.sqlstate} {e}"
+        conn.execute(f"DROP TABLE {t}")
+        conn.execute(f"DROP FUNCTION {t}(int)")
+    return " ".join(got)
+
+
+def _run_reuse(dsn, am):
+    """-> the rows that a cursor sees, opened after a TRUNCATE and before an INSERT, and those
+    that are there, or the error. The table is new in its transaction, so TRUNCATE empties it
+    in place: its storage stays, and its row numbers start again."""
+    t = f"ugs_ru_{am}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        try:
+            with conn.transaction(force_rollback=True):
+                conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+                conn.execute(f"DO $$ BEGIN FOR i IN 1..10 LOOP INSERT INTO {t} VALUES (i, 0); END LOOP; END $$")
+                conn.execute(f"TRUNCATE {t}")
+                for guc in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+                    conn.execute(f"SET LOCAL {guc} = off")
+                conn.execute(f"DECLARE c CURSOR FOR SELECT id FROM {t} WHERE id > 0 ORDER BY id")
+                conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 10) g")
+                seen = len(conn.execute("FETCH ALL FROM c").fetchall())
+                return f"{seen}/{conn.execute(f'SELECT count(*) FROM {t}').fetchone()[0]}"
+        except psycopg.Error as e:
+            return f"{e.sqlstate} {e}"
+
+
 def _index_cursor(dsn, am):
     """A DELETE of 100 rows and one of a single row are remembered in different ways. An
     index fetch by a cursor that is older than both must still find their rows. The next
@@ -632,6 +718,10 @@ def ugs(pgc_cluster):
     r["two parts"] = {am: _two_parts(dsn, am) for am in ("heap", "pgcolumnar")}
     r["one row 200"], r["one row 800"] = _own_mark_steps(dsn, 200), _own_mark_steps(dsn, 800)
     r["large 40"], r["large 160"] = _own_mark_steps(dsn, 40, 100), _own_mark_steps(dsn, 160, 100)
+    r["loop"] = [_loop_steps(dsn, n) for n in (400, 1600)]
+    r["loop own"] = [_loop_steps(dsn, n, own=True) for n in (400, 1600)]
+    r["run reuse"] = {am: _run_reuse(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["row runs"] = {am: _row_runs(dsn, am) for am in ("heap", "pgcolumnar")}
     r["index cursor"] = {am: _index_cursor(dsn, am) for am in ("heap", "pgcolumnar")}
     r["wide"] = {am: _wide_deletes(dsn, am) for am in ("heap", "pgcolumnar")}
     r["own function"] = {am: _own_function(dsn, am) for am in ("heap", "pgcolumnar")}
@@ -809,6 +899,46 @@ def test_large_deletes_in_one_transaction(ugs, expect):
     print(f"-- 40 DELETEs of 100 rows in one transaction take {few} lookup steps, 160 take {many}")
     expect.text(_ratio(many, few, BOUND), "within",
                 "160 DELETEs of 100 rows in one transaction look for their own earlier marks in steps proportional to their number")
+
+
+def test_a_loop_that_writes_to_another_table(ugs, expect):
+    few, many = ugs["loop"]
+    print(f"-- a loop that reads 400 rows by index and writes them to another table takes {few} lookup steps, 1600 rows {many}")
+    expect.text(_ratio(many, few, BOUND), "within",
+                "a loop that reads 1600 rows by index and writes each to another table "
+                "looks for its own writes in steps proportional to the rows")
+
+
+def test_a_loop_over_rows_of_its_own_transaction(ugs, expect):
+    few, many = ugs["loop own"]
+    print(f"-- a loop that reads 400 rows that its transaction wrote one by one takes {few} lookup steps, 1600 rows {many}")
+    expect.text(_ratio(many, few, BOUND), "within",
+                "a loop that reads by index 1600 rows that its transaction wrote one by"
+                " one, and writes each to another table, looks for them in steps proportional to the rows")
+
+
+def test_cursors_between_writes_out_of_order_heap(ugs, expect):
+    expect.text(ugs["row runs"]["heap"], "50/1275 60/32305 80/96415 50/1275 60/32305 80/96415",
+                "heap control: cursors opened between INSERTs whose function writes the"
+                " same table in blocks see their rows by the index and by a scan")
+
+
+def test_cursors_between_writes_out_of_order(ugs, expect):
+    expect.text(ugs["row runs"]["pgcolumnar"], "50/1275 60/32305 80/96415 50/1275 60/32305 80/96415",
+                "cursors opened between INSERTs whose function writes the same table in"
+                " blocks see their rows by the index and by a scan")
+
+
+def test_cursor_after_truncate_in_place_heap(ugs, expect):
+    expect.text(ugs["run reuse"]["heap"], "0/10",
+                "heap control: a cursor opened after TRUNCATE emptied a new table in pl"
+                "ace, and before an INSERT, sees no row")
+
+
+def test_cursor_after_truncate_in_place(ugs, expect):
+    expect.text(ugs["run reuse"]["pgcolumnar"], "0/10",
+                "a cursor opened after TRUNCATE emptied a new table in place, and befor"
+                "e an INSERT, sees no row")
 
 
 def test_index_cursor_older_than_the_deletes_heap(ugs, expect):
