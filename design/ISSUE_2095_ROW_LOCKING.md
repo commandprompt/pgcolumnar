@@ -317,6 +317,13 @@ decides the result as on heap:
 - a committed updater: `TM_Updated` or `TM_Deleted`, by the kind;
 - an aborted one: the row is live.
 
+Since #2712 a locker first tests the row group's lock (class 101), without
+waiting. A flush holds that lock from before its first mark to the end of its
+transaction, and an online rewrite holds it before it retires the group. So when
+no transaction holds it, no open transaction has a flushed mark there. The locker
+then skips the catalog read. `pgcolumnar.expire` retires live rows without that lock.
+It holds the group's pin to its commit, so a locker must take its pin first.
+
 ## 6. Locks that follow the row to its new version (K1, K1′)
 
 A columnar UPDATE writes the new version under a new row number, and tags are

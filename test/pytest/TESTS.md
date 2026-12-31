@@ -16819,7 +16819,7 @@ An `UPDATE` racing a rewrite that is still open (#2446), measured on PG 15, 16, 
 | `test_wrap_cluster_wrote_in_epoch_zero` | premise: the wraparound cluster wrote the table in epoch 0, just below 2^32 |
 | `test_wrap_cluster_reached_epoch_one` | premise: the wraparound cluster is in epoch 1 and still reads the table |
 | `test_do_nothing_skips_across_the_wraparound` | across the xid wraparound, DO NOTHING on a row moved from an epoch-0 group skips |
-| `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3) |
+| `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (3 scans since #2712, 4 before) |
 | `test_compact_rewrite_moved_row_seven` | premise (#2441): compact_rewrite moved row 7 of the unique-indexed table to a new row number |
 | `test_update_of_a_moved_row_with_a_unique_index_fails_40001[READ COMMITTED]` | READ COMMITTED: an UPDATE of a row a concurrent compact_rewrite moved updates the moved row, as on heap, on a table with a unique index (#2425 M) |
 | `test_update_of_a_moved_row_with_a_unique_index_fails_40001[REPEATABLE READ]` | REPEATABLE READ: it fails with 40001, not 23505 |
@@ -20029,7 +20029,7 @@ Ledger: 25 rows, all on 15;16;17;18;19, 15 dated 2026-12-15 and 10 `never`. The 
 
 ## 449. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit
 
-The twin of `test/on_commit_delete_rows.sh`, with the same 34 check names (#2496, #2714). Core empties such a table in `PreCommit_on_commit_actions`, by `heap_truncate`, which calls our nontransactional truncate. Our `XACT_EVENT_PRE_COMMIT` callback runs just before it. The extent pre-commit there deletes and re-inserts `column_extent` rows, with no `CommandCounterIncrement` after them. The truncate's scan still saw the rows deleted in the current command, and deleting them again failed with XX000 `tuple already updated by self`. Every COMMIT after a write failed and rolled back the transaction's other writes.
+The twin of `test/on_commit_delete_rows.sh`, with the same 36 check names (#2496, #2712, #2714). Core empties such a table in `PreCommit_on_commit_actions`, by `heap_truncate`, which calls our nontransactional truncate. Our `XACT_EVENT_PRE_COMMIT` callback runs just before it. The extent pre-commit there deletes and re-inserts `column_extent` rows, with no `CommandCounterIncrement` after them. The truncate's scan still saw the rows deleted in the current command, and deleting them again failed with XX000 `tuple already updated by self`. Every COMMIT after a write failed and rolled back the transaction's other writes.
 
 The fix is a `CommandCounterIncrement` at the top of `pgcolumnar_relation_nontransactional_truncate`, which covers every pre-commit writer at once. With it, the table's indexes are rebuilt empty at pre-commit, where no snapshot is active. The serial index build read under the unregistered transaction snapshot, and a PG 18 assert build trapped in a catalog scan. It now registers the snapshot, as heap's build does.
 
@@ -20074,13 +20074,15 @@ Arms in five other suites defend what a truncate must forget, and they relied on
 | `PgColumnarForgetGoneRows` in the truncate | 1 | 0 | the same 1 |
 | `PgColumnarFetchCacheInvalidate` in `PgColumnarDeleteMetadata` | 2 | 0 | the same 2 |
 
+#2712 added one arm, an upsert after a second TRUNCATE, and its heap control. It is red (XX001) when #2712 is there and the numbers start again at 1: an upsert then reads the row that it met under `SnapshotAny` too.
+
 One of those six arms has a premise that the numbers are the same again. It failed with the fix until the arm moved past half. The arm of `update_group_scaling` came later. It is red past half when the discard leaves the runs of the storage in the hash.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_on_commit_arm_matches_heap` | one case per arm, twelve in all: the heap twin and the columnar table both read the stated rows with the stated errors (none) |
+| `test_on_commit_arm_matches_heap` | one case per arm, thirteen in all: the heap twin and the columnar table both read the stated rows with the stated errors (none) |
 | `test_catalog_rows_exist_inside_each_transaction` | premise: inside each of three transactions the table has rows in the pgcolumnar catalogs, so the count can see them |
 | `test_no_catalog_rows_left_after_each_commit` | after each of three commits the table has no pgcolumnar catalog rows left, and no statement failed |
 | `test_no_catalog_rows_leak_into_the_database` | the database holds no more pgcolumnar catalog rows after the three commits than before |
@@ -20532,7 +20534,7 @@ Step 6 G4 (#2095), PG 18 and later: a remote UPDATE of a row the subscriber chan
 
 ## 458. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock
 
-The twin of `test/row_lock_count.sh`, with the same 22 check names (#2095 step 4d and its review, and #2597). A writer of a table that no transaction holds a row lock on skips the tag test, the wait for carried holders and the capture. It still writes its forward pointer and its `row_forward` rows. The count must never read 0 while a holder exists, and these arms pin each way it could. It runs on a private cluster with `pgcolumnar.row_lock_count_entries = 4` and prepared transactions, and restarts the server once.
+The twin of `test/row_lock_count.sh`, with the same 24 check names (#2095 step 4d and its review, #2597 and #2712). A writer of a table that no transaction holds a row lock on skips the tag test, the wait for carried holders and the capture. It still writes its forward pointer and its `row_forward` rows. The count must never read 0 while a holder exists, and these arms pin each way it could. It runs on a private cluster with `pgcolumnar.row_lock_count_entries = 4` and prepared transactions, and restarts the server once.
 
 The fast-path arms read `fast_writes` from `pgcolumnar.row_lock_holder_usage()` around one statement. A writer of an unlocked table writes every row on the fast path. While a FOR KEY SHARE is held on another row it writes none, and once that ends, every row again. A second UPDATE in the same transaction is fast too, because writers never raise the count. Two writers of one table cannot both be open: the delete vector's lock serializes them, on main too. The parity arm is OffgridwithJD's E1. A FOR KEY SHARE of a row an open transaction updated without changing its key neither waits nor fails, as on heap. Once the writer commits, a DELETE of the row waits for the locker, because the lock reached the new version.
 
@@ -20572,6 +20574,18 @@ Six more break results, not cost, and the older arms catch five. PLACELEAK does 
 
 NOROWS first survived, because the parity arm stopped once the locker returned. It now checks that a DELETE waits once the writer commits. OffgridwithJD's review found two more survivors. NOREREAD survived because the pointer arm's table had a primary key. The UPDATE then paused in step 4's serialize, before it published, and never reached the window. The arm now uses a table with no index. A premise checks that the writer wrote its row on the fast path before the locker starts. EARLYDECCOMMIT survived because no arm released a savepoint. The review also found that prepared lockers with no writer between them filled the slots, and a count stayed raised until a restart. PREPARE now sweeps the ended slots when it finds none free. LISTSUBCTX is red on the cassert build, which overwrites freed memory. PREPINPROGRESS, from the design, changes only how long the LWLock is held, so no arm can see it.
 
+The #2712 arms count catalog scans with `pg_stat_get_xact_numscans()`. On main's source, PG 18, the row lock made 4,009 and the conflict check 8,000. Mutants on the PG 18 cassert build, the same number of red checks in both harnesses:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| NOLOCKFAST | a row lock reads the catalog for every row | the row lock arm |
+| DECODEDIRTY | the decode settles the row again under the dirty snapshot | the conflict arm |
+| ALWAYSFREE | a row lock never reads the catalog | 1 here, 9 in `row_locking_conc`, 32 in `row_lock_pin`, 26 in `rc_follow`, 31 in `row_locking` |
+| NOBUSY | every group's lock counts as free | the same as ALWAYSFREE |
+| LOCKERNOPIN | a row lock takes no pin on the row's group | 24 in `row_lock_pin.sh`, with the open `expire` arm |
+
+LOCKERNOPIN is counted in the shell only. In pytest a statement of another arm times out, and the shared fixture fails. The open `expire` arm, run alone there, gives the shell's value.
+
 ### Every test
 
 | test | what it holds |
@@ -20595,13 +20609,15 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 | `test_marks_lie_under_many_locks` | the marks of 1000 rows lie under more than 100 locks (#2597) |
 | `test_a_delete_seldom_changes_the_shared_counters` | a DELETE of 2000 rows changes the shared counters fewer than 100 times (#2597) |
 | `test_a_delete_takes_few_snapshots` | a DELETE of 2000 rows takes fewer than 20 snapshots for its liveness tests (#2597) |
+| `test_a_row_lock_reads_no_catalog_per_row` | a SELECT FOR UPDATE of 2000 rows scans the group and mark catalogs fewer than 200 times (#2712) |
+| `test_a_conflict_check_looks_a_row_up_once` | an ON CONFLICT DO NOTHING of 2000 existing rows scans them fewer than 4500 times (#2712) |
 | `test_recovered` | a recovered prepared KEY SHARE makes a DELETE wait until ROLLBACK PREPARED |
 | `test_empty` | after every locker ended, nothing is counted and nothing overflows |
 | `test_count_no_crash` | no backend was terminated by a signal |
 
 ## 459. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
-The twin of `test/row_lock_pin.sh`, with the same 120 check names (#2095 step 5, #2461, the #2095 gate review, the #2474 review, #2522 and #2523). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
+The twin of `test/row_lock_pin.sh`, with the same 121 check names (#2095 step 5, #2461, the #2095 gate review, the #2474 review, #2522, #2523 and #2712). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
 `compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. After each pin the follow checks its version, as the first row does (step 5 review, B2). Once the version's writer has committed, the latest snapshot must show it in a group. No group means a rewrite moved it before the pin, and the follow gets 40001. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
 
@@ -20774,6 +20790,7 @@ Two more arms cover a writer's own carried lock (`test_carry_own`, #2558 review)
 | `test_merge_skips_a_locked_group` | a FOR SHARE keeps its group out of the merge, and the others merge |
 | `test_merge_split_run` | a locked middle group splits the run into pieces too small to merge |
 | `test_expire_keeps_a_locked_group` | a FOR KEY SHARE keeps its group past retention |
+| `test_a_row_lock_meets_an_open_expire` | a row lock meets the pin of an expire that is still open, and gets the row once it rolls back (#2712) |
 | `test_rewrite_skips_a_live_record` | a moved row with a live record is not moved, a DELETE waits, and once the holder ends the row moves |
 | `test_follow_pins_the_new_version` | a FOR KEY SHARE that followed an open non-key UPDATE pins only the new version's group, so a rewrite takes another group and a DELETE waits |
 | `test_follow_pins_a_buffered_version` | a FOR KEY SHARE that followed a buffered new version takes the storage pin, so no rewrite runs and a DELETE waits |
