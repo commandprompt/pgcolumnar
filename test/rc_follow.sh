@@ -1779,6 +1779,51 @@ check "recluster of a table that keeps one row in eight writes a map for each of
 check "recluster's map of a table that keeps one row in eight sends each kept row's old row number to the row that now holds its id" \
 	"${got##*|}" "1250/1250"
 
+# ---- 24. a row lock and an UPDATE that rolls back under it (#2722) --------------------
+# b's open UPDATE changes no key column and its new version is flushed, by the count b runs.
+# a's FOR KEY SHARE does not wait for it, but follows it, to lock that version too.
+# pgcolumnar.row_lock_count_hold = 'marks' pauses a in each read of who marked a row: first
+# in those of row 1's old version, then in that of the new one, once a holds its tag and
+# its group's pin as well. b rolls back there, and the new version's group is gone.
+# rolledback AM -> "<a>|<count>:<v> of the row" and, after "#", whether a paused there
+rolledback() {
+	local am="$1" t pa="" i got
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	send b "BEGIN; UPDATE $t SET v = v + 1 WHERE id = 1; SELECT count(*) FROM $t;"
+	sess_sync b "rb$N" >/dev/null
+	[ "$am" = pgcolumnar ] && send a "SET pgcolumnar.row_lock_hold_ms = 2000; SET pgcolumnar.row_lock_count_hold = 'marks';"
+	send a "\\echo <<r$N>>"
+	send a "SELECT id || ':' || v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	send a "\\echo <<rd$N>>"
+	if [ "$am" = pgcolumnar ]; then
+		pa=timeout
+		for i in $(seq 1 400); do
+			got="$(q "SELECT count(*) FROM pg_stat_activity s WHERE s.application_name = 'rf_a' AND s.wait_event_type = 'Extension'
+			           AND (SELECT count(*) FROM pg_locks l WHERE l.pid = s.pid AND l.locktype = 'advisory' AND l.granted) >= 4")"
+			[ "${got:-0}" -gt 0 ] && { pa=yes; break; }
+			sleep 0.05
+		done
+	else
+		sess_sync a "rh$N" >/dev/null
+	fi
+	send b "ROLLBACK;"
+	sess_sync b "rc$N" >/dev/null
+	sess_sync a "re$N" >/dev/null
+	got="$(span a "r$N" "rd$N")"
+	case "$got" in ok*) ;; *) echo "note: $am arm $N: a's error: $got" >&2; got="${got%% *}" ;; esac
+	send a "$UNHOLD"
+	echo "$got|$(q "SELECT count(*) || ':' || coalesce(min(v), -1) FROM $t WHERE id = 1")#$pa"
+}
+ROLLEDBACK="FOR KEY SHARE that follows another session's open non-key UPDATE returns the row when that UPDATE rolls back while the lock reads who marked the new version"
+N=$((N + 1))
+fh="$(rolledback heap)"
+check "heap control: $ROLLEDBACK" "${fh%%#*}" "ok:1:0|1:0"
+N=$((N + 1))
+fh="$(rolledback pgcolumnar)"
+check "premise: a's FOR KEY SHARE pauses in its read of who marked the new version, and b rolls back inside the pause" "${fh#*#}" "yes"
+check "$ROLLEDBACK" "${fh%%#*}" "ok:1:0|1:0"
+
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
 sess_close b
