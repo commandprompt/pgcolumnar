@@ -685,9 +685,10 @@ PgColumnarRowGone(Relation rel, uint64 rowNumber, Snapshot horizon)
 
 /*
  * PgColumnarForgetGoneRows
- *		The storage was emptied in place, and its row numbers start again: a limit
- *		would cover rows of transactions that have not begun yet. Only the
- *		transaction that made the storage does this, so no other session knows it.
+ *		The storage was emptied in place, and its row numbers may start again
+ *		(PgColumnarResetMetapage): a limit would cover rows of transactions that have
+ *		not begun yet. Only the transaction that made the storage does this, so no
+ *		other session knows it.
  */
 void
 PgColumnarForgetGoneRows(Relation rel)
@@ -1367,8 +1368,19 @@ PgColumnarReadLogicalData(Relation rel, uint64 logicalOffset,
 
 /*
  * PgColumnarResetMetapage
- *		Reset the reserved high-water marks to their initial values, keeping
- *		the storage id. Used by non-transactional truncate.
+ *		The table was emptied in place: its file starts again, and it keeps its
+ *		storage id. Used by non-transactional truncate.
+ *
+ *		The row numbers and the group numbers go on (#2714). An UPDATE reads its old
+ *		row again under SnapshotAny, which also sees the catalog rows from before the
+ *		truncate. A number that was given out twice would be in two row groups there,
+ *		and the UPDATE could read the dead one. At a commit that empties an ON COMMIT
+ *		DELETE ROWS table, those rows stay in sight while any session has an older
+ *		snapshot.
+ *
+ *		Past half of the row numbers they start again at 1, or a session that fills
+ *		and empties such a table for long enough would run out of them. So the caches
+ *		that forget a storage emptied in place still have to.
  */
 void
 PgColumnarResetMetapage(Relation rel)
@@ -1382,8 +1394,11 @@ PgColumnarResetMetapage(Relation rel)
 	page = BufferGetPage(buffer);
 	meta = PgColumnarMetapagePointer(page);
 
-	meta->reservedStripeId = 1;
-	meta->reservedRowNumber = COLUMNAR_FIRST_ROW_NUMBER;
+	if (meta->reservedRowNumber > COLUMNAR_ROW_NUMBER_LIMIT / 2)
+	{
+		meta->reservedStripeId = 1;
+		meta->reservedRowNumber = COLUMNAR_FIRST_ROW_NUMBER;
+	}
 	meta->reservedOffset = COLUMNAR_FIRST_LOGICAL_OFFSET;
 
 	START_CRIT_SECTION();
