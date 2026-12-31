@@ -384,6 +384,21 @@ mv="$(trio "a $PREP EXECUTE q;" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN
 check "a fetch-free index-only read of a row, which an online recluster then moves, and a delete of the row at its new place: SSI refuses one with 40001 (#2733)" \
 	"$ff $(q "SELECT count(*) FROM mvat WHERE c <> '$at'") $mv" "1 1 a:40001:ssi"
 
+# The same read, and B drops the row's group with pgcolumnar.expire, which writes no mark.
+psql_run "CREATE TABLE ex_pgcolumnar (id int PRIMARY KEY, ts timestamptz) USING pgcolumnar;
+          INSERT INTO ex_pgcolumnar SELECT g, now() - interval '30 days' FROM generate_series(1, 3000) g;
+          INSERT INTO ex_pgcolumnar SELECT g, now() FROM generate_series(3001, 6000) g;
+          CREATE TABLE exo (x int);
+          SELECT pgcolumnar.set_options('ex_pgcolumnar', ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+psql_run "VACUUM ANALYZE ex_pgcolumnar;"	# alone: VACUUM refuses a transaction block
+PREP="$IOS SET plan_cache_mode = force_generic_plan; PREPARE q AS SELECT id FROM ex_pgcolumnar WHERE id = 1500;"
+ff="$(q "$PREP EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE q" | grep -c 'Heap Fetches: 0')"
+ex="$(trio "a $PREP EXECUTE q;" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "a EXECUTE q;" \
+	"b SELECT count(*) FROM exo;" "b SELECT 'expired=' || pgcolumnar.expire('ex_pgcolumnar');" "b COMMIT;" \
+	"a INSERT INTO exo VALUES (1);" "a COMMIT;")"
+check "a fetch-free index-only read of a row, and pgcolumnar.expire of its row group: SSI refuses one with 40001 (#2733)" \
+	"$ff $(sed -n 's/^expired=//p' "$W/to2") $ex" "1 1 a:40001:ssi"
+
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so
 # both transactions commit and the invariant breaks. A 40001 above that came from
