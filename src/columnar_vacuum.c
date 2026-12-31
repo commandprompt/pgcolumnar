@@ -47,6 +47,7 @@
 #include "storage/lmgr.h"
 #include "storage/lock.h"
 #include "storage/lockdefs.h"
+#include "storage/predicate.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/smgr.h"
@@ -1069,9 +1070,21 @@ rewrite_map_write(RewriteMap *m, uint64 storageId, uint64 groupNumber,
 								 PgColumnarCatalogSnapshot(snap));
 }
 
+/*
+ * rewrite_map_end
+ *		The rows of rel that the map names have moved, and the old groups' bits in
+ *		the visibility map are clear.
+ *
+ *		A serializable index-only scan that fetched no row locked only the page of
+ *		the row's old number. A later write names the new one, and would miss that
+ *		lock (#2733). So every such lock becomes one on the relation, as heap's
+ *		rewrites do. A scan after this finds the bits clear, fetches the row, and
+ *		locks the relation itself.
+ */
 static void
-rewrite_map_end(RewriteMap *m)
+rewrite_map_end(Relation rel, RewriteMap *m)
 {
+	TransferPredicateLocksToHeapRelation(rel);
 	if (m->pairs != NULL)
 		pfree(m->pairs);
 	m->pairs = NULL;
@@ -1183,7 +1196,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	 * from the index for a TID whose group no longer exists. */
 	PgColumnarVMClearForRowRange(rel, firstRow, rowCount);
 	rewrite_map_write(&map, storageId, groupNumber, firstRow, rowCount, snap);
-	rewrite_map_end(&map);
+	rewrite_map_end(rel, &map);
 	PgColumnarRetireGroup(storageId, groupNumber, freed);
 
 	PopActiveSnapshot();
@@ -1728,7 +1741,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 		PgColumnarRetireGroup(storageId, oldGroups[i].groupNumber, &freed);
 	}
 	PgColumnarRecordFreedRanges(storageId, freed);
-	rewrite_map_end(&map);
+	rewrite_map_end(rel, &map);
 
 	/* record how far the reordered run reaches (#311) and BY WHAT (#415) */
 	record_online_sorted_extent(rel, storageId, writeState, stripeMark,
@@ -2141,7 +2154,7 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 		rewrite_map_write(&map, storageId, groups[i], firstRows[i], rowCounts[i], snap);
 		PgColumnarRetireGroup(storageId, groups[i], freed);
 	}
-	rewrite_map_end(&map);
+	rewrite_map_end(rel, &map);
 
 	PopActiveSnapshot();
 	UnregisterSnapshot(snap);

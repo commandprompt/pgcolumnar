@@ -2088,6 +2088,37 @@ dv_read_own_newest(Relation rel, uint64 storageId, uint64 groupNumber,
 }
 
 /*
+ * dv_report_unseen_writers
+ *		Report to SSI the writer of every version of a group's marks that a
+ *		serializable read does not see (#2733).
+ *
+ *		An MVCC scan stops at the version it sees, and reports the writer of the
+ *		next one alone. That is right for a row of a table. But a delete_vector
+ *		row holds the marks of many rows, so its versions come from transactions
+ *		that touched different rows. Where the next writer is not serializable,
+ *		nothing is recorded, and a serializable writer behind it was missed.
+ */
+static void
+dv_report_unseen_writers(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot)
+{
+	SysScanDesc scan;
+	HeapTuple	tuple;
+
+	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Buffer		buffer = ((BufferHeapTupleTableSlot *) scan->slot)->buffer;
+		bool		visible;
+
+		LockBuffer(buffer, BUFFER_LOCK_SHARE);
+		visible = HeapTupleSatisfiesVisibility(tuple, snapshot, buffer);
+		HeapCheckForSerializableConflictOut(visible, rel, tuple, buffer, snapshot);
+		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+	}
+	systable_endscan(scan);
+}
+
+/*
  * dv_read_own_writer
  *		The group's marks as an MVCC snapshot of a transaction that may have
  *		written them itself (#2609).
@@ -2297,6 +2328,10 @@ PgColumnarReadDeleteVectorListEx(uint64 storageId, uint64 stripeId, Snapshot sna
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) stripeId));
+
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_MVCC &&
+		IsolationIsSerializable())
+		dv_report_unseen_writers(rel, dvIdx, key, snapshot);
 
 	/*
 	 * An MVCC snapshot of a transaction that has an xid may have written the

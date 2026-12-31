@@ -30,6 +30,7 @@
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "storage/latch.h"
+#include "storage/predicate.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
@@ -972,6 +973,16 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 				if (block == lastBlock)
 					continue;
 				PgColumnarVMClearForRow(rel, rowNumber);
+
+				/*
+				 * Check for serializable readers again, now that the marks are
+				 * written (#2733). The delete checked when it marked the row, but
+				 * one that read the group since then took its lock after that
+				 * check, and saw no mark. A reader locks first and reads the marks
+				 * after, so one whose lock is not here yet will see this version,
+				 * and report it.
+				 */
+				CheckForSerializableConflictIn(rel, NULL, (BlockNumber) block);
 				lastBlock = block;
 			}
 		}
