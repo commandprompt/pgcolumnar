@@ -167,7 +167,7 @@ jobs:
     # 2026-12-16 to 2026-12-22 the slowest job that passed took 95.7 minutes (PG 18,
     # run 50417738638, #2540). 150 is at least 1.5 times the slowest job and at most
     # twice it, which a guard test in test/pytest holds. It was 100 from 2026-12-05,
-    # after three PG 18 jobs were cancelled at 65. The tests now run on four workers.
+    # after three PG 18 jobs were cancelled at 65. The tests now run on six workers.
     # Lower this, and MEASURED_MAX_MINUTES with it, once that has been measured here.
     timeout-minutes: 150
     strategy:
@@ -349,8 +349,9 @@ jobs:
           # loadfile keeps a file on one worker. Without the reordering, each worker
           # takes files in name order, as the serial run did: test_native_format.py
           # leaves a function behind that test_entry_point_privilege.py must not meet.
+          # SIX WORKERS ON FOUR CORES, because many tests wait rather than compute.
           RC=0
-          /tmp/pgcvenv/bin/pytest -q -n 4 --dist loadfile --no-loadscope-reorder \
+          /tmp/pgcvenv/bin/pytest -q -n 6 --dist loadfile --no-loadscope-reorder \
             --pg-config "$PGC" \
             --pgc-expect-tests "$WANT" \
             $(printf -- '--ignore=%s\n' $SKIP) . || RC=$?
@@ -918,7 +919,8 @@ jobs:
           # cannot hold a ratio still, and a gate that reds for reasons unrelated
           # to the change is worse than one that does not run. They stay in the
           # local matrix, which is where those numbers mean anything.
-          # PGC_JOBS is sized for a 4-core runner rather than the local 8.
+          # PGC_JOBS is sized for a 4-core runner rather than the local 8. It is above
+          # the core count because many suites wait on locks and timeouts.
           # PGC_REQUIRE_ISOLATION turns a missing pg_isolation_regress into a
           # failure instead of a skip (#247), so the seven columnar race specs
           # cannot report green without executing.
@@ -927,7 +929,7 @@ jobs:
           # gate cannot find the PR's base, and every PR fails here.
           # PGC_LEDGER_AGAINST is `parent` on a push, which has no PR: a tag push has no
           # upstream either, so `auto` found no prior and the gate failed (#2579).
-          sudo -E env "PATH=$PATH" PGC_SKIP_TIMING=1 PGC_JOBS=4 \
+          sudo -E env "PATH=$PATH" PGC_SKIP_TIMING=1 PGC_JOBS=6 \
             PGC_REQUIRE_ISOLATION=1 "GITHUB_BASE_REF=${GITHUB_BASE_REF:-}" \
             "PGC_LEDGER_AGAINST=${{ github.base_ref == '' && 'parent' || 'auto' }}" \
             bash test/run_all_versions.sh /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
