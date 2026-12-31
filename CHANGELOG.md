@@ -2058,7 +2058,8 @@ true until the next version shipped.
   `pgcolumnar.compact_rewrite` moves the existing row at the same moment (#2723). Before, an
   `INSERT` could then leave two rows that the constraint forbids.
 - `SELECT ... FOR KEY SHARE` no longer fails with `XX001`, "row group has no column chunks",
-  when another session rolls back an `UPDATE` of the same row at the same moment (#2722).
+  when another session rolls back an `UPDATE` of the same row at the same moment (#2722). An
+  `INSERT` into a table with a foreign key to that row could fail in the same way.
   The table was never damaged.
 - An `INSERT` beside `VACUUM`, `pgcolumnar.compact` or a `DELETE` of other rows no longer
   takes a deleted row for a live one with the same key (#2721). `INSERT ... ON CONFLICT DO NOTHING` could skip the new

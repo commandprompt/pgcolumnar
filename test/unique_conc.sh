@@ -932,6 +932,15 @@ check "premise: 23 the conflicting row's INSERT rolls back and its column chunks
 check "23 an exclusion check accepts a row when the column chunks of a rolled back conflicting row are gone" \
 	"$(ctl_q "SELECT count(*) || ':' || coalesce(min(k::text), '-') FROM s_rb;")" "1:<(1,1),2>"
 
+# 24 (#2721, review of #2725): a new library on an older installed SQL has no row_forward, so
+# a rewrite leaves no map. That a row is in no map then does not say that it was deleted.
+ctl_q "ALTER TABLE pgcolumnar.row_forward RENAME TO row_forward_hidden;" >/dev/null
+retired 24 s_nm "CONSTRAINT s_nm_x EXCLUDE USING gist (k WITH &&)" 7 "SELECT pgcolumnar.compact_rewrite('s_nm', 0.0, 0);" "INSERT INTO s_nm VALUES (int4range(7,8));"
+ctl_q "ALTER TABLE pgcolumnar.row_forward_hidden RENAME TO row_forward;" >/dev/null
+check "premise: 24 compact_rewrite moves a live row without a map while T2's exclusion check has yet to read its delete marks" "$RT_SEEN" "yes,yes,yes"
+check "24 an exclusion constraint still refuses an overlapping row when compact_rewrite moves the live one and there is no map" \
+	"$(out_has s2 'ERROR:  23P01: conflicting key value violates exclusion constraint "s_nm_x"' && echo yes || echo no)|$(ctl_q "SELECT count(*) FROM s_nm WHERE lower(k) = 7;")" "yes|1"
+
 send s1 "\\q"
 send s2 "\\q"
 send sh "\\q"
