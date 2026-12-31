@@ -178,6 +178,7 @@ check_num "premise: the timestamptz table holds every row inserted" \
 	"$(q 'SELECT count(*) FROM tz;')" "400000"
 
 tz_blocks() {	# tz_blocks QUERY -> blocks of tz read while QUERY ran, in its own session
+	pgc_stats_settle
 	q "SELECT pg_stat_reset();" >/dev/null
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
 		-d "$PGC_DB" -At -c "$1" -c "SELECT pg_stat_force_next_flush()" >/dev/null 2>&1

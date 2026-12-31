@@ -1367,6 +1367,28 @@ psql_block() {
 	echo "psql rc=$rc: $msg"
 }
 
+# pgc_stats_settle -- wait until every other session of the test database has ended,
+# so that its counts are in the shared statistics (#2706).
+#
+# Each q is a session, and a session sends its counts when it ends, which nothing
+# waits for: on a busy machine a reading came first and found 0. The same late
+# counts can arrive after a pg_stat_reset(). pg_stat_force_next_flush() does not
+# help, because it flushes only the caller's own counts. A backend leaves
+# pg_stat_activity after it has sent them, on PG 15 to 19.
+#
+# Call it before a reset and before a reading. Not while a session is meant to stay.
+pgc_stats_settle() {
+	local n="" _
+	for _ in $(seq 300); do
+		n="$(q "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+			AND pid <> pg_backend_pid() AND backend_type IN ('client backend', 'parallel worker');")"
+		[ "$n" = 0 ] && return 0
+		sleep 0.1
+	done
+	echo "-- pgc_stats_settle: ${n:-an unknown number of} other sessions are still connected after 30 s" >&2
+	return 1
+}
+
 # pgc_xact_blocks CATLIST SQL -- buffers the listed pgcolumnar catalogs, heap and
 # index, served while SQL ran, as "TOTAL|cat=N cat=N ...", counted by this
 # backend for this transaction alone (#1298).

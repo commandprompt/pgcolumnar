@@ -50,10 +50,10 @@ build() {			# build(table, rows_per_group, group_count)
 # that the deltas are whatever happened to have been reported already.
 bloom_blocks() {
 	local sql="$1" before after
-	psql_run "SELECT pg_stat_force_next_flush();" >/dev/null
+	pgc_stats_settle
 	before="$(q "SELECT pg_stat_get_blocks_fetched('pgcolumnar.bloom'::regclass);")"
 	q "$sql" >/dev/null
-	psql_run "SELECT pg_stat_force_next_flush();" >/dev/null
+	pgc_stats_settle
 	after="$(q "SELECT pg_stat_get_blocks_fetched('pgcolumnar.bloom'::regclass);")"
 	# nothing when either reading is missing: $((after - before)) reads two empty
 	# readings as 0, and 0 is the passing answer for the lazy-read check below

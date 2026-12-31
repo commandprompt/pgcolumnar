@@ -153,6 +153,7 @@ up() { local i; for i in $(seq 1 60); do [ "$(q "SELECT 1;")" = 1 ] && return 0;
 # the session did not survive to flush. Its own session, one transaction per
 # -c, so DETACH CONCURRENTLY runs outside a transaction block as it must.
 lp1_blocks_during() {
+	pgc_stats_settle
 	q "SELECT pg_stat_reset();" >/dev/null
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
 		-d "$PGC_DB" -At -c "$1" -c "SELECT pg_stat_force_next_flush()" >/dev/null 2>&1 ||
