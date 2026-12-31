@@ -10121,6 +10121,8 @@ The pytest twin of `test/autovacuum.sh` (ported for #1341), every check by the s
 | `test_the_daemon_is_now_on` | the daemon is now ON |
 | `test_on_the_daemon_compacted_the_deleted_heavy_table` | ON: the daemon compacted the deleted-heavy table (dead rows now 0) |
 | `test_on_the_surviving_rows_are_unchanged` | ON: the surviving rows are unchanged |
+| `test_a_pass_that_does_nothing_logs_nothing` | an older snapshot keeps the deleted rows: the table is due, and the daemon's passes that do nothing log nothing (#2705) |
+| `test_the_daemon_retires_wholly_deleted_row_groups` | ON: the daemon retires row groups with every row deleted, and logs that once (#2705) |
 | `test_av_rc_has_a_recorded_key_and_appended_decay` | premise: av_rc has a recorded key and appended decay |
 | `test_on_the_daemon_reclustered_the_decayed_table` | ON: the daemon reclustered the decayed table (appended groups folded to 0) |
 | `test_off_again_a_new_deleted_table_is_left_alone` | OFF-again: a new deleted table is left alone after disabling -- over dead rows that stayed |

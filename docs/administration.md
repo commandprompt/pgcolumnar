@@ -213,15 +213,17 @@ unattended, such as a cron entry, should call the online ones.
 
 ### The maintenance daemon (pgcolumnar.autovacuum)
 
-pgColumnar's online maintenance verbs, `compact_rewrite` and `recluster`, live
-in extension functions. PostgreSQL's autovacuum never calls them. Without a
+pgColumnar's online maintenance verbs, `compact`, `compact_rewrite` and
+`recluster`, live in extension functions. PostgreSQL's autovacuum never calls them. Without a
 schedule, a table's dead rows and clustering decay accumulate unattended. The
 `pgcolumnar.autovacuum` daemon runs those verbs for you.
 
 It is off by default. When it is on, a launcher wakes every
 `pgcolumnar.autovacuum_naptime` seconds (default 60) and starts one worker per
 database. Each worker asks `pgcolumnar.maintenance_due()` which columnar tables
-have crossed a threshold, then runs the verb it recommends.
+have crossed a threshold, then runs the verbs that are due. On a table with
+enough deleted rows these are `compact` and then `compact_rewrite`. The server log
+has a line for each verb that changed a row group.
 
 With `pgcolumnar.autovacuum_expire` also on (default off), each worker first
 runs `pgcolumnar.expire` on every table that declares a retention. Each `expire`
