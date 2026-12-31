@@ -459,6 +459,35 @@ ctx_s="$(block_contexts 20)" ctx_l="$(block_contexts 200)"
 check "200 INSERTs, each in an EXCEPTION block, leave as many columnar memory contexts as 20 on a table with a projection" \
 	"$ctx_l" "${ctx_s:-no answer}"
 
+# ---- a write buffer goes with the block, or the table, that it belongs to (#2699) -------
+# 200 failed blocks held 476 MB with a projection. 40 columns and a sketch are there
+# because those parts of a buffer were kept even when the block committed.
+psql_run "CREATE TABLE ugs_buf (id int, v int, $(seq -s, -f 'c%g text' 1 40)) USING pgcolumnar;
+	SELECT pgcolumnar.set_options('ugs_buf', sketch_columns => '{v}');
+	SELECT pgcolumnar.add_projection('ugs_buf', 'p1', ARRAY['v', 'id'], ARRAY['v']);" >/dev/null
+buffer_bytes() {	# buffer_bytes N BODY -> the bytes in write buffers after N rounds of BODY in one transaction
+	q "BEGIN; DO \$\$ BEGIN FOR i IN 1..$1 LOOP $2 END LOOP; END \$\$;
+		SELECT 'got ' || sum(total_bytes) FROM pg_backend_memory_contexts WHERE name ~ '^columnar (write|stripe|proj)'; ROLLBACK;" |
+		sed -n 's/^got //p'
+}
+BUF_INS="INSERT INTO ugs_buf (id, v) VALUES (i, i);"
+buf_body="BEGIN $BUF_INS EXCEPTION WHEN division_by_zero THEN NULL; END;"
+buf_s="$(buffer_bytes 20 "$buf_body")" buf_l="$(buffer_bytes 100 "$buf_body")"
+check "100 INSERTs in EXCEPTION blocks that commit keep as many bytes of write buffers as 20" "$buf_l" "${buf_s:-no answer}"
+buf_body="BEGIN $BUF_INS RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN NULL; END;"
+buf_s="$(buffer_bytes 20 "$buf_body")" buf_l="$(buffer_bytes 100 "$buf_body")"
+check "100 INSERTs in EXCEPTION blocks that fail keep as many bytes of write buffers as 20" "$buf_l" "${buf_s:-no answer}"
+buf_body="TRUNCATE ugs_buf; $BUF_INS"
+buf_s="$(buffer_bytes 20 "$buf_body")" buf_l="$(buffer_bytes 100 "$buf_body")"
+check "100 rounds of TRUNCATE and INSERT keep as many bytes of write buffers as 20" "$buf_l" "${buf_s:-no answer}"
+buf_body="$BUF_INS EXECUTE 'ALTER TABLE ugs_buf ALTER c1 TYPE ' || CASE i % 2 WHEN 0 THEN 'text' ELSE 'varchar' END;"
+buf_s="$(buffer_bytes 20 "$buf_body")" buf_l="$(buffer_bytes 100 "$buf_body")"
+check "100 rounds of INSERT and ALTER COLUMN TYPE keep as many bytes of write buffers as 20" "$buf_l" "${buf_s:-no answer}"
+buf_body="$BUF_INS EXECUTE 'ALTER TABLE ugs_buf ALTER v TYPE ' || CASE i % 2 WHEN 0 THEN 'int' ELSE 'bigint' END;"
+buf_s="$(buffer_bytes 20 "$buf_body")" buf_l="$(buffer_bytes 100 "$buf_body")"
+# a rewrite's own table keeps a small empty buffer, so this one has a bound
+check_ratio "100 rounds of INSERT and an ALTER that rewrites the table keep write buffers of at most 3 times the bytes of 20" "$buf_l" "$buf_s" 3
+
 block_rows() {	# block_rows AM -> count, sum of ids and sum of values, by the table and by the projection's columns
 	psql_run "CREATE TABLE ugs_br_$1 (id int PRIMARY KEY, v int) USING $1;
 		$([ "$1" = heap ] || echo "SELECT pgcolumnar.add_projection('ugs_br_$1', 'p1', ARRAY['v'], ARRAY['v']);")
