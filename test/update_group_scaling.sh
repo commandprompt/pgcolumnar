@@ -373,6 +373,70 @@ echo "-- 40 DELETEs of 100 rows in one transaction take ${big_s:-none} lookup st
 check_ratio "160 DELETEs of 100 rows in one transaction look for their own earlier marks in steps proportional to their number" \
 	"$big_l" "$big_s" 6
 
+# A loop reads a table by its index and writes a row for each row that it reads (#2711).
+# For each one it asks whether a later command of this transaction wrote it. That was a
+# walk over a list with an entry for each write, to any table.
+loop_steps() {	# loop_steps N [own] -> the lookup steps of such a loop over N rows; own: its transaction wrote them one by one
+	psql_run "DROP TABLE IF EXISTS ugs_from, ugs_to; CREATE TABLE ugs_from (id int PRIMARY KEY, v int) USING pgcolumnar;
+		CREATE TABLE ugs_to (id int, v int) USING pgcolumnar;
+		$([ "${2:-}" = own ] || echo "INSERT INTO ugs_from SELECT g, 0 FROM generate_series(1, $1) g;")" >/dev/null
+	psql_run "SET client_min_messages = debug2;
+		DO \$\$ DECLARE r record; n int := 0; BEGIN
+			$([ "${2:-}" = own ] && echo "FOR i IN 1..$1 LOOP INSERT INTO ugs_from VALUES (i, 0); END LOOP;")
+			SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;
+			FOR r IN SELECT id, v FROM ugs_from WHERE id <= $1 ORDER BY id LOOP INSERT INTO ugs_to VALUES (r.id, r.v); n := n + 1; END LOOP;
+			DELETE FROM ugs_from WHERE id = 1; RAISE NOTICE 'rows %', n; END \$\$;" 2>&1 |
+		sed -n 's/.*delete marks in 1 row groups, \([0-9]*\) lookup steps.*/\1/p; s/.*NOTICE: *\(rows .*\)/\1/p' | paste -sd' ' | sed -n "s/ rows $1\$//p"
+}
+loop_s="$(loop_steps 400)" loop_l="$(loop_steps 1600)"
+echo "-- a loop that reads 400 rows by index and writes them to another table takes ${loop_s:-none} lookup steps, 1600 rows ${loop_l:-none}"
+check_ratio "a loop that reads 1600 rows by index and writes each to another table looks for its own writes in steps proportional to the rows" \
+	"$loop_l" "$loop_s" 6
+loop_s="$(loop_steps 400 own)" loop_l="$(loop_steps 1600 own)"
+echo "-- a loop that reads 400 rows that its transaction wrote one by one takes ${loop_s:-none} lookup steps, 1600 rows ${loop_l:-none}"
+check_ratio "a loop that reads by index 1600 rows that its transaction wrote one by one, and writes each to another table, looks for them in steps proportional to the rows" \
+	"$loop_l" "$loop_s" 6
+
+# The rows of one write are found by their row numbers (#2711). An INSERT whose function
+# writes the same table in a block takes its numbers first, and is written out last.
+# Cursors opened between the writes must see what heap's see, by the index and by a scan.
+row_runs() {	# row_runs AM -> "rows/sum" that three cursors see by the index and three by a scan, or the error
+	local k sql=""
+	psql_run "CREATE TABLE ugs_rr_$1 (id int PRIMARY KEY, v int) USING $1; INSERT INTO ugs_rr_$1 SELECT g, 0 FROM generate_series(1, 50) g;
+		CREATE FUNCTION ugs_rr_$1(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS \$\$ BEGIN
+			BEGIN INSERT INTO ugs_rr_$1 VALUES (1000 + i, 0); EXCEPTION WHEN unique_violation THEN NULL; END;
+			BEGIN INSERT INTO ugs_rr_$1 VALUES (2000 + i, 0); RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN NULL; END;
+			RETURN i; END \$\$;
+		CREATE FUNCTION ugs_rr_$1_all(c refcursor) RETURNS text LANGUAGE plpgsql AS \$\$ DECLARE r record; n int := 0; s bigint := 0; BEGIN
+			LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; n := n + 1; s := s + r.id; END LOOP; RETURN n || '/' || s; END \$\$;" >/dev/null
+	for k in 1 2 3; do
+		sql="$sql SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = on; SET LOCAL pgcolumnar.enable_custom_scan = off;
+			DECLARE i$k CURSOR FOR SELECT id, v FROM ugs_rr_$1 WHERE id > 0 ORDER BY id;
+			SET LOCAL enable_seqscan = on; SET LOCAL enable_indexscan = off; SET LOCAL pgcolumnar.enable_custom_scan = on;
+			DECLARE s$k CURSOR FOR SELECT id, v FROM ugs_rr_$1;
+			INSERT INTO ugs_rr_$1 SELECT ugs_rr_$1(100 * $k + g) + 5000, 0 FROM generate_series(1, 5 * $k) g;"
+	done
+	psql_run "BEGIN; $sql SELECT 'got ' || concat_ws(' ', $(for k in i1 i2 i3 s1 s2 s3; do printf "ugs_rr_$1_all('%s')," $k; done) NULL); ROLLBACK;" 2>&1 |
+		sed -n 's/^ *got \(.*\)/\1/p; s/^.*\(ERROR.*\)/\1/p'
+}
+check "heap control: cursors opened between INSERTs whose function writes the same table in blocks see their rows by the index and by a scan" "$(row_runs heap)" "50/1275 60/32305 80/96415 50/1275 60/32305 80/96415"
+check "cursors opened between INSERTs whose function writes the same table in blocks see their rows by the index and by a scan" "$(row_runs pgcolumnar)" "50/1275 60/32305 80/96415 50/1275 60/32305 80/96415"
+# The table is new in its transaction, so TRUNCATE empties it in place: its storage stays,
+# and past half of the row numbers they start again at 1 (#2714). The writes from before
+# must not answer for the new rows.
+run_reuse() {	# run_reuse AM -> the rows that the cursor sees, and those that are there, or the error
+	q "BEGIN; CREATE TABLE ugs_ru_$1 (id int PRIMARY KEY, v int) USING $1;
+		DO \$\$ BEGIN FOR i IN 1..10 LOOP INSERT INTO ugs_ru_$1 VALUES (i, 0); END LOOP; END \$\$;
+		$([ "$1" = heap ] || echo "DO \$\$ BEGIN PERFORM pgcolumnar.reserve_row_numbers_test('ugs_ru_$1', 624917741424); END \$\$;")
+		TRUNCATE ugs_ru_$1; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL pgcolumnar.enable_custom_scan = off;
+		DECLARE c CURSOR FOR SELECT 'seen', id FROM ugs_ru_$1 WHERE id > 0 ORDER BY id;
+		INSERT INTO ugs_ru_$1 SELECT g, 0 FROM generate_series(1, 10) g;
+		FETCH ALL FROM c; SELECT 'there ' || count(*) FROM ugs_ru_$1; ROLLBACK;" 2>&1 |
+		awk '/^seen/ {n++} /^there/ {print n + 0 "/" $2} /ERROR/'
+}
+check "heap control: a cursor opened after TRUNCATE emptied a new table in place, and before an INSERT, sees no row" "$(run_reuse heap)" "0/10"
+check "a cursor opened after TRUNCATE emptied a new table in place, and before an INSERT, sees no row" "$(run_reuse pgcolumnar)" "0/10"
+
 # A DELETE of 100 rows and one of a single row are remembered in different ways. An index
 # fetch by a cursor that is older than both must still find their rows. The next
 # transaction must start with neither of them.

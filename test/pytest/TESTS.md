@@ -18794,7 +18794,7 @@ Removal proof on PG 18, the same names red in both harnesses: main 946ff4bf, 4 (
 
 ## 419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list
 
-The twin of `test/update_group_scaling.sh`, with the same 46 check names (#2374, #2599, #2634, #2664, #2675, #2676, #2684, #2690, #2694). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 16,000 rows in 16 groups and 64,000 rows in 64, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
+The twin of `test/update_group_scaling.sh`, with the same 57 check names (#2374, #2599, #2634, #2664, #2675, #2676, #2684, #2690, #2694, #2699, #2711). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 16,000 rows in 16 groups and 64,000 rows in 64, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
 
 The row group hint (#2599) lets a one-row statement find its group with one catalog row. Two prepared statements must read the same number of `row_group` tuples with 64 groups as with 16. Their plans are generic and already made, because planning reads the list. The counts also depend on other sessions: an old snapshot keeps old versions of the row unjudged, and an autovacuum of the table makes the plan again. So a second session holds a transaction older than the table, and a lock that keeps autovacuum away. Two more arms hold that a hint is never an answer: an older cursor must not return the rows of a group a later lookup learned, and a table that got a dropped table's storage id must be read by its own groups.
 
@@ -18811,6 +18811,8 @@ An `AFTER ROW` trigger fetches each new row by its address when the statement en
 The lookup asks the write buffer in two places, and each has a check of its own. A backend keeps the row groups of the last 4 storages. An `INSERT` into 6 partitions in turn finds none of them kept, and takes the second place. Without it, 300 rows read 6,000 `row_group` tuples, and with it 0. @OffgridwithJD found that gap in the review of #2681.
 
 Five checks hold how a write finds the transaction's own earlier marks (#2676). It walked a list with an entry for each earlier write: 200 one-row `DELETE`s took 19,900 steps and 800 took 319,600. They now take 199 and 799, because a mark of a small write is found in a hash. A write of more than 64 rows is not in the hash but in a list of its own. So the other checks use a `DELETE` of 100 rows and one of a single row. An older index cursor must still see their rows. An `UPDATE` whose function deletes a row that it comes to later must fail with 27000. Four mutants redden at least one of the five on PG 18: no search of the hash, no list for large writes, that list lost after a rolled back savepoint, and small writes put in the list too.
+
+The rows that a transaction wrote had the same walk (#2711). For each row that an older snapshot fetches, of any table, the code looked through an entry for each write of the transaction. A loop that read 400 rows and wrote each to another table took 140,803 steps, and 1,600 rows took 2,480,803, 17.6 times as many. The entries of each storage are now sorted by row number and searched. One loop reads rows from before the transaction, and one reads rows that the transaction wrote one by one, so that the search has something to search. Two more checks compare cursors with heap: where an `INSERT` takes its row numbers first and is written out last, and after a `TRUNCATE` in place, when the row numbers start again. Removal proof, PG 19, both harnesses: adding each run as the last, keeping the runs of an aborted subtransaction, keeping those of a truncated storage, and walking in place of the search each fail the check for it.
 
 A list of the large writes is a walk too, and #2684 took it away: a large write is found by the 1,024 row numbers around the row. The check counts steps for `DELETE`s of 100 rows: 40 of them took 78,000 steps and 160 took 1,272,000, 16.3 times as many. They now take 23,310 and 96,195, 4.1 times.
 
@@ -18860,6 +18862,12 @@ Removal proof, PG 18, both harnesses. Treating every group as the transaction's 
 | `test_two_partitions` | an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows |
 | `test_one_row_deletes_in_one_transaction` | 800 one-row DELETEs in one transaction look for their own earlier marks in steps proportional to their number |
 | `test_large_deletes_in_one_transaction` | 160 DELETEs of 100 rows in one transaction look for their own earlier marks in steps proportional to their number |
+| `test_a_loop_that_writes_to_another_table` | a loop that reads 1600 rows by index and writes each to another table looks for its own writes in steps proportional to the rows |
+| `test_a_loop_over_rows_of_its_own_transaction` | a loop that reads by index 1600 rows that its transaction wrote one by one, and writes each to another table, looks for them in steps proportional to the rows |
+| `test_cursors_between_writes_out_of_order_heap` | heap control: cursors opened between INSERTs whose function writes the same table in blocks see their rows by the index and by a scan |
+| `test_cursors_between_writes_out_of_order` | cursors opened between INSERTs whose function writes the same table in blocks see their rows by the index and by a scan |
+| `test_cursor_after_truncate_in_place_heap` | heap control: a cursor opened after TRUNCATE emptied a new table in place, and before an INSERT, sees no row |
+| `test_cursor_after_truncate_in_place` | a cursor opened after TRUNCATE emptied a new table in place, and before an INSERT, sees no row |
 | `test_index_cursor_older_than_the_deletes_heap` | heap control: an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh |
 | `test_index_cursor_older_than_the_deletes` | an index cursor older than a transaction's large and one-row DELETEs sees their rows, after a savepoint undid two more, and the next transaction starts afresh |
 | `test_deletes_in_exception_blocks` | 400 one-row DELETEs, each in an EXCEPTION block, look for their own earlier marks in steps proportional to their number |
@@ -20055,7 +20063,7 @@ On main (e33b3e48, PG 18.7 cassert) 5 shell checks and 5 tests are red: four arm
 
 Ledger: 11 rows more, 6 dated 2026-12-31 and 5 `never` (the four heap controls and the premise).
 
-Arms in four other suites defend what a truncate must forget, and they relied on the numbers that start again at 1. With the fix they would pass without the guard. So `own_marks_snapshot`, `dead_index_entries`, `fetch_cache_keep` and `nested_write_fetch_cache` now move the table past half of the row numbers first, with `pgcolumnar.reserve_row_numbers_test`. Measured on PG 18.7 cassert, in both harnesses:
+Arms in five other suites defend what a truncate must forget, and they relied on the numbers that start again at 1. With the fix they would pass without the guard. So `own_marks_snapshot`, `dead_index_entries`, `fetch_cache_keep`, `nested_write_fetch_cache` and the `TRUNCATE` arm of `update_group_scaling` (#2711) now move the table past half of the row numbers first, with `pgcolumnar.reserve_row_numbers_test`. Measured on PG 18.7 cassert, in both harnesses:
 
 | guard removed | arms red on main | red with the fix, arms as they were | red with the fix, arms past half |
 | --- | --- | --- | --- |
@@ -20063,7 +20071,7 @@ Arms in four other suites defend what a truncate must forget, and they relied on
 | `PgColumnarForgetGoneRows` in the truncate | 1 | 0 | the same 1 |
 | `PgColumnarFetchCacheInvalidate` in `PgColumnarDeleteMetadata` | 2 | 0 | the same 2 |
 
-One of those six arms has a premise that the numbers are the same again. It failed with the fix until the arm moved past half.
+One of those six arms has a premise that the numbers are the same again. It failed with the fix until the arm moved past half. The arm of `update_group_scaling` came later. It is red past half when the discard leaves the runs of the storage in the hash.
 
 ### Every test
 

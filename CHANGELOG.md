@@ -885,6 +885,10 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- A loop that reads a columnar table by an index and writes in the same transaction no
+  longer gets slower with every write (#2711). For each row that it read, the code looked
+  through a list of every write of the transaction, to any table. A loop that read 80,000
+  rows and inserted each into another columnar table took 17.4 s and now takes 7.8 s.
 - `EXPLAIN (ANALYZE)` no longer counts a chunk group as read when the scan skipped it
   because all its rows are deleted (#2704). A new line shows them:
   `Columnar Chunk Groups Skipped, All Rows Deleted`. It appears only when there are any.
