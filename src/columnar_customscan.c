@@ -4530,6 +4530,11 @@ PgColumnarExplainGroupStats(const PgColumnarGroupStats *stats, ExplainState *es)
 						   (int64) stats->groupsRead, es);
 	ExplainPropertyInteger("Columnar Chunk Groups Removed by Filter", NULL,
 						   (int64) stats->groupsRemoved, es);
+	/* neither read nor removed by the filter: the scan found every row deleted (#2704) */
+	if (stats->groupsTotal > stats->groupsRead + stats->groupsRemoved)
+		ExplainPropertyInteger("Columnar Chunk Groups Skipped, All Rows Deleted", NULL,
+							   (int64) (stats->groupsTotal - stats->groupsRead -
+										stats->groupsRemoved), es);
 	/*
 	 * Vectors skipped belongs with the group counters rather than beside them:
 	 * it was printed by the scalar node alone, so a plan could not say whether

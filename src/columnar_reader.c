@@ -188,6 +188,7 @@ struct PgColumnarReadState
 	/* chunk-group skip counters over the groups reached so far (spec 9) */
 	uint64		groupsRead;
 	uint64		groupsSkipped;
+	uint64		groupsDeleted;	/* skipped because every row is deleted (#2704) */
 	uint64		runtimeGroupsRemoved;
 	int			runtimePredicateStart;
 	int			runtimePredicateCount;
@@ -3090,8 +3091,6 @@ next_group:
 		rs->groupsSkipped++;
 	}
 
-	rs->groupsRead++;
-
 	MemoryContextReset(rs->groupContext);
 	oldContext = MemoryContextSwitchTo(rs->groupContext);
 	rs->nativeGroup = rg;
@@ -3152,11 +3151,13 @@ next_group:
 		pgcolumnar_mask_is_full(rs->nativeDeleteMask, rs->nativeDeleteMaskLen,
 								rg->rowCount))
 	{
+		rs->groupsDeleted++;
 		rs->nativeGroup = NULL;
 		MemoryContextSwitchTo(oldContext);
 		CHECK_FOR_INTERRUPTS();
 		goto next_group;
 	}
+	rs->groupsRead++;
 	rs->deadMask = NULL;
 	rs->deadMaskLen = 0;
 	if (rs->deadHorizon != NULL && rs->nativeDeleteMask != NULL)
@@ -7451,7 +7452,8 @@ PgColumnarReadStats(PgColumnarReadState *readState, uint64 *groupsRead,
 {
 	*groupsRead = readState->groupsRead;
 	*groupsSkipped = readState->groupsSkipped;
-	*groupsTotal = readState->groupsRead + readState->groupsSkipped;
+	*groupsTotal = readState->groupsRead + readState->groupsSkipped +
+		readState->groupsDeleted;
 }
 
 /*

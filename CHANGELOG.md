@@ -885,6 +885,9 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- `EXPLAIN (ANALYZE)` no longer counts a chunk group as read when the scan skipped it
+  because all its rows are deleted (#2704). A new line shows them:
+  `Columnar Chunk Groups Skipped, All Rows Deleted`. It appears only when there are any.
 - A row that many transactions update, such as a counter, no longer gets slower with
   every update (#2645). Each `UPDATE` leaves an index entry for the old version. Once no
   transaction can see that version, an index scan now marks the entry, as on heap, and

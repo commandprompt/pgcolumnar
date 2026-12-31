@@ -187,6 +187,18 @@ The values are then spread across every group, so the scan can skip none of them
 Cluster the table on that column with `pgcolumnar.cluster()` to change that
 result. See the [SQL reference](sql-reference.md).
 
+A scan also skips a chunk group when all its rows are deleted. The plan then has one
+more line, and `Columnar Chunk Groups Read` does not include those groups:
+
+```
+Columnar Chunk Groups Total: 40
+Columnar Chunk Groups Read: 1
+Columnar Chunk Groups Removed by Filter: 0
+Columnar Chunk Groups Skipped, All Rows Deleted: 39
+```
+
+`pgcolumnar.compact()` removes such groups. See [Administration](administration.md).
+
 `Columnar Usable Skip Predicates` requires `ANALYZE`, because it reports what the
 scan built at execution. A plain `EXPLAIN` shows only the first counter.
 
