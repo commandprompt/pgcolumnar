@@ -930,7 +930,8 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   only the rows it read. It holds for a bitmap scan and for an aggregate answered from the
   metadata, such as `count(*)`, since #2733. Two serializable transactions that each read a columnar
   table and then write to it can therefore fail with 40001 where heap would not.
-  This happens even when their rows don't overlap. Retry resolves it, as with any serialization failure.
+  This happens even when their rows don't overlap. Transactions on different tables no longer
+  conflict since #2724. Retry resolves it, as with any serialization failure.
   `test/serializable.sh` covers three shapes. In one, each transaction updates a
   row, in the same row group or in different ones. In another, each deletes a row,
   or one updates and the other deletes. In the third, each inserts a row after a

@@ -53,6 +53,121 @@
 #include "storage/latch.h"
 #include "storage/proc.h"
 
+/* ----------
+ * Catalog scans at SERIALIZABLE (#2724)
+ *
+ * The catalog is shared by every columnar table, and its indexes are small. An
+ * MVCC scan leaves a predicate lock on each index page it reads, and there a
+ * write to any columnar table inserts. So transactions that shared no table
+ * failed with 40001.
+ *
+ * What protects a read of a columnar table is the lock on the table itself, which
+ * every read takes and every write checks (#2498, #2733). The catalog has to
+ * give the other half alone: a writer whose rows or marks the read does not see
+ * must be reported. So a SERIALIZABLE scan of the catalog runs under SnapshotAny,
+ * which leaves no locks, tests each version against the caller's snapshot, and
+ * reports to SSI as heap does. At any other level it is systable_getnext.
+ *
+ * It reports the writer of every version that is not visible, where an MVCC scan
+ * stops at the visible one and reports the next writer alone. That matters for a
+ * delete_vector row, which holds the marks of many rows (#2733): its versions
+ * come from transactions that touched different rows.
+ * ----------
+ */
+static SysScanDesc
+catalog_beginscan(Relation rel, Oid indexId, bool indexOK, Snapshot snapshot,
+				  int nkeys, ScanKey key)
+{
+	SysScanDesc scan;
+	SnapshotData own;
+
+	if (!IsolationIsSerializable() ||
+		(snapshot != NULL && snapshot->snapshot_type != SNAPSHOT_MVCC))
+		return systable_beginscan(rel, indexId, indexOK, snapshot, nkeys, key);
+
+	if (snapshot == NULL)
+		snapshot = GetCatalogSnapshot(RelationGetRelid(rel));
+
+	/*
+	 * Register a copy of our own, always. The caller's snapshot is often the one
+	 * that PgColumnarCatalogSnapshot made, with `copied` set, in the memory of the
+	 * query. RegisterSnapshot would link that very struct into its list. When a
+	 * query fails, its memory goes before its snapshots are unregistered, so the
+	 * list would lead through freed memory. The copy made here lives as long as
+	 * the transaction.
+	 */
+	own = *snapshot;
+	own.copied = false;
+	snapshot = RegisterSnapshot(&own);
+	scan = systable_beginscan(rel, indexId, indexOK, SnapshotAny, nkeys, key);
+	Assert(scan->snapshot == NULL);
+	scan->snapshot = snapshot;	/* systable_endscan unregisters it */
+	return scan;
+}
+
+static bool
+catalog_scan_is_serializable(SysScanDesc scan)
+{
+	return scan->snapshot != NULL &&
+		(scan->iscan != NULL ? scan->iscan->xs_snapshot : scan->scan->rs_snapshot) == SnapshotAny;
+}
+
+/* does the caller's snapshot see the version in the slot? Reports to SSI. */
+static bool
+catalog_version_visible(SysScanDesc scan, HeapTuple tuple)
+{
+	Buffer		buffer = ((BufferHeapTupleTableSlot *) scan->slot)->buffer;
+	bool		visible;
+
+	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	visible = HeapTupleSatisfiesVisibility(tuple, scan->snapshot, buffer);
+	HeapCheckForSerializableConflictOut(visible, scan->heap_rel, tuple, buffer,
+										scan->snapshot);
+	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+	return visible;
+}
+
+static HeapTuple
+catalog_getnext(SysScanDesc scan)
+{
+	IndexScanDesc iscan = scan->iscan;
+	HeapTuple	tuple;
+	bool		returned;
+	bool		shouldFree;
+
+	if (!catalog_scan_is_serializable(scan))
+		return systable_getnext(scan);
+
+	if (iscan == NULL)
+	{
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+			if (catalog_version_visible(scan, tuple))
+				return tuple;
+		return NULL;
+	}
+
+	/*
+	 * One visible version for an index entry, as an MVCC scan gives. A HOT chain
+	 * is open here only after its visible version was returned: the rest of it is
+	 * reported, and not returned.
+	 */
+	returned = iscan->xs_heap_continue;
+	for (;;)
+	{
+		if (!iscan->xs_heap_continue)
+		{
+			if (index_getnext_tid(iscan, ForwardScanDirection) == NULL)
+				return NULL;
+			returned = false;
+		}
+		if (!index_fetch_heap(iscan, scan->slot))
+			continue;
+		tuple = ExecFetchSlotHeapTuple(scan->slot, false, &shouldFree);
+		if (catalog_version_visible(scan, tuple) && !returned)
+			return tuple;
+	}
+}
+
 /* attribute numbers for columnar.options (spec 7.4) */
 #define Anum_options_regclass 1
 #define Anum_options_chunk_group_row_limit 2
@@ -733,8 +848,8 @@ PgColumnarComputeAllVisibleGroupsEx(uint64 storageId, TransactionId oldestXmin,
 
 	ScanKeyInit(&gkey[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	gscan = systable_beginscan(grel, rgIdx, OidIsValid(rgIdx), snap, 1, gkey);
-	while (HeapTupleIsValid(gtuple = systable_getnext(gscan)))
+	gscan = catalog_beginscan(grel, rgIdx, OidIsValid(rgIdx), snap, 1, gkey);
+	while (HeapTupleIsValid(gtuple = catalog_getnext(gscan)))
 	{
 		TransactionId xmin = HeapTupleHeaderGetXmin(gtuple->t_data);
 		bool		isnull;
@@ -806,8 +921,8 @@ PgColumnarComputeFullyDeletedGroups(uint64 storageId, TransactionId oldestXmin)
 
 	ScanKeyInit(&gkey[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	gscan = systable_beginscan(grel, rgIdx, OidIsValid(rgIdx), snap, 1, gkey);
-	while (HeapTupleIsValid(gtuple = systable_getnext(gscan)))
+	gscan = catalog_beginscan(grel, rgIdx, OidIsValid(rgIdx), snap, 1, gkey);
+	while (HeapTupleIsValid(gtuple = catalog_getnext(gscan)))
 	{
 		TransactionId xmin = HeapTupleHeaderGetXmin(gtuple->t_data);
 		bool		isnull;
@@ -840,8 +955,8 @@ PgColumnarComputeFullyDeletedGroups(uint64 storageId, TransactionId oldestXmin)
 					F_INT8EQ, Int64GetDatum((int64) storageId));
 		ScanKeyInit(&mkey[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
 					F_INT8EQ, Int64GetDatum((int64) groupNumber));
-		mscan = systable_beginscan(mrel, dvIdx, OidIsValid(dvIdx), snap, 2, mkey);
-		while (HeapTupleIsValid(mtuple = systable_getnext(mscan)))
+		mscan = catalog_beginscan(mrel, dvIdx, OidIsValid(dvIdx), snap, 2, mkey);
+		while (HeapTupleIsValid(mtuple = catalog_getnext(mscan)))
 		{
 			TransactionId mxmin = HeapTupleHeaderGetXmin(mtuple->t_data);
 
@@ -924,8 +1039,8 @@ delete_group_rows(const char *tableName, const char *indexName,
 	ScanKeyInit(&key[1], groupAttno, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) groupNumber));
 
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 2, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), NULL, 2, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		CatalogTupleDelete(rel, &tuple->t_self);
 	systable_endscan(scan);
 
@@ -956,8 +1071,8 @@ read_row_group_range(uint64 storageId, uint64 groupNumber,
 	 * whole index. One more sequential scan per retired group, beside the five
 	 * delete_group_rows makes (#1207).
 	 */
-	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snap, 2, key);
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, rgIdx, OidIsValid(rgIdx), snap, 2, key);
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 
@@ -1117,8 +1232,8 @@ PgColumnarRecordFreedRanges(uint64 storageId, List *freed)
 		/* storage_id leads free_space_pkey, so this is a prefix probe (#1207) */
 		ScanKeyInit(&key[0], Anum_free_space_storage_id, BTEqualStrategyNumber,
 					F_INT8EQ, Int64GetDatum((int64) storageId));
-		scan = systable_beginscan(rel, fsIdx, OidIsValid(fsIdx), snap, 1, key);
-		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		scan = catalog_beginscan(rel, fsIdx, OidIsValid(fsIdx), snap, 1, key);
+		while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		{
 			bool		isnull;
 
@@ -1332,8 +1447,8 @@ PgColumnarAllocateFreeSpace(Relation dataRel, uint64 storageId, uint64 dataLengt
 	ScanKeyInit(&key[0], Anum_free_space_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	scanIdx = pgcolumnar_scan_index_oid(rel, "free_space_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), snap, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), snap, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		uint64		len = (uint64) DatumGetInt64(
@@ -1460,8 +1575,8 @@ PgColumnarCheckFreeSpaceNoOverlap(uint64 storageId)
 	 * key, and the loops qsort what they collect, so index order changes
 	 * nothing (#1207).
 	 */
-	scan = systable_beginscan(rg, rgIdx, OidIsValid(rgIdx), snap, 1, key);
-	while (HeapTupleIsValid(t = systable_getnext(scan)))
+	scan = catalog_beginscan(rg, rgIdx, OidIsValid(rgIdx), snap, 1, key);
+	while (HeapTupleIsValid(t = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		uint64		off = (uint64) DatumGetInt64(
@@ -1481,8 +1596,8 @@ PgColumnarCheckFreeSpaceNoOverlap(uint64 storageId)
 
 	ScanKeyInit(&key[0], Anum_free_space_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	scan = systable_beginscan(fs, fsIdx, OidIsValid(fsIdx), snap, 1, key);
-	while (HeapTupleIsValid(t = systable_getnext(scan)))
+	scan = catalog_beginscan(fs, fsIdx, OidIsValid(fsIdx), snap, 1, key);
+	while (HeapTupleIsValid(t = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		uint64		off = (uint64) DatumGetInt64(
@@ -1555,8 +1670,8 @@ PgColumnarTrailingFreeSpaceSafe(Relation dataRel, uint64 storageId, uint64 liveE
 	ScanKeyInit(&key[0], Anum_free_space_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	scanIdx = pgcolumnar_scan_index_oid(rel, "free_space_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), snap, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), snap, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		uint64		off = (uint64) DatumGetInt64(
@@ -1602,8 +1717,8 @@ PgColumnarDeleteFreeSpaceAtOrAbove(uint64 storageId, uint64 liveEnd)
 	ScanKeyInit(&key[0], Anum_free_space_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	scanIdx = pgcolumnar_scan_index_oid(rel, "free_space_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), snap, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), snap, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		uint64		off = (uint64) DatumGetInt64(
@@ -1778,8 +1893,8 @@ PgColumnarReconcileFreeList(Relation dataRel)
 		 * scan has finished, so index order rather than heap order changes
 		 * nothing about which rows are collected (#1207).
 		 */
-		scan = systable_beginscan(fsrel, fsIdx, OidIsValid(fsIdx), snap, 1, key);
-		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		scan = catalog_beginscan(fsrel, fsIdx, OidIsValid(fsIdx), snap, 1, key);
+		while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		{
 			bool		isnull;
 			uint64		off = (uint64) DatumGetInt64(
@@ -1989,8 +2104,8 @@ dv_own_note(Relation rel, Oid dvIdx, ScanKey key, uint64 storageId,
 		int			bases = 0;
 		int			others = 0;
 
-		scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
-		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
+		while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		{
 			BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) scan->slot;
 
@@ -2088,37 +2203,6 @@ dv_read_own_newest(Relation rel, uint64 storageId, uint64 groupNumber,
 }
 
 /*
- * dv_report_unseen_writers
- *		Report to SSI the writer of every version of a group's marks that a
- *		serializable read does not see (#2733).
- *
- *		An MVCC scan stops at the version it sees, and reports the writer of the
- *		next one alone. That is right for a row of a table. But a delete_vector
- *		row holds the marks of many rows, so its versions come from transactions
- *		that touched different rows. Where the next writer is not serializable,
- *		nothing is recorded, and a serializable writer behind it was missed.
- */
-static void
-dv_report_unseen_writers(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot)
-{
-	SysScanDesc scan;
-	HeapTuple	tuple;
-
-	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-	{
-		Buffer		buffer = ((BufferHeapTupleTableSlot *) scan->slot)->buffer;
-		bool		visible;
-
-		LockBuffer(buffer, BUFFER_LOCK_SHARE);
-		visible = HeapTupleSatisfiesVisibility(tuple, snapshot, buffer);
-		HeapCheckForSerializableConflictOut(visible, rel, tuple, buffer, snapshot);
-		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-	}
-	systable_endscan(scan);
-}
-
-/*
  * dv_read_own_writer
  *		The group's marks as an MVCC snapshot of a transaction that may have
  *		written them itself (#2609).
@@ -2155,22 +2239,20 @@ dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
 	bool		ownMerged = false;
 
 	/*
-	 * At SERIALIZABLE, a read must also notice marks a concurrent transaction
-	 * wrote and this snapshot does not see, and leave the predicate locks that
-	 * let a later writer notice the read. PostgreSQL does both only for an MVCC
-	 * snapshot, not for SnapshotAny. So read once as any other reader does, for
-	 * those checks alone.
+	 * At SERIALIZABLE, a read must also report the writers of marks that this
+	 * snapshot does not see. The scan below reports nothing. So read once as any
+	 * other reader does, for the reports alone.
 	 */
 	if (IsolationIsSerializable())
 	{
-		scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
-		while (HeapTupleIsValid(systable_getnext(scan)))
+		scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
+		while (HeapTupleIsValid(catalog_getnext(scan)))
 			;
 		systable_endscan(scan);
 	}
 
-	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) scan->slot;
 		bool		visible;
@@ -2258,8 +2340,9 @@ dv_getnext(SysScanDesc scan)
 {
 	IndexScanDesc iscan = scan->iscan;
 
-	if (pgcolumnar_row_lock_count_hold != PGCOLUMNAR_COUNT_HOLD_MARKROW || iscan == NULL)
-		return systable_getnext(scan);
+	if (pgcolumnar_row_lock_count_hold != PGCOLUMNAR_COUNT_HOLD_MARKROW || iscan == NULL ||
+		catalog_scan_is_serializable(scan))
+		return catalog_getnext(scan);
 	for (;;)
 	{
 		bool		shouldFree;
@@ -2284,8 +2367,8 @@ static bool
 dv_any_committed(Relation rel, Oid dvIdx, ScanKeyData *key)
 {
 	Snapshot	now = RegisterSnapshot(GetLatestSnapshot());
-	SysScanDesc scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), now, 2, key);
-	bool		found = HeapTupleIsValid(systable_getnext(scan));
+	SysScanDesc scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx), now, 2, key);
+	bool		found = HeapTupleIsValid(catalog_getnext(scan));
 
 	systable_endscan(scan);
 	UnregisterSnapshot(now);
@@ -2329,10 +2412,6 @@ PgColumnarReadDeleteVectorListEx(uint64 storageId, uint64 stripeId, Snapshot sna
 	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) stripeId));
 
-	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_MVCC &&
-		IsolationIsSerializable())
-		dv_report_unseen_writers(rel, dvIdx, key, snapshot);
-
 	/*
 	 * An MVCC snapshot of a transaction that has an xid may have written the
 	 * marks itself (#2609). One without an xid has written nothing.
@@ -2365,7 +2444,7 @@ PgColumnarReadDeleteVectorListEx(uint64 storageId, uint64 stripeId, Snapshot sna
 	}
 
 reread:
-	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
+	scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
 	if (scan->iscan != NULL)
 		ItemPointerSetInvalid(&scan->iscan->xs_heaptid);	/* not set by core */
 	while (HeapTupleIsValid(tuple = dv_getnext(scan)))
@@ -2430,8 +2509,8 @@ PgColumnarStorageHasDeleteVector(uint64 storageId, Snapshot snapshot)
 
 	ScanKeyInit(&key[0], Anum_delete_vector_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 1, key);
-	found = HeapTupleIsValid(systable_getnext(scan));
+	scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 1, key);
+	found = HeapTupleIsValid(catalog_getnext(scan));
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
 
@@ -2466,8 +2545,8 @@ PgColumnarStorageDeletedCount(uint64 storageId, Snapshot snapshot)
 
 	ScanKeyInit(&key[0], Anum_delete_vector_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 1, key);
-	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 1, key);
+	while (HeapTupleIsValid(tup = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tup, Anum_delete_vector_deleted_count,
@@ -2722,8 +2801,8 @@ row_group_exists(uint64 storageId, uint64 groupNumber, Snapshot snapshot)
 	ScanKeyInit(&key[1], Anum_row_group_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) groupNumber));
 	scanIdx = pgcolumnar_scan_index_oid(rel, "row_group_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), snapshot, 2, key);
-	found = HeapTupleIsValid(systable_getnext(scan));
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), snapshot, 2, key);
+	found = HeapTupleIsValid(catalog_getnext(scan));
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
 	return found;
@@ -2931,7 +3010,7 @@ PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) groupNumber));
-	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
+	scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
 
 	/*
 	 * An MVCC snapshot sees one version of the row. A dirty snapshot can see
@@ -2939,7 +3018,7 @@ PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
 	 * marks the row.
 	 */
 	while (kind == PGCOLUMNAR_ROW_MARK_UNKNOWN &&
-		   HeapTupleIsValid(tuple = systable_getnext(scan)))
+		   HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		static const AttrNumber attnos[4] = {Anum_delete_vector_bitmap,
 			Anum_delete_vector_updated, Anum_delete_vector_moved,
@@ -3067,9 +3146,9 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 		dv_own_fetch(rel, &ownRow->tid, storageId, rm->groupNumber, SnapshotSelf);
 	if (existing == NULL)
 	{
-		scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx),
+		scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx),
 								  SnapshotSelf, 2, key);
-		existing = systable_getnext(scan);
+		existing = catalog_getnext(scan);
 	}
 	if (HeapTupleIsValid(existing))
 	{
@@ -3184,8 +3263,8 @@ delete_rows_by_storage_id(const char *tableName, AttrNumber storageAttno,
 	 */
 	idx = pgcolumnar_scan_index_oid(rel, psprintf("%s_pkey", tableName));
 
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		CatalogTupleDelete(rel, &tuple->t_self);
 	systable_endscan(scan);
 
@@ -3345,8 +3424,8 @@ PgColumnarDeleteVectorKinds(uint64 storageId, uint64 groupNumber, uint64 rowCoun
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) groupNumber));
-	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		static const AttrNumber attnos[4] = {Anum_delete_vector_bitmap,
 			Anum_delete_vector_updated, Anum_delete_vector_moved,
@@ -3614,8 +3693,8 @@ PgColumnarRowForwardFind(uint64 storageId, uint64 row, Snapshot snapshot,
 		memset(&cur, 0, sizeof(cur));
 		ScanKeyInit(&key[0], Anum_row_forward_storage_id, BTEqualStrategyNumber,
 					F_INT8EQ, Int64GetDatum((int64) storageId));
-		scan = systable_beginscan(rel, InvalidOid, false, snapshot, 1, key);
-		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		scan = catalog_beginscan(rel, InvalidOid, false, snapshot, 1, key);
+		while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		{
 			bool		isnull;
 			int64		fr = DatumGetInt64(heap_getattr(tuple, Anum_row_forward_first_row,
@@ -3721,8 +3800,8 @@ PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	ScanKeyInit(&key[1], Anum_row_lock_record_row_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) rowNumber));
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 2, key);
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), snapshot, 2, key);
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_row_lock_record_holders,
@@ -3781,8 +3860,8 @@ PgColumnarRowLockRecordLiveRows(uint64 storageId, Snapshot snapshot, uint64 **ro
 	idx = pgcolumnar_index_oid("row_lock_record_pkey");
 	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_row_lock_record_holders,
@@ -3833,8 +3912,8 @@ PgColumnarRowLockRecordAny(uint64 storageId, Snapshot snapshot)
 
 	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
-	any = HeapTupleIsValid(systable_getnext(scan));
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
+	any = HeapTupleIsValid(catalog_getnext(scan));
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
 	return any;
@@ -3871,8 +3950,8 @@ PgColumnarPruneRowLockCatalog(uint64 storageId, TransactionId oldestXmin)
 	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	idx = pgcolumnar_scan_index_oid(rel, "row_lock_record_pkey");
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_row_lock_record_holders,
@@ -3909,8 +3988,8 @@ PgColumnarPruneRowLockCatalog(uint64 storageId, TransactionId oldestXmin)
 	ScanKeyInit(&key[0], Anum_row_forward_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	idx = pgcolumnar_scan_index_oid(rel, "row_forward_idx");
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		if (TransactionIdPrecedes(HeapTupleHeaderGetXmin(tuple->t_data), oldestXmin))
 		{
@@ -4065,7 +4144,7 @@ columnar_relation_is_new_in_xact(Oid relid)
 static int
 storage_row_probe(Relation rel, SysScanDesc scan, int32 formatVersion, bool raise)
 {
-	HeapTuple	tuple = systable_getnext(scan);
+	HeapTuple	tuple = catalog_getnext(scan);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	bool		isnull;
 	Datum		d;
@@ -4120,7 +4199,7 @@ storage_row_latest(Relation rel, uint64 storageId, int32 formatVersion, bool rai
 	ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	scanIdx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx),
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx),
 							  PgColumnarCatalogSnapshot(GetActiveSnapshot()), 1, key);
 	state = storage_row_probe(rel, scan, formatVersion, raise);
 	systable_endscan(scan);
@@ -4263,7 +4342,7 @@ PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 		ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
 					F_INT8EQ, Int64GetDatum((int64) s->storageId));
 		scanIdx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
-		scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), snapshot, 1, key);
+		scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), snapshot, 1, key);
 		/*
 		 * Only a row already at this build's stamp lets the loader skip the
 		 * lock. An older one has to be raised, and raising is an UPDATE that two
@@ -4321,7 +4400,7 @@ PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 		ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
 					F_INT8EQ, Int64GetDatum((int64) s->storageId));
 		scanIdx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
-		scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), snapshot, 1, key);
+		scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), snapshot, 1, key);
 		/* Invisible to every other backend, so the raise cannot race. */
 		exists = storage_row_probe(rel, scan, s->formatVersion, true) !=
 			STORAGE_ROW_ABSENT;
@@ -4497,8 +4576,8 @@ PgColumnarSetStorageRelation(uint64 storageId, Oid relid)
 	ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	storIdx = pgcolumnar_index_oid("storage_pkey");
-	scan = systable_beginscan(rel, storIdx, OidIsValid(storIdx), NULL, 1, key);
-	tuple = systable_getnext(scan);
+	scan = catalog_beginscan(rel, storIdx, OidIsValid(storIdx), NULL, 1, key);
+	tuple = catalog_getnext(scan);
 	if (HeapTupleIsValid(tuple))
 	{
 		bool		isnull;
@@ -4603,9 +4682,9 @@ PgColumnarRenameDeclaredSortByColumn(Oid relid, const char *oldName,
 	{
 		Oid			optIdx = pgcolumnar_scan_index_oid(rel, "options_pkey");
 
-		scan = systable_beginscan(rel, optIdx, OidIsValid(optIdx), NULL, 1, key);
+		scan = catalog_beginscan(rel, optIdx, OidIsValid(optIdx), NULL, 1, key);
 	}
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		/*
 		 * #1309: sketch_columns holds names for the same reason sort_by does, so
@@ -4854,9 +4933,9 @@ PgColumnarForgetRetentionColumn(Oid relid, const char *dropped)
 	{
 		Oid			optIdx = pgcolumnar_scan_index_oid(rel, "options_pkey");
 
-		scan = systable_beginscan(rel, optIdx, OidIsValid(optIdx), NULL, 1, key);
+		scan = catalog_beginscan(rel, optIdx, OidIsValid(optIdx), NULL, 1, key);
 	}
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_options_ttl_column, tupdesc, &isnull);
@@ -4948,8 +5027,8 @@ PgColumnarSetSortedExtent(uint64 storageId, int64 firstGroup, int64 lastGroup,
 
 	/* NULL snapshot -> catalog snapshot, as the other read-side scans use. */
 	scanIdx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
-	tuple = systable_getnext(scan);
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
+	tuple = catalog_getnext(scan);
 	if (HeapTupleIsValid(tuple))
 	{
 		Datum		values[Natts_native_storage];
@@ -5049,8 +5128,8 @@ PgColumnarGetSortedInfo(uint64 storageId, int64 *firstGroup, int64 *lastGroup,
 	 * decision about #1211 is involved: the index exists and the key is exact.
 	 */
 	storIdx = pgcolumnar_index_oid("storage_pkey");
-	scan = systable_beginscan(rel, storIdx, OidIsValid(storIdx), NULL, 1, key);
-	tuple = systable_getnext(scan);
+	scan = catalog_beginscan(rel, storIdx, OidIsValid(storIdx), NULL, 1, key);
+	tuple = catalog_getnext(scan);
 	if (HeapTupleIsValid(tuple))
 	{
 		Datum		d;
@@ -5134,9 +5213,9 @@ PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName)
 	 * it is sequential on an indexed primary key.
 	 */
 	storIdx = pgcolumnar_index_oid("storage_pkey");
-	scan = systable_beginscan(rel, storIdx, OidIsValid(storIdx), NULL, 1, key);
+	scan = catalog_beginscan(rel, storIdx, OidIsValid(storIdx), NULL, 1, key);
 
-	tuple = systable_getnext(scan);
+	tuple = catalog_getnext(scan);
 	if (HeapTupleIsValid(tuple))
 	{
 		bool		isnull;
@@ -5276,8 +5355,8 @@ PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, bool ownOnly,
 		snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
 	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d;
@@ -5349,8 +5428,8 @@ PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups)
 					F_INT8EQ, Int64GetDatum((int64) storageId));
 		ScanKeyInit(&key[1], Anum_row_group_group_number, BTEqualStrategyNumber,
 					F_INT8EQ, Int64GetDatum((int64) groups[i]));
-		scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 2, key);
-		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		scan = catalog_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 2, key);
+		while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		{
 			FullTransactionId src = row_group_tuple_source(tuple, tupdesc);
 
@@ -5629,8 +5708,8 @@ PgColumnarLoadFingerprintSeen(Oid relationOid, const uint8 *fingerprint,
 				F_BYTEAEQ, PointerGetDatum(fp));
 
 	idxOid = pgcolumnar_index_oid("load_fingerprint_idx");
-	scan = systable_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 2, key);
-	tuple = systable_getnext(scan);
+	scan = catalog_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 2, key);
+	tuple = catalog_getnext(scan);
 	found = HeapTupleIsValid(tuple);
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
@@ -5707,9 +5786,9 @@ PgColumnarReadBloomForColumn(uint64 storageId, uint64 groupNumber,
 	ScanKeyInit(&key[2], Anum_bloom_column_index, BTEqualStrategyNumber,
 				F_INT2EQ, Int16GetDatum((int16) columnIndex));
 	idxOid = pgcolumnar_index_oid("bloom_pkey");
-	scan = systable_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot,
+	scan = catalog_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot,
 							  3, key);
-	tuple = systable_getnext(scan);
+	tuple = catalog_getnext(scan);
 	if (HeapTupleIsValid(tuple))
 	{
 		bool		isnull;
@@ -5765,8 +5844,8 @@ PgColumnarReadSketch(uint64 storageId, uint64 groupNumber, int columnIndex,
 	ScanKeyInit(&key[2], Anum_sketch_column_index, BTEqualStrategyNumber,
 				F_INT2EQ, Int16GetDatum((int16) columnIndex));
 	idxOid = pgcolumnar_index_oid("sketch_pkey");
-	scan = systable_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 3, key);
-	tuple = systable_getnext(scan);
+	scan = catalog_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 3, key);
+	tuple = catalog_getnext(scan);
 	if (HeapTupleIsValid(tuple))
 	{
 		bool		isnull;
@@ -5818,9 +5897,9 @@ PgColumnarReadZoneMapVectors(uint64 storageId, uint64 groupNumber, Snapshot snap
 	ScanKeyInit(&key[1], Anum_zone_map_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) groupNumber));
 	idxOid = pgcolumnar_index_oid("zone_map_pkey");
-	scan = systable_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot,
+	scan = catalog_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot,
 							  2, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		int32		vecIndex = DatumGetInt32(
@@ -5867,8 +5946,8 @@ PgColumnarReadZoneMapVectorsForColumn(uint64 storageId, uint64 groupNumber,
 	ScanKeyInit(&key[2], Anum_zone_map_column_index, BTEqualStrategyNumber,
 				F_INT2EQ, Int16GetDatum((int16) columnIndex));
 	idxOid = pgcolumnar_index_oid("zone_map_pkey");
-	scan = systable_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 3, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 3, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		int32		vecIndex = DatumGetInt32(
@@ -6147,8 +6226,8 @@ PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 				F_INT8EQ, Int64GetDatum((int64) s->h[lo - 1].groupNumber));
 	rel = open_columnar_table("row_group", AccessShareLock);
 	rgIdx = pgcolumnar_index_oid("row_group_pkey");
-	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 2, key);
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 2, key);
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		rg = row_group_from_tuple(tuple, RelationGetDescr(rel), storageId);
 		if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
@@ -6270,9 +6349,9 @@ read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)
 	 * last group read, whoever wrote it. Each group records its own pair below,
 	 * and pgcolumnar_fetch_row reports the pair of the row it fetched (#2390).
 	 */
-	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot,
+	scan = catalog_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot,
 							  groupNumber != NULL ? 2 : 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		NativeRowGroupMetadata *rg = row_group_from_tuple(tuple, tupdesc, storageId);
 
@@ -6356,8 +6435,8 @@ PgColumnarRowGroupMoveInfo(uint64 storageId, uint64 rowNumber, TransactionId *xm
 	*hasSource = false;
 	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		uint64		firstRow = (uint64) DatumGetInt64(
@@ -6397,8 +6476,8 @@ PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber)
 
 	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
-	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		uint64		firstRow = (uint64) DatumGetInt64(
@@ -6440,9 +6519,9 @@ PgColumnarReadColumnChunkList(uint64 storageId, uint64 groupNumber, Snapshot sna
 	ScanKeyInit(&key[1], Anum_column_chunk_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) groupNumber));
 	idxOid = pgcolumnar_index_oid("column_chunk_pkey");
-	scan = systable_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot,
+	scan = catalog_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot,
 							  2, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		NativeColumnChunkMetadata *cc = palloc0(sizeof(NativeColumnChunkMetadata));
 		bool		isnull;
@@ -6589,9 +6668,9 @@ PgColumnarReadZoneMapList(uint64 storageId, uint64 groupNumber, Snapshot snapsho
 	ScanKeyInit(&key[1], Anum_zone_map_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) groupNumber));
 	idxOid = pgcolumnar_index_oid("zone_map_pkey");
-	scan = systable_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot,
+	scan = catalog_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot,
 							  2, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		int32		vecIndex = DatumGetInt32(
@@ -6641,8 +6720,8 @@ PgColumnarReadWholeChunkZoneMapsForColumn(uint64 storageId, int columnIndex,
 	ScanKeyInit(&key[0], Anum_zone_map_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	idxOid = pgcolumnar_scan_index_oid(rel, "zone_map_pkey");
-	scan = systable_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		int16		col = DatumGetInt16(
@@ -6718,8 +6797,8 @@ PgColumnarReadZoneMapForColumn(uint64 storageId, uint64 groupNumber,
 	 * The sibling PgColumnarReadZoneMapVectorsForColumn was checked and has one
 	 * lookup, not two.
 	 */
-	scan = systable_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 3, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idxOid, OidIsValid(idxOid), snapshot, 3, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		int32		vecIndex = DatumGetInt32(
@@ -6862,9 +6941,9 @@ PgColumnarReadOptions(Oid relid, PgColumnarOptions *opts)
 	{
 		Oid			optIdx = pgcolumnar_scan_index_oid(rel, "options_pkey");
 
-		scan = systable_beginscan(rel, optIdx, OidIsValid(optIdx), snapshot, 1, key);
+		scan = catalog_beginscan(rel, optIdx, OidIsValid(optIdx), snapshot, 1, key);
 	}
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d;
@@ -7105,10 +7184,10 @@ pgcolumnar_written_stripe_row_limit(Oid relid)
 		ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
 					F_INT8EQ, Int64GetDatum((int64) storageId));
 		storIdx = pgcolumnar_index_oid("storage_pkey");
-		scan = systable_beginscan(rel, storIdx, OidIsValid(storIdx), NULL, 1, key);
+		scan = catalog_beginscan(rel, storIdx, OidIsValid(storIdx), NULL, 1, key);
 	}
 
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_native_storage_row_group_limit,
@@ -7175,9 +7254,9 @@ PgColumnarReadTtl(Oid relid, char **column, Interval **interval)
 	{
 		Oid			optIdx = pgcolumnar_scan_index_oid(rel, "options_pkey");
 
-		scan = systable_beginscan(rel, optIdx, OidIsValid(optIdx), snapshot, 1, key);
+		scan = catalog_beginscan(rel, optIdx, OidIsValid(optIdx), snapshot, 1, key);
 	}
-	tuple = systable_getnext(scan);
+	tuple = catalog_getnext(scan);
 	if (HeapTupleIsValid(tuple))
 	{
 		bool		colnull;
@@ -7244,9 +7323,9 @@ PgColumnarReadSketchColumns(Oid relid)
 	{
 		Oid			optIdx = pgcolumnar_scan_index_oid(rel, "options_pkey");
 
-		scan = systable_beginscan(rel, optIdx, OidIsValid(optIdx), snapshot, 1, key);
+		scan = catalog_beginscan(rel, optIdx, OidIsValid(optIdx), snapshot, 1, key);
 	}
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_options_sketch_columns, tupdesc, &isnull);
@@ -7292,9 +7371,9 @@ PgColumnarReadSortBy(Oid relid)
 	{
 		Oid			optIdx = pgcolumnar_scan_index_oid(rel, "options_pkey");
 
-		scan = systable_beginscan(rel, optIdx, OidIsValid(optIdx), snapshot, 1, key);
+		scan = catalog_beginscan(rel, optIdx, OidIsValid(optIdx), snapshot, 1, key);
 	}
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_options_sort_by, tupdesc, &isnull);
@@ -7346,9 +7425,9 @@ PgColumnarDeleteOptions(Oid relid)
 	{
 		Oid			optIdx = pgcolumnar_scan_index_oid(rel, "options_pkey");
 
-		scan = systable_beginscan(rel, optIdx, OidIsValid(optIdx), NULL, 1, key);
+		scan = catalog_beginscan(rel, optIdx, OidIsValid(optIdx), NULL, 1, key);
 	}
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		CatalogTupleDelete(rel, &tuple->t_self);
 	systable_endscan(scan);
 
@@ -7377,8 +7456,8 @@ PgColumnarForgetRollup(Oid viewOid)
 
 		ScanKeyInit(&key[0], 1, BTEqualStrategyNumber, F_OIDEQ,
 					ObjectIdGetDatum(viewOid));
-		scan = systable_beginscan(rel, InvalidOid, false, NULL, 1, key);
-		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		scan = catalog_beginscan(rel, InvalidOid, false, NULL, 1, key);
+		while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 			CatalogTupleDelete(rel, &tuple->t_self);
 		systable_endscan(scan);
 		table_close(rel, RowExclusiveLock);
@@ -7607,8 +7686,8 @@ PgColumnarListProjectionDeclarations(Oid relid)
 				F_OIDEQ, ObjectIdGetDatum(relid));
 
 	scanIdx = pgcolumnar_scan_index_oid(rel, "projection_declaration_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		PgColumnarProjectionDeclaration *d =
 			palloc0(sizeof(PgColumnarProjectionDeclaration));
@@ -7750,9 +7829,9 @@ PgColumnarRenameProjectionDeclarationColumn(Oid relid, const char *oldName,
 	ScanKeyInit(&key[0], Anum_projection_declaration_rel, BTEqualStrategyNumber,
 				F_OIDEQ, ObjectIdGetDatum(relid));
 	scanIdx = pgcolumnar_scan_index_oid(rel, "projection_declaration_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
 
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		Datum		values[Natts_projection_declaration];
 		bool		nulls[Natts_projection_declaration];
@@ -7827,8 +7906,8 @@ PgColumnarDeleteProjectionDeclaration(Oid relid, const char *name)
 				F_OIDEQ, ObjectIdGetDatum(relid));
 
 	scanIdx = pgcolumnar_scan_index_oid(rel, "projection_declaration_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_projection_declaration_name,
@@ -7869,8 +7948,8 @@ PgColumnarDeleteProjectionDeclarationsForRel(Oid relid)
 				F_OIDEQ, ObjectIdGetDatum(relid));
 
 	scanIdx = pgcolumnar_scan_index_oid(rel, "projection_declaration_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, scanIdx, OidIsValid(scanIdx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		CatalogTupleDelete(rel, &tuple->t_self);
 	systable_endscan(scan);
 
@@ -7901,9 +7980,9 @@ PgColumnarListProjections(uint64 storageId)
 	{
 		Oid			projIdx = pgcolumnar_scan_index_oid(rel, "projection_pkey");
 
-		scan = systable_beginscan(rel, projIdx, OidIsValid(projIdx), NULL, 1, key);
+		scan = catalog_beginscan(rel, projIdx, OidIsValid(projIdx), NULL, 1, key);
 	}
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		PgColumnarProjection *p = palloc0(sizeof(PgColumnarProjection));
 		bool		isnull;
@@ -7948,9 +8027,9 @@ PgColumnarDeleteProjectionRow(uint64 storageId, int projectionId)
 	{
 		Oid			projIdx = pgcolumnar_scan_index_oid(rel, "projection_pkey");
 
-		scan = systable_beginscan(rel, projIdx, OidIsValid(projIdx), NULL, 2, key);
+		scan = catalog_beginscan(rel, projIdx, OidIsValid(projIdx), NULL, 2, key);
 	}
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		CatalogTupleDelete(rel, &tuple->t_self);
 	systable_endscan(scan);
 
@@ -8033,8 +8112,8 @@ PgColumnarReadExtentRows(uint64 storageId, int columnIndex, Snapshot snapshot)
 	ScanKeyInit(&key[1], Anum_column_extent_column_index, BTEqualStrategyNumber,
 				F_INT2EQ, Int16GetDatum((int16) columnIndex));
 	idx = pgcolumnar_scan_index_oid(rel, "column_extent_pkey");
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 2, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), snapshot, 2, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		NativeExtentRow *r = (NativeExtentRow *) palloc0(sizeof(NativeExtentRow));
 		bool		isnull;
@@ -8110,8 +8189,8 @@ PgColumnarForgetColumnOrdering(uint64 storageId, int columnIndex)
 	ScanKeyInit(&key[0], Anum_zone_map_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	idx = pgcolumnar_scan_index_oid(rel, "zone_map_pkey");
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		HeapTuple	updated;
@@ -8172,8 +8251,8 @@ PgColumnarStorageIdsOfRelation(Oid relid)
 	snap = RegisterSnapshot(GetLatestSnapshot());
 	ScanKeyInit(&key[0], Anum_native_storage_relation_oid, BTEqualStrategyNumber,
 				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(rel, InvalidOid, false, snap, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, InvalidOid, false, snap, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_native_storage_storage_id,
@@ -8215,8 +8294,8 @@ PgColumnarStorageRowState(uint64 storageId)
 	ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	idx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), SnapshotSelf, 1, key);
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), SnapshotSelf, 1, key);
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		state = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data))
 			? PGCOLUMNAR_STORAGE_ROW_OWN : PGCOLUMNAR_STORAGE_ROW_COMMITTED;
 	systable_endscan(scan);
@@ -8241,8 +8320,8 @@ PgColumnarDeleteLoadFingerprints(Oid relid)
 
 	ScanKeyInit(&key[0], Anum_load_fingerprint_relation_oid, BTEqualStrategyNumber,
 				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 		CatalogTupleDelete(rel, &tuple->t_self);
 	systable_endscan(scan);
 	table_close(rel, RowExclusiveLock);
@@ -8301,8 +8380,8 @@ PgColumnarStorageRelationOid(uint64 storageId, Snapshot snapshot)
 	ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	idx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
-	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	scan = catalog_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
+	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, Anum_native_storage_relation_oid,
