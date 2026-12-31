@@ -177,6 +177,25 @@ expirelock() {
 check "expire keeps the row group of a row held FOR KEY SHARE past its retention, and retires the other old group" \
 	"$(expirelock)" "1|1|0"
 
+# The other order: the expire is open when the locker comes. A row lock tells from the
+# group's lock that no writer is open (#2712), and expire takes no such lock. Its pin
+# is what the locker meets (LOCKERNOPIN).
+# -> "held:<NOWAIT> skip:<rows SKIP LOCKED returned> young:<NOWAIT> after:<NOWAIT>"
+expireopen() {
+	local t="eo" h s y
+	small3 "$t"
+	send a "BEGIN; SELECT pgcolumnar.expire('$t');"
+	sess_sync a "eoa" >/dev/null
+	h="$(q_state "SELECT v FROM $t WHERE id = 1 FOR UPDATE NOWAIT")"
+	s="$(q "SELECT count(*) FROM (SELECT v FROM $t WHERE id = 1 FOR UPDATE SKIP LOCKED) x")"
+	y="$(q_state "SELECT v FROM $t WHERE id = 601 FOR UPDATE NOWAIT")"
+	send a "ROLLBACK;"
+	sess_sync a "eob" >/dev/null
+	echo "held:$h skip:$s young:$y after:$(q_state "SELECT v FROM $t WHERE id = 1 FOR UPDATE NOWAIT")"
+}
+check "while an expire is still open, FOR UPDATE NOWAIT of a row in a group it retired fails and SKIP LOCKED skips the row, a row in the young group can be locked, and so can the first once the expire rolls back" \
+	"$(expireopen)" "held:55P03 skip:0 young:ok after:ok"
+
 # ---- a moved row's carried record (finding 10) -----------------------------------------
 # a holds FOR KEY SHARE on row 1. A non-key UPDATE of rows 1 and 2 commits, so row 1's
 # new version carries a's lock in its record, in a new group with row 2's new version.

@@ -1026,5 +1026,5 @@ def test_do_nothing_skips_across_the_wraparound(mr, expect):
 # ---- cost ------------------------------------------------------------------------------------
 
 def test_unmoved_conflict_reads_no_more_catalog(mr, expect):
-    expect.text(mr["cost"], "4",
-                "DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3)")
+    expect.text(mr["cost"], "3",
+                "DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (3 scans since #2712, 4 before)")

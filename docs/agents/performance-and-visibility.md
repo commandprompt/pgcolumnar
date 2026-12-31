@@ -55,6 +55,8 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 - Look at what is left behind. After the statement and before the commit, read the shared state, such as `pgcolumnar.row_lock_mark_usage()`. Then time the next statement, and one in another session. In #2626 every row was right, but the next `DELETE` took 9.8 s instead of 6 ms.
 - Time a fix that reads more versions at 1, 500, 2,000 and 4,000 changes in one transaction. One lookup hides the growth (#2615).
 - Check a plan with the default settings too. A check that turned parallel workers off hid a plan that read the whole table (#2663).
+- Count the catalog scans of a statement with `pg_stat_get_xact_numscans()` on the catalog's index, inside its transaction. For #2712 it gave 2 scans a row for a row lock and 4 for a conflict check.
+- Random sequences of several sessions differ from heap where the documented rules differ, and the first difference hides the rest. Compare every answer with those of main too. Then run a broken build, to show that the comparison can fail. For #2712 the fix matched main in 400 sequences, and a mutant differed in 16 of 150.
 - When a mutant survives and the counters do not change either, that code does nothing useful. Ask what harm it can do.
 - When a review finds a fault, run its new test on the faulty version. The first test for #2626 passed there, because a later flush cleaned up.
 - Try the same steps on main too. It can have an older form of the fault, as it did for #2626.

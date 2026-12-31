@@ -714,6 +714,6 @@ SELECT idx_scan - :b FROM pg_stat_xact_all_tables WHERE schemaname = 'pgcolumnar
 COMMIT;
 SQL
 )"
-check "DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3)" "$cost" "4"
+check "DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (3 scans since #2712, 4 before)" "$cost" "3"
 
 pgc_summary

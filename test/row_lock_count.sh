@@ -409,6 +409,23 @@ fresh mc pgcolumnar
 check "a DELETE of 2000 rows takes fewer than 20 snapshots to test its rows for liveness" \
 	"$(below "$(cost 3 "DELETE FROM mc WHERE id <= 2000")" 20)" "yes"
 
+# ---- what a row lock and an ON CONFLICT check read from the catalog (#2712) ------------
+# Both use a dirty snapshot, which no cache serves. A row lock looked up the row's group and
+# its marks once per row, and an ON CONFLICT check twice. 2000 rows are more than
+# row_lock_buckets, so the lock case also covers the pin of the whole table.
+# scans SQL -> how many times SQL scanned the indexes of the row groups and of their marks
+scans() {
+	local n="SELECT sum(pg_stat_get_xact_numscans(c.oid)) FROM pg_class c WHERE c.oid IN ('pgcolumnar.row_group_pkey'::regclass, 'pgcolumnar.delete_vector_pkey'::regclass)"
+	q "SELECT set_config('mc.b', ($n)::text, false);
+$1;
+SELECT ($n) - current_setting('mc.b')::bigint;" | tail -n 1
+}
+fresh mc pgcolumnar
+check "a SELECT FOR UPDATE of 2000 rows scans the catalogs of row groups and marks fewer than 200 times" \
+	"$(below "$(scans "SELECT count(*) FROM (SELECT 1 FROM mc WHERE id <= 2000 FOR UPDATE) x")" 200)" "yes"
+check "an INSERT ON CONFLICT DO NOTHING of 2000 existing rows looks each up once: fewer than 4500 scans of those catalogs" \
+	"$(below "$(scans "INSERT INTO mc SELECT g, 1 FROM generate_series(1, 2000) g ON CONFLICT (id) DO NOTHING")" 4500)" "yes"
+
 # ---- a prepared locker after a restart -------------------------------------------------
 # A prepared transaction's FOR KEY SHARE holds its tag again after a restart, but the count
 # starts empty. The first writer counts the recovered holder, so a DELETE of its row waits

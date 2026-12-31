@@ -3049,7 +3049,19 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	 * is stored eagerly.
 	 */
 	if (PgColumnarRowIsLive(rel, snapshot, rowNumber))
-		PgColumnarSlotStoreDeferred(slot, rel, snapshot, rowNumber);
+	{
+		/*
+		 * Under a dirty snapshot the decode must not settle the row again (#2712).
+		 * That read the catalog twice more, and set the snapshot's xmin and xmax
+		 * anew. Heap answers once, and the caller waits by that answer. So decode
+		 * the row whatever its state, as for the deleted row below.
+		 */
+		bool		dirty = snapshot != NULL &&
+			snapshot->snapshot_type == SNAPSHOT_DIRTY;
+
+		PgColumnarSlotStoreDeferred(slot, rel, dirty ? SnapshotAny : snapshot,
+									rowNumber);
+	}
 	else if (PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
 										 slot->tts_values, slot->tts_isnull))
 	{
@@ -5686,6 +5698,47 @@ pgcolumnar_deleted_give_back(Relation rel, uint64 rowNumber, LockTupleMode mode,
 	return TM_Deleted;
 }
 
+/*
+ * pgcolumnar_no_flushed_mark
+ *		True when no other open transaction has a flushed mark on the row, told
+ *		from the row group's lock (class 101) and not from the catalog (#2712).
+ *		A row lock needs only that from its dirty read, which cost two index scans
+ *		a row.
+ *
+ *		- A flush takes the group's lock before it writes its marks and holds it
+ *		  to the end of its transaction. An online rewrite takes the same lock
+ *		  before it retires the group.
+ *		- A mark not flushed yet is in the shared table, which the caller reads
+ *		  first. The flush writes the catalog, under the lock, before it takes the
+ *		  entry out, so a mark is always in one of the two.
+ *		- A commit is visible before its locks go. So a writer that let go of the
+ *		  lock is seen by the caller's read under the latest snapshot.
+ *
+ *		Two paths retire a group without the lock. Compaction and VACUUM do so only
+ *		when its rows are all dead to every snapshot, and no locker comes to such a
+ *		row. pgcolumnar.expire retires live rows, but it holds the storage pin and
+ *		the group's pin to its commit. So the caller must take its own pin before
+ *		it asks this.
+ *
+ *		When this transaction holds the lock itself, it reads as not busy. That is
+ *		right: no other transaction can then have an open mark in the group, and
+ *		the caller has looked for this transaction's own (pgcolumnar_own_mark).
+ *		Nothing is kept: another row of the group asks again. False means only that
+ *		the caller must read the catalog.
+ */
+static bool
+pgcolumnar_no_flushed_mark(uint64 storageId, uint64 rowNumber)
+{
+	NativeRowGroupMetadata *rg;
+
+	PushActiveSnapshot(GetLatestSnapshot());
+	rg = PgColumnarLookupRowGroup(storageId,
+								  PgColumnarCatalogSnapshot(GetActiveSnapshot()),
+								  rowNumber);
+	PopActiveSnapshot();
+	return rg != NULL && !PgColumnarChunkGroupBusy(storageId, rg->groupNumber);
+}
+
 static TM_Result
 PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 						TupleTableSlot *slot, LockTupleMode mode,
@@ -5791,9 +5844,11 @@ next_version:
 		{
 			SnapshotData dirty;
 
-			InitDirtySnapshot(dirty);
 			k = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 			forward = 0;
+			if (pgcolumnar_no_flushed_mark(storageId, rowNumber))
+				break;			/* no open writer: the usual case (#2712) */
+			InitDirtySnapshot(dirty);
 			(void) PgColumnarReadRowByNumberCols(rel, &dirty, rowNumber,
 												 slot->tts_values,
 												 slot->tts_isnull, NULL);

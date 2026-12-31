@@ -187,6 +187,22 @@ SELECT count(*)::text || '/' || sum(v)::text FROM tt
 COMMIT
 DROP TABLE tt"""),
 ]
+# an upsert reads the row that it met under SnapshotAny too (#2712)
+ARMS.append(
+    ("after a second TRUNCATE in a transaction, an upsert reads each row from its new row group",
+     "6499/8625746 err=none", """
+DROP TABLE IF EXISTS tt
+CREATE TABLE tt (id int PRIMARY KEY, v int) USING @AM@
+BEGIN
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 1500) g
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 30) g
+INSERT INTO tt SELECT g, g FROM generate_series(5000, 6499) g
+INSERT INTO tt SELECT g, 0 FROM generate_series(1, 6000) g ON CONFLICT (id) DO UPDATE SET v = tt.v + 1
+SELECT count(*)::text || '/' || sum(v)::text FROM tt
+COMMIT
+DROP TABLE tt"""))
 # this one also fails if only the group numbers start again
 ARMS.append(
     ("after an UPDATE of two rows and a second TRUNCATE, an UPDATE finds the rows of a new row group",
