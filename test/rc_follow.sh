@@ -1742,6 +1742,48 @@ fh="$(onconf pgcolumnar)"
 check "premise: a's ON CONFLICT lock pauses before it takes the conflicting row's tag, and b's DELETE commits inside the pause" "${fh#*#}" "yes"
 check "$DH_ONCONF" "${fh%%#*}" "ok:INSERT 0 1|held:0|1:5"
 
+# ---- 22b. a row lock reads the row as it was when it found it live (#2719) ----------------
+# a waits for b's key UPDATE of row 1 and follows it to the new version, which a's own
+# snapshot does not see. a's FOR KEY SHARE does not conflict with an UPDATE that changes no
+# key column, so b can commit one while a, holding its lock, has yet to read the row's
+# columns. pgcolumnar.row_lock_count_hold = 'live' pauses a there. Heap takes the lock and
+# reads the row under one buffer lock, so in its control a is done before b's second UPDATE.
+# keylive AM -> "<a's wait>|<a>|<b's second UPDATE>|<count>:<v> of the row" and, after "#",
+# whether a was paused before and after b's second UPDATE
+keylive() {
+	local am="$1" t wait pa="" out upd
+	t="rf${N}_${am:0:1}"
+	fresh "$t" "$am"
+	psql_run "UPDATE $t SET v = 7 WHERE id = 1;" >/dev/null
+	send b "BEGIN; UPDATE $t SET id = 5001 WHERE id = 1;"
+	sess_sync b "kb$N" >/dev/null
+	[ "$am" = pgcolumnar ] && send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'live';"
+	send a "\\echo <<k$N>>"
+	send a "SELECT id || ':' || v FROM $t WHERE v = 7 FOR KEY SHARE;"
+	send a "\\echo <<kd$N>>"
+	wait="$(observe a "kd$N")"
+	send b "COMMIT;"
+	if [ "$am" = pgcolumnar ]; then pa="$(paused a)"; else sess_sync a "kh$N" >/dev/null; fi
+	send b "\\echo <<u$N>>"
+	send b "UPDATE $t SET v = v + 100 WHERE id = 5001;"
+	sess_sync b "ud$N" >/dev/null
+	[ "$am" = pgcolumnar ] && pa="$pa,$(paused a)"
+	[ "$(sess_sync a "ke$N")" = yes ] || wait="$wait,a never finished"
+	out="$(span a "k$N" "kd$N")"
+	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
+	upd="$(span b "u$N" "ud$N")"
+	send a "$UNHOLD"
+	echo "$wait|$out|$upd|$(q "SELECT count(*) || ':' || coalesce(min(v), -1) FROM $t WHERE id = 5001")#$pa"
+}
+KEYLIVE="READ COMMITTED FOR KEY SHARE that followed a key UPDATE returns the version it locked, when an UPDATE that changes no key column commits before it reads that version's columns"
+N=$((N + 1))
+fh="$(keylive heap)"
+check "heap control: $KEYLIVE" "${fh%%#*}" "waits|ok:5001:7|ok:UPDATE 1|1:107"
+N=$((N + 1))
+fh="$(keylive pgcolumnar)"
+check "premise: a's FOR KEY SHARE pauses once it found the followed version live, and b's UPDATE of it commits inside the pause" "${fh#*#}" "yes,yes"
+check "$KEYLIVE" "${fh%%#*}" "waits|ok:5001:7|ok:UPDATE 1|1:107"
+
 # ---- 23. the map of a recluster whose rows are sparse (#2547 review) -----------------
 # rewrite_map_sort places each pair at its old row's slot when the old rows fill at
 # least a quarter of their range, and sorts them with qsort otherwise. Here every group

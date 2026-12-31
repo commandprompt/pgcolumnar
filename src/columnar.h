@@ -1529,6 +1529,7 @@ extern void PgColumnarRowLockHold(void);
 #define PGCOLUMNAR_COUNT_HOLD_PREMARK	10	/* a writer, after its check, before its mark's pin (#2543) */
 #define PGCOLUMNAR_COUNT_HOLD_PRETAG	12	/* a locker, before it takes the row's tag (#2520) */
 #define PGCOLUMNAR_COUNT_HOLD_CAPTURE	13	/* a non-key UPDATE, reading the old row's tag holders (#2545) */
+#define PGCOLUMNAR_COUNT_HOLD_LIVE		14	/* a locker, once its row is found live, before it reads the row (#2719) */
 #define PGCOLUMNAR_COUNT_HOLD_MARKS		15	/* a dirty read, between a row's group and its delete marks (#2721) */
 #define PGCOLUMNAR_COUNT_HOLD_MARKROW	16	/* a dirty read, between a marks row's index entry and the row (#2721) */
 #define PGCOLUMNAR_COUNT_HOLD_ENTRY		17	/* a dirty read, between an index entry and its row (#2723) */

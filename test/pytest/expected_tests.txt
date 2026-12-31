@@ -3421,4 +3421,5 @@ guard_tests 982
 # #2721, OffgridwithJD: 12063 + 4 (test_unique_conc.py: VACUUM, compact, compact_rewrite and DELETE beside a check) = 12067.
 # #2722, OffgridwithJD: 12067 + 3 (test_rc_follow.py: an UPDATE that rolls back under FOR KEY SHARE) = 12070.
 # #2723, OffgridwithJD: 12070 + 2 (test_unique_conc.py: a row moved, and moved then deleted, before the check looks it up) = 12072.
-cluster_tests 12072
+# #2719, OffgridwithJD: 12072 + 3 (test_rc_follow.py: a row lock reads the row under the snapshot that found it live, with its heap control and premise) = 12075.
+cluster_tests 12075
