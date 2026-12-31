@@ -135,10 +135,11 @@ work() {
 		cmds+=(-c "$stmt")
 		[ "$stmt" = "$rest" ] && rest="" || rest="${rest#*;;}"
 	done
+	pgc_stats_settle
 	q "SELECT pg_stat_reset();" >/dev/null
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
 		-d "$PGC_DB" -At "${cmds[@]}" >/dev/null 2>&1
-	q "SELECT pg_stat_force_next_flush();" >/dev/null
+	pgc_stats_settle
 	q "SELECT (coalesce(io.heap_blks_read + io.heap_blks_hit
 			+ coalesce(io.idx_blks_read,0) + coalesce(io.idx_blks_hit,0), 0))::text
 			|| ' ' || coalesce(st.seq_scan,0)::text || ' ' || coalesce(st.idx_scan,0)::text

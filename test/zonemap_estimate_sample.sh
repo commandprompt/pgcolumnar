@@ -24,7 +24,7 @@
 #
 # The instrument is pg_stat_all_tables.idx_tup_fetch for pgcolumnar.zone_map, split
 # into PLANNING (EXPLAIN, which runs the estimator and no executor) and EXECUTION,
-# and made readable with pg_stat_force_next_flush. The per-table stripe_row_limit
+# and made readable with pgc_stats_settle. The per-table stripe_row_limit
 # option is used rather than the session GUC, so the suite does not depend on the
 # separate question of which limit the survival estimate reads (#817).
 #
@@ -82,13 +82,14 @@ echo "-- zone_map rows per group: whole group w=$(q "SELECT count(*) FROM pgcolu
 # statement before it succeeded.
 zm() {
 	local _zm_out
+	pgc_stats_settle
 	q "SELECT pg_stat_reset();" >/dev/null
 	_zm_out="$(q "$1; SELECT 'zm-ok';")"
 	case "${_zm_out##*$'\n'}" in
 		zm-ok) ;;
 		*) echo "no reading (failed: $1)"; return ;;
 	esac
-	q "SELECT pg_stat_force_next_flush();" >/dev/null
+	pgc_stats_settle
 	q "SELECT coalesce(idx_tup_fetch,0) FROM pg_stat_all_tables WHERE relname='zone_map' AND schemaname='pgcolumnar';"
 }
 # full minus planning, when both are readings

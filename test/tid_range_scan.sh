@@ -154,6 +154,7 @@ fi
 # (#1293) and read 5 blocks of this table in the first draft, so the "whole
 # table" baseline measured metadata, not data.
 blocks() {	# blocks PRED -> tr blocks read, in the querying session
+	pgc_stats_settle
 	q "SELECT pg_stat_reset();" >/dev/null
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At \
 		-c "SELECT count(*), max(v || 'x') FROM tr WHERE $1" -c "SELECT pg_stat_force_next_flush()" >/dev/null 2>&1

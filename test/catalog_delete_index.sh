@@ -427,9 +427,10 @@ vac_work() {
 	if [ $# -ge 2 ]; then
 		q "ALTER DATABASE \"$PGC_DB\" SET pgcolumnar.index_min_blocks = $2;" >/dev/null
 	fi
+	pgc_stats_settle
 	q "SELECT pg_stat_reset();" >/dev/null
 	q "VACUUM $1;" >/dev/null
-	q "SELECT pg_stat_force_next_flush();" >/dev/null
+	pgc_stats_settle
 	q "SELECT coalesce(max(w) FILTER (WHERE relname = 'row_group'), 0)::text || ' ' ||
 		   coalesce(max(w) FILTER (WHERE relname = 'delete_vector'), 0)::text
 		FROM (SELECT relname,
@@ -537,6 +538,7 @@ for t in drp_default drp_whole; do make_target "$t" 6; done
 
 # The control first: the second session really ran and really read the catalogs.
 # Its counts reach the shared view when it exits, so wait for them there.
+pgc_stats_settle
 q "SELECT pg_stat_reset();" >/dev/null
 q "$OTHER_SESSION" >/dev/null
 for _ in $(seq 50); do

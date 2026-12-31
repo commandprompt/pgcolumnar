@@ -17,7 +17,7 @@
 # pg_stat_all_tables for pgcolumnar.delete_vector must show idx_scan > 0 and
 # seq_scan = 0. On the pre-fix code every one of those reads was a seq scan
 # (idx_scan = 0, seq_scan = groups), so the check flips red when the index is
-# removed. pg_stat_force_next_flush makes the counters readable without racing the
+# removed. pgc_stats_settle makes the counters readable without racing the
 # stats collector. A correctness arm pins the delete result so the index switch is
 # proven not to change visibility.
 #
@@ -41,10 +41,11 @@ check "the delete produced one delete_vector row per group" \
 	"$(q "SELECT count(*) FROM pgcolumnar.delete_vector;")" "20"
 
 # Reset, run a full scan that builds the liveness cache (reads delete_vector per
-# group), then force the stats out and read them.
+# group), then wait for that session's counts and read them.
+pgc_stats_settle
 q "SELECT pg_stat_reset();" >/dev/null
 q "SELECT sum(v) FROM t;" >/dev/null
-q "SELECT pg_stat_force_next_flush();" >/dev/null
+pgc_stats_settle
 
 check "delete_vector reads used the index (idx_scan > 0)" \
 	"$(q "SELECT idx_scan > 0 FROM pg_stat_all_tables WHERE relname='delete_vector' AND schemaname='pgcolumnar';")" \

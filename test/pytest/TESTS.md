@@ -13911,7 +13911,7 @@ Every test makes one check under the shell's name, on a private database built o
 
 ## 312. test_native_zonemap_narrow.py: group skipping reads only the predicate columns' zone maps, and still prunes
 
-The twin of `test/native_zonemap_narrow.sh`. A one-predicate scan of a 30-column table reads about as many pgcolumnar.zone_map tuples as the same scan of a 2-column table (pg_stat_all_tables.idx_tup_fetch, flushed with pg_stat_force_next_flush); both answer correctly; and c1 > 19000 removes nine of the ten groups on each table, read from the scan's own counter.
+The twin of `test/native_zonemap_narrow.sh`. A one-predicate scan of a 30-column table reads about as many pgcolumnar.zone_map tuples as the same scan of a 2-column table (pg_stat_all_tables.idx_tup_fetch, read once the scan's session has ended, #2706); both answer correctly; and c1 > 19000 removes nine of the ten groups on each table, read from the scan's own counter.
 
 ### Every test
 
@@ -13920,6 +13920,8 @@ Every test makes one check under the shell's name, on a private database. Each r
 | test | what it holds |
 | --- | --- |
 | `test_zone_map_reads_scale_with_predicates_not_table_width` | zone_map reads scale with predicates, not table width (wide ~= narrow) |
+| `test_a_session_is_still_running_after_its_scan` | premise: a session has scanned the wide table and still runs |
+| `test_a_session_that_ends_late_is_counted` | the zone map tuples of a session that ends late are all counted (#2706) |
 | `test_the_wide_scan_result_is_correct` | wide scan result is correct |
 | `test_the_narrow_scan_result_is_correct` | narrow scan result is correct |
 | `test_a_pruning_predicate_still_prunes_on_the_wide_table` | a pruning predicate still prunes on the wide table |

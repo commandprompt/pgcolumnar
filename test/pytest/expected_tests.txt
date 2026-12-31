@@ -3409,4 +3409,5 @@ guard_tests 982
 # #2701, jdatcmd: 12026 + 1 (test_reader_buffer_reuse.py: a major page fault does not hide the minor ones) = 12027.
 # #2699, #2702 and the #2700 review, OffgridwithJD: 12027 + 6 (this branch's tests: 5 in test_update_group_scaling.py, 1 in test_hash_fn_query.py) = 12033.
 # #2704, jdatcmd: 12033 + 1 (test_native_delete_visibility_paths.py: EXPLAIN counts deleted row groups apart) = 12034.
-cluster_tests 12034
+# #2706, jdatcmd: 12034 + 2 (test_native_zonemap_narrow.py: a session that ends late is counted, and its premise) = 12036.
+cluster_tests 12036
