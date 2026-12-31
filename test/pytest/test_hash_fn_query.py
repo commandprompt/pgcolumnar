@@ -184,6 +184,27 @@ def _one(dsn, sql):
         return query_error(exc.diag.message_primary)
 
 
+def _flush_bytes(dsn, n):
+    """-> (failures, bytes in write buffers) after n blocks whose flush fails, in one transaction.
+    The abort unwinds a flush that has begun: its buffer was still marked busy, and a busy
+    buffer keeps its memory. 25 such blocks kept 69 MB (#2700 review)."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE TABLE fl_m (id int, c fl_t) USING pgcolumnar")
+        c.execute("SELECT pgcolumnar.set_options('fl_m', chunk_group_row_limit => 1000)")
+        c.execute("SELECT pgcolumnar.add_projection('fl_m', 'p1', ARRAY['id'], ARRAY['id'])")
+        c.execute("CREATE TRIGGER fl_arm AFTER INSERT ON fl_m FOR EACH STATEMENT EXECUTE FUNCTION fl_arm()")
+        c.execute("SET fl.act1 = 'SELECT 1/0'")
+        with c.transaction(force_rollback=True):
+            c.execute(f"""DO $$ DECLARE f int := 0; BEGIN FOR i IN 1..{n} LOOP
+                    BEGIN INSERT INTO fl_m SELECT g, ROW(g)::fl_t FROM generate_series(1, 3000) g;
+                    EXCEPTION WHEN division_by_zero THEN f := f + 1; END;
+                END LOOP; PERFORM set_config('fl.failed', f::text, false); END $$""")
+            got = c.execute("SELECT current_setting('fl.failed')::int, sum(total_bytes)::bigint "
+                            "FROM pg_backend_memory_contexts WHERE name ~ '^columnar (write|stripe|proj)'").fetchone()
+        c.execute("DROP TABLE fl_m")
+    return got
+
+
 @pytest.fixture(scope="module")
 def hq(pgc_cluster):
     db = "pgc_hash_fn_query"
@@ -337,6 +358,7 @@ def hq(pgc_cluster):
         flush["caught"] = _run(dsn, [
             "SET fl.act1 = 'DO $z$ BEGIN TRUNCATE fl_c2; EXCEPTION WHEN object_in_use THEN NULL; END $z$'",
             FLUSH_INSERT % "c"]) + " " + _one(dsn, FLUSH_ROWS.format("c"))
+        flush["few"], flush["many"] = _flush_bytes(dsn, 5), _flush_bytes(dsn, 25)
         now = crashes()
         flush["crashes"] = now - crash0 if isinstance(now, int) and isinstance(crash0, int) else now
         crash0 = now
@@ -402,6 +424,14 @@ def test_a_support_function_that_writes_to_its_own_table(hq, expect):
                 "write: inside an EXCEPTION block the same write succeeds on columnar, as on heap")
     expect.text(w["wx_c ids"], w["wx_h ids"], "write: inside an EXCEPTION block the columnar rows match heap's")
     expect.text(str(w["crashes"]), "0", "write: no backend terminated by signal and no TRAP")
+
+
+def test_a_failed_flush_keeps_no_memory(hq, expect):
+    (failed_few, few), (failed_many, many) = hq["flush"]["few"], hq["flush"]["many"]
+    assert failed_few == 5 and few > 0, f"no reading after 5 blocks: {failed_few} failed, {few} bytes"
+    expect.text(f"{failed_many} {many}", f"25 {few}",
+                "flush: 25 blocks whose flush fails keep as many bytes of write"
+                " buffers as 5, on a table with a projection")
 
 
 def test_a_comparison_function_that_changes_tables_during_the_flush(hq, expect):

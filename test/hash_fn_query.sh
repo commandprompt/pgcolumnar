@@ -350,6 +350,24 @@ q "TRUNCATE fl_c" >/dev/null
 fl_c="$(hq_run "SET fl.act1 = 'DO \$z\$ BEGIN TRUNCATE fl_c2; EXCEPTION WHEN object_in_use THEN NULL; END \$z\$'; INSERT INTO fl_c SELECT g % 3 + 1, ROW(g)::fl_t FROM generate_series(1, 9000) g;")"
 check "flush: where the function catches that refusal, every row is kept" \
 	"$fl_c $(q "SELECT concat_ws(',', (SELECT count(*) FROM fl_c1), (SELECT count(*) FROM fl_c2), (SELECT count(*) FROM fl_c3))")" "ok 3000,3000,3000"
+# The abort unwinds a flush that has begun: its buffer was still marked busy, and a busy
+# buffer keeps its memory. 25 such blocks kept 69 MB (#2700 review).
+q "CREATE TABLE fl_m (id int, c fl_t) USING pgcolumnar;
+SELECT pgcolumnar.set_options('fl_m', chunk_group_row_limit => 1000);
+SELECT pgcolumnar.add_projection('fl_m', 'p1', ARRAY['id'], ARRAY['id']);
+CREATE TRIGGER fl_arm AFTER INSERT ON fl_m FOR EACH STATEMENT EXECUTE FUNCTION fl_arm();" >/dev/null
+fl_bytes() {	# fl_bytes N -> "failures bytes" after N blocks whose flush fails, in one transaction
+	q "SET fl.act1 = 'SELECT 1/0'; BEGIN; DO \$\$ DECLARE f int := 0; BEGIN FOR i IN 1..$1 LOOP
+			BEGIN INSERT INTO fl_m SELECT g, ROW(g)::fl_t FROM generate_series(1, 3000) g;
+			EXCEPTION WHEN division_by_zero THEN f := f + 1; END;
+		END LOOP; PERFORM set_config('fl.failed', f::text, false); END \$\$;
+		SELECT 'got ' || current_setting('fl.failed') || ' ' || sum(total_bytes) FROM pg_backend_memory_contexts
+			WHERE name ~ '^columnar (write|stripe|proj)'; ROLLBACK;" | sed -n 's/^got //p'
+}
+fl_few="$(fl_bytes 5)"
+case "$fl_few" in "5 "[1-9]*) fl_few="25 ${fl_few#5 }" ;; *) fl_few="no reading [$fl_few]" ;; esac
+check "flush: 25 blocks whose flush fails keep as many bytes of write buffers as 5, on a table with a projection" \
+	"$(fl_bytes 25)" "$fl_few"
 now="$(hq_crashes)"
 check "flush: no backend terminated by signal and no TRAP" \
 	"$(pgc_is_number "$now" && pgc_is_number "$CRASH0" && echo $(( now - CRASH0 )) || echo "$now")" "0"

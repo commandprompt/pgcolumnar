@@ -92,4 +92,39 @@ sleep 1
 check "the daemon logged cancelling its maintenance op" \
 	"$([ "$(grep -c 'pgcolumnar autovacuum: skipped .* canceling statement' "$PGC_LOGFILE" 2>/dev/null)" -ge 1 ] && echo yes || echo no)" "yes"
 
+# ---- the first step is cancelled (#2707 review) -----------------------------------------
+# compact comes first, and compact_rewrite next. compact has no hold, so a session locks the
+# table, and compact is cancelled while it waits for its own lock. A worker process makes one
+# pass: follow that process until it ends, or waits for the table again.
+env PGAPPNAME=ay_block PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+	-qAtX -c "BEGIN; LOCK TABLE yt IN SHARE MODE; SELECT pg_sleep(60);" >/dev/null 2>&1 &
+blocker=$!
+worker_waits() {	# worker_waits [PID] -> "pid|when" of the worker that waits for its lock on yt, or nothing
+	q "SELECT l.pid || '|' || l.waitstart FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE l.relation = 'yt'::regclass AND NOT l.granted AND l.waitstart IS NOT NULL
+		  AND a.backend_type = 'pgcolumnar autovacuum worker' ${1:+AND l.pid = $1};"
+}
+first=""
+for _ in $(seq 1 200); do
+	first="$(worker_waits)"
+	[[ "$first" =~ ^[0-9]+\| ]] && break
+	first=""
+	sleep 0.1
+done
+check "the daemon waits for a lock on the table that another session has locked" \
+	"$([ -n "$first" ] && echo yes || echo no)" "yes"
+next="no reading"
+if [ -n "$first" ] && [ "$(q "SELECT pg_cancel_backend(${first%%|*});")" = t ]; then
+	next="still running"
+	for _ in $(seq 1 100); do
+		now="$(worker_waits "${first%%|*}")"
+		[ -n "$now" ] && [ "$now" != "$first" ] && { next="waits for the table again"; break; }
+		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE pid = ${first%%|*};")" = 0 ] && { next="ended"; break; }
+		sleep 0.1
+	done
+fi
+check "when its first step on a table is cancelled, the daemon runs no other step on it in that pass" "$next" "ended"
+q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'ay_block';" >/dev/null
+wait "$blocker"
+
 pgc_summary
