@@ -6306,6 +6306,7 @@ typedef struct PgColumnarDirtyRow
 {
 	TransactionId xmin;
 	TransactionId xmax;
+	bool		noGroup;		/* no row group holds the row (#2723) */
 } PgColumnarDirtyRow;
 
 static bool pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
@@ -6787,7 +6788,7 @@ pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
 							   bool allColumns, Bitmapset *needed,
 							   bool wantValues)
 {
-	PgColumnarDirtyRow dirty = {InvalidTransactionId, InvalidTransactionId};
+	PgColumnarDirtyRow dirty = {InvalidTransactionId, InvalidTransactionId, false};
 	bool		isDirty = snapshot != NULL &&
 		snapshot->snapshot_type == SNAPSHOT_DIRTY;
 	bool		result;
@@ -6887,6 +6888,8 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 	rg = pgcolumnar_lookup_row_group(storageId, metaSnapshot, rowNumber);
 	if (rg == NULL)
 	{
+		if (dirty != NULL)
+			dirty->noGroup = true;
 		MemoryContextSwitchTo(oldContext);
 		MemoryContextDelete(tmp);
 		return false;
@@ -7462,6 +7465,28 @@ PgColumnarRowIsLive(Relation rel, Snapshot snapshot, uint64 rowNumber)
 {
 	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
 										  NULL, NULL, false, NULL, false);
+}
+
+/*
+ * PgColumnarRowIsLiveDirty
+ *		PgColumnarRowIsLive under a dirty snapshot, which also tells a row that
+ *		is deleted in its row group from one whose group is gone. Only the second
+ *		can have been moved by an online rewrite (#2723).
+ */
+bool
+PgColumnarRowIsLiveDirty(Relation rel, Snapshot snapshot, uint64 rowNumber,
+						 bool *noGroup)
+{
+	PgColumnarDirtyRow dirty = {InvalidTransactionId, InvalidTransactionId, false};
+	bool		live;
+
+	Assert(snapshot->snapshot_type == SNAPSHOT_DIRTY);
+	live = pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, NULL, NULL,
+								false, NULL, false, &dirty);
+	snapshot->xmin = dirty.xmin;
+	snapshot->xmax = dirty.xmax;
+	*noGroup = dirty.noGroup;
+	return live;
 }
 
 void

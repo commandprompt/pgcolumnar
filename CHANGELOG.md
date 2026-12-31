@@ -2050,6 +2050,9 @@ true until the next version shipped.
 - `INSERT ... ON CONFLICT` no longer fails with `XX001`, "row group has no column chunks",
   when a `compact_rewrite` of the table commits at the same moment (#2718). The table was
   never damaged.
+- An exclusion constraint no longer lets a conflicting row in when
+  `pgcolumnar.compact_rewrite` moves the existing row at the same moment (#2723). Before, an
+  `INSERT` could then leave two rows that the constraint forbids.
 - `SELECT ... FOR KEY SHARE` no longer fails with `XX001`, "row group has no column chunks",
   when another session rolls back an `UPDATE` of the same row at the same moment (#2722).
   The table was never damaged.

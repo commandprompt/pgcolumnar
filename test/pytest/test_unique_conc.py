@@ -533,9 +533,9 @@ def _held(race):
     return "no"
 
 
-def _retired(race, t, definition, keep, maint, insert):
+def _retired(race, t, definition, keep, maint, insert, hold="marks"):
     """Fill t with the keys 1 to 10, delete all but keep, and run maint while T2's insert of
-    key 7 is paused between a row's group and its delete marks.
+    key 7 is paused at hold: by default between a row's group and its delete marks.
     -> ("<paused before>,<and after>,<the first group is gone>", T2's error or None)"""
     race.watch.execute(f"CREATE TABLE {t} (k int4range, {definition}) USING pgcolumnar")
     race.watch.execute(f"INSERT INTO {t} SELECT int4range(g, g + 1) FROM generate_series(1,10) g")
@@ -543,7 +543,7 @@ def _retired(race, t, definition, keep, maint, insert):
     groups = f"FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('{t}')"
     first = race.one(f"SELECT min(group_number) {groups}")
     race.run(race.s2, "SET pgcolumnar.row_lock_hold_ms = 3000")
-    race.run(race.s2, "SET pgcolumnar.row_lock_count_hold = 'marks'")
+    race.run(race.s2, f"SET pgcolumnar.row_lock_count_hold = '{hold}'")
     race.s2.start(insert)
     seen = _held(race)
     race.watch.execute(maint)
@@ -609,3 +609,26 @@ def test_a_delete_moves_the_marks_of_a_deleted_row(race, expect):
                 "premise: 19 a DELETE puts the group's marks on another page while T2's unique check holds their old index entry")
     expect.num(race.one("SELECT count(*) FROM s_rm WHERE k = 7"), 1,
                "19 ON CONFLICT DO NOTHING keeps its row when a DELETE of another row moves the marks of a deleted row with the same key")
+
+
+def test_a_rewrite_moves_the_row_before_the_check_looks_it_up(race, expect):
+    """#2723: compact_rewrite moves the live row after T2's check has copied the index page with
+    the row's old entry. The new entry is not in that copy, so both rows got in."""
+    seen, err = _retired(race, "s_rf", "CONSTRAINT s_rf_x EXCLUDE USING gist (k WITH &&)", 7,
+                         "SELECT pgcolumnar.compact_rewrite('s_rf', 0.0, 0)", "INSERT INTO s_rf VALUES (int4range(7,8))",
+                         hold="entry")
+    expect.text(seen, "yes,yes,yes",
+                "premise: 20 compact_rewrite moves a live row while T2's exclusion check holds its old index entry")
+    expect.text(f"{_refused(err, '23P01', 's_rf_x')}|{race.one('SELECT count(*) FROM s_rf WHERE lower(k) = 7')}", "yes|1",
+                "20 an exclusion constraint refuses an overlapping row when compact_rewrite moves the live one before the check looks it up")
+
+
+def test_a_moved_row_is_deleted_before_the_check_looks_it_up(race, expect):
+    """#2723: the same, but the row is deleted in its new place. That it was moved is not enough."""
+    seen, err = _retired(race, "s_rd", "CONSTRAINT s_rd_x EXCLUDE USING gist (k WITH &&)", 7,
+                         "SELECT pgcolumnar.compact_rewrite('s_rd', 0.0, 0); DELETE FROM s_rd",
+                         "INSERT INTO s_rd VALUES (int4range(7,8))", hold="entry")
+    expect.text(seen, "yes,yes,yes",
+                "premise: 21 compact_rewrite moves a row that is then deleted while T2's exclusion check holds its old index entry")
+    expect.text(f"{err.sqlstate if err else 'no'}|{race.one('SELECT count(*) FROM s_rd WHERE lower(k) = 7')}", "no|1",
+                "21 an exclusion constraint accepts a row when the overlapping one was moved by compact_rewrite and then deleted")

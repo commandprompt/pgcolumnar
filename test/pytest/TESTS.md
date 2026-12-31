@@ -8309,6 +8309,8 @@ The shapes: one key, with the lock off in T2 as the control that shows the bug; 
 | `test_a_compact_retires_a_deleted_rows_group` | the same beside `compact`: a plain `INSERT` gets no false 23505 (#2721) |
 | `test_a_rewrite_moves_the_conflicting_row` | the same beside `compact_rewrite`, which moves a live row: the exclusion constraint still refuses T2's row with 23P01 (#2721) |
 | `test_a_delete_moves_the_marks_of_a_deleted_row` | `DELETE`s of other rows put the group's marks on another page while T2 holds their old index entry: `ON CONFLICT DO NOTHING` still inserts T2's row (#2721) |
+| `test_a_rewrite_moves_the_row_before_the_check_looks_it_up` | `compact_rewrite` moves the live row while T2's exclusion check holds its old index entry: T2 still gets 23P01 (#2723) |
+| `test_a_moved_row_is_deleted_before_the_check_looks_it_up` | the same, but the row is deleted in its new place: T2's row is accepted (#2723) |
 
 ## 135. test_update_conc.py: two writers of one row serialize
 
