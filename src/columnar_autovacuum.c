@@ -290,7 +290,9 @@ av_expire_one(const char *qualname)
 
 /*
  * Run one maintenance verb (an SQL statement) in a transaction of its own,
- * inside PG_TRY, and log `done` once it has committed. A cancel (the lock
+ * inside PG_TRY, and log `done` once it has committed. The verb returns how many
+ * row groups it changed, and one that changed none is logged at DEBUG1: a table
+ * can stay due while an older snapshot keeps its deleted rows. A cancel (the lock
  * yield) or any error rolls back just this verb; it is logged as a skip of the
  * table, and the caller runs nothing more on the table in this pass. Returns
  * whether the verb committed.
@@ -299,6 +301,7 @@ static bool
 av_run_verb(const char *qualname, const char *sql, const char *done)
 {
 	bool		ok = false;
+	int64		changed = 0;
 
 	StartTransactionCommand();
 	PushActiveSnapshot(GetTransactionSnapshot());
@@ -308,11 +311,19 @@ av_run_verb(const char *qualname, const char *sql, const char *done)
 	{
 		if (SPI_connect() != SPI_OK_CONNECT)
 			elog(ERROR, "pgcolumnar autovacuum: SPI_connect failed");
-		(void) SPI_execute(sql, false, 0);
+		if (SPI_execute(sql, false, 0) == SPI_OK_SELECT && SPI_processed == 1)
+		{
+			bool		isnull;
+			Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
+										 SPI_tuptable->tupdesc, 1, &isnull);
+
+			if (!isnull)
+				changed = DatumGetInt64(d);
+		}
 		SPI_finish();
 		PopActiveSnapshot();
 		CommitTransactionCommand();
-		elog(LOG, "pgcolumnar autovacuum: %s", done);
+		elog(changed > 0 ? LOG : DEBUG1, "pgcolumnar autovacuum: %s", done);
 		ok = true;
 	}
 	PG_CATCH();
@@ -338,7 +349,7 @@ av_run_verb(const char *qualname, const char *sql, const char *done)
 /*
  * Run the due maintenance verbs on one table. Which verbs are due is read in
  * one transaction; then each verb runs in a transaction of its own
- * (av_run_verb), compact_rewrite first.
+ * (av_run_verb): compact, compact_rewrite, recluster.
  *
  * ONE TRANSACTION PER VERB (#2194). A verb keeps its locks to commit: the
  * storage-row lock (class 102) and the locks of the row groups it rewrote
@@ -442,7 +453,20 @@ av_maintain_one(const char *qualname)
 	}
 	PG_END_TRY();
 
-	/* compact_rewrite: online space reclaim (SUEL) */
+	/*
+	 * Online space reclaim (SUEL): compact retires the row groups with every row
+	 * deleted, which compact_rewrite leaves to it, and compact_rewrite rewrites
+	 * the others. maintenance_due counts both, so with compact_rewrite alone the
+	 * table stayed due, and each pass ran one that did nothing (#2705).
+	 */
+	if (compactDue)
+	{
+		snprintf(q, sizeof(q), "SELECT pgcolumnar.compact(%s)",
+				 quote_literal_cstr(qualname));
+		snprintf(done, sizeof(done), "compact %s", qualname);
+		if (!av_run_verb(qualname, q, done))
+			compactDue = reclusterDue = false;
+	}
 	if (compactDue)
 	{
 		snprintf(q, sizeof(q),

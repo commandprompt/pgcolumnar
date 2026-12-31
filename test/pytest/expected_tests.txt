@@ -3407,4 +3407,5 @@ guard_tests 982
 # restated by jdatcmd onto 113dd801: 12018 + 5 (this branch's tests) = 12023.
 # restated by jdatcmd onto 9f965fcb: 12023 + 3 (this branch's tests) = 12026.
 # #2701, jdatcmd: 12026 + 1 (test_reader_buffer_reuse.py: a major page fault does not hide the minor ones) = 12027.
-cluster_tests 12027
+# #2705, OffgridwithJD: 12027 + 2 (test_autovacuum.py: a pass that does nothing, and row groups with every row deleted) = 12029.
+cluster_tests 12029

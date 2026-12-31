@@ -2031,6 +2031,10 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- The maintenance daemon retires row groups with every row deleted (#2705). It ran only
+  `compact_rewrite`, which leaves those groups to `pgcolumnar.compact`. The table stayed
+  due, so each pass ran and logged a `compact_rewrite` that did nothing, until a `VACUUM`
+  of the table. It now runs `compact` first, and logs only a verb that changed a row group.
 - A read, `UPDATE` or `DELETE` by key on a columnar table no longer crashes the server
   while another session has more than 64 open subtransactions (#2696). `SAVEPOINT` and
   PL/pgSQL `EXCEPTION` blocks make them, on any table. It needed a second session with

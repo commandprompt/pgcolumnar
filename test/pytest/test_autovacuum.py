@@ -15,6 +15,7 @@ the setting's boot value, which a shared cluster cannot have changed.
 A READING IS NEVER A DEFAULT. "Left alone" needs dead rows to leave and two readings
 that agree, so a table that lost its deletes, or a failed read, cannot pass as it.
 """
+import re
 import time
 
 import psycopg
@@ -54,6 +55,10 @@ def _reload(conn, **gucs):
 def _dead(conn, t):
     """-> the table's deleted rows as an int (sum() is numeric), or a failed reading."""
     return _one(conn, f"SELECT COALESCE(sum(deletedrows), 0)::bigint FROM pgcolumnar.stats('{SCHEMA}.{t}')")
+
+
+def _lines(cluster, pattern):
+    return len(re.findall(pattern, (cluster.datadir / "server.log").read_text(errors="replace")))
 
 
 def _until(fn, want, seconds=POLL_S):
@@ -109,6 +114,26 @@ def av(pgc_cluster):
         r["on after"] = _until(lambda: _dead(conn, "av_on"), 0)
         r["survivors"] = _one(conn, "SELECT count(*) FROM av_on")
         r["survivors want"] = _one(conn, SURVIVORS)
+
+        # Row groups with every row deleted (#2705): compact_rewrite leaves them to compact,
+        # which the daemon did not run, so each pass did and logged nothing useful. First an
+        # older snapshot keeps the rows, then it ends. Core autovacuum is off for the table:
+        # its VACUUM would retire the groups too.
+        lines = lambda: _lines(pgc_cluster, rf"pgcolumnar autovacuum: compact.* {SCHEMA}\.av_dead")
+        conn.execute("CREATE TABLE av_dead (id int, v int) USING pgcolumnar WITH (autovacuum_enabled = off)")
+        conn.execute("INSERT INTO av_dead SELECT g, g FROM generate_series(1, 20000) g")
+        lines0 = lines()
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as old:
+            old.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            old.execute(f"SELECT count(*) FROM {SCHEMA}.av_dead")
+            conn.execute("DELETE FROM av_dead")
+            time.sleep(4 * NAP + 1)
+            due = _one(conn, "SELECT 'due ' || compact_rewrite_due || ', dead ' || deleted_rows "
+                             "FROM pgcolumnar.maintenance_due('av_dead')")
+            r["held"] = f"{due}, lines {lines() - lines0}"
+        dead = _until(lambda: _dead(conn, "av_dead"), 0)
+        time.sleep(2 * NAP + 1)  # two passes more
+        r["dead"] = f"dead {dead}, lines {lines() - lines0}"
 
         conn.execute(f"CREATE TABLE av_rc (ts int, v int) USING pgcolumnar")
         conn.execute(f"SELECT pgcolumnar.set_options('av_rc', chunk_group_row_limit => {CG})")
@@ -172,6 +197,17 @@ def test_on_the_daemon_compacted_the_deleted_heavy_table(av, expect):
 
 def test_on_the_surviving_rows_are_unchanged(av, expect):
     expect.text(str(av["survivors"]), str(av["survivors want"]), "ON: the surviving rows are unchanged")
+
+
+def test_a_pass_that_does_nothing_logs_nothing(av, expect):
+    expect.text(av["held"], "due true, dead 20000, lines 0",
+                "an older snapshot keeps the deleted rows: the table is due, and the daemon's passes "
+                "that do nothing log nothing")
+
+
+def test_the_daemon_retires_wholly_deleted_row_groups(av, expect):
+    expect.text(av["dead"], "dead 0, lines 1",
+                "ON: the daemon retires row groups with every row deleted, and logs that once")
 
 
 def test_av_rc_has_a_recorded_key_and_appended_decay(av, expect):

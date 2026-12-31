@@ -86,6 +86,37 @@ check_num "ON: the surviving rows are unchanged" \
 	"$(q "SELECT count(*) FROM av_on;")" \
 	"$(q "SELECT count(*) FROM generate_series(1,20000) g WHERE NOT ((g * 2654435761)::bigint % 100 < 40);")"
 
+# ---- row groups with every row deleted (#2705) -------------------------------
+# compact_rewrite leaves these to compact, which the daemon did not run: the table
+# stayed due, and every pass ran and logged a compact_rewrite that did nothing. First
+# an older snapshot keeps the rows, so no step can do anything. Then it ends.
+# Core autovacuum is off for the table: its VACUUM would retire the groups too.
+av_dead_lines() { pgc_pg "grep -c 'pgcolumnar autovacuum: compact.* public\.av_dead' '$PGC_LOGFILE'" 2>/dev/null; }
+psql_run "CREATE TABLE av_dead (id int, v int) USING pgcolumnar WITH (autovacuum_enabled = off);"
+psql_run "INSERT INTO av_dead SELECT g, g FROM generate_series(1,20000) g;"
+PGAPPNAME=av_hold env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atqc \
+	"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM av_dead; SELECT pg_sleep(300);" >/dev/null 2>&1 &
+for _ in $(seq 1 50); do
+	[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'av_hold' AND wait_event = 'PgSleep' AND backend_xmin IS NOT NULL;")" = "1" ] && break
+	sleep 0.2
+done
+psql_run "DELETE FROM av_dead;"
+sleep 9   # four naptimes
+check "an older snapshot keeps the deleted rows: the table is due, and the daemon's passes that do nothing log nothing" \
+	"$(q "SELECT 'due ' || compact_rewrite_due || ', dead ' || deleted_rows FROM pgcolumnar.maintenance_due('av_dead');"), lines $(av_dead_lines)" \
+	"due true, dead 20000, lines 0"
+q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'av_hold';" >/dev/null
+wait %1 2>/dev/null
+DEAD_AFTER="$(deleted_rows av_dead)"
+for _ in $(seq 1 15); do
+	[ "${DEAD_AFTER:-1}" = "0" ] && break
+	sleep 2
+	DEAD_AFTER="$(deleted_rows av_dead)"
+done
+sleep 5   # two passes more
+check "ON: the daemon retires row groups with every row deleted, and logs that once" \
+	"dead $DEAD_AFTER, lines $(av_dead_lines)" "dead 0, lines 1"
+
 # ---- the recluster verb: the daemon folds appended decay back into the run ---
 # (re-enable for this arm)
 psql_run "ALTER SYSTEM SET pgcolumnar.autovacuum = on;"
