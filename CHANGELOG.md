@@ -2038,6 +2038,12 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- An `UPDATE` no longer fails after a table was emptied and filled again in one
+  transaction (#2714). After a second `TRUNCATE` it could fail with `XX001`, "fixed-length
+  value runs past the value stream end", or with `XX000`, "failed to fetch tuple being
+  updated". A temporary table with `ON COMMIT DELETE ROWS` had the same fault while
+  another session held an older snapshot. The rows themselves were never damaged. Such a
+  table no longer starts its row numbers again at 1, so `ctid` goes on from the last row.
 - The maintenance daemon retires row groups with every row deleted (#2705). It ran only
   `compact_rewrite`, which leaves those groups to `pgcolumnar.compact`. The table stayed
   due, so each pass ran and logged a `compact_rewrite` that did nothing, until a `VACUUM`

@@ -3414,5 +3414,6 @@ guard_tests 982
 # #2700 review, OffgridwithJD: 12038 + 1 (test_hash_fn_query.py: a failed flush keeps no memory) = 12039.
 # #2707 review, OffgridwithJD: 12039 + 2 (test_autovacuum_yield.py: a cancelled first step ends the work on the table) = 12041.
 # #2711, OffgridwithJD: 12041 + 6 (test_update_group_scaling.py: own rows are found by a search, in two loops, out of order and after TRUNCATE) = 12047.
-# #2713 review, OffgridwithJD: 12047 + 1 (test_scan_self_visibility.py: a count from metadata looks at every command that wrote into the group) = 12048.
-cluster_tests 12048
+# restated by jdatcmd onto aec02e40: 12047 + 7 (this branch's tests) = 12054.
+# #2713 review, OffgridwithJD, restated onto 29b2e0f2: 12054 + 1 (test_scan_self_visibility.py: a count from metadata looks at every command that wrote into the group) = 12055.
+cluster_tests 12055

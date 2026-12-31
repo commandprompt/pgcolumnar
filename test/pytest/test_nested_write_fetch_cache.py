@@ -50,6 +50,8 @@ BEGIN
         FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('nw_tt');
     SELECT ctid INTO t1 FROM nw_tt WHERE id = 1;
     SELECT s INTO a FROM nw_tt WHERE ctid = t1;
+    -- past half of the row numbers a TRUNCATE in place starts them again at 1 (#2714)
+    PERFORM pgcolumnar.reserve_row_numbers_test('nw_tt', 624917741424);
     TRUNCATE nw_tt;
     INSERT INTO nw_tt VALUES (1, 'new-1'), (2, 'new-2');
     SELECT group_number || ':' || first_row_number || ':' || file_offset || ':' || row_count INTO gb

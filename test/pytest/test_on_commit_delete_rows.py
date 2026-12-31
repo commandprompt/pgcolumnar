@@ -155,6 +155,77 @@ COMMIT
 SELECT count(*)::text FROM tp"""),
 ]
 
+# An emptied table does not hand out a row number twice (#2714). See the shell twin.
+ARMS += [
+    ("after a second TRUNCATE in a transaction, an UPDATE reads each row from its new row group",
+     "1530/8625225 err=none", """
+DROP TABLE IF EXISTS tt
+CREATE TABLE tt (id int, v int) USING @AM@
+BEGIN
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 1500) g
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 30) g
+INSERT INTO tt SELECT g, g FROM generate_series(5000, 6499) g
+UPDATE tt SET v = v + 1 WHERE id % 3 = 0
+SELECT count(*)::text || '/' || sum(v)::text FROM tt
+COMMIT
+DROP TABLE tt"""),
+    ("after an UPDATE and a second TRUNCATE in a transaction, an UPDATE finds the new rows",
+     "3/10003 err=none", """
+DROP TABLE IF EXISTS tt
+CREATE TABLE tt (id int, v int) USING @AM@
+BEGIN
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 1500) g
+UPDATE tt SET v = v + 1 WHERE id = 1
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 1) g
+INSERT INTO tt SELECT g, g FROM generate_series(5000, 5001) g
+UPDATE tt SET v = v + 1 WHERE id % 3 = 0
+SELECT count(*)::text || '/' || sum(v)::text FROM tt
+COMMIT
+DROP TABLE tt"""),
+]
+# this one also fails if only the group numbers start again
+ARMS.append(
+    ("after an UPDATE of two rows and a second TRUNCATE, an UPDATE finds the rows of a new row group",
+     "30/475 err=none", """
+DROP TABLE IF EXISTS tt
+CREATE TABLE tt (id int, v int) USING @AM@
+BEGIN
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 2) g
+UPDATE tt SET v = v + 1 WHERE id = 1
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 30) g
+UPDATE tt SET v = v + 1 WHERE id % 3 = 0
+SELECT count(*)::text || '/' || sum(v)::text FROM tt
+COMMIT
+DROP TABLE tt"""))
+# run while another session holds a snapshot from before the COMMIT
+HELD_ARM = ("while another session holds an older snapshot, an UPDATE after a COMMIT emptied the table reads each row from its new row group",
+            "1530/8625225 err=none", """
+CREATE TEMP TABLE tt (id int, v int) USING @AM@ ON COMMIT DELETE ROWS
+INSERT INTO tt SELECT g, g FROM generate_series(1, 1500) g
+BEGIN
+INSERT INTO tt SELECT g, g FROM generate_series(1, 30) g
+INSERT INTO tt SELECT g, g FROM generate_series(5000, 6499) g
+UPDATE tt SET v = v + 1 WHERE id % 3 = 0
+SELECT count(*)::text || '/' || sum(v)::text FROM tt
+COMMIT""")
+# pgcolumnar alone -> whether the new row has the first row number
+NUMBERS = """
+CREATE TEMP TABLE tt (id int) USING pgcolumnar ON COMMIT DELETE ROWS
+BEGIN
+INSERT INTO tt VALUES (1)
+@MOVE@COMMIT
+BEGIN
+INSERT INTO tt VALUES (2)
+SELECT (ctid = pgcolumnar.row_tid(1))::text FROM tt
+COMMIT"""
+MOVE = "SELECT 'moved' FROM (SELECT pgcolumnar.reserve_row_numbers_test('tt', 624917741424)) x\n"
+
 # pgcolumnar alone, counting the table's catalog rows (the shell's META session)
 META = f"""
 SET pgcolumnar.stripe_row_limit = 1000
@@ -272,13 +343,24 @@ def ocd(pgc_cluster):
         meta_out = _session(dsn, META, "pgcolumnar")
         vals, err = meta_out.rsplit(" err=", 1)
         meta = vals.split(",") + [""] * 8
+        with psycopg.connect(dsn) as holder:
+            holder.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            holder.execute("SELECT count(*) FROM pg_class")
+            with psycopg.connect(dsn, autocommit=True) as c:
+                held = c.execute("SELECT count(*) FROM pg_stat_activity WHERE pid = %s AND backend_xmin IS NOT NULL",
+                                 (holder.info.backend_pid,)).fetchone()[0]
+            held_out = (_session(dsn, HELD_ARM[2], "heap"), _session(dsn, HELD_ARM[2], "pgcolumnar"))
+            holder.rollback()
+        again = _session(dsn, NUMBERS.replace("@MOVE@", ""), "pgcolumnar")
+        wrapped = _session(dsn, NUMBERS.replace("@MOVE@", MOVE), "pgcolumnar")
         crash1 = crashes()
         crash = crash1 - crash0 if isinstance(crash0, int) and isinstance(crash1, int) \
             else f"{crash0} {crash1}"
         leak1 = leaks()
         leak = leak1 - leak0 if isinstance(leak0, int) and isinstance(leak1, int) \
             else f"{leak0} {leak1}"
-        yield {"arms": arms, "meta": meta, "meta_err": err, "crashes": crash, "leaks": leak}
+        yield {"arms": arms, "meta": meta, "meta_err": err, "crashes": crash, "leaks": leak,
+               "held": held, "held_out": held_out, "again": again, "wrapped": wrapped}
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
             a.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
@@ -308,6 +390,26 @@ def test_no_catalog_rows_leak_into_the_database(ocd, expect):
     m = ocd["meta"]
     expect.num(int(m[7]) if m[7].isdigit() else m[7], int(m[0]) if m[0].isdigit() else m[0],
                "three commits leave no more pgcolumnar catalog rows in the database than before")
+
+
+def test_premise_older_snapshot(ocd, expect):
+    expect.num(ocd["held"], 1, "premise: another session holds an older snapshot")
+
+
+def test_update_with_an_older_snapshot_elsewhere(ocd, expect):
+    name, want, _ = HELD_ARM
+    expect.text(ocd["held_out"][0], want, f"heap control: {name}")
+    expect.text(ocd["held_out"][1], want, name)
+
+
+def test_a_row_number_is_not_used_again(ocd, expect):
+    expect.text(ocd["again"], "false err=none",
+                "after a COMMIT empties the table, a new row does not get the row number of an old one")
+
+
+def test_row_numbers_start_again_past_half(ocd, expect):
+    expect.text(ocd["wrapped"], "moved,true err=none",
+                "past half of the row numbers, a COMMIT that empties the table starts them again at 1")
 
 
 def test_on_commit_no_crash(ocd, expect):

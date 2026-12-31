@@ -4584,7 +4584,8 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  * One event inside a statement can give an existing key different bytes: a
  * non-transactional TRUNCATE (pgcolumnar_relation_nontransactional_truncate)
  * wipes the storage's metadata and resets its metapage, so the same storage id
- * hands out the same group numbers, row numbers and offsets again. A function
+ * hands out the same offsets again, and past half of the row numbers the same
+ * group and row numbers too (#2714). A function
  * called per row may TRUNCATE a table created in the same transaction and
  * insert into it. PgColumnarDeleteMetadata therefore advances the generation,
  * and an entry from an earlier generation is reset on its next lookup, as an

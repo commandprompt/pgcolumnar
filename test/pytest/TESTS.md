@@ -20027,7 +20027,7 @@ Ledger: 25 rows, all on 15;16;17;18;19, 15 dated 2026-12-15 and 10 `never`. The 
 
 ## 449. test_on_commit_delete_rows.py: a temp table ON COMMIT DELETE ROWS empties at every commit
 
-The twin of `test/on_commit_delete_rows.sh`, with the same 23 check names (#2496). Core empties such a table in `PreCommit_on_commit_actions`, by `heap_truncate`, which calls our nontransactional truncate. Our `XACT_EVENT_PRE_COMMIT` callback runs just before it. The extent pre-commit there deletes and re-inserts `column_extent` rows, with no `CommandCounterIncrement` after them. The truncate's scan still saw the rows deleted in the current command, and deleting them again failed with XX000 `tuple already updated by self`. Every COMMIT after a write failed and rolled back the transaction's other writes.
+The twin of `test/on_commit_delete_rows.sh`, with the same 34 check names (#2496, #2714). Core empties such a table in `PreCommit_on_commit_actions`, by `heap_truncate`, which calls our nontransactional truncate. Our `XACT_EVENT_PRE_COMMIT` callback runs just before it. The extent pre-commit there deletes and re-inserts `column_extent` rows, with no `CommandCounterIncrement` after them. The truncate's scan still saw the rows deleted in the current command, and deleting them again failed with XX000 `tuple already updated by self`. Every COMMIT after a write failed and rolled back the transaction's other writes.
 
 The fix is a `CommandCounterIncrement` at the top of `pgcolumnar_relation_nontransactional_truncate`, which covers every pre-commit writer at once. With it, the table's indexes are rebuilt empty at pre-commit, where no snapshot is active. The serial index build read under the unregistered transaction snapshot, and a PG 18 assert build trapped in a catalog scan. It now registers the snapshot, as heap's build does.
 
@@ -20052,14 +20052,40 @@ Removal proof:
 
 Ledger: 23 rows, all on 15;16;17;18;19, 10 dated 2026-12-15 and 13 `never`. The `never` rows are the heap controls, the two controls that pass on main, the premise, and the database-wide count. That count passes on main too, because the failed COMMIT rolls back the rows it would have leaked.
 
+#2714 added 11 checks (7 tests). An in-place truncate started the row numbers and the group numbers again at 1, and kept the storage id. An UPDATE reads its old row again under `SnapshotAny`, which also sees the catalog rows from before the truncate. So it could take a dead row group. Two TRUNCATEs in one transaction showed it. A COMMIT did too, while another session held an older snapshot. Now the numbers go on, and start again at 1 only past half of the row numbers. The arms read the rows after such an UPDATE, on a heap twin too. Two more arms look at `ctid`: a new row does not get the number of an old one, and past half the numbers start again.
+
+On main (e33b3e48, PG 18.7 cassert) 5 shell checks and 5 tests are red: four arms and the crash check. Without assertions, main gives XX000 where the assert build loses the connection.
+
+| mutant | what it does | caught by |
+| --- | --- | --- |
+| ROWSAGAIN | only the row numbers start again | the arm that compares the numbers |
+| GROUPAGAIN | only the group numbers start again | the arm with an UPDATE of two rows, and the crash check |
+| NEVERAGAIN | the numbers never start again | the arm past half of the row numbers |
+
+Ledger: 11 rows more, 6 dated 2026-12-31 and 5 `never` (the four heap controls and the premise).
+
+Arms in five other suites defend what a truncate must forget, and they relied on the numbers that start again at 1. With the fix they would pass without the guard. So `own_marks_snapshot`, `dead_index_entries`, `fetch_cache_keep`, `nested_write_fetch_cache` and the `TRUNCATE` arm of `update_group_scaling` (#2711) now move the table past half of the row numbers first, with `pgcolumnar.reserve_row_numbers_test`. Measured on PG 18.7 cassert, in both harnesses:
+
+| guard removed | arms red on main | red with the fix, arms as they were | red with the fix, arms past half |
+| --- | --- | --- | --- |
+| `PgColumnarCidRegistryDiscardStorage` in the truncate | 3 | 0 | the same 3 |
+| `PgColumnarForgetGoneRows` in the truncate | 1 | 0 | the same 1 |
+| `PgColumnarFetchCacheInvalidate` in `PgColumnarDeleteMetadata` | 2 | 0 | the same 2 |
+
+One of those six arms has a premise that the numbers are the same again. It failed with the fix until the arm moved past half. The arm of `update_group_scaling` came later. It is red past half when the discard leaves the runs of the storage in the hash.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_on_commit_arm_matches_heap` | one case per arm, nine in all: the heap twin and the columnar table both read the stated rows with the stated errors (none) |
+| `test_on_commit_arm_matches_heap` | one case per arm, twelve in all: the heap twin and the columnar table both read the stated rows with the stated errors (none) |
 | `test_catalog_rows_exist_inside_each_transaction` | premise: inside each of three transactions the table has rows in the pgcolumnar catalogs, so the count can see them |
 | `test_no_catalog_rows_left_after_each_commit` | after each of three commits the table has no pgcolumnar catalog rows left, and no statement failed |
 | `test_no_catalog_rows_leak_into_the_database` | the database holds no more pgcolumnar catalog rows after the three commits than before |
+| `test_premise_older_snapshot` | premise: another session holds an older snapshot |
+| `test_update_with_an_older_snapshot_elsewhere` | while it does, an UPDATE after a COMMIT emptied the table reads each row from its new row group, on heap and on pgcolumnar |
+| `test_a_row_number_is_not_used_again` | after a COMMIT empties the table, a new row does not get the row number of an old one |
+| `test_row_numbers_start_again_past_half` | past half of the row numbers, a COMMIT that empties the table starts them again at 1 |
 | `test_on_commit_no_crash` | the server log gained no backend terminated by signal and no TRAP |
 | `test_on_commit_no_resource_leak` | the server log gained no `resource was not closed` warning, which a snapshot left registered prints |
 

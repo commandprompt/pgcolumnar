@@ -422,10 +422,12 @@ row_runs() {	# row_runs AM -> "rows/sum" that three cursors see by the index and
 check "heap control: cursors opened between INSERTs whose function writes the same table in blocks see their rows by the index and by a scan" "$(row_runs heap)" "50/1275 60/32305 80/96415 50/1275 60/32305 80/96415"
 check "cursors opened between INSERTs whose function writes the same table in blocks see their rows by the index and by a scan" "$(row_runs pgcolumnar)" "50/1275 60/32305 80/96415 50/1275 60/32305 80/96415"
 # The table is new in its transaction, so TRUNCATE empties it in place: its storage stays,
-# and its row numbers start again. The writes from before must not answer for the new rows.
+# and past half of the row numbers they start again at 1 (#2714). The writes from before
+# must not answer for the new rows.
 run_reuse() {	# run_reuse AM -> the rows that the cursor sees, and those that are there, or the error
 	q "BEGIN; CREATE TABLE ugs_ru_$1 (id int PRIMARY KEY, v int) USING $1;
 		DO \$\$ BEGIN FOR i IN 1..10 LOOP INSERT INTO ugs_ru_$1 VALUES (i, 0); END LOOP; END \$\$;
+		$([ "$1" = heap ] || echo "DO \$\$ BEGIN PERFORM pgcolumnar.reserve_row_numbers_test('ugs_ru_$1', 624917741424); END \$\$;")
 		TRUNCATE ugs_ru_$1; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL pgcolumnar.enable_custom_scan = off;
 		DECLARE c CURSOR FOR SELECT 'seen', id FROM ugs_ru_$1 WHERE id > 0 ORDER BY id;
 		INSERT INTO ugs_ru_$1 SELECT g, 0 FROM generate_series(1, 10) g;

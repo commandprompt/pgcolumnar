@@ -123,6 +123,8 @@ def fck(pgc_cluster):
                 a.execute("CREATE TABLE fckp_t (a int PRIMARY KEY, c text) USING pgcolumnar")
                 a.execute("INSERT INTO fckp_t SELECT g, 'old' || g FROM generate_series(1, 1000) g")
                 first = _one(a, "SELECT c FROM fckp_t WHERE a = 8")
+                # past half of the row numbers a TRUNCATE in place starts them again at 1 (#2714)
+                a.execute("SELECT pgcolumnar.reserve_row_numbers_test('fckp_t', 624917741424)")
                 a.execute("TRUNCATE fckp_t")
                 a.execute("INSERT INTO fckp_t SELECT g, 'new' || g FROM generate_series(1, 1000) g")
                 r["truncate"] = f"{first} {_one(a, 'SELECT c FROM fckp_t WHERE a = 8')}"

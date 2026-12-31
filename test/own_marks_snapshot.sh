@@ -235,8 +235,13 @@ check "heap control: after ROLLBACK TO SAVEPOINT a transaction's next DELETE doe
 check "after ROLLBACK TO SAVEPOINT a transaction's next DELETE does not show it a delete committed after its snapshot" \
 	"$(undone pgcolumnar)" "205,206,207,300=300,900"
 # 12. In the transaction that created a table, TRUNCATE empties it in place: the storage
-#     stays, and its row numbers start again (#2659). The transaction's marks of the old
-#     rows must not count for the new ones. Each write has a transaction of its own.
+#     stays, and past half of the row numbers they start again (#2659, #2714). The
+#     transaction's marks of the old rows must not count for the new ones. Each write has a
+#     transaction of its own.
+past_half() {	# past_half AM TABLE -> the SQL that moves a columnar table's next row number past half
+	# of all of them, where a TRUNCATE in place starts the numbers again at 1 (#2714)
+	[ "$1" = heap ] || echo "DO \$\$ BEGIN PERFORM pgcolumnar.reserve_row_numbers_test('$2', 624917741424); END \$\$;"
+}
 refilled() {	# refilled AM -> how many rows each write of row 5 found, or its error
 	local w name sql got out=""
 	for w in "update:UPDATE omt SET v = v + 1 WHERE id = 5" "delete:DELETE FROM omt WHERE id = 5" \
@@ -244,7 +249,7 @@ refilled() {	# refilled AM -> how many rows each write of row 5 found, or its er
 		name=${w%%:*} sql=${w#*:}
 		case $name in lock) ;; *) sql="$sql RETURNING id" ;; esac
 		got="$(q "BEGIN; CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1; INSERT INTO omt SELECT g, 0 FROM generate_series(1, 20) g;
-			UPDATE omt SET v = 1 WHERE id = 4; DELETE FROM omt WHERE id = 5; TRUNCATE omt;
+			UPDATE omt SET v = 1 WHERE id = 4; DELETE FROM omt WHERE id = 5; $(past_half "$1" omt) TRUNCATE omt;
 			INSERT INTO omt SELECT g, 7 FROM generate_series(1, 20) g; $sql; ROLLBACK;" 2>&1)"
 		out="$out${out:+, }$name $(grep -cx 5 <<<"$got")"
 	done
@@ -272,7 +277,7 @@ twice() {	# twice AM -> the error, or "none"
 	# not q, which drops the errors
 	got="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XAt -v VERBOSITY=sqlstate \
 		-c "SET pgcolumnar.stripe_row_limit = 1000; BEGIN; CREATE TABLE omt (id int PRIMARY KEY, v int) USING $1;
-			INSERT INTO omt SELECT g, 0 FROM generate_series(1, 6000) g; TRUNCATE omt;
+			INSERT INTO omt SELECT g, 0 FROM generate_series(1, 6000) g; $(past_half "$1" omt) TRUNCATE omt;
 			INSERT INTO omt SELECT 1 + (g - 1) % 2500, g FROM generate_series(1, 5000) g ON CONFLICT (id) DO UPDATE SET v = excluded.v; ROLLBACK;" 2>&1 |
 		sed -n 's/^ERROR: *//p')"
 	echo "${got:-none}"

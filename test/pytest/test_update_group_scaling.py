@@ -421,6 +421,9 @@ def _run_reuse(dsn, am):
             with conn.transaction(force_rollback=True):
                 conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
                 conn.execute(f"DO $$ BEGIN FOR i IN 1..10 LOOP INSERT INTO {t} VALUES (i, 0); END LOOP; END $$")
+                # past half of the row numbers a TRUNCATE in place starts them again at 1 (#2714)
+                if am != "heap":
+                    conn.execute(f"SELECT pgcolumnar.reserve_row_numbers_test('{t}', 624917741424)")
                 conn.execute(f"TRUNCATE {t}")
                 for guc in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
                     conn.execute(f"SET LOCAL {guc} = off")

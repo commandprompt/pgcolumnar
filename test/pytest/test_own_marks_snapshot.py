@@ -162,10 +162,18 @@ def _undone(a, b, am):
     return got
 
 
+def _past_half(c, am, table):
+    """Move a columnar table's next row number past half of all of them, where a TRUNCATE
+    in place starts the numbers again at 1 (#2714)."""
+    if am != "heap":
+        c.execute(f"SELECT pgcolumnar.reserve_row_numbers_test('{table}', 624917741424)")
+
+
 def _refilled(a, am):
     """-> how many rows each write of row 5 found, or its error. In the transaction that
-    created a table, TRUNCATE empties it in place: the storage stays, and its row numbers
-    start again (#2659). The marks of the old rows must not count for the new ones."""
+    created a table, TRUNCATE empties it in place: the storage stays, and past half of the
+    row numbers they start again (#2659, #2714). The marks of the old rows must not count
+    for the new ones."""
     got = []
     for name, sql in (("update", "UPDATE omt SET v = v + 1 WHERE id = 5 RETURNING id"),
                       ("delete", "DELETE FROM omt WHERE id = 5 RETURNING id"),
@@ -176,6 +184,7 @@ def _refilled(a, am):
             a.execute("INSERT INTO omt SELECT g, 0 FROM generate_series(1, 20) g")
             a.execute("UPDATE omt SET v = 1 WHERE id = 4")
             a.execute("DELETE FROM omt WHERE id = 5")
+            _past_half(a, am, "omt")
             a.execute("TRUNCATE omt")
             a.execute("INSERT INTO omt SELECT g, 7 FROM generate_series(1, 20) g")
             try:
@@ -211,6 +220,7 @@ def _twice(a, am):
         a.execute("SET LOCAL pgcolumnar.stripe_row_limit = 1000")
         a.execute(f"CREATE TABLE omt (id int PRIMARY KEY, v int) USING {am}")
         a.execute("INSERT INTO omt SELECT g, 0 FROM generate_series(1, 6000) g")
+        _past_half(a, am, "omt")
         a.execute("TRUNCATE omt")
         try:
             with a.transaction():
