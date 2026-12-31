@@ -2050,6 +2050,10 @@ true until the next version shipped.
 - `INSERT ... ON CONFLICT` no longer fails with `XX001`, "row group has no column chunks",
   when a `compact_rewrite` of the table commits at the same moment (#2718). The table was
   never damaged.
+- The server no longer crashes when an exclusion constraint checks a row whose `INSERT` rolls
+  back at the same moment (#2727). It needed an operator class that rechecks, such as
+  `circle_ops` or `poly_ops`, and a vacuum of the extension's catalog in between. The check
+  could also fail with `XX001`, "row group has no column chunks".
 - An exclusion constraint no longer lets a conflicting row in when
   `pgcolumnar.compact_rewrite` moves the existing row at the same moment (#2723). Before, an
   `INSERT` could then leave two rows that the constraint forbids.
@@ -2060,6 +2064,10 @@ true until the next version shipped.
   takes a deleted row for a live one with the same key (#2721). `INSERT ... ON CONFLICT DO NOTHING` could skip the new
   row with no error, and a plain `INSERT` could fail with a false `23505`, or `23P01` for an
   exclusion constraint. The other command had to commit at one short moment of the check.
+- `SELECT ... FOR KEY SHARE` no longer fails with `0A000`, "row locking of a row this snapshot
+  cannot see", when another session updates the row at the same moment (#2719). It could
+  happen when the lock had waited for a change of the row's key, and an `UPDATE` that
+  changes no key column then committed before the row was read. No row was wrong or lost.
 - An `UPDATE` no longer fails after a table was emptied and filled again in one
   transaction (#2714). After a second `TRUNCATE` it could fail with `XX001`, "fixed-length
   value runs past the value stream end", or with `XX000`, "failed to fetch tuple being

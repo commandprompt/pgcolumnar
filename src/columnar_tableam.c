@@ -146,9 +146,11 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"premark", PGCOLUMNAR_COUNT_HOLD_PREMARK, false},
 	{"pretag", PGCOLUMNAR_COUNT_HOLD_PRETAG, false},
 	{"capture", PGCOLUMNAR_COUNT_HOLD_CAPTURE, false},
+	{"live", PGCOLUMNAR_COUNT_HOLD_LIVE, false},
 	{"marks", PGCOLUMNAR_COUNT_HOLD_MARKS, false},
 	{"markrow", PGCOLUMNAR_COUNT_HOLD_MARKROW, false},
 	{"entry", PGCOLUMNAR_COUNT_HOLD_ENTRY, false},
+	{"decode", PGCOLUMNAR_COUNT_HOLD_DECODE, false},
 	{NULL, 0, false}
 };
 
@@ -599,6 +601,13 @@ typedef struct PgColumnarSlot
 	uint64		settledStorageId;
 
 	/*
+	 * #2727: the transaction that was still inserting the row when a dirty read
+	 * found it. It can roll back before the decode, and the row is gone then.
+	 * Invalid when the row had no open writer.
+	 */
+	TransactionId openWriter;
+
+	/*
 	 * #2648: the values a deferred decode made. The executor may ask for them
 	 * in memory it frees while it still uses the row, as for the recheck of a
 	 * lossy index, so they live here until the slot moves on. NULL until the
@@ -700,23 +709,46 @@ pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts, bool all)
 		elog(DEBUG2, "pgcolumnar: deferred fetch decodes %d of %d columns",
 			 ndecode, natts);
 
+	if (cslot->snapshot == SnapshotAny)
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_DECODE);	/* a test pauses here */
+
 	/*
 	 * Visibility was settled when the slot was filled, so this cannot fail for a
-	 * row that was live then. It can still miss a row held only in an unflushed
-	 * write buffer, which is where the buffered reader comes in; that path
-	 * reconstructs the whole row, which is correct if not lazy, and it is bounded
-	 * by what one transaction has buffered.
+	 * row that was live then, with one exception. A dirty read also finds a row
+	 * whose writer is still open, and that writer can roll back before this
+	 * (#2727). The row is gone then, and its columns read as NULL. That is the
+	 * right answer for core's exclusion check: its recheck takes NULL as "no
+	 * conflict", and without a recheck it waits for the writer and starts again.
+	 *
+	 * The decode can still miss a row held only in an unflushed write buffer,
+	 * which is where the buffered reader comes in; that path reconstructs the
+	 * whole row, which is correct if not lazy, and it is bounded by what one
+	 * transaction has buffered. A row that is in neither place must not leave
+	 * the slot unfilled and marked as filled: a caller would use null pointers.
 	 */
-	if (cslot->settledStorageId != 0 ?
-		!PgColumnarDecodeLiveRowCols(cslot->rel, cslot->snapshot,
-									 cslot->settledStorageId, cslot->rowNumber,
-									 slot->tts_values, slot->tts_isnull, needed) :
-		!PgColumnarReadRowByNumberCols(cslot->rel, cslot->snapshot,
-									 cslot->rowNumber, slot->tts_values,
-									 slot->tts_isnull, needed))
-		(void) PgColumnarBufferedRowByNumber(cslot->rel, cslot->rowNumber,
-										   cslot->snapshot,
-										   slot->tts_values, slot->tts_isnull);
+	if (TransactionIdIsValid(cslot->openWriter))
+	{
+		if (!PgColumnarReadOpenRowCols(cslot->rel, cslot->openWriter,
+									   cslot->rowNumber, slot->tts_values,
+									   slot->tts_isnull, needed))
+			for (i = 0; i < slot->tts_tupleDescriptor->natts; i++)
+			{
+				slot->tts_values[i] = (Datum) 0;
+				slot->tts_isnull[i] = true;
+			}
+	}
+	else if (!(cslot->settledStorageId != 0 ?
+			   PgColumnarDecodeLiveRowCols(cslot->rel, cslot->snapshot,
+										   cslot->settledStorageId, cslot->rowNumber,
+										   slot->tts_values, slot->tts_isnull, needed) :
+			   PgColumnarReadRowByNumberCols(cslot->rel, cslot->snapshot,
+											 cslot->rowNumber, slot->tts_values,
+											 slot->tts_isnull, needed)) &&
+			 !PgColumnarBufferedRowByNumber(cslot->rel, cslot->rowNumber,
+											cslot->snapshot,
+											slot->tts_values, slot->tts_isnull))
+		elog(ERROR, "row " UINT64_FORMAT " of relation \"%s\" is gone before its columns were read",
+			 cslot->rowNumber, RelationGetRelationName(cslot->rel));
 
 	MemoryContextSwitchTo(oldContext);
 	MemoryContextDelete(scratch);
@@ -797,6 +829,7 @@ pgcolumnar_slot_init(TupleTableSlot *slot)
 	cslot->wanted = NULL;
 	cslot->sparse = false;
 	cslot->settledStorageId = 0;
+	cslot->openWriter = InvalidTransactionId;
 	cslot->valueCx = NULL;
 	cslot->scanRel = NULL;
 	cslot->scanSnapshot = NULL;
@@ -824,6 +857,7 @@ pgcolumnar_slot_clear(TupleTableSlot *slot)
 	cslot->xmax = InvalidTransactionId;
 	cslot->sparse = false;		/* narrowed and wanted describe the slot: kept */
 	cslot->settledStorageId = 0;
+	cslot->openWriter = InvalidTransactionId;
 	cslot->scanRel = NULL;		/* the gx cache describes the scan: kept */
 	cslot->scanSnapshot = NULL;
 	TTSOpsVirtual.clear(slot);
@@ -1142,6 +1176,7 @@ PgColumnarSlotStoreDeferred(TupleTableSlot *slot, Relation rel,
 	cslot->snapshot = snapshot;
 	cslot->rowNumber = rowNumber;
 	cslot->settledStorageId = 0;
+	cslot->openWriter = InvalidTransactionId;
 
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
 	slot->tts_nvalid = 0;
@@ -3089,6 +3124,8 @@ follow:
 
 		PgColumnarSlotStoreDeferred(slot, rel, dirty ? SnapshotAny : snapshot,
 									rowNumber);
+		if (dirty)
+			((PgColumnarSlot *) slot)->openWriter = snapshot->xmin;
 	}
 	else if (PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
 										 slot->tts_values, slot->tts_isnull))
@@ -3123,6 +3160,7 @@ follow:
 		 * the caller already knows the fate of.
 		 */
 		PgColumnarSlotStoreDeferred(slot, rel, SnapshotAny, rowNumber);
+		((PgColumnarSlot *) slot)->openWriter = snapshot->xmin;
 	}
 	else
 	{
@@ -5787,7 +5825,7 @@ static TM_Result
 PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 						TupleTableSlot *slot, LockTupleMode mode,
 						LockWaitPolicy wait_policy, uint8 flags,
-						TM_FailureData *tmfd)
+						TM_FailureData *tmfd, Snapshot *latest)
 {
 	uint64		rowNumber;
 	uint64		storageId = PgColumnarStorageId(rel);
@@ -5988,9 +6026,13 @@ next_version:
 	 * Still live at the latest snapshot, pushed active as a catalog scan
 	 * requires. It decodes nothing: the slot is filled from the caller's
 	 * snapshot, which the executor keeps registered, because the slot keeps a
-	 * pointer to the snapshot that filled it.
+	 * pointer to the snapshot that filled it. The latest snapshot is kept for a
+	 * row that the caller's does not see (#2719).
 	 */
-	PushActiveSnapshot(GetLatestSnapshot());
+	if (*latest != NULL)
+		UnregisterSnapshot(*latest);	/* from the version before this one */
+	*latest = RegisterSnapshot(GetLatestSnapshot());
+	PushActiveSnapshot(*latest);
 	live = PgColumnarReadRowByNumberCols(rel, GetActiveSnapshot(), rowNumber,
 										 slot->tts_values, slot->tts_isnull, NULL);
 	PopActiveSnapshot();
@@ -6117,17 +6159,20 @@ next_version:
 	 * caller's snapshot may predate it. ON CONFLICT DO UPDATE locks the
 	 * conflicting row with flags 0 after waiting for its writer, so the row is
 	 * that writer's new version. Heap returns it whatever the snapshot, so fill
-	 * the slot at the latest snapshot. The fetch decodes every column, so the
-	 * slot keeps only its scan note, which then names the caller's snapshot: the
-	 * pushed copy is freed at the pop. At REPEATABLE READ the caller's own
+	 * the slot at the snapshot that found the row live above. A newer one may
+	 * not see it: a FOR KEY SHARE lock lets an UPDATE that changes no key column
+	 * commit in between (#2719). The fetch decodes every column, so the slot
+	 * keeps only its scan note, which then names the caller's snapshot: this one
+	 * is given back when the lock returns. At REPEATABLE READ the caller's own
 	 * visibility check still finds the row invisible to its snapshot (40001).
 	 */
+	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_LIVE);	/* a test pauses here */
 	if (!pgcolumnar_tuple_fetch_row_version(rel, tid, snapshot, slot))
 	{
 		bool		found;
 
-		PushActiveSnapshot(GetLatestSnapshot());
-		found = pgcolumnar_tuple_fetch_row_version(rel, tid, GetActiveSnapshot(), slot);
+		PushActiveSnapshot(*latest);
+		found = pgcolumnar_tuple_fetch_row_version(rel, tid, *latest, slot);
 		PopActiveSnapshot();
 		if (!found)
 			COLUMNAR_UNSUPPORTED("row locking of a row this snapshot cannot see");
@@ -6200,10 +6245,13 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 	 * this refused it (#435).
 	 */
 	ItemPointerData own = *tid;
+	Snapshot	latest = NULL;	/* the one that found the row live (#2719) */
 	TM_Result	result;
 
 	result = PgColumnarTupleLockLive(rel, &own, snapshot, slot, mode,
-									 wait_policy, flags, tmfd);
+									 wait_policy, flags, tmfd, &latest);
+	if (latest != NULL)
+		UnregisterSnapshot(latest);
 	*tid = own;
 	return result;
 }
@@ -10370,7 +10418,7 @@ _PG_init(void)
 
 	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
 							 "Dev/test: the step 4d, step 5, #2461 or gate point that pauses for row_lock_hold_ms.",
-							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again. refused: a DELETE or UPDATE whose publish another writer's mark refused, before it looks that mark up. premark: a DELETE or UPDATE after its check found the row live, before it pins the row's group to mark it. pretag: a row lock before it takes the row's tag. capture: a non-key UPDATE reading the old row's tag holders, before its first read and between its reads.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag. gate: a DELETE or UPDATE while it holds the gate in its tag test. rewritten: a row lock or a write, once it read that an online rewrite moved its row and before it goes on to the moved row. retake: a row lock that followed the row, after its wait for a writer and before it takes the version's tag again. refused: a DELETE or UPDATE whose publish another writer's mark refused, before it looks that mark up. premark: a DELETE or UPDATE after its check found the row live, before it pins the row's group to mark it. pretag: a row lock before it takes the row's tag. capture: a non-key UPDATE reading the old row's tag holders, before its first read and between its reads. live: a row lock, once it holds the lock and found the row live, before it reads the row's columns.",
 							 &pgcolumnar_row_lock_count_hold,
 							 PGCOLUMNAR_COUNT_HOLD_NONE,
 							 pgcolumnar_count_hold_options,
