@@ -3415,4 +3415,6 @@ guard_tests 982
 # #2707 review, OffgridwithJD: 12039 + 2 (test_autovacuum_yield.py: a cancelled first step ends the work on the table) = 12041.
 # #2711, OffgridwithJD: 12041 + 6 (test_update_group_scaling.py: own rows are found by a search, in two loops, out of order and after TRUNCATE) = 12047.
 # restated by jdatcmd onto aec02e40: 12047 + 7 (this branch's tests) = 12054.
-cluster_tests 12054
+# restated by jdatcmd onto af202985: 12054 + 3 (this branch's tests) = 12057.
+# #2712: 12057 + 1 (test_on_commit_delete_rows.py: an upsert after a second TRUNCATE) = 12058.
+cluster_tests 12058

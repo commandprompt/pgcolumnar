@@ -96,6 +96,21 @@ def _mark_cost(dsn):
     return out
 
 
+SCANS = ("SELECT sum(pg_stat_get_xact_numscans(c.oid))::bigint FROM pg_class c WHERE c.oid IN "
+         "('pgcolumnar.row_group_pkey'::regclass, 'pgcolumnar.delete_vector_pkey'::regclass)")
+
+
+def _scans(dsn, sql):
+    """how many times sql scanned the indexes of the row groups and of their marks (#2712)"""
+    try:
+        with psycopg.connect(dsn) as conn:
+            before = conn.execute(SCANS).fetchone()[0]
+            conn.execute(sql)
+            return conn.execute(SCANS).fetchone()[0] - before
+    except psycopg.Error as exc:
+        return rl1._err(exc)
+
+
 def _fastpath(dsn):
     t = "fp"
     _fresh(dsn, t, "pgcolumnar")
@@ -373,6 +388,10 @@ def rc(pgc_cluster):
         r["racepublish"] = _race_publish(dsn)
         r["racepointer"] = _race_pointer(dsn)
         r["locks"], r["counters"], r["snapshots"] = _mark_cost(dsn)
+        _fresh(dsn, "mc", "pgcolumnar")
+        r["lock scans"] = _scans(dsn, "SELECT count(*) FROM (SELECT 1 FROM mc WHERE id <= 2000 FOR UPDATE) x")
+        r["conflict scans"] = _scans(dsn, "INSERT INTO mc SELECT g, 1 FROM generate_series(1, 2000) g "
+                                          "ON CONFLICT (id) DO NOTHING")
         _fresh(dsn, "rv", "pgcolumnar")
         rl1._quiet(dsn, "BEGIN; SELECT v FROM rv WHERE id = 1 FOR KEY SHARE; PREPARE TRANSACTION 'rc_rv';")
         cluster.stop()
@@ -483,6 +502,18 @@ def test_a_delete_takes_few_snapshots(rc, expect):
     n = rc["snapshots"]
     expect.text("yes" if isinstance(n, int) and n < 20 else f"no: {n}", "yes",
                 "a DELETE of 2000 rows takes fewer than 20 snapshots to test its rows for liveness")
+
+
+def test_a_row_lock_reads_no_catalog_per_row(rc, expect):
+    n = rc["lock scans"]
+    expect.text("yes" if isinstance(n, int) and n < 200 else f"no: {n}", "yes",
+                "a SELECT FOR UPDATE of 2000 rows scans the catalogs of row groups and marks fewer than 200 times")
+
+
+def test_a_conflict_check_looks_a_row_up_once(rc, expect):
+    n = rc["conflict scans"]
+    expect.text("yes" if isinstance(n, int) and n < 4500 else f"no: {n}", "yes",
+                "an INSERT ON CONFLICT DO NOTHING of 2000 existing rows looks each up once: fewer than 4500 scans of those catalogs")
 
 
 def test_recovered(rc, expect):

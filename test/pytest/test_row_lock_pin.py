@@ -123,6 +123,21 @@ def _expire_lock(dsn):
             f"|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id = 301')}")
 
 
+def _expire_open(dsn):
+    """#2712: the expire is open when the locker comes -> as the shell's expireopen()"""
+    t = "eo"
+    _small3(dsn, t)
+    a = _held(dsn, f"SELECT pgcolumnar.expire('{t}')")
+    try:
+        h = _state(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE NOWAIT")
+        s = rl1._read(dsn, f"SELECT count(*) FROM (SELECT v FROM {t} WHERE id = 1 FOR UPDATE SKIP LOCKED) x")
+        y = _state(dsn, f"SELECT v FROM {t} WHERE id = 601 FOR UPDATE NOWAIT")
+    finally:
+        a.rollback()
+        a.close()
+    return f"held:{h} skip:{s} young:{y} after:" + _state(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE NOWAIT")
+
+
 def _record(dsn):
     t = "rr"
     _fresh(dsn, t)
@@ -1631,6 +1646,7 @@ def rp(pgc_cluster):
         r["merge"] = _merge_lock(dsn)
         r["mergesplit"] = _merge_split(dsn)
         r["expire"] = _expire_lock(dsn)
+        r["expireopen"] = _expire_open(dsn)
         r["record"] = _record(dsn)
         r["followpin"] = _follow_pin(dsn)
         r["followbuf"] = _follow_buffered(dsn)
@@ -1747,6 +1763,11 @@ def test_merge_split_run(rp, expect):
 def test_expire_keeps_a_locked_group(rp, expect):
     expect.text(rp["expire"], "1|1|0",
                 "expire keeps the row group of a row held FOR KEY SHARE past its retention, and retires the other old group")
+
+
+def test_a_row_lock_meets_an_open_expire(rp, expect):
+    expect.text(rp["expireopen"], "held:55P03 skip:0 young:ok after:ok",
+                "while an expire is still open, FOR UPDATE NOWAIT of a row in a group it retired fails and SKIP LOCKED skips the row, a row in the young group can be locked, and so can the first once the expire rolls back")
 
 
 def test_rewrite_skips_a_live_record(rp, expect):

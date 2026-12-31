@@ -885,6 +885,11 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- Row locks and `INSERT ... ON CONFLICT` read the catalog less (#2712). A row lock read a
+  row's group and its delete marks again for every row, and an `ON CONFLICT` check read
+  them twice. On a table of 800,000 rows, `SELECT FOR UPDATE` of 40,000 rows took 430 ms
+  and now takes 208 ms. `ON CONFLICT DO NOTHING` of 80,000 rows took 855 ms and now takes
+  505 ms, and `DO UPDATE` took 2.5 s and now takes 1.8 s.
 - A loop that reads a columnar table by an index and writes in the same transaction no
   longer gets slower with every write (#2711). For each row that it read, the code looked
   through a list of every write of the transaction, to any table. A loop that read 80,000
