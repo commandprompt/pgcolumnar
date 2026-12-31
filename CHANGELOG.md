@@ -2047,6 +2047,9 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- `INSERT ... ON CONFLICT` no longer fails with `XX001`, "row group has no column chunks",
+  when a `compact_rewrite` of the table commits at the same moment (#2718). The table was
+  never damaged.
 - An `UPDATE` no longer fails after a table was emptied and filled again in one
   transaction (#2714). After a second `TRUNCATE` it could fail with `XX001`, "fixed-length
   value runs past the value stream end", or with `XX000`, "failed to fetch tuple being

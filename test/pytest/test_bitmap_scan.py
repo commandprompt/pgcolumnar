@@ -159,8 +159,9 @@ END IF; RETURN g; END $$"""
 
 
 def _emptied(dsn, used):
-    """EXPLAIN ANALYZE's lines for a BRIN query on 10,000 rows of a table that was emptied in
-    place after `used` row numbers; no lines when the plan is not a bitmap scan."""
+    """(EXPLAIN ANALYZE's lines, the rows, the rows of three rescans) of a BRIN query on 10,000
+    rows of a table that was emptied in place after `used` row numbers; no lines when the plan
+    is not a bitmap scan."""
     q = "SELECT count(*) FROM br WHERE id < 50"
     try:
         with psycopg.connect(dsn, autocommit=True, options=BM) as conn:
@@ -173,14 +174,18 @@ def _emptied(dsn, used):
             conn.execute("COMMIT")
             conn.execute("BEGIN")
             conn.execute("INSERT INTO br SELECT g, g FROM generate_series(1, 10000) g")
-            conn.execute(q)
+            found = str(conn.execute(q).fetchone()[0])
             lines = [r[0] for r in conn.execute(
                 f"EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) {q}").fetchall()]
+            conn.execute("SET LOCAL enable_material = off")
+            conn.execute("SET LOCAL enable_memoize = off")
+            again = str(conn.execute(
+                "SELECT array_agg((SELECT count(*) FROM br WHERE id > 0 AND id < o * 100))::text "
+                "FROM generate_series(1, 3) o").fetchone()[0])
             conn.execute("ROLLBACK")
     except psycopg.Error as exc:
-        print(f"-- emptied({used}): {_err(exc)}")
-        return []
-    return lines if any("Bitmap Heap Scan on br" in line for line in lines) else []
+        return [], _err(exc), _err(exc)
+    return (lines if any("Bitmap Heap Scan on br" in line for line in lines) else []), found, again
 
 
 def _both(dsn, options, template, col="bm", heap="bmh"):
@@ -413,7 +418,8 @@ def bmc(pgc_cluster):
     r["per group"] = "yes" if b_block is not None and b_row is not None and b_block <= 2 * b_row else \
         f"no: 291 rows=[{b_block}] one row=[{b_row}]"
     # blocks without rows (#2717)
-    b_none, b_used = _top_buffers(_emptied(dsn, 0)), _top_buffers(_emptied(dsn, 3000000))
+    p_used, r["emptied rows"], r["emptied rescan"] = _emptied(dsn, 3000000)
+    b_none, b_used = _top_buffers(_emptied(dsn, 0)[0]), _top_buffers(p_used)
     print(f"buffers: no row numbers used before={b_none}, 3,000,000 used={b_used}")
     r["emptied"] = "yes" if b_none is not None and b_used is not None and b_used <= 2 * b_none else \
         f"no: used=[{b_used}] none=[{b_none}]"
@@ -683,6 +689,16 @@ def test_bitmap_emptied_buffers(bmc, expect):
     expect.text(bmc["emptied"], "yes",
                 "a BRIN scan of a table emptied in place after 3,000,000 row numbers reads at most twice the buffers "
                 "of a table that used none")
+
+
+def test_bitmap_emptied_rows(bmc, expect):
+    expect.text(bmc["emptied rows"], "49",
+                "a BRIN scan of a table emptied in place finds its 49 rows, though its first row group starts inside a block")
+
+
+def test_bitmap_emptied_rescan(bmc, expect):
+    expect.text(bmc["emptied rescan"], "{99,199,299}",
+                "a BRIN scan of a table emptied in place finds the rows again at each rescan")
 
 
 def test_bitmap_cursor_inside_an_insert(bmc, expect):
