@@ -8328,6 +8328,10 @@ The shapes: one key, with the lock off in T2 as the control that shows the bug; 
 | `test_a_conflicting_insert_rolls_back_before_the_check_reads_it` | T1's conflicting `INSERT` rolls back, and its row group is vacuumed away, after T2's exclusion check found the row and before it reads the value: T2's row is accepted, and the server does not crash (#2727) |
 | `test_a_rolled_back_rows_chunks_are_gone_before_the_check_reads_it` | the same, but only the column chunks are vacuumed away: no XX001 (#2727) |
 | `test_without_a_map_a_moved_row_stays_live` | `row_forward` is hidden, as on an older installed SQL, and `compact_rewrite` moves the live row while T2's exclusion check has yet to read its delete marks: T2 still gets 23P01 (#2721) |
+| `test_a_withdrawn_upsert_gives_the_keys_lock_back` | an `UPDATE` replaces the live row while T2's `ON CONFLICT DO UPDATE` holds its old index entry, so T2 inserts and is withdrawn: T1's `UPDATE` of the same row and T2 both finish, without 40P01 (#2736) |
+| `test_a_withdrawn_insert_leaves_no_lock_and_no_wait` | the same with `DO NOTHING` in an open transaction: T2 holds no lock of class 103 or 104, and another session inserts the key without waiting (#2736) |
+| `test_a_withdrawn_insert_keeps_the_locks_of_nested_rows` | an index expression inserts rows into another table during the attempt: the locks of their keys stay after the withdrawal (#2736) |
+| `test_a_delete_under_a_savepoint_can_roll_back_alone` | with the key lock off, T1 inserts a row and deletes it under a savepoint: T2's `INSERT` of the key waits, and gets 23505 when only the delete rolls back (#2736) |
 
 ## 135. test_update_conc.py: two writers of one row serialize
 

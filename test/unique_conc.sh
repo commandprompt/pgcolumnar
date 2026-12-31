@@ -941,6 +941,91 @@ check "premise: 24 compact_rewrite moves a live row without a map while T2's exc
 check "24 an exclusion constraint still refuses an overlapping row when compact_rewrite moves the live one and there is no map" \
 	"$(out_has s2 'ERROR:  23P01: conflicting key value violates exclusion constraint "s_nm_x"' && echo yes || echo no)|$(ctl_q "SELECT count(*) FROM s_nm WHERE lower(k) = 7;")" "yes|1"
 
+# 25 (#2736): T2's upsert misses the live row, because an UPDATE replaces it between the index
+# entry and the row, so T2 tries its insert and takes the key's lock. T1 then updates the row
+# and needs that lock for the new version. T2's insert meets the conflict and is withdrawn, and
+# T2 goes to lock the row that T1 holds. T2 kept the key's lock: each waited for the other.
+# key_locked -> yes once T2 holds a unique key's lock (class 103), or no after 10 s
+key_locked() {
+	local i
+	for i in $(seq 200); do
+		[ "$(ctl_q "SELECT count(*) > 0 FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'cc_s2' AND l.locktype = 'advisory' AND l.objsubid = 103 AND l.granted;")" = t ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo no
+}
+ctl_q "CREATE TABLE s_up (k int, n int, CONSTRAINT s_up_u UNIQUE (k)) USING pgcolumnar;" >/dev/null
+ctl_q "INSERT INTO s_up VALUES (1, 0);" >/dev/null
+send s2 "SET pgcolumnar.row_lock_hold_ms = 1500; SET pgcolumnar.row_lock_count_hold = 'entry'; SET pgcolumnar.unique_lock_hold_ms = 1500;"
+send s2 "INSERT INTO s_up VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET n = s_up.n + 1;"
+send s2 "\\echo <<up2>>"
+UP_SEEN="$(t2_held)"
+ctl_q "UPDATE s_up SET n = 1 WHERE k = 1;" >/dev/null
+UP_SEEN="$UP_SEEN,$(key_locked)"
+send_wait s1 "up1" "UPDATE s_up SET n = n + 1 WHERE k = 1;"
+wait_sentinel s2 "up2"
+send_wait s2 "up_reset" "RESET pgcolumnar.row_lock_count_hold; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.unique_lock_hold_ms;"
+check "premise: 25 T2's upsert takes the key's lock for its insert although the row is there" "$UP_SEEN" "yes,yes"
+check "25 an upsert whose insert is withdrawn does not deadlock with an UPDATE of the same row" \
+	"$(ctl_q "SELECT count(*) || ':' || max(n) FROM s_up;")" "1:3"
+
+# 26 (#2736): the same withdrawal under DO NOTHING, in an open transaction. T2 then holds no
+# lock of the withdrawn row: not the key's (class 103), not the row's own (class 104). Nobody
+# waits for that row either: once the live row is gone, another session can insert the key.
+# locks2 CLASS -> the locks of that class that T2 holds
+locks2() { ctl_q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'cc_s2' AND l.locktype = 'advisory' AND l.objsubid = $1 AND l.granted;"; }
+ctl_q "CREATE TABLE s_wd (k int, n int, CONSTRAINT s_wd_u UNIQUE (k)) USING pgcolumnar;" >/dev/null
+ctl_q "INSERT INTO s_wd VALUES (1, 0);" >/dev/null
+send s2 "SET pgcolumnar.row_lock_hold_ms = 1500; SET pgcolumnar.row_lock_count_hold = 'entry';"
+send s2 "BEGIN; INSERT INTO s_wd VALUES (1, 1) ON CONFLICT DO NOTHING;"
+send s2 "\\echo <<wd2>>"
+WD_SEEN="$(t2_held)"
+ctl_q "UPDATE s_wd SET n = 5 WHERE k = 1;" >/dev/null
+wait_sentinel s2 "wd2"
+check "premise: 26 T2's insert was withdrawn: its transaction has an id, and only the updated row is there" \
+	"$WD_SEEN,$(ctl_q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'cc_s2' AND backend_xid IS NOT NULL;"),$(ctl_q "SELECT string_agg(n::text, ',') FROM s_wd;")" "yes,1,5"
+check "26 a transaction holds no key lock and no row lock for an insert that ON CONFLICT withdrew" "$(locks2 103)|$(locks2 104)" "0|0"
+ctl_q "DELETE FROM s_wd WHERE k = 1;" >/dev/null
+ctl_qe "SET statement_timeout = '5s'; INSERT INTO s_wd VALUES (1, 9);" >/dev/null
+check "26 another session inserts the key without waiting for the transaction whose insert was withdrawn" \
+	"$(ctl_q "SELECT string_agg(n::text, ',') FROM s_wd;")" "9"
+send_wait s2 "wd_reset" "ROLLBACK; RESET pgcolumnar.row_lock_count_hold; RESET pgcolumnar.row_lock_hold_ms;"
+
+# 27 (#2736): an index expression can insert rows into another table while the attempt runs.
+# Those rows stay, so the locks of their keys must stay when the attempt is withdrawn.
+ctl_q "CREATE TABLE s_log (id int, CONSTRAINT s_log_u UNIQUE (id)) USING pgcolumnar; CREATE SEQUENCE s_seq;" >/dev/null
+ctl_q "CREATE FUNCTION nx_w(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS 'BEGIN IF current_setting(''nx.go'', true) = ''1'' THEN INSERT INTO s_log VALUES (nextval(''s_seq'')); END IF; RETURN x; END';" >/dev/null
+ctl_q "CREATE FUNCTION nx_i(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN nx_w(x); END';" >/dev/null
+ctl_q "CREATE TABLE s_nx (k int, n int) USING pgcolumnar; CREATE UNIQUE INDEX s_nx_u ON s_nx (nx_i(k)); INSERT INTO s_nx VALUES (1, 0);" >/dev/null
+send s2 "SET nx.go = '1'; SET pgcolumnar.row_lock_hold_ms = 1500; SET pgcolumnar.row_lock_count_hold = 'entry';"
+send s2 "BEGIN; INSERT INTO s_nx VALUES (1, 1) ON CONFLICT DO NOTHING;"
+send s2 "\\echo <<nx2>>"
+NX_SEEN="$(t2_held)"
+ctl_q "UPDATE s_nx SET n = 5 WHERE k = 1;" >/dev/null
+wait_sentinel s2 "nx2"
+NX_LOCKS="$(ctl_q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'cc_s2' AND l.locktype = 'advisory' AND l.objsubid = 103 AND l.classid = 's_log_u'::regclass AND l.granted;")"
+send_wait s2 "nx_commit" "COMMIT; RESET nx.go; RESET pgcolumnar.row_lock_count_hold; RESET pgcolumnar.row_lock_hold_ms;"
+NX_ROWS="$(ctl_q "SELECT count(*) FROM s_log;")"
+check "premise: 27 the index expression inserted rows of its own while T2's insert was tried and withdrawn" \
+	"$NX_SEEN,$([ "$NX_ROWS" -gt 1 ] && echo yes || echo "no ($NX_ROWS)"),$(ctl_q "SELECT string_agg(n::text, ',') FROM s_nx;")" "yes,yes,5"
+check "27 a withdrawn insert gives back no key lock of the rows that its index expression inserted" "$NX_LOCKS" "$NX_ROWS"
+
+# 28 (#2736, review of #2738): a mark that a later subtransaction made can roll back alone, so a
+# row that T1 inserted and then deleted under a savepoint is not gone yet: T2 has to wait. The
+# key's lock is off in both sessions, because it makes T2 wait anyway. The count writes the mark.
+ctl_q "CREATE TABLE s_sp (k int, n int, CONSTRAINT s_sp_u UNIQUE (k)) USING pgcolumnar;" >/dev/null
+send_wait s1 "sp1" "SET pgcolumnar.enable_unique_insert_lock = off; BEGIN; INSERT INTO s_sp VALUES (1, 1); SAVEPOINT s; DELETE FROM s_sp WHERE k = 1; SELECT count(*) FROM s_sp;"
+send s2 "SET pgcolumnar.enable_unique_insert_lock = off;"
+send s2 "INSERT INTO s_sp VALUES (1, 99);"
+send s2 "\\echo <<sp2>>"
+wait_blocked cc_s2 asserted
+SP_WAITS="$(ctl_q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'cc_s2' AND wait_event_type = 'Lock';")"
+send_wait s1 "sp3" "ROLLBACK TO s; COMMIT; RESET pgcolumnar.enable_unique_insert_lock;"
+wait_sentinel s2 "sp2"
+send_wait s2 "sp_reset" "RESET pgcolumnar.enable_unique_insert_lock;"
+check "28 an INSERT waits for a transaction that deleted its own row under a savepoint, and is refused when only the delete rolls back" \
+	"$SP_WAITS|$(violated s2 s_sp_u)|$(ctl_q "SELECT string_agg(n::text, ',' ORDER BY n) FROM s_sp;")" "1|yes|1"
+
 send s1 "\\q"
 send s2 "\\q"
 send sh "\\q"

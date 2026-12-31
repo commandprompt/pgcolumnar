@@ -1496,6 +1496,9 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  * uniqueness check catches the duplicate. See pgcolumnar_unique.c.
  * ------------------------------------------------------------------------- */
 extern void PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot);
+extern void PgColumnarUniqueAttemptStart(void);
+extern void PgColumnarUniqueAttemptRow(uint64 rowNumber);
+extern void PgColumnarUniqueAttemptWithdraw(uint64 rowNumber);
 extern void PgColumnarWaitUniqueKey(Relation rel, Oid indexOid, TupleTableSlot *slot);
 extern void PgColumnarUniqueInit(void);
 
