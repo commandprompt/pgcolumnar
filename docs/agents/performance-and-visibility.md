@@ -42,7 +42,8 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 
 - List every kind of snapshot that reaches the code: MVCC, `SnapshotSelf`, `SnapshotAny`, dirty and non-vacuumable. The planner uses a non-vacuumable one to look up the end of an index.
 - Test that the cache is not stale. In one statement, change the rows and read again. Then roll the change back and read once more.
-- `TRUNCATE` in the transaction that created the table reuses its storage id and row numbers. A memory of rows or delete marks must be dropped there. In #2655 it was not: index reads missed new rows, and a duplicate primary key was accepted.
+- `TRUNCATE` in the transaction that created the table reuses its storage id and row numbers. A memory of rows or delete marks must be dropped there. In #2655 it was not: index reads missed new rows, and a duplicate primary key was accepted. Since #2714 the row numbers and group numbers go on, and start again only past half of the row numbers. A test of such a guard must move the table there first, with `pgcolumnar.reserve_row_numbers_test`. Without that it passes when the guard is gone.
+- A read under `SnapshotAny` also sees the catalog rows that are dead, for example from before an in-place `TRUNCATE`. Test such a read with two `TRUNCATE`s in one transaction, and with row groups of different sizes before and after. 400 random write sequences without a `TRUNCATE` did not find #2714.
 - `DROP EXTENSION` and `CREATE EXTENSION` start the storage ids again, so a new table can get the id of a dropped one. A memory that lasts longer than the transaction needs the table's file in its key. Without it, a new table lost index entries for good (#2668).
 - Remove each part of the cache's key as a mutant. If no test fails, that part is untested or not needed.
 

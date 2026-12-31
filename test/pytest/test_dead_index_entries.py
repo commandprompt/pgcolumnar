@@ -32,6 +32,13 @@ MANY = ("DO $$ BEGIN FOR i IN 1..%d LOOP UPDATE {} SET v = v + 1 WHERE id = 7; C
         "END LOOP; END $$" % UPDATES)
 
 
+def _past_half(c, am, table):
+    """Move a columnar table's next row number past half of all of them, where a TRUNCATE
+    in place starts the numbers again at 1 (#2714)."""
+    if am != "heap":
+        c.execute(f"SELECT pgcolumnar.reserve_row_numbers_test('{table}', 624917741424)")
+
+
 def _one(conn, sql):
     return conn.execute(sql).fetchone()[0]
 
@@ -253,7 +260,7 @@ def _arms(cluster, dsn, am):
         r["reused"] = f"{state}, first {first}, second {second}, after {_look(b, t, 700)} {_look(b, t, 702)}"
 
         # b sees the numbers of 1000 rolled-back rows in a table it has just created. TRUNCATE
-        # then starts the numbers again, and a's row gets one of them
+        # past half then starts the numbers again, and a's row gets one of them
         b.execute("BEGIN")
         b.execute(f"CREATE TABLE rn{t} (id int PRIMARY KEY, v int) USING {am}")
         b.execute("SAVEPOINT s")
@@ -261,6 +268,7 @@ def _arms(cluster, dsn, am):
         b.execute("ROLLBACK TO s")
         b.execute("RELEASE s")
         _one(b, f"SELECT count(v) FROM rn{t} WHERE id BETWEEN 990 AND 1000")
+        _past_half(b, am, f"rn{t}")
         b.execute(f"TRUNCATE rn{t}")
         b.execute(f"INSERT INTO rn{t} VALUES (1, 1)")
         b.execute("COMMIT")
@@ -287,12 +295,14 @@ def _arms(cluster, dsn, am):
             r["busy"] = (_look(b, t, 8), _bufs(b, t, 8))
             turn[0].execute("COMMIT")
 
-        # TRUNCATE empties a table that this transaction created in place, and columnar
-        # starts its row numbers again: the old rows' marks must not answer for the new
+        # TRUNCATE empties a table that this transaction created in place, and past half of
+        # the row numbers columnar starts them again: the old rows' marks must not answer
+        # for the new
         with b.transaction(force_rollback=True):
             b.execute(f"CREATE TABLE tr{t} (id int PRIMARY KEY, v int) USING {am}")
             b.execute(f"INSERT INTO tr{t} SELECT g, 0 FROM generate_series(1, 20) g")
             b.execute(f"DELETE FROM tr{t} WHERE id <= 5")
+            _past_half(b, am, f"tr{t}")
             b.execute(f"TRUNCATE tr{t}")
             b.execute(f"INSERT INTO tr{t} SELECT g, 1 FROM generate_series(1, 20) g")
             r["trunc"] = f"found {_one(b, f'SELECT count(v) FROM tr{t} WHERE id BETWEEN 1 AND 8')}, "

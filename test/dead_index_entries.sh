@@ -27,6 +27,10 @@ PSQL() {
 VIA="SET enable_seqscan=off; SET enable_bitmapscan=off; SET enable_indexonlyscan=off; SET pgcolumnar.enable_custom_scan=off;"
 
 # the index on v keeps heap's updates from being HOT, so heap leaves entries too
+past_half() {	# past_half AM TABLE -> the SQL that moves a columnar table's next row number past half
+	# of all of them, where a TRUNCATE in place starts the numbers again at 1 (#2714)
+	[ "$1" = heap ] || echo "DO \$\$ BEGIN PERFORM pgcolumnar.reserve_row_numbers_test('$2', 624917741424); END \$\$;"
+}
 fresh() {	# fresh NAME AM
 	psql_run "DROP TABLE IF EXISTS $1; CREATE TABLE $1 (id int PRIMARY KEY, v int) USING $2;
 	          INSERT INTO $1 SELECT g, 0 FROM generate_series(1, 100) g; CREATE INDEX ON $1 (v);" >/dev/null
@@ -289,9 +293,9 @@ arms() {
 	R_reused="$R_reused, after $(look "$t" 700) $(look "$t" 702)"
 
 	# session e sees the numbers of 1000 rolled-back rows in a table it has just created.
-	# TRUNCATE then starts the numbers again, and session a's row gets one of them
+	# TRUNCATE past half then starts the numbers again, and session a's row gets one of them
 	say e "gf$t" "BEGIN; CREATE TABLE rn$t (id int PRIMARY KEY, v int) USING $2; SAVEPOINT s; INSERT INTO rn$t SELECT g, 0 FROM generate_series(1, 1000) g; ROLLBACK TO s; RELEASE s;" >/dev/null
-	say e "gg$t" "SELECT count(v) FROM rn$t WHERE id BETWEEN 990 AND 1000; TRUNCATE rn$t; INSERT INTO rn$t VALUES (1, 1); COMMIT;" >/dev/null
+	say e "gg$t" "SELECT count(v) FROM rn$t WHERE id BETWEEN 990 AND 1000; $(past_half "$2" "rn$t") TRUNCATE rn$t; INSERT INTO rn$t VALUES (1, 1); COMMIT;" >/dev/null
 	say a "rna$t" "BEGIN; INSERT INTO rn$t VALUES (2, 2);" >/dev/null
 	R_again="during $(say e "gh$t" "SELECT count(v) FROM rn$t WHERE id = 2;")"
 	say a "rnb$t" "COMMIT;" >/dev/null
@@ -312,10 +316,11 @@ arms() {
 	echo "-- $2: row and buffers of a lookup after 12 rounds of 25 rolled-back updates: $R_busy"
 	printf '%s\n' "\\q" >&"${SFD[e]}"; eval "exec ${SFD[e]}>&-"; wait "${SPID[e]}" 2>/dev/null; rm -f "$W/e.in"
 
-	# TRUNCATE empties a table that this transaction created in place, and columnar starts
-	# its row numbers again. The marks of the old rows must not answer for the new ones
+	# TRUNCATE empties a table that this transaction created in place, and past half of the
+	# row numbers columnar starts them again. The marks of the old rows must not answer for
+	# the new ones
 	R_trunc="$(PSQL -v VERBOSITY=sqlstate -c "$VIA" -c "BEGIN" -c "CREATE TABLE tr$t (id int PRIMARY KEY, v int) USING $2" \
-		-c "INSERT INTO tr$t SELECT g, 0 FROM generate_series(1, 20) g" -c "DELETE FROM tr$t WHERE id <= 5" -c "TRUNCATE tr$t" \
+		-c "INSERT INTO tr$t SELECT g, 0 FROM generate_series(1, 20) g" -c "DELETE FROM tr$t WHERE id <= 5" -c "$(past_half "$2" "tr$t")" -c "TRUNCATE tr$t" \
 		-c "INSERT INTO tr$t SELECT g, 1 FROM generate_series(1, 20) g" -c "SELECT 'found ' || count(v) FROM tr$t WHERE id BETWEEN 1 AND 8" \
 		-c "INSERT INTO tr$t VALUES (3, 9)" -c "ROLLBACK" 2>&1 | grep -oE 'found .*|ERROR: .*' | tr -s ' \n' ' ')"
 

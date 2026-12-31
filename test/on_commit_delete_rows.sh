@@ -287,6 +287,94 @@ INSERT INTO tp SELECT g FROM generate_series(1, 50) g
 COMMIT
 SELECT count(*)::text FROM tp"
 
+# ---- an emptied table does not hand out a row number twice (#2714) ----------------------
+# An UPDATE reads the old row again under SnapshotAny, which also sees the catalog rows from
+# before the table was emptied. The row numbers and group numbers started again at 1, so one
+# row number was in two row groups. The UPDATE took the dead one: XX001 "fixed-length value
+# runs past the value stream end", or XX000 "failed to fetch tuple being updated".
+both "after a second TRUNCATE in a transaction, an UPDATE reads each row from its new row group" "1530/8625225 err=none" "
+DROP TABLE IF EXISTS tt
+CREATE TABLE tt (id int, v int) USING @AM@
+BEGIN
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 1500) g
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 30) g
+INSERT INTO tt SELECT g, g FROM generate_series(5000, 6499) g
+UPDATE tt SET v = v + 1 WHERE id % 3 = 0
+SELECT count(*)::text || '/' || sum(v)::text FROM tt
+COMMIT
+DROP TABLE tt"
+both "after an UPDATE and a second TRUNCATE in a transaction, an UPDATE finds the new rows" "3/10003 err=none" "
+DROP TABLE IF EXISTS tt
+CREATE TABLE tt (id int, v int) USING @AM@
+BEGIN
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 1500) g
+UPDATE tt SET v = v + 1 WHERE id = 1
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 1) g
+INSERT INTO tt SELECT g, g FROM generate_series(5000, 5001) g
+UPDATE tt SET v = v + 1 WHERE id % 3 = 0
+SELECT count(*)::text || '/' || sum(v)::text FROM tt
+COMMIT
+DROP TABLE tt"
+
+# This one also fails if only the group numbers start again.
+both "after an UPDATE of two rows and a second TRUNCATE, an UPDATE finds the rows of a new row group" "30/475 err=none" "
+DROP TABLE IF EXISTS tt
+CREATE TABLE tt (id int, v int) USING @AM@
+BEGIN
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 2) g
+UPDATE tt SET v = v + 1 WHERE id = 1
+TRUNCATE tt
+INSERT INTO tt SELECT g, g FROM generate_series(1, 30) g
+UPDATE tt SET v = v + 1 WHERE id % 3 = 0
+SELECT count(*)::text || '/' || sum(v)::text FROM tt
+COMMIT
+DROP TABLE tt"
+
+# At a COMMIT the dead catalog rows go from sight, unless another session has a snapshot
+# from before it. That session is held open here, by its backend's sleep.
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -q \
+	-c "SET application_name = 'ocd_holder'; BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM pg_class; SELECT pg_sleep(600);" >/dev/null 2>&1 &
+HOLDER=$!
+HELD="SELECT count(*) FROM pg_stat_activity WHERE application_name = 'ocd_holder' AND wait_event = 'PgSleep' AND backend_xmin IS NOT NULL"
+for _ in $(seq 1 100); do [ "$(q "$HELD")" = 1 ] && break; sleep 0.1; done
+check "premise: another session holds an older snapshot" "$(q "$HELD")" "1"
+both "while another session holds an older snapshot, an UPDATE after a COMMIT emptied the table reads each row from its new row group" "1530/8625225 err=none" "
+CREATE TEMP TABLE tt (id int, v int) USING @AM@ ON COMMIT DELETE ROWS
+INSERT INTO tt SELECT g, g FROM generate_series(1, 1500) g
+BEGIN
+INSERT INTO tt SELECT g, g FROM generate_series(1, 30) g
+INSERT INTO tt SELECT g, g FROM generate_series(5000, 6499) g
+UPDATE tt SET v = v + 1 WHERE id % 3 = 0
+SELECT count(*)::text || '/' || sum(v)::text FROM tt
+COMMIT"
+q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'ocd_holder'" >/dev/null
+wait "$HOLDER" 2>/dev/null
+
+check "after a COMMIT empties the table, a new row does not get the row number of an old one" "$(sess pgcolumnar "
+CREATE TEMP TABLE tt (id int) USING pgcolumnar ON COMMIT DELETE ROWS
+BEGIN
+INSERT INTO tt VALUES (1)
+COMMIT
+BEGIN
+INSERT INTO tt VALUES (2)
+SELECT (ctid = pgcolumnar.row_tid(1))::text FROM tt
+COMMIT")" "false err=none"
+check "past half of the row numbers, a COMMIT that empties the table starts them again at 1" "$(sess pgcolumnar "
+CREATE TEMP TABLE tt (id int) USING pgcolumnar ON COMMIT DELETE ROWS
+BEGIN
+INSERT INTO tt VALUES (1)
+SELECT 'moved' FROM (SELECT pgcolumnar.reserve_row_numbers_test('tt', 624917741424)) x
+COMMIT
+BEGIN
+INSERT INTO tt VALUES (2)
+SELECT (ctid = pgcolumnar.row_tid(1))::text FROM tt
+COMMIT")" "moved,true err=none"
+
 CRASH1="$(ocd_crashes)"
 if [ -n "${CRASH0//[0-9]/}" ] || [ -n "${CRASH1//[0-9]/}" ]; then
 	check "no backend terminated by signal and no TRAP" "$CRASH0 $CRASH1" "0"

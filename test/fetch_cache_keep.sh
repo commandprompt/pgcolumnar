@@ -160,6 +160,8 @@ check_text "after a table made in the transaction is truncated and filled again,
 	        CREATE TABLE fck_t (a int PRIMARY KEY, c text) USING pgcolumnar;
 	        INSERT INTO fck_t SELECT g, 'old' || g FROM generate_series(1, 1000) g;
 	        SELECT c FROM fck_t WHERE a = 8;
+	        -- past half of the row numbers a TRUNCATE in place starts them again at 1 (#2714)
+	        DO \$\$ BEGIN PERFORM pgcolumnar.reserve_row_numbers_test('fck_t', 624917741424); END \$\$;
 	        TRUNCATE fck_t;
 	        INSERT INTO fck_t SELECT g, 'new' || g FROM generate_series(1, 1000) g;
 	        SELECT c FROM fck_t WHERE a = 8;

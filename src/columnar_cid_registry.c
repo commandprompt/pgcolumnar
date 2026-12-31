@@ -736,10 +736,10 @@ PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)
 
 /*
  * PgColumnarCidRegistryDiscardStorage
- *		A storage was emptied in place and kept its id, and its row numbers start
- *		again (#2659). A mark of an old row would answer for a new one: the new
- *		row would look deleted by this transaction. No open scan can still need
- *		the old rows, because TRUNCATE refuses a table that is in use.
+ *		A storage was emptied in place and kept its id, and its row numbers may start
+ *		again (#2659, PgColumnarResetMetapage). A mark of an old row would answer for
+ *		a new one: the new row would look deleted by this transaction. No open scan can
+ *		still need the old rows, because TRUNCATE refuses a table that is in use.
  */
 void
 PgColumnarCidRegistryDiscardStorage(uint64 storageId)

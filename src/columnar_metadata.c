@@ -3842,9 +3842,9 @@ PgColumnarDeleteMetadata(uint64 storageId)
 	/*
 	 * The decoded-group cache is scoped to the top-level statement, not to the
 	 * command (#2369), so no command id masks a stale hit for it either. After
-	 * the TRUNCATE path's wipe the metapage hands out the same group numbers,
-	 * row numbers and offsets again, and a group of the same shape would match
-	 * an entry decoded from the old one.
+	 * the TRUNCATE path's wipe the metapage hands out the same offsets again, and
+	 * past half of the row numbers the same group and row numbers too (#2714). A
+	 * group of the same shape would then match an entry decoded from the old one.
 	 */
 	PgColumnarFetchCacheInvalidate();
 }
