@@ -4506,6 +4506,16 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 		}
 	}
 
+	/*
+	 * Every row of the retired groups is gone, and no mark says so. A
+	 * serializable index-only scan that fetched no row locked only the pages of
+	 * its rows, and would be missed (#2733). So check as TRUNCATE does, for a lock
+	 * of any kind on the table. After the write: a scan that locks later finds
+	 * the visibility map bits clear, fetches, and sees that the group is gone.
+	 */
+	if (retired > 0)
+		CheckTableForSerializableConflictIn(rel);
+
 	PgColumnarRecordFreedRanges(storageId, freed);
 
 	if (liveRecords != NULL)
