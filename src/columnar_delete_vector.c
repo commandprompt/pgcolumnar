@@ -978,9 +978,9 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 				uint64		rowNumber = chunk->startRowNumber + bitIndex;
 				uint64		block = rowNumber / COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
 
-				if (block == lastBlock)
-					continue;
-				PgColumnarVMClearForRow(rel, rowNumber);
+				if (block != lastBlock)
+					PgColumnarVMClearForRow(rel, rowNumber);
+				lastBlock = block;
 
 				/*
 				 * Check for serializable readers again, now that the marks are
@@ -988,10 +988,16 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 				 * one that read the group since then took its lock after that
 				 * check, and saw no mark. A reader locks first and reads the marks
 				 * after, so one whose lock is not here yet will see this version,
-				 * and report it.
+				 * and report it. Each row by its own address, because a read by key
+				 * locks the row alone (#2724).
 				 */
-				CheckForSerializableConflictIn(rel, NULL, (BlockNumber) block);
-				lastBlock = block;
+				if (IsolationIsSerializable())
+				{
+					ItemPointerData tid;
+
+					PgColumnarRowNumberToItemPointer(rowNumber, &tid);
+					CheckForSerializableConflictIn(rel, &tid, (BlockNumber) block);
+				}
 			}
 		}
 		relation_close(rel, AccessShareLock);

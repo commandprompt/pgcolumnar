@@ -924,14 +924,17 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   running did not wait. It committed, and the first writer failed instead.
 - `SERIALIZABLE` works on columnar tables: a write skew between two serializable
   transactions fails one of them with `serialization_failure` (40001), as on a
-  heap. A serializable read of a columnar table takes a predicate lock on the whole
-  table, as a heap sequential scan does. Every insert, update and delete checks
-  that lock (#2498). This holds for a read through an index too, where heap would lock
-  only the rows it read. It holds for a bitmap scan and for an aggregate answered from the
-  metadata, such as `count(*)`, since #2733. Two serializable transactions that each read a columnar
-  table and then write to it can therefore fail with 40001 where heap would not.
-  This happens even when their rows don't overlap. Transactions on different tables no longer
-  conflict since #2724. Retry resolves it, as with any serialization failure.
+  heap. A columnar scan takes a predicate lock on the whole table, as a heap
+  sequential scan does. Every insert, update and delete checks that lock (#2498).
+  It holds for a bitmap scan and for an aggregate answered from the
+  metadata, such as `count(*)`, since #2733. Since #2724 a read through an index
+  or by `ctid` locks only the rows it reads, as on heap. So two transactions that
+  each read and write their own rows by key both commit. Check with `EXPLAIN` that
+  the plan is an index scan. A transaction that scans the table and writes to
+  it can still fail with 40001 where heap would not, for example with a bitmap
+  scan. So can a read by key of a row that an online rewrite has just moved.
+  Transactions on different tables no longer conflict since #2724. Retry resolves
+  it, as with any serialization failure.
   `test/serializable.sh` covers three shapes. In one, each transaction updates a
   row, in the same row group or in different ones. In another, each deletes a row,
   or one updates and the other deletes. In the third, each inserts a row after a

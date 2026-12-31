@@ -2052,7 +2052,9 @@ true until the next version shipped.
   with `40P01`. No update was lost.
 - `SERIALIZABLE` transactions on different columnar tables no longer fail with `40001`
   because they overlap (#2724). They shared the extension's catalog, and a read left locks
-  there. Transactions on separate rows of one table can still conflict. A `SERIALIZABLE`
+  there. Transactions on separate rows of one table no longer fail either, when they read
+  the rows through an index or by `ctid`: such a read now locks the row and not the table.
+  A scan, also a bitmap scan, still locks the table. A `SERIALIZABLE`
   read of a columnar table no longer conflicts with a transaction that only changes its
   options.
 - At `SERIALIZABLE`, two conflicting transactions can no longer both commit when another
