@@ -32,6 +32,7 @@ extern void PgColumnarBackfillProjection(Relation rel,
 
 extern bool PgColumnarBufferedRowByNumber(Relation rel, uint64 rowNumber, Snapshot snapshot,
 										Datum *values, bool *nulls);
+extern bool PgColumnarAnyRowBuffered(Relation rel, uint64 firstRow, uint64 lastRow);
 extern bool PgColumnarRowIsBuffered(Relation rel, uint64 rowNumber);
 extern bool PgColumnarStorageRowIsBuffered(uint64 storageId, uint64 rowNumber);
 extern TransactionId PgColumnarBufferedRowXmin(Relation rel, uint64 rowNumber);

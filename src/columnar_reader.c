@@ -6543,6 +6543,28 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 }
 
 /*
+ * PgColumnarRowsInGap
+ *		Is no row of [firstRow, lastRow] in a row group or in this transaction's
+ *		write buffer (#2717)? Answered from the memo, without a catalog read:
+ *		false when the memo does not know.
+ *
+ *		A scan flushes this transaction's writes when it begins, so every row
+ *		its snapshot sees then has a group. One kind comes later: a cursor that a
+ *		function opened inside an INSERT sees the rows which that INSERT writes
+ *		after it. So a gap lasts only until this transaction flushes again, and
+ *		rows that are still buffered are looked for each time.
+ */
+bool
+PgColumnarRowsInGap(Relation rel, uint64 storageId, uint64 firstRow, uint64 lastRow,
+					const PgColumnarGroupMarks *memo)
+{
+	return memo->gapStorageId == storageId && storageId != 0 &&
+		firstRow >= memo->gapFrom && lastRow < memo->gapBelow &&
+		memo->gapVersion == PgColumnarCidRegistryVersion() &&
+		!PgColumnarAnyRowBuffered(rel, firstRow, lastRow);
+}
+
+/*
  * PgColumnarRowsLive
  *		live[i] = does snapshot see row rows[i], for rows given in ascending
  *		order (#2108). The decision is pgcolumnar_row_visible's, row by row,
@@ -6597,7 +6619,16 @@ PgColumnarRowsLive(Relation rel, Snapshot snapshot, uint64 storageId,
 				masksRead = true;
 			}
 			if (rg == NULL)
+			{
 				noGroupBelow = pgcolumnar_next_group_start(storageId, metaSnapshot, r);
+				if (memo != NULL)
+				{
+					memo->gapStorageId = storageId;
+					memo->gapFrom = r;
+					memo->gapBelow = noGroupBelow;
+					memo->gapVersion = PgColumnarCidRegistryVersion();
+				}
+			}
 		}
 		live[i] = rg != NULL &&
 			pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot, rg,

@@ -1935,6 +1935,28 @@ PgColumnarRowIsBuffered(Relation rel, uint64 rowNumber)
 	return false;
 }
 
+/*
+ * PgColumnarAnyRowBuffered
+ *		Does this transaction's write buffer hold a row of [firstRow, lastRow]?
+ */
+bool
+PgColumnarAnyRowBuffered(Relation rel, uint64 firstRow, uint64 lastRow)
+{
+	Oid			relid = RelationGetRelid(rel);
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarWriteStates)
+	{
+		PgColumnarWriteState *ws = (PgColumnarWriteState *) lfirst(lc);
+
+		if (ws->relid == relid && ws->haveReservation &&
+			ws->stripeFirstRowNumber <= lastRow &&
+			firstRow < ws->stripeFirstRowNumber + ws->stripeRowCount)
+			return true;
+	}
+	return false;
+}
+
 /* the same question, for a caller that knows the storage and not the relation */
 bool
 PgColumnarStorageRowIsBuffered(uint64 storageId, uint64 rowNumber)

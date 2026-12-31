@@ -885,6 +885,10 @@ true until the next version shipped.
   arm that runs `expire` under two zones.
 
 ### Changed
+- A BRIN bitmap scan no longer reads the catalog for blocks without rows (#2717). A table
+  that is emptied in place many times, as with `ON COMMIT DELETE ROWS`, has many of them,
+  because its row numbers go on. With 300 million used, a query on 10,000 rows took 5.4 s
+  and now takes 0.2 s.
 - Row locks and `INSERT ... ON CONFLICT` read the catalog less (#2712). A row lock read a
   row's group and its delete marks again for every row, and an `ON CONFLICT` check read
   them twice. On a table of 800,000 rows, `SELECT FOR UPDATE` of 40,000 rows took 430 ms
@@ -2043,6 +2047,9 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- `INSERT ... ON CONFLICT` no longer fails with `XX001`, "row group has no column chunks",
+  when a `compact_rewrite` of the table commits at the same moment (#2718). The table was
+  never damaged.
 - An `UPDATE` no longer fails after a table was emptied and filled again in one
   transaction (#2714). After a second `TRUNCATE` it could fail with `XX001`, "fixed-length
   value runs past the value stream end", or with `XX000`, "failed to fetch tuple being

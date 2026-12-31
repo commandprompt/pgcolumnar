@@ -80,7 +80,7 @@ found() {	# found TEXT REGEX -> every match, in order, each followed by |
 # top_buffers TEXT -> shared hit + read of the plan's first Buffers: line
 top_buffers() {
 	local line h r
-	line="$(grep -oE 'Buffers: shared[^|]*' <<<"$1" | head -1)"
+	line="$(grep -oE 'Buffers: shared[^|]*' <<<"$1" | head -1 | sed 's/, local .*//')"
 	[ -n "$line" ] || return
 	h="$(grep -oE 'hit=[0-9]+' <<<"$line" | cut -d= -f2)"; r="$(grep -oE 'read=[0-9]+' <<<"$line" | cut -d= -f2)"
 	echo $(( ${h:-0} + ${r:-0} ))
@@ -356,6 +356,44 @@ check "the last block reads at most twice the buffers of a full block: row numbe
 	"$(pgc_is_number "$b_last" && pgc_is_number "$b_block" && [ "$b_last" -le $((2 * b_block)) ] && echo yes || echo "no: last block=[$b_last] full block=[$b_block]")" "yes"
 check "291 rows of one row group read at most twice the buffers one row of it reads" \
 	"$(pgc_is_number "$b_block" && pgc_is_number "$b_row" && [ "$b_block" -le $((2 * b_row)) ] && echo yes || echo "no: 291 rows=[$b_block] one row=[$b_row]")" "yes"
+
+# ---- blocks without rows (#2717) -------------------------------------------------
+# A table emptied in place goes on with its row numbers, and BRIN hands over every range
+# without a summary, so the bitmap has all the blocks from before. Asking the catalog about
+# each of 10,000 such blocks read 20,000 buffers.
+# emptied N -> "<rows of a BRIN query on 10,000 rows, after N row numbers>|<its EXPLAIN
+# ANALYZE>|<the rows of three rescans>|"
+emptied() {
+	env PATH="$PGC_BINDIR:$PATH" PGOPTIONS="$BM" psql -X -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -v ON_ERROR_STOP=1 -qAt \
+		-c "CREATE TEMP TABLE br (id int, v int) USING pgcolumnar ON COMMIT DELETE ROWS" -c "CREATE INDEX ON br USING brin (id)" \
+		-c "BEGIN" -c "INSERT INTO br VALUES (1, 1)" -c "DO \$\$ BEGIN IF $1 > 0 THEN PERFORM pgcolumnar.reserve_row_numbers_test('br', $1); END IF; END \$\$" -c "COMMIT" \
+		-c "BEGIN" -c "INSERT INTO br SELECT g, g FROM generate_series(1, 10000) g" -c "SELECT count(*) FROM br WHERE id < 50" \
+		-c "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM br WHERE id < 50" \
+		-c "SET LOCAL enable_material = off" -c "SET LOCAL enable_memoize = off" \
+		-c "SELECT array_agg((SELECT count(*) FROM br WHERE id > 0 AND id < o * 100)) FROM generate_series(1, 3) o" 2>&1 | tr '\n' '|'
+}
+p_none="$(emptied 0)"; p_used="$(emptied 3000000)"; b_none="$(top_buffers "$p_none")"; b_used="$(top_buffers "$p_used")"
+echo "buffers: no row numbers used before=$b_none, 3,000,000 used=$b_used"
+check "a BRIN scan of a table emptied in place after 3,000,000 row numbers reads at most twice the buffers of a table that used none" \
+	"$([[ "$p_none" == *"Bitmap Heap Scan on br"* && "$p_used" == *"Bitmap Heap Scan on br"* ]] && pgc_is_number "$b_none" && pgc_is_number "$b_used" && [ "$b_used" -le $((2 * b_none)) ] && echo yes || echo "no: used=[$b_used] none=[$b_none]")" "yes"
+check "a BRIN scan of a table emptied in place finds its 49 rows, though its first row group starts inside a block" "${p_used%%|*}" "49"
+p_used="${p_used%|}"
+check "a BRIN scan of a table emptied in place finds the rows again at each rescan" "${p_used##*|}" "{99,199,299}"
+# The outer INSERT's rows are visible to this cursor, those too that it writes later. So a
+# block that had no row when the scan met the first row number without a group can have rows
+# when the scan gets there: first in the write buffer, then in a new group. The first read
+# is late, because the bitmap ends at the row numbers reserved then, and through PG 16 there
+# are fewer of them when the cursor opens.
+psql_run "DROP TABLE IF EXISTS gc, gclog; CREATE TABLE gc (id int, v int) USING pgcolumnar; CREATE INDEX ON gc USING brin (id); CREATE TABLE gclog (ids int[]);
+	CREATE OR REPLACE FUNCTION gc_f(g int) RETURNS int VOLATILE LANGUAGE plpgsql AS \$\$
+	DECLARE k refcursor := 'gck'; i int; a int[]; BEGIN
+	IF g = 1500 THEN OPEN k FOR SELECT id FROM gc WHERE id > 0; END IF;
+	IF g >= 3100 AND (g - 3100) % 200 = 0 THEN
+		FOR n IN 1..700 LOOP FETCH k INTO i; EXIT WHEN NOT FOUND; a := a || i; END LOOP; INSERT INTO gclog VALUES (a);
+	END IF; RETURN g; END \$\$;"
+check "a bitmap cursor that a function opens inside an INSERT still finds the rows that the INSERT writes behind those it has read" \
+	"$(qo "$BM" "SET pgcolumnar.stripe_row_limit = 3000; BEGIN; INSERT INTO gc SELECT g, gc_f(g) FROM generate_series(1, 9000) g;
+		SELECT count(DISTINCT i) || ' of ' || count(i) || ' up to ' || max(i) FROM gclog, unnest(ids) i; ROLLBACK")" "4099 of 4099 up to 4099"
 
 check "no backend terminated by signal during the suite" \
 	"$(c="$(crashes)"; pgc_is_number "$c" && pgc_is_number "$CRASHES_BEFORE" && echo $((c - CRASHES_BEFORE)) || echo "unreadable [$c]")" "0"

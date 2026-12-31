@@ -14,6 +14,7 @@
 #include "columnar.h"
 
 extern bool PgColumnarCidVisible(Snapshot snapshot, CommandId cid);
+extern uint64 PgColumnarCidRegistryVersion(void);
 extern void PgColumnarCidRegisterRows(uint64 storageId, uint64 firstRow,
 									  uint64 nrows, CommandId cid);
 extern void PgColumnarCidRegisterMarkRows(uint64 storageId, const uint64 *rows,

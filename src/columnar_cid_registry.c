@@ -247,6 +247,13 @@ cid_runs_up_to(const CidStorageRuns *e, uint64 row)
 	return lo;
 }
 
+/* changes whenever this transaction flushes rows or marks, or takes them back */
+uint64
+PgColumnarCidRegistryVersion(void)
+{
+	return CidVersion;
+}
+
 /*
  * The runs of a storage that end after `row`, in row order: returns the first one's place
  * and sets *n to their number.
