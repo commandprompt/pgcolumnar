@@ -134,6 +134,23 @@ typedef struct CidLargeMarkEntry
 
 static HTAB *CidLargeMarks = NULL;
 
+/*
+ * The row runs of each storage, sorted by their first row. An older snapshot asks about
+ * every row it fetches, of any table, and a transaction that writes in a loop has a run
+ * for each write, so a walk of CidRowRuns for each row costs the square of their number
+ * (#2711). No two runs of a storage share a row, because a row number is given out once:
+ * see PgColumnarCidRegistryDiscardStorage for the storage whose numbers start again.
+ */
+typedef struct CidStorageRuns
+{
+	uint64		storageId;		/* hash key, first */
+	int			n;
+	int			size;
+	CidRowRun **runs;
+} CidStorageRuns;
+
+static HTAB *CidRunsByStorage = NULL;
+
 static MemoryContext CidRegistryContext = NULL;
 static List *CidRowRuns = NIL;
 static List *CidMarkSets = NIL;
@@ -210,6 +227,93 @@ cid_registry_may_hide(Snapshot snapshot)
 	return CidMax >= snapshot->curcid;
 }
 
+/* how many of a storage's runs start at `row` or before it */
+static int
+cid_runs_up_to(const CidStorageRuns *e, uint64 row)
+{
+	int			lo = 0;
+	int			hi = e->n;
+
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		PgColumnarRowLookupSteps++;
+		if (e->runs[mid]->firstRow <= row)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/*
+ * The runs of a storage that end after `row`, in row order: returns the first one's place
+ * and sets *n to their number.
+ */
+static CidRowRun **
+cid_runs_from(uint64 storageId, uint64 row, int *n)
+{
+	CidStorageRuns *e = CidRunsByStorage == NULL ? NULL :
+		hash_search(CidRunsByStorage, &storageId, HASH_FIND, NULL);
+	int			i;
+
+	*n = 0;
+	if (e == NULL)
+		return NULL;
+	i = cid_runs_up_to(e, row);
+	if (i > 0 && row - e->runs[i - 1]->firstRow < e->runs[i - 1]->nrows)
+		i--;
+	*n = e->n - i;
+	return e->runs + i;
+}
+
+/* add a run to CidRowRuns and to its storage's; in the registry's memory context */
+static void
+cid_row_run_add(CidRowRun *r)
+{
+	CidStorageRuns *e;
+	bool		found;
+	int			i;
+
+	if (CidRunsByStorage == NULL)
+	{
+		HASHCTL		ctl;
+
+		memset(&ctl, 0, sizeof(ctl));
+		ctl.keysize = sizeof(uint64);
+		ctl.entrysize = sizeof(CidStorageRuns);
+		ctl.hcxt = CidRegistryContext;
+		CidRunsByStorage = hash_create("columnar own row runs", 16, &ctl,
+									   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	CidRowRuns = lappend(CidRowRuns, r);
+	e = hash_search(CidRunsByStorage, &r->storageId, HASH_ENTER, &found);
+	if (!found)
+	{
+		e->n = 0;
+		e->size = 4;
+		e->runs = palloc(sizeof(CidRowRun *) * e->size);
+	}
+	else if (e->n == e->size)
+	{
+		e->runs = repalloc(e->runs, sizeof(CidRowRun *) * e->size * 2);
+		e->size *= 2;
+	}
+
+	/* nearly always the last: only a buffer that took its numbers earlier is not */
+	i = e->n;
+	if (i > 0 && e->runs[i - 1]->firstRow > r->firstRow)
+	{
+		i = cid_runs_up_to(e, r->firstRow);
+		memmove(e->runs + i + 1, e->runs + i, sizeof(CidRowRun *) * (e->n - i));
+	}
+	e->runs[i] = r;
+	e->n++;
+	Assert(i == 0 || e->runs[i - 1]->firstRow + e->runs[i - 1]->nrows <= r->firstRow);
+	Assert(i == e->n - 1 || r->firstRow + r->nrows <= e->runs[i + 1]->firstRow);
+}
+
 void
 PgColumnarCidRegisterRows(uint64 storageId, uint64 firstRow, uint64 nrows,
 						  CommandId cid)
@@ -226,7 +330,7 @@ PgColumnarCidRegisterRows(uint64 storageId, uint64 firstRow, uint64 nrows,
 	r->nrows = nrows;
 	r->cid = cid;
 	r->subid = GetCurrentSubTransactionId();
-	CidRowRuns = lappend(CidRowRuns, r);
+	cid_row_run_add(r);
 	MemoryContextSwitchTo(old);
 	cid_note_max(cid);
 	CidVersion++;
@@ -470,19 +574,14 @@ cid_mark_set_has(const CidMarkSet *m, uint64 rowNumber)
 bool
 PgColumnarCidRowHidden(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 {
-	ListCell   *lc;
+	CidRowRun **runs;
+	int			n;
 
 	if (!cid_registry_may_hide(snapshot))
 		return false;
-	foreach(lc, CidRowRuns)
-	{
-		CidRowRun  *r = (CidRowRun *) lfirst(lc);
-
-		if (r->storageId == storageId && rowNumber >= r->firstRow &&
-			rowNumber - r->firstRow < r->nrows)
-			return !PgColumnarCidVisible(snapshot, r->cid);
-	}
-	return false;
+	runs = cid_runs_from(storageId, rowNumber, &n);
+	return n > 0 && runs[0]->firstRow <= rowNumber &&
+		!PgColumnarCidVisible(snapshot, runs[0]->cid);
 }
 
 /*
@@ -523,6 +622,8 @@ PgColumnarCidAdjustGroupMask(uint64 storageId, uint64 firstRow, uint64 rowCount,
 							 Snapshot snapshot, char **mask, uint32 *maskLen)
 {
 	ListCell   *lc;
+	CidRowRun **runs;
+	int			n;
 	uint32		want = (uint32) ((rowCount + 7) / 8);
 
 	if (rowCount == 0 || !cid_registry_may_hide(snapshot))
@@ -551,19 +652,18 @@ PgColumnarCidAdjustGroupMask(uint64 storageId, uint64 firstRow, uint64 rowCount,
 		}
 	}
 
-	foreach(lc, CidRowRuns)
+	runs = cid_runs_from(storageId, firstRow, &n);
+	for (; n > 0 && runs[0]->firstRow < firstRow + rowCount; runs++, n--)
 	{
-		CidRowRun  *r = (CidRowRun *) lfirst(lc);
+		CidRowRun  *r = runs[0];
 		uint64		lo,
 					hi,
 					row;
 
-		if (r->storageId != storageId || PgColumnarCidVisible(snapshot, r->cid))
+		if (PgColumnarCidVisible(snapshot, r->cid))
 			continue;
 		lo = Max(r->firstRow, firstRow);
 		hi = Min(r->firstRow + r->nrows, firstRow + rowCount);
-		if (lo >= hi)
-			continue;
 		if (*mask == NULL || *maskLen < want)
 		{
 			char	   *grown = palloc0(want);
@@ -606,19 +706,15 @@ bool
 PgColumnarCidGroupHidden(uint64 storageId, uint64 firstRow, uint64 rowCount,
 						 Snapshot snapshot)
 {
-	ListCell   *lc;
+	CidRowRun **runs;
+	int			n;
 
 	if (rowCount == 0 || !cid_registry_may_hide(snapshot))
 		return false;
-	foreach(lc, CidRowRuns)
-	{
-		CidRowRun  *r = (CidRowRun *) lfirst(lc);
-
-		if (r->storageId == storageId && !PgColumnarCidVisible(snapshot, r->cid) &&
-			r->firstRow <= firstRow && firstRow + rowCount <= r->firstRow + r->nrows)
-			return true;
-	}
-	return false;
+	runs = cid_runs_from(storageId, firstRow, &n);
+	return n > 0 && !PgColumnarCidVisible(snapshot, runs[0]->cid) &&
+		runs[0]->firstRow <= firstRow &&
+		firstRow + rowCount <= runs[0]->firstRow + runs[0]->nrows;
 }
 
 /*
@@ -634,17 +730,15 @@ PgColumnarCidGroupAffected(uint64 storageId, uint64 firstRow, uint64 rowCount,
 						   Snapshot snapshot)
 {
 	ListCell   *lc;
+	CidRowRun **runs;
+	int			n;
 
 	if (rowCount == 0 || !cid_registry_may_hide(snapshot))
 		return false;
-	foreach(lc, CidRowRuns)
-	{
-		CidRowRun  *r = (CidRowRun *) lfirst(lc);
-
-		if (r->storageId == storageId && !PgColumnarCidVisible(snapshot, r->cid) &&
-			r->firstRow < firstRow + rowCount && firstRow < r->firstRow + r->nrows)
+	runs = cid_runs_from(storageId, firstRow, &n);
+	for (; n > 0 && runs[0]->firstRow < firstRow + rowCount; runs++, n--)
+		if (!PgColumnarCidVisible(snapshot, runs[0]->cid))
 			return true;
-	}
 	foreach(lc, CidMarkSets)
 	{
 		CidMarkSet *m = (CidMarkSet *) lfirst(lc);
@@ -675,6 +769,23 @@ cid_registry_discard(SubTransactionId subid, uint64 storageId)
 	old = MemoryContextSwitchTo(CidRegistryContext);
 	CidAny = false;
 	CidMax = FirstCommandId;
+	if (CidRunsByStorage != NULL)
+	{
+		HASH_SEQ_STATUS seq;
+		CidStorageRuns *e;
+
+		hash_seq_init(&seq, CidRunsByStorage);
+		while ((e = hash_seq_search(&seq)) != NULL)
+		{
+			int			kept = 0;
+			int			i;
+
+			for (i = 0; i < e->n; i++)
+				if (bySubid ? e->runs[i]->subid != subid : e->storageId != storageId)
+					e->runs[kept++] = e->runs[i];
+			e->n = kept;
+		}
+	}
 	foreach(lc, CidRowRuns)
 	{
 		CidRowRun  *r = (CidRowRun *) lfirst(lc);
@@ -752,10 +863,11 @@ bool
 PgColumnarCidRegistryHasStorage(uint64 storageId)
 {
 	ListCell   *lc;
+	int			n;
 
-	foreach(lc, CidRowRuns)
-		if (((CidRowRun *) lfirst(lc))->storageId == storageId)
-			return true;
+	(void) cid_runs_from(storageId, 0, &n);
+	if (n > 0)
+		return true;
 	foreach(lc, CidMarkSets)
 		if (((CidMarkSet *) lfirst(lc))->storageId == storageId)
 			return true;
@@ -803,6 +915,7 @@ PgColumnarCidRegistryReset(void)
 	CidRegistryContext = NULL;
 	CidMarkHash = NULL;
 	CidRowRuns = NIL;
+	CidRunsByStorage = NULL;
 	CidMarkSets = NIL;
 	CidLargeMarks = NULL;
 	CidAny = false;
@@ -1214,7 +1327,7 @@ cid_worker_load(void)
 		p = cid_get(p, &r->nrows, sizeof(uint64));
 		p = cid_get(p, &r->cid, sizeof(CommandId));
 		r->subid = InvalidSubTransactionId;
-		CidRowRuns = lappend(CidRowRuns, r);
+		cid_row_run_add(r);
 		cid_note_max(r->cid);
 	}
 	for (i = 0; i < nm; i++)
