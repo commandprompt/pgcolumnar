@@ -988,7 +988,9 @@ autovacuum	autovacuum	OFF-again: a new deleted table is left alone after disabli
 autovacuum	autovacuum	OFF: the daemon did not touch the table (dead rows unchanged)	15;16;17;18;19	2026-10-20	columnar_autovacuum.c: the launcher runs its passes with pgcolumnar.autovacuum off
 autovacuum	autovacuum	ON: the daemon compacted the deleted-heavy table (dead rows now 0)	15;16;17;18;19	2026-10-20	columnar_autovacuum.c: the maintenance launcher is never registered
 autovacuum	autovacuum	ON: the daemon reclustered the decayed table (appended groups folded to 0)	15;16;17;18;19	2026-10-20	columnar_autovacuum.c: the maintenance launcher is never registered
+autovacuum	autovacuum	ON: the daemon retires row groups with every row deleted, and logs that once	15;16;17;18;19	2026-12-30	columnar_autovacuum.c: av_maintain_one does not run compact (the code before #2705)
 autovacuum	autovacuum	ON: the surviving rows are unchanged	15;16;17;18;19	never	-
+autovacuum	autovacuum	an older snapshot keeps the deleted rows: the table is due, and the daemon's passes that do nothing log nothing	15;16;17;18;19	2026-12-30	columnar_autovacuum.c: av_run_verb logs a verb that changed no row group at LOG (the code before #2705)
 autovacuum	autovacuum	premise: av_off starts with dead rows above the threshold	15;16;17;18;19	never	-
 autovacuum	autovacuum	premise: av_on starts with dead rows above the threshold	15;16;17;18;19	never	-
 autovacuum	autovacuum	premise: av_rc has a recorded key and appended decay	15;16;17;18;19	never	-

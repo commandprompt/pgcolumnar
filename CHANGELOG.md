@@ -2034,6 +2034,10 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- The maintenance daemon retires row groups with every row deleted (#2705). It ran only
+  `compact_rewrite`, which leaves those groups to `pgcolumnar.compact`. The table stayed
+  due, so each pass ran and logged a `compact_rewrite` that did nothing, until a `VACUUM`
+  of the table. It now runs `compact` first, and logs only a verb that changed a row group.
 - A long transaction no longer keeps the memory of write buffers that it is done with
   (#2699). An `EXCEPTION` block that inserted into a columnar table and then failed kept
   its buffer until the transaction ended. On a table with a projection that was 2.4 MB

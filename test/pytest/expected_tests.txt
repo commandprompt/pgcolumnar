@@ -3410,5 +3410,6 @@ guard_tests 982
 # #2699, #2702 and the #2700 review, OffgridwithJD: 12027 + 6 (this branch's tests: 5 in test_update_group_scaling.py, 1 in test_hash_fn_query.py) = 12033.
 # #2704, jdatcmd: 12033 + 1 (test_native_delete_visibility_paths.py: EXPLAIN counts deleted row groups apart) = 12034.
 # #2706, jdatcmd: 12034 + 2 (test_native_zonemap_narrow.py: a session that ends late is counted, and its premise) = 12036.
-# #2700 review, OffgridwithJD: 12036 + 1 (test_hash_fn_query.py: a failed flush keeps no memory) = 12037.
-cluster_tests 12037
+# #2705, OffgridwithJD: 12036 + 2 (test_autovacuum.py: a pass that does nothing, and row groups with every row deleted) = 12038.
+# #2700 review, OffgridwithJD: 12038 + 1 (test_hash_fn_query.py: a failed flush keeps no memory) = 12039.
+cluster_tests 12039

@@ -649,6 +649,10 @@ def ugs(pgc_cluster):
                 conn.execute(f"DROP TABLE IF EXISTS ugs_{name}_{size}")
         conn.execute("DROP FUNCTION IF EXISTS ugs_noop()")
         conn.execute("DROP TABLE IF EXISTS ugs_part, ugs_hint_s, ugs_hint_l, ugs_hot")
+        # and every table an arm left: the daemon of a later test here works on them first (#2705)
+        for (t,) in conn.execute("SELECT oid::regclass::text FROM pg_class WHERE relkind IN ('r', 'p') "
+                                 "AND NOT relispartition AND relname LIKE 'ugs\\_%'").fetchall():
+            conn.execute(f"DROP TABLE {t}")
 
 
 def test_the_fixture_has_the_intended_row_groups(ugs, expect):
