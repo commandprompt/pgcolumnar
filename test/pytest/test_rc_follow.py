@@ -1698,6 +1698,56 @@ def _onconf(dsn, t, am):
                 conn.close()
 
 
+# 22b. a row lock reads the row as it was when it found it live (#2719). a waits for b's
+# key UPDATE of row 1 and follows it to the new version, which a's own snapshot does not
+# see. a's FOR KEY SHARE does not conflict with an UPDATE that changes no key column, so b
+# can commit one while a, holding its lock, has yet to read the row's columns.
+# pgcolumnar.row_lock_count_hold = 'live' pauses a there. Heap takes the lock and reads the
+# row under one buffer lock, so in its control a is done before b's second UPDATE.
+KEYLIVE = ("READ COMMITTED FOR KEY SHARE that followed a key UPDATE returns the version it locked, when an UPDATE "
+           "that changes no key column commits before it reads that version's columns")
+
+
+def _keylive(dsn, t, am):
+    """keylive -> ("<a's wait>|<a>|<b's second UPDATE>|<count>:<v>", "<a paused before and after it>")"""
+    _fresh(dsn, t, am)
+    a, b, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(3))
+    ta = tb = threading.Thread(target=lambda: None)
+    try:
+        for conn in (a, b):
+            conn.execute("SET statement_timeout = '30s'")
+        b.execute(f"UPDATE {t} SET v = 7 WHERE id = 1")
+        b.execute("BEGIN")
+        b.execute(f"UPDATE {t} SET id = 5001 WHERE id = 1")
+        if am == "pgcolumnar":
+            a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+            a.execute("SET pgcolumnar.row_lock_count_hold = 'live'")
+        got = {}
+        ta = _start(a, [f"SELECT id || ':' || v FROM {t} WHERE v = 7 FOR KEY SHARE"], got, "a", f"{am} a")
+        wait = _watch(watch, a.info.backend_pid, ta)
+        b.execute("COMMIT")
+        pa = ""
+        if am == "pgcolumnar":
+            pa = _poll(watch, PAUSED, a.info.backend_pid, 10)
+        else:
+            ta.join(60)
+        tb = _start(b, [f"UPDATE {t} SET v = v + 100 WHERE id = 5001"], got, "b", f"{am} b")
+        tb.join(60)
+        if am == "pgcolumnar":
+            pa += "," + _poll(watch, PAUSED, a.info.backend_pid, 10)
+        ta.join(60)
+        if ta.is_alive() or tb.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            watch.execute("SELECT pg_cancel_backend(%s)", (b.info.backend_pid,))
+            return f"{wait}|a or b never finished", pa
+        row = _read(dsn, f"SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 5001")
+        return f"{wait}|{got.get('a', 'no outcome')}|{got.get('b', 'no outcome')}|{row}", pa
+    finally:
+        for conn, th in ((a, ta), (b, tb), (watch, None)):
+            if th is None or not th.is_alive():
+                conn.close()
+
+
 # 23. the map of a recluster whose rows are sparse (#2547 review). rewrite_map_sort places
 # each pair at its old row's slot when the old rows fill at least a quarter of their
 # range, and sorts them with qsort otherwise. Every group of 1000 keeps one row in eight,
@@ -1826,6 +1876,9 @@ def rf(pgc_cluster):
         n += len(DH_ARMS)
         for am in ("heap", "pgcolumnar"):
             r[("onconf", am)] = _onconf(dsn, f"rf{n}_{am[0]}", am)
+        n += 1
+        for am in ("heap", "pgcolumnar"):
+            r[("keylive", am)] = _keylive(dsn, f"rf{n}_{am[0]}", am)
         n += 1
         for am in ("heap", "pgcolumnar"):
             r[("prune", am)] = _prune(dsn, f"rf{n}_{am[0]}", am)
@@ -2170,3 +2223,16 @@ def test_rc_follow_rolled_back_premise(rf, expect):
 
 def test_rc_follow_rolled_back(rf, expect):
     expect.text(rf[("rolledback", "pgcolumnar")][0], "ok:1:0|1:0", ROLLEDBACK)
+
+
+def test_rc_follow_key_share_live_heap_control(rf, expect):
+    expect.text(rf[("keylive", "heap")][0], "waits|ok:5001:7|ok:UPDATE 1|1:107", f"heap control: {KEYLIVE}")
+
+
+def test_rc_follow_key_share_live_premise(rf, expect):
+    expect.text(rf[("keylive", "pgcolumnar")][1], "yes,yes",
+                "premise: a's FOR KEY SHARE pauses once it found the followed version live, and b's UPDATE of it commits inside the pause")
+
+
+def test_rc_follow_key_share_live(rf, expect):
+    expect.text(rf[("keylive", "pgcolumnar")][0], "waits|ok:5001:7|ok:UPDATE 1|1:107", KEYLIVE)

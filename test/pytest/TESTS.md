@@ -21078,6 +21078,9 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_deleted_lock_on_conflict_heap_premise` | premise: heap's INSERT waits for b's open DELETE |
 | `test_rc_follow_deleted_lock_on_conflict_premise` | premise: a's lock pauses at the `pin` hold, after its tag, before b's DELETE |
 | `test_rc_follow_deleted_lock_on_conflict` | pgcolumnar: the lock finds the row deleted, the INSERT goes ahead, and a holds no tag or pin |
+| `test_rc_follow_key_share_live_heap_control` | heap: a's `FOR KEY SHARE` waits for b's key `UPDATE`, follows it and returns the new version (`5001:7`); b's later non-key `UPDATE` commits |
+| `test_rc_follow_key_share_live_premise` | premise: a pauses at the `live` hold, once it found the followed version live, and is still paused after b's non-key `UPDATE` committed |
+| `test_rc_follow_key_share_live` | the same on pgcolumnar, where b's non-key `UPDATE` commits before a reads the version's columns: a returns `5001:7` (#2719). 0A000 when a reads them under a newer snapshot than the one that found the row live |
 | `test_rc_follow_sparse_map_shape` | `recluster` of a table that keeps one row in eight writes a map for each of its 10 groups, offsets ascending from 0, holding the 1250 rows it moved (the `qsort` branch of `rewrite_map_sort`) |
 | `test_rc_follow_sparse_map_rows` | that map sends each kept row's old row number to the row that now holds its `id` |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
