@@ -632,3 +632,46 @@ def test_a_moved_row_is_deleted_before_the_check_looks_it_up(race, expect):
                 "premise: 21 compact_rewrite moves a row that is then deleted while T2's exclusion check holds its old index entry")
     expect.text(f"{err.sqlstate if err else 'no'}|{race.one('SELECT count(*) FROM s_rd WHERE lower(k) = 7')}", "no|1",
                 "21 an exclusion constraint accepts a row when the overlapping one was moved by compact_rewrite and then deleted")
+
+
+def _rolledback(race, t, catalog):
+    """T1's conflicting row rolls back after T2's exclusion check has found it and before the
+    check reads its value, and a VACUUM removes the group's rows of catalog. circle_ops asks
+    for a recheck, so the check uses the value.
+    -> ("<paused before>,<and after>,<no catalog row left>", "<count>:<row>" or the error)"""
+    race.watch.execute(f"CREATE TABLE {t} (k circle, CONSTRAINT {t}_x EXCLUDE USING gist (k WITH &&)) USING pgcolumnar")
+    race.run(race.s1, "BEGIN")
+    race.run(race.s1, f"INSERT INTO {t} VALUES ('<(0,0),5>')")
+    race.run(race.s1, f"SELECT count(*) FROM {t}")
+    race.run(race.s2, "SET pgcolumnar.row_lock_hold_ms = 3000")
+    race.run(race.s2, "SET pgcolumnar.row_lock_count_hold = 'decode'")
+    race.s2.start(f"INSERT INTO {t} VALUES ('<(1,1),2>') ON CONFLICT DO NOTHING")
+    seen = _held(race)
+    race.run(race.s1, "ROLLBACK")
+    race.watch.execute(f"VACUUM pgcolumnar.{catalog}")
+    left = race.one(f"SELECT count(*) FROM pgcolumnar.{catalog} WHERE storage_id = pgcolumnar.get_storage_id('{t}')")
+    seen = f"{seen},{_held(race)},{'yes' if left == 0 else 'no'}"
+    err = race.finish(race.s2)
+    if err:
+        return seen, err.sqlstate or "lost connection"
+    return seen, race.one(f"SELECT count(*) || ':' || coalesce(min(k::text), '-') FROM {t}")
+
+
+def test_a_conflicting_insert_rolls_back_before_the_check_reads_it(race, expect):
+    """#2727: the decode found no row and said nothing, so the check used a null pointer and
+    the server crashed."""
+    seen, got = _rolledback(race, "s_ra", "row_group")
+    expect.text(seen, "yes,yes,yes",
+                "premise: 22 the conflicting row's INSERT rolls back and its row group is vacuumed away while T2's exclusion check has yet to read the row")
+    expect.text(got, "1:<(1,1),2>",
+                "22 an exclusion check accepts a row when the conflicting INSERT rolls back before the check reads its value")
+
+
+def test_a_rolled_back_rows_chunks_are_gone_before_the_check_reads_it(race, expect):
+    """#2727: the same, but only the group's column chunks are vacuumed away: the check failed
+    with XX001."""
+    seen, got = _rolledback(race, "s_rb", "column_chunk")
+    expect.text(seen, "yes,yes,yes",
+                "premise: 23 the conflicting row's INSERT rolls back and its column chunks are vacuumed away while T2's exclusion check has yet to read the row")
+    expect.text(got, "1:<(1,1),2>",
+                "23 an exclusion check accepts a row when the column chunks of a rolled back conflicting row are gone")
