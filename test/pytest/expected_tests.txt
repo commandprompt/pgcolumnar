@@ -3406,6 +3406,6 @@ guard_tests 982
 # restated by jdatcmd onto 8a4cd5e0: 12012 + 6 (this branch's tests) = 12018.
 # restated by jdatcmd onto 113dd801: 12018 + 5 (this branch's tests) = 12023.
 # restated by jdatcmd onto 9f965fcb: 12023 + 3 (this branch's tests) = 12026.
-# #2699, OffgridwithJD: 12026 + 5 (test_update_group_scaling.py: the write buffers that blocks, TRUNCATE and ALTER TABLE leave) = 12031.
-# #2700 review and #2702, OffgridwithJD: 12031 + 1 (test_hash_fn_query.py: a comparison function that changes tables during the flush) = 12032.
-cluster_tests 12032
+# #2701, jdatcmd: 12026 + 1 (test_reader_buffer_reuse.py: a major page fault does not hide the minor ones) = 12027.
+# #2699, #2702 and the #2700 review, OffgridwithJD: 12027 + 6 (this branch's tests: 5 in test_update_group_scaling.py, 1 in test_hash_fn_query.py) = 12033.
+cluster_tests 12033
