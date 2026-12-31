@@ -14,10 +14,9 @@ REPEATABLE READ the same interleavings must commit both and break the invariant,
 the control that makes a 40001 from anything but SSI fail the checks.
 
 WHERE THE PROTECTION COMES FROM: a predicate lock on the whole columnar table,
-which every serializable read takes and every write checks (#2498), and heap SSI on
-columnar's catalog tables, which the read reads and a write later changes. The
-catalog alone missed a skew of two DELETEs in one row group. One arm pins each, so
-a change that dropped either would turn it red rather than lose it silently.
+which every serializable read takes and every write checks (#2498, #2733), and the
+report of each writer that the read meets in columnar's catalog and does not see. The
+read leaves no lock on the catalog, which every columnar table shares (#2724).
 
 The DELETE arms (#2498) repeat the doctors with deletes: in one row group, with the
 first committing before the second deletes, with a delete vector already present,
@@ -130,21 +129,26 @@ def test_serializable_refuses_a_write_skew(pgc_cluster, pgc_conn, expect):
                                          f"pgcolumnar.get_storage_id('{t}_pgcolumnar')")) for t in ("doc1", "doc2"))
     expect.text(groups, "1/2", "premise: the second doctors table holds its two rows in two row groups, the first in one")
 
+    # The catalog is shared by every columnar table, so a lock there made transactions
+    # on two tables conflict (#2724). The table's own lock does the work.
     reader = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
     try:
         reader.execute(f'SET search_path TO "{schema}", public')
         reader.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
-        reader.execute("SELECT count(*) FROM doc1_pgcolumnar WHERE on_call")
-        rg, dv = reader.execute(
-            "SELECT count(*) FILTER (WHERE c.relname IN ('row_group', 'row_group_pkey')), "
-            "count(*) FILTER (WHERE c.relname IN ('delete_vector', 'delete_vector_pkey')) "
+        for sql in ("SELECT count(*) FROM doc1_pgcolumnar WHERE on_call", "SELECT count(*) FROM wardi_pgcolumnar",
+                    "UPDATE doc1_pgcolumnar SET on_call = on_call WHERE id = 1"):
+            reader.execute(sql)
+        cat, tab = reader.execute(
+            "SELECT count(*) FILTER (WHERE c.relnamespace = 'pgcolumnar'::regnamespace), "
+            "count(*) FILTER (WHERE c.oid = 'doc1_pgcolumnar'::regclass) "
             "FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
             "WHERE l.mode = 'SIReadLock' AND l.pid = pg_backend_pid()").fetchone()
-        reader.execute("COMMIT")
+        reader.execute("ROLLBACK")
     finally:
         reader.close()
-    expect.text("held" if rg >= 1 and dv >= 1 else f"{rg}/{dv}", "held",
-                "a serializable read of a columnar table holds SIRead locks on columnar's row_group and delete_vector catalog")
+    expect.text(f"{cat}/{tab}", "0/1",
+                "serializable reads and writes of a columnar table leave no SIRead lock on columnar's catalog, and one "
+                "on the table (#2724)")
 
     def both(stem, read, w1, w2, invariant, level="SERIALIZABLE", order=""):
         out = []
@@ -377,11 +381,11 @@ def _between(pgc_cluster, conn, schema, stem, read, late, marks, bitmap=False):
 
 
 
-def _during(pgc_cluster, conn, schema, stem):
-    """As `_between`, but A reads while B's DELETE still runs (#2733).
+def _during(pgc_cluster, conn, schema, stem, write):
+    """As `_between`, but A reads while B's `write` still runs (#2733, #2724).
 
-    The DELETE has marked id 2 and waits in its RETURNING list for an advisory lock,
-    so its marks are not in the catalog yet. D commits before the DELETE starts, and
+    The write has taken its row and waits in its RETURNING list for an advisory lock,
+    so nothing of it is in the catalog yet. D commits before the write starts, and
     A's snapshot is older than D's.
     """
     import threading
@@ -411,7 +415,7 @@ def _during(pgc_cluster, conn, schema, stem):
                 c.execute(f"SELECT count(*) FROM {o}")
             conn.execute(f"DELETE FROM {t} WHERE id = 3")
             w = threading.Thread(target=go, args=(
-                b, f"DELETE FROM {t} WHERE id = 2 RETURNING pg_advisory_xact_lock(2733)", "b"))
+                b, write.replace("%t", t) + " RETURNING pg_advisory_xact_lock(2733)", "b"))
             w.start()
             waits = 0
             for _ in range(300):
@@ -421,7 +425,7 @@ def _during(pgc_cluster, conn, schema, stem):
                     break
                 time.sleep(0.1)
             if not waits:
-                errs.append("the DELETE did not wait")
+                errs.append("the write did not wait")
             go(a, f"SELECT count(*) FROM {t} WHERE v > 0", "a")
             h.execute("SELECT pg_advisory_unlock(2733)")
             w.join(60)
@@ -436,9 +440,10 @@ def _during(pgc_cluster, conn, schema, stem):
 
 
 
-def _moved(pgc_cluster, conn, schema, stem):
+def _moved(pgc_cluster, conn, schema, stem, move=True):
     """A reads id 1500 by a fetch-free index-only scan, which locks only the page of the
     row. `recluster` then moves the row, and B deletes it at its new place (#2733).
+    Without `move`, B deletes it where it was (#2724).
 
     A runs a plan it made before, because planning reads the catalog and leaves locks
     there. Heap has no online rewrite that a reader does not block, so columnar only.
@@ -465,7 +470,8 @@ def _moved(pgc_cluster, conn, schema, stem):
         errs = []
         for c in (a, b):
             c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
-        for c, sql, tag in ((a, "EXECUTE q", "a"), (conn, f"SELECT pgcolumnar.recluster('{t}', 'v')", "d"),
+        for c, sql, tag in ((a, "EXECUTE q", "a"),
+                            (conn, f"SELECT pgcolumnar.recluster('{t}', 'v')" if move else "SELECT 1", "d"),
                             (b, f"SELECT count(*) FROM {o}", "b"), (b, f"DELETE FROM {t} WHERE id = 1500", "b"),
                             (b, "COMMIT", "b"), (a, f"INSERT INTO {o} VALUES (1)", "a"), (a, "COMMIT", "a")):
             if tag == "b" and sql.startswith("SELECT"):
@@ -529,7 +535,7 @@ def test_serializable_sees_a_delete_behind_another(pgc_cluster, pgc_conn, expect
     expect.text(_between(pgc_cluster, pgc_conn, schema, "ac", "SELECT count(*) FROM %t WHERE v > 0", True, True), refused,
                 "the same when a scan reads after the delete committed, under an older snapshot, and the row group had "
                 "a delete vector before (#2733)")
-    expect.text(_during(pgc_cluster, pgc_conn, schema, "wc"), refused,
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "wc", "DELETE FROM %t WHERE id = 2"), refused,
                 "the same when the scan reads while the DELETE still runs, after it marked the row and before it wrote "
                 "the mark to the catalog (#2733)")
     expect.text(_between(pgc_cluster, pgc_conn, schema, "bm", "SELECT v FROM %t WHERE id = 2", False, True, True), refused,
@@ -537,6 +543,44 @@ def test_serializable_sees_a_delete_behind_another(pgc_cluster, pgc_conn, expect
     expect.text(_moved(pgc_cluster, pgc_conn, schema, "mv"), "1 1 a:40001:ssi",
                 "a fetch-free index-only read of a row, which an online recluster then moves, and a delete of the row at "
                 "its new place: SSI refuses one with 40001 (#2733)")
+    expect.text(_moved(pgc_cluster, pgc_conn, schema, "io", move=False), "1 0 a:40001:ssi",
+                "a fetch-free index-only read of a row, and a delete of the row: SSI refuses one with 40001 (#2724)")
     expect.text(_expired(pgc_cluster, pgc_conn, schema, "ex"), "1 1 a:40001:ssi",
                 "a fetch-free index-only read of a row, and pgcolumnar.expire of its row group: SSI refuses one with "
                 "40001 (#2733)")
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "wi", "INSERT INTO %t VALUES (2001, 1)"), refused,
+                "the same when the scan reads while an INSERT still runs, before its row is in the catalog (#2724)")
+
+
+def test_serializable_transactions_on_two_tables_do_not_conflict(pgc_cluster, pgc_conn, expect):
+    """Two overlapping transactions, each on a columnar table of its own (#2724). Each
+    reads a row by key and then writes; A commits before B writes. Nothing conflicts."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    for t in ("tta", "ttb"):
+        pgc_conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
+        pgc_conn.execute(f"INSERT INTO {t} SELECT g, 1 FROM generate_series(1, 2000) g")
+        pgc_conn.execute(f"ANALYZE {t}")
+    out = []
+    for n, write in enumerate(("UPDATE %t SET v = v + 1 WHERE id = 7", "DELETE FROM %t WHERE id = 7",
+                               "INSERT INTO %t VALUES (9001, 1)")):
+        a = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
+        b = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
+        try:
+            for c in (a, b):
+                c.execute(f'SET search_path TO "{schema}", public')
+                c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            errs = []
+            for c, sql, tag in ((a, "SELECT v FROM tta WHERE id = 7", "a"), (b, "SELECT v FROM ttb WHERE id = 7", "b"),
+                                (a, write.replace("%t", "tta"), "a"), (a, "COMMIT", "a"),
+                                (b, write.replace("%t", "ttb"), "b"), (b, "COMMIT", "b")):
+                if not any(e.startswith(tag) for e in errs):
+                    st = _error(c, sql, tag)
+                    if st:
+                        errs.append(st)
+            out.append(" ".join(errs) or "both commit")
+        finally:
+            a.close()
+            b.close()
+    expect.text(", ".join(out), "both commit, both commit, both commit",
+                "two overlapping serializable transactions that each read and write a columnar table of their own both "
+                "commit, for an UPDATE, a DELETE and an INSERT (#2724)")

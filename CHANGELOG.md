@@ -2050,6 +2050,11 @@ true until the next version shipped.
 - Single `INSERT ... ON CONFLICT DO UPDATE` statements for the same rows no longer deadlock
   with each other, or with an `UPDATE` of those rows (#2736). Now and then one of them failed
   with `40P01`. No update was lost.
+- `SERIALIZABLE` transactions on different columnar tables no longer fail with `40001`
+  because they overlap (#2724). They shared the extension's catalog, and a read left locks
+  there. Transactions on separate rows of one table can still conflict. A `SERIALIZABLE`
+  read of a columnar table no longer conflicts with a transaction that only changes its
+  options.
 - At `SERIALIZABLE`, two conflicting transactions can no longer both commit when another
   transaction changes the same row group in between (#2733). One reads the table and one
   deletes a row it read. One of them now fails with `40001`, as on heap. It could happen in

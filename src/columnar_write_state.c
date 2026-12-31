@@ -40,6 +40,7 @@
 #include "storage/latch.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
+#include "storage/predicate.h"
 #include "storage/proc.h"		/* LockTimeout (#2271) */
 #include "storage/shm_toc.h"
 #include "tcop/tcopprot.h"
@@ -4558,6 +4559,14 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/*
+	 * Check for serializable readers again, now that the row group is in the
+	 * catalog (#2724). The insert checked when it buffered the row, and one that
+	 * read the table since then took its lock after that check, and saw no
+	 * group. One whose lock is not here yet will find the group, and report it.
+	 */
+	CheckForSerializableConflictIn(rel, NULL, InvalidBlockNumber);
 
 	/*
 	 * Record which command wrote each run of these rows (#2247), so a fetch

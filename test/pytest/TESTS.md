@@ -8097,11 +8097,11 @@ The same doctors are then deleted rather than updated (#2498). The shapes:
 
 Before #2498 a skew of two DELETEs in one row group committed both transactions. The second delete updates the first one's newer `delete_vector` row in place, and the first reader never read that version.
 
-The protection has two parts, and an arm pins each:
-- a serializable read takes a relation-level SIRead lock on the columnar table, by a scan, through an index and by ctid. Every write checks it;
-- the read also takes SIRead locks on the `row_group` and `delete_vector` catalog tables.
+The protection has two parts:
+- a serializable read takes a relation-level SIRead lock on the columnar table, by a scan, through an index and by ctid. Every write checks it. An arm pins the lock;
+- the read also reports each writer in the catalog that it does not see. Since #2724 it leaves no lock there, and an arm pins that. Before, it left SIRead locks on the `row_group` and `delete_vector` catalog tables. Every columnar table shares them, so transactions on two tables conflicted.
 
-**Removal proof for #2498, PG 18, both harnesses:**
+**Removal proof for #2498, PG 18, both harnesses, before #2724:**
 
 | mutant | what fails |
 | --- | --- |
@@ -8112,9 +8112,9 @@ The protection has two parts, and an arm pins each:
 | main's two source files | the lock arm, the four one-row-group delete arms, and the index arm |
 | no conflict check in `pgcolumnar_tuple_update`, or in the two insert paths | nothing |
 
-A fetch-free index-only read takes no relation lock. Core locks the page of each TID it returns instead, and an arm pins that page lock. So a delete or update passes its row's TID and block to the check, as heap does. A mutant that passes neither survives every check. The first delete in an all-visible group inserts a `delete_vector` row onto the index page the read locked, so the catalog catches it.
+A fetch-free index-only read takes no relation lock. Core locks the page of each TID it returns instead, and an arm pins that page lock. So a delete or update passes its row's TID and block to the check, as heap does. Before #2724 a mutant that passed neither survived every check, because the catalog caught the read. Now the check after the marks are written has to name the block, and an arm of #2724 fails when it does not.
 
-The last row survives because an update or insert always adds a new row group. Its `row_group` catalog insert conflicts with the other reader's catalog lock, so heap SSI on the catalog catches it even without the check. The checks stay, as heap has them.
+The last row survives because an update or insert always adds a new row group. Before #2724 the catalog caught it. Now the check after the group is written does. The earlier checks stay, as heap has them, and fail before the write.
 
 **Reads and writes that only the catalog connected (#2733).** In the arms above each writer first reads the table it writes to, or the catalog's locks catch the pair. Here A reads the table and writes to a second one, and B does the reverse. An ordinary transaction deletes another row of the row group in between. B's delete then replaces a version of the group's marks that A never read. Each arm runs on heap too, except the last two. The fixes, and the arm that fails when only that one is removed, on PG 19:
 
@@ -8127,14 +8127,25 @@ The last row survives because an update or insert always adds a new row group. I
 | the transfer of page locks in an online rewrite | a fetch-free index-only read of a row that `recluster` then moves |
 | the check for readers in `pgcolumnar.expire` | the same read of a row whose group `expire` then drops |
 
-The last two arms run a prepared plan, because planning reads the catalog and leaves locks there. The `DELETE` pauses in its `RETURNING` list: in its `WHERE` clause it would pause before it marked the row.
+**Without the catalog's locks (#2724), PG 19, shell suite:**
+
+| code | the arm that fails |
+| --- | --- |
+| the source before #2724 | the arm for no lock on the catalog, and the arm for transactions on two tables |
+| no check for readers after a row group is written | a scan while an `INSERT` still runs |
+| the checks of a `DELETE` name no page | a fetch-free index-only read of a row, and a delete of it |
+| a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
+| a catalog scan that stops at the visible version of a row | the same |
+
+The last two arms of #2733 run a prepared plan, because planning reads the catalog and leaves locks there. The `DELETE` pauses in its `RETURNING` list: in its `WHERE` clause it would pause before it marked the row.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_serializable_sees_a_delete_behind_another` | the six arms of #2733: SSI refuses one of the two transactions with 40001, as on heap |
-| `test_serializable_refuses_a_write_skew` | the catalog and relation SIRead locks, the update, insert and delete write skews refused by SSI with 40001 against heap, and the REPEATABLE READ controls |
+| `test_serializable_sees_a_delete_behind_another` | the six arms of #2733, and a scan while an `INSERT` still runs (#2724): SSI refuses one of the two transactions with 40001, as on heap |
+| `test_serializable_transactions_on_two_tables_do_not_conflict` | two overlapping transactions that each read and write a table of their own both commit (#2724) |
+| `test_serializable_refuses_a_write_skew` | the SIRead lock on the table and none on the catalog, the update, insert and delete write skews refused by SSI with 40001 against heap, and the REPEATABLE READ controls |
 
 ## 125. test_rls_direct_storage.py: the direct-storage paths refuse a caller a policy restricts
 

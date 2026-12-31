@@ -1827,9 +1827,7 @@ pgcolumnar_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
  * fetch-free index-only read never reaches the index fetch, so it takes no
  * relation lock. Core locks the page of each TID it returns instead
  * (PredicateLockPage in nodeIndexonlyscan.c), and only a check that names the
- * page sees that lock, as heap_delete's does. Today the catalog also catches
- * that read: the first delete in an all-visible group inserts a delete_vector
- * row onto the index page the read locked. An insert names no row, as in
+ * page sees that lock, as heap_delete's does. An insert names no row, as in
  * heap_insert.
  *
  * A delete's marks reach the catalog later than this, so the flush checks again
