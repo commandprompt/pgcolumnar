@@ -10133,6 +10133,8 @@ The pytest twin of `test/autovacuum_yield.sh` (ported for #1341), every check by
 
 The hold is set for the test's own database, not for the server (#2689). The daemon takes one database at a time and holds each table it works on, so with a server-wide hold another test's table kept it for 30 s, and the test waits 20 s for its own. The fixture makes such a table in another database first. Removal proof, PG 19: with the hold set by `ALTER SYSTEM`, the two checks that the daemon held the table and logged the cancel fail.
 
+The last arm cancels the first step, `compact` (#2707 review). `compact` does not honour the hold, so a session locks the table, and the worker is cancelled while it waits for its own lock. The test then follows that worker process, which makes one pass, until it ends. A daemon that goes on to `compact_rewrite` waits for the table again. `pg_locks.waitstart` tells the second wait from the first.
+
 ### Every test
 
 | test | what it holds |
@@ -10143,6 +10145,8 @@ The hold is set for the test's own database, not for the server (#2689). The dae
 | `test_yield_the_access_exclusive_lock_was_granted` | yield: the AccessExclusive lock was granted (no timeout -> daemon yielded) -- the statement returning, not the absence of an error (a session that never connected no longer passes) |
 | `test_yield_and_it_was_granted_fast` | yield: and it was granted FAST (<= 8s, far under the 30s hold) |
 | `test_the_daemon_logged_cancelling_its_maintenance_op` | the daemon logged cancelling its maintenance op |
+| `test_the_daemon_waits_for_a_locked_table` | the daemon waits for a lock on the table that another session has locked |
+| `test_a_cancelled_first_step_ends_the_work_on_the_table` | when its first step on a table is cancelled, the daemon runs no other step on it in that pass |
 
 ## 216. test_projection_rewrite.py: a declared projection survives a rewrite
 

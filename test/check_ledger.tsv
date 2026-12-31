@@ -1083,7 +1083,9 @@ autovacuum_verb_txn	autovacuum_verb_txn	the writer that deleted and then inserte
 autovacuum_yield	autovacuum_yield	premise: the daemon is on with a 30s maintenance hold	15;16;17;18;19	never	-
 autovacuum_yield	autovacuum_yield	the daemon is holding SUEL on the table (the hold window is open)	15;16;17;18;19	2026-10-20	columnar_autovacuum.c: the maintenance launcher is never registered
 autovacuum_yield	autovacuum_yield	the daemon logged cancelling its maintenance op	15;16;17;18;19	2026-10-20	columnar_autovacuum.c: the worker is never marked autovacuum, so a lock waiter cannot cancel it
+autovacuum_yield	autovacuum_yield	the daemon waits for a lock on the table that another session has locked	15;16;17;18;19	never	-
 autovacuum_yield	autovacuum_yield	the launcher is running	15;16;17;18;19	2026-10-20	columnar_autovacuum.c: the maintenance launcher is never registered
+autovacuum_yield	autovacuum_yield	when its first step on a table is cancelled, the daemon runs no other step on it in that pass	15;16;17;18;19	2026-12-31	columnar_autovacuum.c: av_maintain_one goes on to compact_rewrite after a compact that did not succeed
 autovacuum_yield	autovacuum_yield	yield: and it was granted FAST (<= 8s, far under the 30s hold)	15;16;17;18;19	2026-10-20	columnar_autovacuum.c: the worker is never marked autovacuum, so a lock waiter cannot cancel it
 autovacuum_yield	autovacuum_yield	yield: the AccessExclusive lock was granted (no timeout -> daemon yielded)	15;16;17;18;19	2026-10-20	columnar_autovacuum.c: the worker is never marked autovacuum, so a lock waiter cannot cancel it
 avro_codecs	avro_codecs	Java Iceberg's 1-entry snappy manifest reads as its null re-encoding	15;16;17;18;19	2026-12-05	columnar_avro.c: the reader before #2124, which decodes null and deflate only;columnar_avro.c: snappy CRC compared little-endian;columnar_avro.c: snappy CRC over the compressed bytes

@@ -57,6 +57,42 @@ def _table(conn, name):
     conn.execute(f"DELETE FROM {name} WHERE (id * 2654435761)::bigint % 100 < 40")
 
 
+def _waits(conn, pid=None):
+    """-> (pid, when) of the worker that waits for its lock on yt, or None."""
+    return conn.execute(
+        "SELECT l.pid, l.waitstart FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+        "WHERE l.relation = 'yt'::regclass AND NOT l.granted AND l.waitstart IS NOT NULL "
+        "AND a.backend_type = 'pgcolumnar autovacuum worker'"
+        + (f" AND l.pid = {pid}" if pid else "")).fetchone()
+
+
+def _cancel_first_step(cluster, conn):
+    """-> (whether the worker waited, what it did after the cancel). compact comes first, and
+    compact_rewrite next. compact has no hold, so a session locks the table, and compact is
+    cancelled while it waits for its own lock. A worker process makes one pass: follow that
+    process until it ends, or waits for the table again (#2707 review)."""
+    with psycopg.connect(cluster.dsn(dbname=DB)) as blocker:
+        blocker.execute("LOCK TABLE yt IN SHARE MODE")
+        for _ in range(200):
+            first = _waits(conn)
+            if first:
+                break
+            time.sleep(0.1)
+        else:
+            return "no", query_error("no worker waited")
+        pid = first[0]
+        if _one(conn, f"SELECT pg_cancel_backend({pid})") is not True:
+            return "yes", query_error("the cancel was not sent")
+        for _ in range(100):
+            now = _waits(conn, pid)
+            if now and now != first:
+                return "yes", "waits for the table again"
+            if _one(conn, f"SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}") == 0:
+                return "yes", "ended"
+            time.sleep(0.1)
+        return "yes", "still running"
+
+
 @pytest.fixture(scope="module")
 def ay(pgc_cluster):
     # #2689: the daemon takes one database at a time and holds each table it works on for
@@ -114,6 +150,7 @@ def ay(pgc_cluster):
         after = _log_count(pgc_cluster, r"pgcolumnar autovacuum: skipped .* canceling statement")
         r["logged"] = (after - logged_before if isinstance(after, int) and isinstance(logged_before, int)
                        else query_error(f"log count: {logged_before} -> {after}"))
+        r["waits"], r["next"] = _cancel_first_step(pgc_cluster, conn)
         yield r
     finally:
         for g in TOUCHED:
@@ -157,3 +194,12 @@ def test_the_daemon_logged_cancelling_its_maintenance_op(ay, expect):
     n = ay["logged"]
     expect.text(("yes" if n >= 1 else "no") if isinstance(n, int) else n, "yes",
                 "the daemon logged cancelling its maintenance op")
+
+
+def test_the_daemon_waits_for_a_locked_table(ay, expect):
+    expect.text(ay["waits"], "yes", "the daemon waits for a lock on the table that another session has locked")
+
+
+def test_a_cancelled_first_step_ends_the_work_on_the_table(ay, expect):
+    expect.text(str(ay["next"]), "ended",
+                "when its first step on a table is cancelled, the daemon runs no other step on it in that pass")
