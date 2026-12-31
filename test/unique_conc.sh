@@ -903,6 +903,35 @@ check "premise: 21 compact_rewrite moves a row that is then deleted while T2's e
 check "21 an exclusion constraint accepts a row when the overlapping one was moved by compact_rewrite and then deleted" \
 	"$(out_has s2 'violates exclusion constraint "s_rd_x"' && echo refused || echo no)|$(ctl_q "SELECT count(*) FROM s_rd WHERE lower(k) = 7;")" "no|1"
 
+# 22, 23 (#2727): T1's conflicting row rolls back after T2's exclusion check has found it
+# and before the check reads its value, and a VACUUM removes the group's catalog rows.
+# circle_ops asks for a recheck, so the check uses the value: it read a null pointer and the
+# server crashed. In 23 only the group's column chunks are vacuumed away.
+# rolledback N TABLE CATALOG: sets RB_SEEN to "<T2 paused before>,<and after>,<no row left>"
+rolledback() {
+	local n="$1" t="$2" cat="$3" g
+	ctl_q "CREATE TABLE $t (k circle, CONSTRAINT ${t}_x EXCLUDE USING gist (k WITH &&)) USING pgcolumnar;" >/dev/null
+	send_wait s1 "rb1_$n" "BEGIN; INSERT INTO $t VALUES ('<(0,0),5>'); SELECT count(*) FROM $t;"
+	g="SELECT count(*) FROM pgcolumnar.$cat WHERE storage_id = pgcolumnar.get_storage_id('$t');"
+	send s2 "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'decode';"
+	send s2 "INSERT INTO $t VALUES ('<(1,1),2>') ON CONFLICT DO NOTHING;"
+	send s2 "\\echo <<rb2_$n>>"
+	RB_SEEN="$(t2_held)"
+	send_wait s1 "rb3_$n" "ROLLBACK;"
+	ctl_q "VACUUM pgcolumnar.$cat;" >/dev/null
+	RB_SEEN="$RB_SEEN,$(t2_held),$([ "$(ctl_q "$g")" = 0 ] && echo yes || echo no)"
+	wait_sentinel s2 "rb2_$n"
+	send_wait s2 "rb_reset_$n" "RESET pgcolumnar.row_lock_count_hold; RESET pgcolumnar.row_lock_hold_ms;"
+}
+rolledback 22 s_ra row_group
+check "premise: 22 the conflicting row's INSERT rolls back and its row group is vacuumed away while T2's exclusion check has yet to read the row" "$RB_SEEN" "yes,yes,yes"
+check "22 an exclusion check accepts a row when the conflicting INSERT rolls back before the check reads its value" \
+	"$(ctl_q "SELECT count(*) || ':' || coalesce(min(k::text), '-') FROM s_ra;")" "1:<(1,1),2>"
+rolledback 23 s_rb column_chunk
+check "premise: 23 the conflicting row's INSERT rolls back and its column chunks are vacuumed away while T2's exclusion check has yet to read the row" "$RB_SEEN" "yes,yes,yes"
+check "23 an exclusion check accepts a row when the column chunks of a rolled back conflicting row are gone" \
+	"$(ctl_q "SELECT count(*) || ':' || coalesce(min(k::text), '-') FROM s_rb;")" "1:<(1,1),2>"
+
 send s1 "\\q"
 send s2 "\\q"
 send sh "\\q"

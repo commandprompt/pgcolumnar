@@ -6729,7 +6729,21 @@ static bool pgcolumnar_fetch_row(Relation rel, Snapshot snapshot,
 								 uint64 storageIdIn, bool checkVisibility,
 								 uint64 rowNumber, Datum *values, bool *nulls,
 								 bool allColumns, Bitmapset *needed,
-								 bool wantValues, PgColumnarDirtyRow *dirty);
+								 bool wantValues, PgColumnarDirtyRow *dirty,
+								 TransactionId openWriter);
+
+/*
+ * pgcolumnar_writer_aborted
+ *		Did this transaction or subtransaction roll back, or die? The order of
+ *		the two tests matters: a transaction is marked committed before it stops
+ *		being in progress.
+ */
+static bool
+pgcolumnar_writer_aborted(TransactionId xid)
+{
+	return TransactionIdIsValid(xid) && !TransactionIdIsInProgress(xid) &&
+		!TransactionIdDidCommit(xid);
+}
 
 /*
  * pgcolumnar_dirty_row_state
@@ -6795,7 +6809,8 @@ pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
 
 	result = pgcolumnar_fetch_row(rel, snapshot, storageIdIn, checkVisibility,
 								  rowNumber, values, nulls, allColumns, needed,
-								  wantValues, isDirty ? &dirty : NULL);
+								  wantValues, isDirty ? &dirty : NULL,
+								  InvalidTransactionId);
 	if (isDirty)
 	{
 		snapshot->xmin = dirty.xmin;
@@ -6809,7 +6824,7 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 					 bool checkVisibility, uint64 rowNumber,
 					 Datum *values, bool *nulls, bool allColumns,
 					 Bitmapset *needed, bool wantValues,
-					 PgColumnarDirtyRow *dirty)
+					 PgColumnarDirtyRow *dirty, TransactionId openWriter)
 {
 	/* refuses a snapshot older than a whole-table rewrite (#2298) */
 	uint64		storageId = storageIdIn != 0 ? storageIdIn :
@@ -7015,6 +7030,14 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 		 */
 		nchunks = PgColumnarReadColumnChunkList(storageId, rg->groupNumber,
 											  metaSnapshot);
+		if (nchunks == NIL && pgcolumnar_writer_aborted(openWriter))
+		{
+			/* the group's writer rolled back, and a vacuum was here (#2727) */
+			pgcolumnar_fetch_entry_reset(entry);
+			MemoryContextSwitchTo(oldContext);
+			MemoryContextDelete(tmp);
+			return false;
+		}
 		pgcolumnar_require_group_chunks(rg, nchunks, rel);
 
 		entryOld = MemoryContextSwitchTo(entry->cx);
@@ -7435,6 +7458,31 @@ PgColumnarReadRowByNumberCols(Relation rel, Snapshot snapshot, uint64 rowNumber,
 }
 
 /*
+ * PgColumnarReadOpenRowCols
+ *		PgColumnarReadRowByNumberCols for a row that a dirty read found while its
+ *		writer was still open (#2727). False when that writer has rolled back and
+ *		the row is gone.
+ *
+ *		The catalog rows of a rolled back flush are dead to everyone at once, so
+ *		no snapshot keeps them, and a vacuum can remove some or all of them
+ *		before the decode reads them. If only a column's chunk is gone, the
+ *		column reads as NULL, as every column of a row that is gone does.
+ */
+bool
+PgColumnarReadOpenRowCols(Relation rel, TransactionId openWriter,
+						  uint64 rowNumber, Datum *values, bool *nulls,
+						  Bitmapset *needed)
+{
+	if (pgcolumnar_fetch_row(rel, SnapshotAny, 0, true, rowNumber, values,
+							 nulls, false, needed, true, NULL, openWriter))
+		return true;
+	if (!pgcolumnar_writer_aborted(openWriter))
+		elog(ERROR, "row " UINT64_FORMAT " of relation \"%s\" is gone although its writer did not roll back",
+			 rowNumber, RelationGetRelationName(rel));
+	return false;
+}
+
+/*
  * PgColumnarDecodeLiveRowCols
  *		PgColumnarReadRowByNumberCols for a row the caller has already found
  *		live under snapshot with PgColumnarRowsLive, in storage storageId
@@ -7482,7 +7530,7 @@ PgColumnarRowIsLiveDirty(Relation rel, Snapshot snapshot, uint64 rowNumber,
 
 	Assert(snapshot->snapshot_type == SNAPSHOT_DIRTY);
 	live = pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, NULL, NULL,
-								false, NULL, false, &dirty);
+								false, NULL, false, &dirty, InvalidTransactionId);
 	snapshot->xmin = dirty.xmin;
 	snapshot->xmax = dirty.xmax;
 	*noGroup = dirty.noGroup;
