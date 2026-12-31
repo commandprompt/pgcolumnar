@@ -1815,8 +1815,8 @@ pgcolumnar_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
  *		Report a write to a columnar table to SSI (#2498).
  *
  * A serializable read of a columnar table takes a predicate lock on the whole
- * relation (PgColumnarBeginReadWithStorage, and the index and row-version
- * fetches), as heap's sequential scan does. Each write checks it here, as
+ * relation (PgColumnarBeginReadWithStorage, the index and row-version fetches,
+ * and since #2733 bitmap scans and metadata aggregates), as heap's sequential scan does. Each write checks it here, as
  * heap_insert, heap_delete and heap_update do with their own checks. Without
  * this the only protection was heap SSI on columnar's catalog. That missed a
  * write skew of two DELETEs in one row group: the second delete updates the
@@ -1831,6 +1831,10 @@ pgcolumnar_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
  * that read: the first delete in an all-visible group inserts a delete_vector
  * row onto the index page the read locked. An insert names no row, as in
  * heap_insert.
+ *
+ * A delete's marks reach the catalog later than this, so the flush checks again
+ * once they are written (#2733, delete_vector_flush_buffer). That check alone
+ * would do for a delete. This one fails before the row is marked, as heap's does.
  */
 static inline void
 pgcolumnar_serializable_conflict_in(Relation rel, ItemPointer tid)
@@ -7300,6 +7304,13 @@ pgcolumnar_bitmap_begin_block(PgColumnarScanDesc scan, BlockNumber block,
 	/* refuses a snapshot older than a whole-table rewrite (#2298), once */
 	if (scan->bmStorageId == 0)
 	{
+		/*
+		 * A serializable read locks the relation, as a scan does (#2733). Before
+		 * the first block's marks are read, and once: the lock lasts longer than
+		 * the scan. A bitmap without blocks read only the index, which locks
+		 * its own pages.
+		 */
+		PredicateLockRelation(rel, scan->rs_base.rs_snapshot);
 		scan->bmStorageId = PgColumnarStorageIdForSnapshot(rel,
 														   scan->rs_base.rs_snapshot);
 		scan->bmMarks.parent = scan->scanContext;

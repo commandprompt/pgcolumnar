@@ -16,7 +16,10 @@
 #     with the first committing before the second deletes, with a delete vector
 #     already present, with an UPDATE against a DELETE, in two row groups, and
 #     through an index.
-# In each, the first transaction commits, the second is refused by SSI with 40001
+#   - a read and a delete with nothing but the catalog between them (#2733), beside
+#     another transaction's delete in the same row group. There the first to read is
+#     refused.
+# In each of the others, the first transaction commits, the second is refused by SSI with 40001
 # ("could not serialize access due to read/write dependencies"), and the invariant
 # holds afterwards. WHICH STATEMENT raises differs: on heap the second COMMIT; on
 # columnar the second write, which waits for the first session to commit and then
@@ -261,6 +264,125 @@ check "the same when both read the doctors through an index" \
 check "at REPEATABLE READ both deleting transactions commit and no one stays on call, as on heap" \
 	"$(both ddr "$DREAD" "DELETE FROM %t WHERE id = 1;" "DELETE FROM %t WHERE id = 2;" "$DINV" "REPEATABLE READ")" \
 	"||0  ||0"
+
+# ---- a read and a write that only the catalog connected (#2733) --------------------
+# A reads the table and puts a row in a second one; B reads the second table and
+# deletes id 2 from the first. Neither sees the other's write, so one must fail. In
+# between D, an ordinary READ COMMITTED transaction, deletes id 3 from the same row
+# group. B's delete then replaces D's version of the group's marks, not the one A
+# read, so the locks on the catalog say nothing and the table's own must.
+#
+# trio STEP... -> the errors, or "all commit". A STEP is "a SQL", "b SQL", "d SQL"
+# (on a connection of its own), or "B SQL": sent to b, and done once b waits on a lock.
+trio() {
+	rm -f "$W/tk1" "$W/tk2"
+	mkfifo "$W/tk1" "$W/tk2"
+	session <"$W/tk1" >"$W/to1" 2>&1 & local p1=$!
+	session <"$W/tk2" >"$W/to2" 2>&1 & local p2=$!
+	exec 7>"$W/tk1" 8>"$W/tk2"
+	echo "SET application_name = 'trio_a';" >&7
+	echo "SET application_name = 'trio_b';" >&8
+	local n=0 st who sql fd out i ok
+	for st in "$@"; do
+		who="${st%% *}"; sql="${st#* }"; n=$((n + 1))
+		case "$who" in
+			d) psql_run "$sql" >/dev/null; continue ;;
+			a) fd=7; out="$W/to1" ;;
+			*) fd=8; out="$W/to2" ;;
+		esac
+		echo "$sql" >&"$fd"; echo "\\echo m$n" >&"$fd"
+		ok=""
+		for i in $(seq 1 300); do
+			if grep -qx "m$n" "$out" 2>/dev/null; then ok=1; break; fi
+			if [ "$who" = B ] && [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'trio_b' AND wait_event_type = 'Lock'")" = 1 ]; then
+				ok=waits; break
+			fi
+			sleep 0.1
+		done
+		[ -n "$ok" ] || echo "timeout at m$n" >>"$out"
+		[ "$who" = B ] && [ "$ok" != waits ] && echo "timeout: b did not wait" >>"$out"
+	done
+	exec 7>&- 8>&-
+	wait "$p1" "$p2"
+	local r="" f
+	for f in 1 2; do
+		r="$r$(awk -v t="$([ "$f" = 1 ] && echo a || echo b)" '
+			/^timeout/ { printf "%s ", $0 }
+			/^ERROR: +[0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]:/ && $2 != "25P02:" {
+				code = $2; sub(/:$/, "", code); msg = $0; sub(/^ERROR: +[0-9A-Z]+: /, "", msg)
+				printf "%s:%s:%s ", t, code, (msg ~ /read\/write dependencies/ ? "ssi" : msg) }' "$W/to$f")"
+	done
+	echo "${r:-all commit}" | sed 's/ $//'
+}
+# between STEM READ LATE MARKS [SETTINGS] -> "<columnar>  <heap>". With LATE=1 A reads
+# after B's commit, under the snapshot it took before. With MARKS=1 the row group has
+# marks before A starts. SETTINGS are A's, and ask for an index on id.
+between() {
+	local am t o r out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;"
+	for am in pgcolumnar heap; do
+		t="$1_$am"; o="$1o_$am"; r="${2//%t/$t}"
+		psql_run "CREATE TABLE $t (id int, v int) USING $am;
+		          INSERT INTO $t SELECT g, g FROM generate_series(1, 1000) g;
+		          CREATE TABLE $o (x int);"
+		[ "$4" = 1 ] && psql_run "DELETE FROM $t WHERE id = 500;"
+		[ -n "${5:-}" ] && psql_run "CREATE INDEX ${t}_id ON $t (id);"
+		local steps=("a ${5:-} $begin" "b $begin")
+		if [ "$3" = 1 ]; then steps+=("a SELECT count(*) FROM $o;"); else steps+=("a $r"); fi
+		steps+=("b SELECT count(*) FROM $o;" "d DELETE FROM $t WHERE id = 3;" "b DELETE FROM $t WHERE id = 2;" "b COMMIT;")
+		[ "$3" = 1 ] && steps+=("a $r")
+		steps+=("a INSERT INTO $o VALUES (1);" "a COMMIT;")
+		out="$out$(trio "${steps[@]}")  "
+	done
+	echo "${out%  }"
+}
+REFUSED="a:40001:ssi  a:40001:ssi"
+check "a count(*) answered from the metadata, and a delete of a row it counted, with another transaction's delete in the row group in between: SSI refuses one with 40001, as on heap (#2733)" \
+	"$(between bc "SELECT count(*) FROM %t;" 0 0)" "$REFUSED"
+check "the same when a scan reads after the delete committed, under an older snapshot, and the row group had a delete vector before (#2733)" \
+	"$(between ac "SELECT count(*) FROM %t WHERE v > 0;" 1 1)" "$REFUSED"
+
+# The DELETE has marked id 2 and waits in its RETURNING list for an advisory lock, so
+# its marks are not in the catalog yet when A reads. A's snapshot is older than D's.
+during() {
+	local am t o out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;"
+	for am in pgcolumnar heap; do
+		t="$1_$am"; o="$1o_$am"
+		psql_run "CREATE TABLE $t (id int, v int) USING $am;
+		          INSERT INTO $t SELECT g, g FROM generate_series(1, 1000) g;
+		          CREATE TABLE $o (x int);"
+		out="$out$(trio "a SELECT pg_advisory_lock(2733);" "a $begin" "b $begin" "a SELECT count(*) FROM $o;" "b SELECT count(*) FROM $o;" \
+			"d DELETE FROM $t WHERE id = 3;" "B DELETE FROM $t WHERE id = 2 RETURNING pg_advisory_xact_lock(2733);" \
+			"a SELECT count(*) FROM $t WHERE v > 0;" "a SELECT pg_advisory_unlock(2733);" "b COMMIT;" \
+			"a INSERT INTO $o VALUES (1);" "a COMMIT;")  "
+	done
+	echo "${out%  }"
+}
+check "the same when the scan reads while the DELETE still runs, after it marked the row and before it wrote the mark to the catalog (#2733)" \
+	"$(during wc)" "$REFUSED"
+BMS="SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_custom_scan = off;"
+bm="$(between bm "SELECT v FROM %t WHERE id = 2;" 0 1 "$BMS")"
+bmp="$(for t in bm_pgcolumnar bm_heap; do q "$BMS EXPLAIN (COSTS OFF) SELECT v FROM $t WHERE id = 2" | grep -c 'Bitmap Heap Scan'; done | paste -sd'|')"
+[ "$bmp" = "1|1" ] || bm="A does not read by a bitmap heap scan: $bmp"
+check "the same when a bitmap heap scan reads the row before it is deleted (#2733)" "$bm" "$REFUSED"
+
+# A FETCH-FREE INDEX-ONLY READ locks the page of the row alone, and an online rewrite
+# gives the row another. A runs a plan made before, because planning reads the catalog
+# and leaves locks there. Heap has no online rewrite that a reader does not block.
+psql_run "CREATE TABLE mv_pgcolumnar (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO mv_pgcolumnar SELECT g, -g FROM generate_series(1, 3000) g;
+          INSERT INTO mv_pgcolumnar SELECT g, -g FROM generate_series(3001, 6000) g;
+          CREATE TABLE mvo (x int);"
+psql_run "VACUUM ANALYZE mv_pgcolumnar;"	# alone: VACUUM refuses a transaction block
+PREP="$IOS SET plan_cache_mode = force_generic_plan; PREPARE q AS SELECT id FROM mv_pgcolumnar WHERE id = 1500;"
+ff="$(q "$PREP EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE q" | grep -c 'Heap Fetches: 0')"
+at="$(q "SELECT ctid FROM mv_pgcolumnar WHERE id = 1500")"
+mv="$(trio "a $PREP EXECUTE q;" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "a EXECUTE q;" \
+	"d SELECT pgcolumnar.recluster('mv_pgcolumnar', 'v');" \
+	"d CREATE TABLE mvat AS SELECT ctid::text AS c FROM mv_pgcolumnar WHERE id = 1500;" \
+	"b SELECT count(*) FROM mvo;" "b DELETE FROM mv_pgcolumnar WHERE id = 1500;" "b COMMIT;" \
+	"a INSERT INTO mvo VALUES (1);" "a COMMIT;")"
+check "a fetch-free index-only read of a row, which an online recluster then moves, and a delete of the row at its new place: SSI refuses one with 40001 (#2733)" \
+	"$ff $(q "SELECT count(*) FROM mvat WHERE c <> '$at'") $mv" "1 1 a:40001:ssi"
 
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so

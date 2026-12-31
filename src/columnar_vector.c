@@ -48,6 +48,7 @@
 #include "access/parallel.h"
 #include "access/relation.h"
 #include "access/table.h"
+#include "storage/predicate.h"
 #include "storage/shm_toc.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_aggregate.h"
@@ -4284,6 +4285,13 @@ pgcolumnar_fill_native_metadata_agg(PgColumnarAggScanState *state, int *ndirty)
 	tupdesc = RelationGetDescr(rel);
 	snap = PgColumnarCatalogSnapshot(estate->es_snapshot);
 	storageId = PgColumnarStorageId(rel);
+
+	/*
+	 * An answer from the metadata is a read of every row, so a serializable one
+	 * locks the relation as a scan does (#2733). Before the catalog is read, as
+	 * heap locks before it reads: a write after this finds the lock.
+	 */
+	PredicateLockRelation(rel, estate->es_snapshot);
 
 	/*
 	 * One storage-wide probe first. When nothing is deleted no group can have

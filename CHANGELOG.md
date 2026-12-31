@@ -2050,6 +2050,16 @@ true until the next version shipped.
 - Single `INSERT ... ON CONFLICT DO UPDATE` statements for the same rows no longer deadlock
   with each other, or with an `UPDATE` of those rows (#2736). Now and then one of them failed
   with `40P01`. No update was lost.
+- At `SERIALIZABLE`, two conflicting transactions can no longer both commit when another
+  transaction changes the same row group in between (#2733). One reads the table and one
+  deletes a row it read. One of them now fails with `40001`, as on heap. It could happen in
+  five cases:
+  - for `count(*)`, `min`, `max` and `sum` answered from the metadata;
+  - for a bitmap heap scan;
+  - for a read after the `DELETE` committed, under an older snapshot;
+  - for a read while the `DELETE` was still running;
+  - for an index-only scan of a row that an online rewrite, such as `pgcolumnar.recluster`,
+    then moved.
 - `INSERT ... ON CONFLICT` no longer fails with `XX001`, "row group has no column chunks",
   when a `compact_rewrite` of the table commits at the same moment (#2718). The table was
   never damaged.

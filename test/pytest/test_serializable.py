@@ -23,12 +23,17 @@ The DELETE arms (#2498) repeat the doctors with deletes: in one row group, with 
 first committing before the second deletes, with a delete vector already present,
 with an UPDATE against a DELETE, in two row groups, and through an index.
 
+The arms of #2733 have a read and a delete that only the catalog connected, beside another
+transaction's delete in the same row group (see `_between`).
+
 The two sessions are two connections. The second write runs in a thread, because
 on columnar it can wait for the first session to commit (see `_skew`).
 """
 import psycopg
 
 AMS = ("pgcolumnar", "heap")
+# off, for a read by a bitmap heap scan
+BITMAP = ("enable_seqscan", "enable_indexscan", "enable_indexonlyscan", "pgcolumnar.enable_custom_scan")
 
 
 def _error(conn, sql, tag):
@@ -315,3 +320,180 @@ def test_serializable_refuses_a_write_skew(pgc_cluster, pgc_conn, expect):
                 f"{both('wardi', idx, *on, rr)}", "||2  ||2 / ||2  ||2",
                 "at REPEATABLE READ both ward transactions commit and two are on call, by a scan and by an index, "
                 "as on heap")
+
+
+def _between(pgc_cluster, conn, schema, stem, read, late, marks, bitmap=False):
+    """Three transactions (#2733), on columnar and then on heap -> '<errors>  <errors>'.
+
+    A reads `read` from the table and puts a row in `{stem}o_{am}`. B reads that
+    second table and deletes id 2 from the first. Neither sees the other's write, so no
+    serial order gives this, and one must fail. In between, D, an ordinary READ
+    COMMITTED transaction, deletes id 3: B's delete then replaces D's version of the
+    group's marks, not the one A read. With `late` A reads after B's commit, under
+    the snapshot it took before. With `marks` the group has marks before A starts.
+    With `bitmap` the table has an index on id, and A reads by a bitmap heap scan.
+    """
+    out = []
+    for am in AMS:
+        t, o = f"{stem}_{am}", f"{stem}o_{am}"
+        conn.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 1000) g")
+        conn.execute(f"CREATE TABLE {o} (x int)")
+        if marks:
+            conn.execute(f"DELETE FROM {t} WHERE id = 500")
+        if bitmap:
+            conn.execute(f"CREATE INDEX {t}_id ON {t} (id)")
+        a = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
+        b = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
+        try:
+            errs = []
+            for c in (a, b):
+                c.execute(f'SET search_path TO "{schema}", public')
+                c.execute("SET lock_timeout = '20s'")
+            for name in BITMAP if bitmap else ():
+                a.execute(f"SET {name} = off")
+            if bitmap:
+                plan = "\n".join(r[0] for r in a.execute("EXPLAIN (COSTS OFF) " + read.replace("%t", t)).fetchall())
+                if "Bitmap Heap Scan" not in plan:
+                    errs.append("A does not read by a bitmap heap scan")
+            for c in (a, b):
+                c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            first = f"SELECT count(*) FROM {o}" if late else read.replace("%t", t)
+            steps = [(a, first, "a"), (b, f"SELECT count(*) FROM {o}", "b"), (conn, f"DELETE FROM {t} WHERE id = 3", "d"),
+                     (b, f"DELETE FROM {t} WHERE id = 2", "b"), (b, "COMMIT", "b")]
+            if late:
+                steps.append((a, read.replace("%t", t), "a"))
+            steps += [(a, f"INSERT INTO {o} VALUES (1)", "a"), (a, "COMMIT", "a")]
+            for c, sql, tag in steps:
+                if not any(e.startswith(tag) for e in errs):
+                    st = _error(c, sql, tag)
+                    if st:
+                        errs.append(st)
+            out.append(" ".join(errs) or "all commit")
+        finally:
+            a.close()
+            b.close()
+    return "  ".join(out)
+
+
+
+def _during(pgc_cluster, conn, schema, stem):
+    """As `_between`, but A reads while B's DELETE still runs (#2733).
+
+    The DELETE has marked id 2 and waits in its RETURNING list for an advisory lock,
+    so its marks are not in the catalog yet. D commits before the DELETE starts, and
+    A's snapshot is older than D's.
+    """
+    import threading
+    import time
+
+    out = []
+    for am in AMS:
+        t, o = f"{stem}_{am}", f"{stem}o_{am}"
+        conn.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 1000) g")
+        conn.execute(f"CREATE TABLE {o} (x int)")
+        a, b, h = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(3))
+        try:
+            errs = []
+
+            def go(c, sql, tag):
+                if not any(e.startswith(tag) for e in errs):
+                    st = _error(c, sql, tag)
+                    if st:
+                        errs.append(st)
+
+            h.execute("SELECT pg_advisory_lock(2733)")
+            for c in (a, b):
+                c.execute(f'SET search_path TO "{schema}", public')
+                c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            for c in (a, b):
+                c.execute(f"SELECT count(*) FROM {o}")
+            conn.execute(f"DELETE FROM {t} WHERE id = 3")
+            w = threading.Thread(target=go, args=(
+                b, f"DELETE FROM {t} WHERE id = 2 RETURNING pg_advisory_xact_lock(2733)", "b"))
+            w.start()
+            waits = 0
+            for _ in range(300):
+                waits = conn.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 2733 "
+                                     "AND NOT granted").fetchone()[0]
+                if waits or not w.is_alive():
+                    break
+                time.sleep(0.1)
+            if not waits:
+                errs.append("the DELETE did not wait")
+            go(a, f"SELECT count(*) FROM {t} WHERE v > 0", "a")
+            h.execute("SELECT pg_advisory_unlock(2733)")
+            w.join(60)
+            go(b, "COMMIT", "b")
+            go(a, f"INSERT INTO {o} VALUES (1)", "a")
+            go(a, "COMMIT", "a")
+            out.append(" ".join(errs) or "all commit")
+        finally:
+            for c in (h, a, b):
+                c.close()
+    return "  ".join(out)
+
+
+
+def _moved(pgc_cluster, conn, schema, stem):
+    """A reads id 1500 by a fetch-free index-only scan, which locks only the page of the
+    row. `recluster` then moves the row, and B deletes it at its new place (#2733).
+
+    A runs a plan it made before, because planning reads the catalog and leaves locks
+    there. Heap has no online rewrite that a reader does not block, so columnar only.
+    -> '<Heap Fetches: 0 seen> <row moved> <errors>'
+    """
+    t, o = f"{stem}_pgcolumnar", f"{stem}o"
+    conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
+    conn.execute(f"INSERT INTO {t} SELECT g, -g FROM generate_series(1, 3000) g")
+    conn.execute(f"INSERT INTO {t} SELECT g, -g FROM generate_series(3001, 6000) g")
+    conn.execute(f"CREATE TABLE {o} (x int)")
+    conn.execute(f"VACUUM ANALYZE {t}")
+    where = f"SELECT ctid::text FROM {t} WHERE id = 1500"
+    a, b = (psycopg.connect(pgc_cluster.dsn(), autocommit=True, prepare_threshold=None) for _ in range(2))
+    try:
+        for c in (a, b):
+            c.execute(f'SET search_path TO "{schema}", public')
+        for name in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            a.execute(f"SET {name} = off")
+        a.execute("SET plan_cache_mode = force_generic_plan")
+        a.execute(f"PREPARE q AS SELECT id FROM {t} WHERE id = 1500")
+        plan = "\n".join(r[0] for r in a.execute(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE q").fetchall())
+        before = _one(conn, where)
+        errs = []
+        for c in (a, b):
+            c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        for c, sql, tag in ((a, "EXECUTE q", "a"), (conn, f"SELECT pgcolumnar.recluster('{t}', 'v')", "d"),
+                            (b, f"SELECT count(*) FROM {o}", "b"), (b, f"DELETE FROM {t} WHERE id = 1500", "b"),
+                            (b, "COMMIT", "b"), (a, f"INSERT INTO {o} VALUES (1)", "a"), (a, "COMMIT", "a")):
+            if tag == "b" and sql.startswith("SELECT"):
+                moved = _one(conn, where) != before
+            if not any(e.startswith(tag) for e in errs):
+                st = _error(c, sql, tag)
+                if st:
+                    errs.append(st)
+        return f"{int('Heap Fetches: 0' in plan)} {int(moved)} {' '.join(errs) or 'all commit'}"
+    finally:
+        a.close()
+        b.close()
+
+
+def test_serializable_sees_a_delete_behind_another(pgc_cluster, pgc_conn, expect):
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    refused = "a:40001:ssi  a:40001:ssi"
+    expect.text(_between(pgc_cluster, pgc_conn, schema, "bc", "SELECT count(*) FROM %t", False, False), refused,
+                "a count(*) answered from the metadata, and a delete of a row it counted, with another transaction's "
+                "delete in the row group in between: SSI refuses one with 40001, as on heap (#2733)")
+    expect.text(_between(pgc_cluster, pgc_conn, schema, "ac", "SELECT count(*) FROM %t WHERE v > 0", True, True), refused,
+                "the same when a scan reads after the delete committed, under an older snapshot, and the row group had "
+                "a delete vector before (#2733)")
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "wc"), refused,
+                "the same when the scan reads while the DELETE still runs, after it marked the row and before it wrote "
+                "the mark to the catalog (#2733)")
+    expect.text(_between(pgc_cluster, pgc_conn, schema, "bm", "SELECT v FROM %t WHERE id = 2", False, True, True), refused,
+                "the same when a bitmap heap scan reads the row before it is deleted (#2733)")
+    expect.text(_moved(pgc_cluster, pgc_conn, schema, "mv"), "1 1 a:40001:ssi",
+                "a fetch-free index-only read of a row, which an online recluster then moves, and a delete of the row at "
+                "its new place: SSI refuses one with 40001 (#2733)")
