@@ -831,6 +831,7 @@ check "15 non-unique index: both same-key rows are kept" \
 # ===========================================================================
 # retired N TABLE DEFINITION KEEP MAINTENANCE INSERT: fills TABLE with the keys 1 to 10,
 # deletes all but KEEP, and runs MAINTENANCE while T2's INSERT of key 7 is paused.
+# HOLD names the hold point, 'marks' by default.
 # Sets RT_SEEN to "<T2 paused before it>,<and after it>,<the first group is gone>".
 retired() {
 	local n="$1" t="$2" def="$3" keep="$4" maint="$5" ins="$6" g
@@ -838,7 +839,7 @@ retired() {
 	ctl_q "INSERT INTO $t SELECT int4range(g, g + 1) FROM generate_series(1,10) g;" >/dev/null
 	ctl_q "DELETE FROM $t WHERE lower(k) <> $keep;" >/dev/null
 	g="SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$t') AND group_number = $(ctl_q "SELECT min(group_number) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$t');");"
-	send s2 "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'marks';"
+	send s2 "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = '${HOLD:-marks}';"
 	send s2 "$ins"
 	send s2 "\\echo <<rt_$n>>"
 	RT_SEEN="$(t2_held)"
@@ -888,6 +889,19 @@ send_wait s2 rm_reset "RESET pgcolumnar.row_lock_count_hold; RESET pgcolumnar.ro
 check "premise: 19 a DELETE puts the group's marks on another page while T2's unique check holds their old index entry" "$RM_SEEN" "yes,yes,yes"
 check "19 ON CONFLICT DO NOTHING keeps its row when a DELETE of another row moves the marks of a deleted row with the same key" \
 	"$(ctl_q "SELECT count(*) FROM s_rm WHERE k = 7;")" "1"
+
+# 20, 21 (#2723): compact_rewrite moves the live row after T2's exclusion check has copied
+# the index page with the row's old entry, and before it looks the row up. The new entry is
+# not in that copy, so the check has to follow the rewrite's map to the row's new place. In
+# 21 the row is deleted there before the check gets to it, so "moved" is not enough.
+HOLD=entry retired 20 s_rf "CONSTRAINT s_rf_x EXCLUDE USING gist (k WITH &&)" 7 "SELECT pgcolumnar.compact_rewrite('s_rf', 0.0, 0);" "INSERT INTO s_rf VALUES (int4range(7,8));"
+check "premise: 20 compact_rewrite moves a live row while T2's exclusion check holds its old index entry" "$RT_SEEN" "yes,yes,yes"
+check "20 an exclusion constraint refuses an overlapping row when compact_rewrite moves the live one before the check looks it up" \
+	"$(out_has s2 'ERROR:  23P01: conflicting key value violates exclusion constraint "s_rf_x"' && echo yes || echo no)|$(ctl_q "SELECT count(*) FROM s_rf WHERE lower(k) = 7;")" "yes|1"
+HOLD=entry retired 21 s_rd "CONSTRAINT s_rd_x EXCLUDE USING gist (k WITH &&)" 7 "SELECT pgcolumnar.compact_rewrite('s_rd', 0.0, 0); DELETE FROM s_rd;" "INSERT INTO s_rd VALUES (int4range(7,8));"
+check "premise: 21 compact_rewrite moves a row that is then deleted while T2's exclusion check holds its old index entry" "$RT_SEEN" "yes,yes,yes"
+check "21 an exclusion constraint accepts a row when the overlapping one was moved by compact_rewrite and then deleted" \
+	"$(out_has s2 'violates exclusion constraint "s_rd_x"' && echo refused || echo no)|$(ctl_q "SELECT count(*) FROM s_rd WHERE lower(k) = 7;")" "no|1"
 
 send s1 "\\q"
 send s2 "\\q"

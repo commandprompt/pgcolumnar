@@ -148,6 +148,7 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"capture", PGCOLUMNAR_COUNT_HOLD_CAPTURE, false},
 	{"marks", PGCOLUMNAR_COUNT_HOLD_MARKS, false},
 	{"markrow", PGCOLUMNAR_COUNT_HOLD_MARKROW, false},
+	{"entry", PGCOLUMNAR_COUNT_HOLD_ENTRY, false},
 	{NULL, 0, false}
 };
 
@@ -2949,6 +2950,22 @@ pgcolumnar_index_fetch_end(struct IndexFetchTableData *scan)
 }
 
 /*
+ * pgcolumnar_moved_to
+ *		Where an online rewrite moved the row, or 0 when none did.
+ */
+static uint64
+pgcolumnar_moved_to(Relation rel, uint64 rowNumber)
+{
+	SnapshotData dirty;
+	PgColumnarRowForwardFate fate;
+
+	InitDirtySnapshot(dirty);
+	if (!PgColumnarRowForwardFind(PgColumnarStorageId(rel), rowNumber, &dirty, &fate))
+		return 0;
+	return fate.rewriteNext;
+}
+
+/*
  * pgcolumnar_index_fetch_tuple
  *		Fetch the columnar row addressed by an index item pointer (spec 6) into
  *		the slot. Returns false when the row is marked deleted in the delete vector
@@ -2969,17 +2986,23 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 						   bool *call_again, bool *all_dead)
 {
 	Relation	rel = scan->rel;
-	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
+	uint64		entryRow = PgColumnarItemPointerToRowNumber(tid);
+	uint64		rowNumber = entryRow;
+	bool		noGroup = false;
 
 	/* columnar rows are 1:1 with item pointers: no chain */
 	*call_again = false;
 	if (all_dead != NULL)
 		*all_dead = false;
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_ENTRY);	/* a test pauses here */
 
 	/* a serializable read locks the relation, as a scan does (#2498) */
 	PredicateLockRelation(rel, snapshot);
 
 	ExecClearTuple(slot);
+
+follow:
 
 	/*
 	 * Honour the dirty-snapshot contract. _bt_check_unique() hands us its own
@@ -3051,7 +3074,9 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	 * transaction's write buffer, and that reader reconstructs whole rows, so it
 	 * is stored eagerly.
 	 */
-	if (PgColumnarRowIsLive(rel, snapshot, rowNumber))
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY ?
+		PgColumnarRowIsLiveDirty(rel, snapshot, rowNumber, &noGroup) :
+		PgColumnarRowIsLive(rel, snapshot, rowNumber))
 	{
 		/*
 		 * Under a dirty snapshot the decode must not settle the row again (#2712).
@@ -3102,12 +3127,32 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	else
 	{
 		/*
+		 * #2723: an online rewrite can move a live row between this entry and
+		 * the read above. The row's new entry may be on a page the caller has
+		 * copied already, so an exclusion check would see neither and let a
+		 * conflicting row in. Follow the rewrite's map and ask the same about
+		 * the row's new place: it can be deleted there by now. The caller's
+		 * snapshot is older than such a rewrite, so the map is still there.
+		 */
+		if (noGroup)
+		{
+			uint64		moved = pgcolumnar_moved_to(rel, rowNumber);
+
+			if (moved != 0)
+			{
+				CHECK_FOR_INTERRUPTS();
+				rowNumber = moved;
+				goto follow;
+			}
+		}
+
+		/*
 		 * Let the index mark the entry, as heap does, once nobody can see the
 		 * row (#2645). Without the mark, every later scan and unique check
 		 * looks the row up again. A standby ignores the marks.
 		 */
 		if (all_dead != NULL && !RecoveryInProgress())
-			*all_dead = PgColumnarRowDeadToAll(rel, rowNumber);
+			*all_dead = PgColumnarRowDeadToAll(rel, entryRow);
 		return false;
 	}
 

@@ -16538,6 +16538,8 @@ unique_conc	unique_conc	1a pre-fix: lock disabled lets both same-key inserts com
 unique_conc	unique_conc	1b post-fix: blocked inserter got a unique_violation	15;16;17;18;19	2026-10-15	the per-key advisory lock never taken
 unique_conc	unique_conc	1b post-fix: exactly one row with key 1	15;16;17;18;19	2026-10-15	the per-key advisory lock never taken
 unique_conc	unique_conc	1b post-fix: same-key second inserter blocks	15;16;17;18;19	2026-10-15	the per-key advisory lock never taken
+unique_conc	unique_conc	20 an exclusion constraint refuses an overlapping row when compact_rewrite moves the live one before the check looks it up	15;16;17;18;19	2026-12-31	columnar_tableam.c: pgcolumnar_index_fetch_tuple does not follow pgcolumnar_moved_to
+unique_conc	unique_conc	21 an exclusion constraint accepts a row when the overlapping one was moved by compact_rewrite and then deleted	15;16;17;18;19	2026-12-31	columnar_tableam.c: pgcolumnar_index_fetch_tuple answers that a moved row is live without asking at its new place
 unique_conc	unique_conc	2a pre-fix: numeric 1.0 and 1.00 both commit with lock off (bug)	15;16;17;18;19	2026-10-15	pgcolumnar.enable_unique_insert_lock ignored, so the lock is taken when it is off
 unique_conc	unique_conc	2b post-fix: exactly one row equal to 1.0	15;16;17;18;19	2026-10-15	the per-key advisory lock never taken
 unique_conc	unique_conc	2b post-fix: numeric 1.00 serializes behind 1.0 (opclass-safe hash)	15;16;17;18;19	2026-10-15	the per-key advisory lock never taken
@@ -16574,6 +16576,8 @@ unique_conc	unique_conc	premise: 16 VACUUM retires the group of a deleted row wh
 unique_conc	unique_conc	premise: 17 compact retires the group of a deleted row while T2's unique check has yet to read its delete marks	15;16;17;18;19	never	-
 unique_conc	unique_conc	premise: 18 compact_rewrite moves a live row while T2's exclusion check has yet to read its delete marks	15;16;17;18;19	never	-
 unique_conc	unique_conc	premise: 19 a DELETE puts the group's marks on another page while T2's unique check holds their old index entry	15;16;17;18;19	never	-
+unique_conc	unique_conc	premise: 20 compact_rewrite moves a live row while T2's exclusion check holds its old index entry	15;16;17;18;19	never	-
+unique_conc	unique_conc	premise: 21 compact_rewrite moves a row that is then deleted while T2's exclusion check holds its old index entry	15;16;17;18;19	never	-
 unique_conc	unique_conc	the bucket count cannot be changed per session	15;16;17;18;19	never	-
 unique_conc	unique_conc	the cluster runs the bucket count the suite needs	15;16;17;18;19	never	-
 unique_lock_table	unique_lock_table	CREATE UNIQUE INDEX CONCURRENTLY validating a key that an inserter past its budget holds mid-statement waits on its index lock, then fails with 23505	15;16;17;18;19	2026-12-05	(#2376 head 895cc0d3, before #2377) columnar_unique.c: no per-transaction budget, the buckets bounded per index (the #2377 defect);columnar_unique.c: PgColumnarWaitUniqueKey skips the index-lock wait;columnar_unique.c: past the budget, no index lock taken;columnar_unique.c: the budget test < changed to <=;columnar_unique.c: the per-transaction budget dropped, never past it
