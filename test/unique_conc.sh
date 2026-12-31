@@ -822,6 +822,73 @@ send_wait s1 "s1_com_15" "COMMIT;"
 check "15 non-unique index: both same-key rows are kept" \
 	"$(ctl_q "SELECT count(*) FROM s_nu WHERE k = 1;")" "2"
 
+# ===========================================================================
+# Scenarios 16-18 (#2721): the check reads a row's group and then its delete marks,
+# each as committed at that moment. VACUUM or compact can retire the group between
+# the two, and its marks go with it. pgcolumnar.row_lock_count_hold = 'marks' pauses
+# T2 there. A row a rewrite moved is still live, and its new index entry may be on a
+# page the check has passed, so 18 pins that one too.
+# ===========================================================================
+# retired N TABLE DEFINITION KEEP MAINTENANCE INSERT: fills TABLE with the keys 1 to 10,
+# deletes all but KEEP, and runs MAINTENANCE while T2's INSERT of key 7 is paused.
+# Sets RT_SEEN to "<T2 paused before it>,<and after it>,<the first group is gone>".
+retired() {
+	local n="$1" t="$2" def="$3" keep="$4" maint="$5" ins="$6" g
+	ctl_q "CREATE TABLE $t (k int4range, $def) USING pgcolumnar;" >/dev/null
+	ctl_q "INSERT INTO $t SELECT int4range(g, g + 1) FROM generate_series(1,10) g;" >/dev/null
+	ctl_q "DELETE FROM $t WHERE lower(k) <> $keep;" >/dev/null
+	g="SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$t') AND group_number = $(ctl_q "SELECT min(group_number) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$t');");"
+	send s2 "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'marks';"
+	send s2 "$ins"
+	send s2 "\\echo <<rt_$n>>"
+	RT_SEEN="$(t2_held)"
+	ctl_q "$maint" >/dev/null
+	RT_SEEN="$RT_SEEN,$(t2_held),$([ "$(ctl_q "$g")" = 0 ] && echo yes || echo no)"
+	wait_sentinel s2 "rt_$n"
+	send_wait s2 "rt_reset_$n" "RESET pgcolumnar.row_lock_count_hold; RESET pgcolumnar.row_lock_hold_ms;"
+}
+# t2_held -> yes once T2 waits at the hold point, or no when it does not within 2 s
+t2_held() {
+	local i
+	for i in $(seq 40); do
+		[ "$(ctl_q "SELECT count(*) FROM pg_stat_activity WHERE application_name='cc_s2' AND state = 'active' AND wait_event = 'Extension';")" = 1 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo no
+}
+retired 16 s_rv "CONSTRAINT s_rv_u UNIQUE (k)" 0 "VACUUM s_rv;" "INSERT INTO s_rv VALUES (int4range(7,8)) ON CONFLICT DO NOTHING;"
+check "premise: 16 VACUUM retires the group of a deleted row while T2's unique check has yet to read its delete marks" "$RT_SEEN" "yes,yes,yes"
+check "16 ON CONFLICT DO NOTHING keeps its row when VACUUM retires the group of a deleted row with the same key" \
+	"$(ctl_q "SELECT count(*) FROM s_rv WHERE lower(k) = 7;")" "1"
+retired 17 s_rc "CONSTRAINT s_rc_u UNIQUE (k)" 0 "SELECT pgcolumnar.compact('s_rc');" "INSERT INTO s_rc VALUES (int4range(7,8));"
+check "premise: 17 compact retires the group of a deleted row while T2's unique check has yet to read its delete marks" "$RT_SEEN" "yes,yes,yes"
+check "17 an INSERT gets no false unique_violation when compact retires the group of a deleted row with the same key" \
+	"$(violated s2 s_rc_u)|$(ctl_q "SELECT count(*) FROM s_rc WHERE lower(k) = 7;")" "no|1"
+retired 18 s_rx "CONSTRAINT s_rx_x EXCLUDE USING gist (k WITH &&)" 7 "SELECT pgcolumnar.compact_rewrite('s_rx', 0.0, 0);" "INSERT INTO s_rx VALUES (int4range(7,8));"
+check "premise: 18 compact_rewrite moves a live row while T2's exclusion check has yet to read its delete marks" "$RT_SEEN" "yes,yes,yes"
+check "18 an exclusion constraint still refuses an overlapping row when compact_rewrite moves the live one" \
+	"$(out_has s2 'ERROR:  23P01: conflicting key value violates exclusion constraint "s_rx_x"' && echo yes || echo no)|$(ctl_q "SELECT count(*) FROM s_rx WHERE lower(k) = 7;")" "yes|1"
+
+# 19: the group stays, and ordinary DELETEs of other rows replace its marks row until a new
+# version is on another page, with an index entry of its own. T2 is paused at 'markrow',
+# with the old entry in hand: it finds a dead version there and nothing else.
+ctl_q "CREATE TABLE s_rm (k int, CONSTRAINT s_rm_u UNIQUE (k)) USING pgcolumnar;" >/dev/null
+ctl_q "INSERT INTO s_rm SELECT generate_series(1,1000);" >/dev/null
+ctl_q "DELETE FROM s_rm WHERE k = 7;" >/dev/null
+RM_PAGE="SELECT split_part(ctid::text, ',', 1) FROM pgcolumnar.delete_vector WHERE storage_id = pgcolumnar.get_storage_id('s_rm')"
+rm_before="$(ctl_q "$RM_PAGE;")"
+send s2 "SET pgcolumnar.row_lock_hold_ms = 5000; SET pgcolumnar.row_lock_count_hold = 'markrow';"
+send s2 "INSERT INTO s_rm VALUES (7) ON CONFLICT DO NOTHING;"
+send s2 "\\echo <<rm_ins>>"
+RM_SEEN="$(t2_held)"
+ctl_q "DO 'DECLARE p text; BEGIN $(sed "s/'/''/g" <<<"$RM_PAGE") INTO p; FOR i IN 101..900 LOOP DELETE FROM s_rm WHERE k = i; COMMIT; EXIT WHEN ($(sed "s/'/''/g" <<<"$RM_PAGE")) <> p; END LOOP; END';" >/dev/null
+RM_SEEN="$RM_SEEN,$(t2_held),$([ -n "$rm_before" ] && [ "$(ctl_q "$RM_PAGE;")" != "$rm_before" ] && echo yes || echo no)"
+wait_sentinel s2 rm_ins
+send_wait s2 rm_reset "RESET pgcolumnar.row_lock_count_hold; RESET pgcolumnar.row_lock_hold_ms;"
+check "premise: 19 a DELETE puts the group's marks on another page while T2's unique check holds their old index entry" "$RM_SEEN" "yes,yes,yes"
+check "19 ON CONFLICT DO NOTHING keeps its row when a DELETE of another row moves the marks of a deleted row with the same key" \
+	"$(ctl_q "SELECT count(*) FROM s_rm WHERE k = 7;")" "1"
+
 send s1 "\\q"
 send s2 "\\q"
 send sh "\\q"

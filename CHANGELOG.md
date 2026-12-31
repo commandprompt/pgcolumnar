@@ -2050,6 +2050,10 @@ true until the next version shipped.
 - `INSERT ... ON CONFLICT` no longer fails with `XX001`, "row group has no column chunks",
   when a `compact_rewrite` of the table commits at the same moment (#2718). The table was
   never damaged.
+- An `INSERT` beside `VACUUM`, `pgcolumnar.compact` or a `DELETE` of other rows no longer
+  takes a deleted row for a live one with the same key (#2721). `INSERT ... ON CONFLICT DO NOTHING` could skip the new
+  row with no error, and a plain `INSERT` could fail with a false `23505`, or `23P01` for an
+  exclusion constraint. The other command had to commit at one short moment of the check.
 - An `UPDATE` no longer fails after a table was emptied and filled again in one
   transaction (#2714). After a second `TRUNCATE` it could fail with `XX001`, "fixed-length
   value runs past the value stream end", or with `XX000`, "failed to fetch tuple being

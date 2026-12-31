@@ -146,6 +146,8 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"premark", PGCOLUMNAR_COUNT_HOLD_PREMARK, false},
 	{"pretag", PGCOLUMNAR_COUNT_HOLD_PRETAG, false},
 	{"capture", PGCOLUMNAR_COUNT_HOLD_CAPTURE, false},
+	{"marks", PGCOLUMNAR_COUNT_HOLD_MARKS, false},
+	{"markrow", PGCOLUMNAR_COUNT_HOLD_MARKROW, false},
 	{NULL, 0, false}
 };
 

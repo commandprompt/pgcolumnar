@@ -3418,4 +3418,5 @@ guard_tests 982
 # #2713 review, OffgridwithJD, restated onto 29b2e0f2: 12054 + 1 (test_scan_self_visibility.py: a count from metadata looks at every command that wrote into the group) = 12055.
 # restated by jdatcmd onto 1e7d2e4c: 12055 + 4 (this branch's tests) = 12059.
 # #2717, OffgridwithJD, restated onto d61542d1: 12059 + 4 (test_bitmap_scan.py: blocks without rows, their two answers, and a cursor inside an INSERT) = 12063.
-cluster_tests 12063
+# #2721, OffgridwithJD: 12063 + 4 (test_unique_conc.py: VACUUM, compact, compact_rewrite and DELETE beside a check) = 12067.
+cluster_tests 12067

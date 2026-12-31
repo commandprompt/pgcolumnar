@@ -2218,6 +2218,50 @@ dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
 }
 
 /*
+ * dv_getnext
+ *		systable_getnext, except that a test can pause it between an index entry
+ *		and the row the entry leads to (#2721), as index_getnext_slot reads them.
+ */
+static HeapTuple
+dv_getnext(SysScanDesc scan)
+{
+	IndexScanDesc iscan = scan->iscan;
+
+	if (pgcolumnar_row_lock_count_hold != PGCOLUMNAR_COUNT_HOLD_MARKROW || iscan == NULL)
+		return systable_getnext(scan);
+	for (;;)
+	{
+		bool		shouldFree;
+
+		if (!iscan->xs_heap_continue)
+		{
+			if (index_getnext_tid(iscan, ForwardScanDirection) == NULL)
+				return NULL;
+			PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_MARKROW);
+		}
+		if (index_fetch_heap(iscan, scan->slot))
+			return ExecFetchSlotHeapTuple(scan->slot, false, &shouldFree);
+	}
+}
+
+/*
+ * dv_any_committed
+ *		Has the group a delete_vector row that is committed now? One MVCC
+ *		snapshot sees one version of the row, wherever an update has put it.
+ */
+static bool
+dv_any_committed(Relation rel, Oid dvIdx, ScanKeyData *key)
+{
+	Snapshot	now = RegisterSnapshot(GetLatestSnapshot());
+	SysScanDesc scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), now, 2, key);
+	bool		found = HeapTupleIsValid(systable_getnext(scan));
+
+	systable_endscan(scan);
+	UnregisterSnapshot(now);
+	return found;
+}
+
+/*
  * PgColumnarReadDeleteVectorList
  *		Read all delete_vector rows for a stripe (spec 7.5). Returns a list of
  *		DeleteVectorMetadata* allocated in the current memory context.
@@ -2225,6 +2269,22 @@ dv_read_own_writer(Relation rel, Oid dvIdx, ScanKey key, Snapshot snapshot,
 List *
 PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId, Snapshot snapshot)
 {
+	return PgColumnarReadDeleteVectorListEx(storageId, stripeId, snapshot, NULL);
+}
+
+/*
+ * PgColumnarReadDeleteVectorListEx
+ *		The same. *sawEntry tells whether the index had an entry for the group,
+ *		even one whose row the snapshot does not see. Only a caller whose
+ *		statement holds a snapshot may ask: a version replaced or deleted since
+ *		then keeps its entry, so no entry means that the group had no marks when
+ *		the index was read (jdatcmd, #2721). Where that cannot be told, it is true.
+ */
+List *
+PgColumnarReadDeleteVectorListEx(uint64 storageId, uint64 stripeId, Snapshot snapshot,
+								 bool *sawEntry)
+{
+	bool		entry = true;
 	Relation	rel = open_columnar_table("delete_vector", AccessShareLock);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	ScanKeyData key[2];
@@ -2269,8 +2329,11 @@ PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId, Snapshot snaps
 		}
 	}
 
+reread:
 	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	if (scan->iscan != NULL)
+		ItemPointerSetInvalid(&scan->iscan->xs_heaptid);	/* not set by core */
+	while (HeapTupleIsValid(tuple = dv_getnext(scan)))
 	{
 		DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
 
@@ -2282,7 +2345,33 @@ PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId, Snapshot snaps
 			rm->dirtyXmin = snapshot->xmin;
 		result = lappend(result, rm);
 	}
+	if (sawEntry != NULL)
+	{
+		entry = scan->iscan == NULL || ItemPointerIsValid(&scan->iscan->xs_heaptid);
+#if PG_VERSION_NUM < 170000
+		/* a vacuum may then remove what an old snapshot needs */
+		if (OldSnapshotThresholdActive())
+			entry = true;
+#endif
+		*sawEntry = entry;
+	}
 	systable_endscan(scan);
+
+	/*
+	 * #2721: a version that a dirty snapshot returned was the current one when it
+	 * was read. That it returned none proves nothing: another writer's commit can
+	 * replace the row after its index entry was read, and the new version has an
+	 * entry of its own that this scan did not see. So ask again, with a snapshot
+	 * that cannot miss it. Without any entry there was nothing to replace, and
+	 * most groups have no marks: they pay for no second read.
+	 */
+	if (result == NIL && entry && snapshot != NULL &&
+		snapshot->snapshot_type == SNAPSHOT_DIRTY &&
+		dv_any_committed(rel, dvIdx, key))
+	{
+		CHECK_FOR_INTERRUPTS();
+		goto reread;
+	}
 	table_close(rel, AccessShareLock);
 
 	return result;
@@ -5795,7 +5884,37 @@ row_group_from_tuple(HeapTuple tuple, TupleDesc tupdesc, uint64 storageId)
 	rg->firstRowNumber = (uint64) DatumGetInt64(
 		heap_getattr(tuple, Anum_row_group_first_row_number, tupdesc, &isnull));
 	rg->own = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data));
+	rg->tid = tuple->t_self;
 	return rg;
+}
+
+/*
+ * PgColumnarRowGroupStillThere
+ *		Is the catalog row that rg was read from still there? Under a dirty
+ *		snapshot two reads can fall on either side of another session's commit
+ *		(#2721), so a caller that read the group and then its delete marks asks
+ *		this last. It fetches by address, with no index scan. The address still
+ *		holds the same row: the caller's statement has held a snapshot since it
+ *		read rg, so no vacuum can have removed that version.
+ */
+bool
+PgColumnarRowGroupStillThere(const NativeRowGroupMetadata *rg)
+{
+	SnapshotData dirty;
+	Relation	rel = open_columnar_table("row_group", AccessShareLock);
+	HeapTupleData tup;
+	Buffer		buf;
+	bool		found = false;
+
+	InitDirtySnapshot(dirty);
+	tup.t_self = rg->tid;
+	if (heap_fetch(rel, &dirty, &tup, &buf, false))
+	{
+		found = true;
+		ReleaseBuffer(buf);
+	}
+	table_close(rel, AccessShareLock);
+	return found;
 }
 
 /* -------------------------------------------------------------------------
