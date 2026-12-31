@@ -47,6 +47,14 @@ PROJECTIONS = [
 ]
 
 
+def _minor_faults(stats):
+    """-> the minor faults of the last line. PostgreSQL prints "major/minor [major/minor]
+    page faults", with the backend's totals in the brackets. One major fault, as when a
+    library loads on a busy machine, must not hide a line (#2701)."""
+    found = re.findall(r"\d+/(\d+) \[\d+/\d+\] page faults", stats)
+    return int(found[-1]) if found else query_error("no page-fault line in the executor stats")
+
+
 class _Db:
     def __init__(self, dsn):
         self.dsn = dsn
@@ -100,8 +108,7 @@ class _Db:
                     conn.execute(sql).fetchall()
         except psycopg.Error as exc:
             return query_error(str(exc).splitlines()[0])
-        found = re.findall(r"0/(\d+) \[0/\d+\] page faults", "\n".join(notes))
-        return int(found[-1]) if found else query_error("no page-fault line in the executor stats")
+        return _minor_faults("\n".join(notes))
 
     def dq_pair(self, proj):
         a = self.q(f"SELECT md5(string_agg(x, ',' ORDER BY x)) FROM (SELECT ({proj})::text x FROM rbd) z")
@@ -187,6 +194,13 @@ def test_the_one_group_arm_reads_one_group(rb, expect):
 
 def test_the_all_groups_arm_reads_every_group(rb, expect):
     expect.num(rb["g all"], rb["ngroups"], "premise: the all-groups arm really reads every row group")
+
+
+def test_a_major_fault_does_not_hide_the_minor_ones(expect):
+    lines = "".join(f"!\t{c} page faults/reclaims, 0 [0] swaps\n"
+                    for c in ("0/1065 [0/1659]", "0/1238 [1/2898]", "12/1246 [13/4144]"))
+    expect.text(str(_minor_faults(lines)), "1246",
+                "the minor faults of the last run are read when the backend has had a major fault")
 
 
 def test_the_instrument_reports_faults(rb, expect):

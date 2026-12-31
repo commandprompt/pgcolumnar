@@ -18,7 +18,7 @@
 #     after:    4,838 minor faults per query     85.8 ms
 #
 # THE INSTRUMENT. PostgreSQL reports its own minor faults: log_executor_stats
-# prints "0/N [0/M] page faults/reclaims" per statement, and with
+# prints "major/N [major/M] page faults/reclaims" per statement, and with
 # client_min_messages = log it reaches the client. That measures the WORK the
 # fix is supposed to remove, rather than the intent of the code that removes it.
 #
@@ -59,12 +59,16 @@ check "premise: the fixture has several row groups, or reuse cannot matter" \
 # first execution of a query in a fresh backend faults in a great deal that has
 # nothing to do with this buffer (catalogs, the plan, the extension), so every
 # arm runs the same statement three times and reads the third.
+# minor_faults < executor stats -> the minor faults of the last line. PostgreSQL prints
+# "major/minor [major/minor] page faults", with the backend's totals in the brackets.
+# One major fault, as when a library loads on a busy machine, must not hide a line (#2701).
+minor_faults() {
+	grep -oE '[0-9]+/[0-9]+ \[[0-9]+/[0-9]+\] page faults' | tail -1 | cut -d' ' -f1 | cut -d/ -f2
+}
 faults() {
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -q \
 		-c "SET client_min_messages=log;" -c "SET log_executor_stats=on;" -c "$OFF;" \
-		-c "$1" -c "$1" -c "$1" 2>&1 \
-	| grep -oE '0/[0-9]+ \[0/[0-9]+\] page faults' | tail -1 \
-	| grep -oE '^0/[0-9]+' | cut -d/ -f2
+		-c "$1" -c "$1" -c "$1" 2>&1 | minor_faults
 }
 groups_read() {
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At -q \
@@ -85,13 +89,15 @@ F_ONE="$(faults "$ONE")"
 F_ALL="$(faults "$ALL")"
 echo "-- minor faults per query: one group $F_ONE, all $NGROUPS groups $F_ALL"
 
+check_text "the minor faults of the last run are read when the backend has had a major fault" \
+	"$(printf '!\t%s page faults/reclaims, 0 [0] swaps\n' '0/1065 [0/1659]' '0/1238 [1/2898]' '12/1246 [13/4144]' | minor_faults)" "1246"
 check "premise: the instrument reports a nonzero fault count at all" \
 	"$([ "${F_ONE:-0}" -gt 0 ] && [ "${F_ALL:-0}" -gt 0 ] && echo yes || echo no)" "yes"
 
 # THE ARM. Reading N groups instead of 1 must not cost N times the faults,
 # because the buffer that dominates them is allocated once. Without reuse this
 # ratio is close to the group count.
-RATIO="$(awk -v a="$F_ALL" -v b="$F_ONE" 'BEGIN{ printf "%.2f", (b>0)? a/b : 999 }')"
+RATIO="$(awk -v a="$F_ALL" -v b="$F_ONE" 'BEGIN{ printf "%.2f", (a>0 && b>0)? a/b : 999 }')"
 echo "-- faults(all)/faults(one) = $RATIO with $NGROUPS groups"
 check "reading every group does not cost per-group faults (ratio well under the group count)" \
 	"$(awk -v r="$RATIO" -v n="$NGROUPS" 'BEGIN{ print (r < 1 + (n-1)*0.5) ? "reused" : "per-group (ratio " r " over " n " groups)" }')" \
