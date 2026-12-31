@@ -16527,6 +16527,10 @@ unique_conc	unique_conc	14 partial exclusion constraint: the inactive overlappin
 unique_conc	unique_conc	14 partial exclusion constraint: the inside overlapping row got an exclusion_violation	15;16;17;18;19	2026-11-28	M5 a partial coarse index never locked
 unique_conc	unique_conc	15 non-unique index: a same-key inserter does not wait	15;16;17;18;19	2026-11-28	M1 key-lock filter admits every valid ready index, non-unique too
 unique_conc	unique_conc	15 non-unique index: both same-key rows are kept	15;16;17;18;19	2026-11-28	M1 key-lock filter admits every valid ready index, non-unique too
+unique_conc	unique_conc	16 ON CONFLICT DO NOTHING keeps its row when VACUUM retires the group of a deleted row with the same key	15;16;17;18;19	2026-12-31	columnar_reader.c: pgcolumnar_fetch_row does not ask PgColumnarRowGroupStillThere
+unique_conc	unique_conc	17 an INSERT gets no false unique_violation when compact retires the group of a deleted row with the same key	15;16;17;18;19	2026-12-31	columnar_reader.c: pgcolumnar_fetch_row does not ask PgColumnarRowGroupStillThere
+unique_conc	unique_conc	18 an exclusion constraint still refuses an overlapping row when compact_rewrite moves the live one	15;16;17;18;19	2026-12-31	columnar_reader.c: pgcolumnar_fetch_row calls every row of a group that is gone deleted, without the rewrite's map
+unique_conc	unique_conc	19 ON CONFLICT DO NOTHING keeps its row when a DELETE of another row moves the marks of a deleted row with the same key	15;16;17;18;19	2026-12-31	columnar_metadata.c: PgColumnarReadDeleteVectorList does not ask dv_any_committed
 unique_conc	unique_conc	1a pre-fix: lock disabled lets both same-key inserts commit (bug)	15;16;17;18;19	2026-10-15	pgcolumnar.enable_unique_insert_lock ignored, so the lock is taken when it is off
 unique_conc	unique_conc	1b post-fix: blocked inserter got a unique_violation	15;16;17;18;19	2026-10-15	the per-key advisory lock never taken
 unique_conc	unique_conc	1b post-fix: exactly one row with key 1	15;16;17;18;19	2026-10-15	the per-key advisory lock never taken
@@ -16563,6 +16567,10 @@ unique_conc	unique_conc	9 exclusion constraint: an overlapping inserter blocks	1
 unique_conc	unique_conc	9 exclusion constraint: exactly one row overlaps [5,15)	15;16;17;18;19	2026-11-24	-
 unique_conc	unique_conc	9 exclusion constraint: the NULL range and T1's row are both kept	15;16;17;18;19	2026-11-28	M3 a NULL key locked on a coarse index
 unique_conc	unique_conc	9 exclusion constraint: the overlapping inserter got an exclusion_violation	15;16;17;18;19	2026-11-24	-
+unique_conc	unique_conc	premise: 16 VACUUM retires the group of a deleted row while T2's unique check has yet to read its delete marks	15;16;17;18;19	never	-
+unique_conc	unique_conc	premise: 17 compact retires the group of a deleted row while T2's unique check has yet to read its delete marks	15;16;17;18;19	never	-
+unique_conc	unique_conc	premise: 18 compact_rewrite moves a live row while T2's exclusion check has yet to read its delete marks	15;16;17;18;19	never	-
+unique_conc	unique_conc	premise: 19 a DELETE puts the group's marks on another page while T2's unique check holds their old index entry	15;16;17;18;19	never	-
 unique_conc	unique_conc	the bucket count cannot be changed per session	15;16;17;18;19	never	-
 unique_conc	unique_conc	the cluster runs the bucket count the suite needs	15;16;17;18;19	never	-
 unique_lock_table	unique_lock_table	CREATE UNIQUE INDEX CONCURRENTLY validating a key that an inserter past its budget holds mid-statement waits on its index lock, then fails with 23505	15;16;17;18;19	2026-12-05	(#2376 head 895cc0d3, before #2377) columnar_unique.c: no per-transaction budget, the buckets bounded per index (the #2377 defect);columnar_unique.c: PgColumnarWaitUniqueKey skips the index-lock wait;columnar_unique.c: past the budget, no index lock taken;columnar_unique.c: the budget test < changed to <=;columnar_unique.c: the per-transaction budget dropped, never past it

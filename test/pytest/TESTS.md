@@ -8305,6 +8305,10 @@ The shapes: one key, with the lock off in T2 as the control that shows the bug; 
 | `test_an_aborted_first_inserter` | T2 waits behind T1's flushed, uncommitted row; T1 rolls back and T2's insert succeeds |
 | `test_a_partial_exclusion_constraint` | `EXCLUDE USING gist (r WITH &&) WHERE (active)`: an overlapping row inside the predicate waits and gets 23P01; one outside it returns at once and both rows are kept (#2192) |
 | `test_a_non_unique_index` | a table whose only index on k is not unique: a same-key T2 returns at once and both rows are kept (#2192) |
+| `test_a_vacuum_retires_a_deleted_rows_group` | `VACUUM` retires a deleted row's group while T2's check is between the group and its delete marks: `ON CONFLICT DO NOTHING` still inserts T2's row (#2721) |
+| `test_a_compact_retires_a_deleted_rows_group` | the same beside `compact`: a plain `INSERT` gets no false 23505 (#2721) |
+| `test_a_rewrite_moves_the_conflicting_row` | the same beside `compact_rewrite`, which moves a live row: the exclusion constraint still refuses T2's row with 23P01 (#2721) |
+| `test_a_delete_moves_the_marks_of_a_deleted_row` | `DELETE`s of other rows put the group's marks on another page while T2 holds their old index entry: `ON CONFLICT DO NOTHING` still inserts T2's row (#2721) |
 
 ## 135. test_update_conc.py: two writers of one row serialize
 

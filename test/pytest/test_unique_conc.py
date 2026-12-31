@@ -520,3 +520,92 @@ def test_a_non_unique_index(race, expect):
                 "15 non-unique index: a same-key inserter does not wait")
     expect.num(race.one("SELECT count(*) FROM s_nu WHERE k = 1"), 2,
                "15 non-unique index: both same-key rows are kept")
+
+
+def _held(race):
+    """yes once T2 waits at the hold point, or no when it does not within 2 s."""
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if race.one("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'cc_s2' "
+                    "AND state = 'active' AND wait_event = 'Extension'") == 1:
+            return "yes"
+        time.sleep(0.05)
+    return "no"
+
+
+def _retired(race, t, definition, keep, maint, insert):
+    """Fill t with the keys 1 to 10, delete all but keep, and run maint while T2's insert of
+    key 7 is paused between a row's group and its delete marks.
+    -> ("<paused before>,<and after>,<the first group is gone>", T2's error or None)"""
+    race.watch.execute(f"CREATE TABLE {t} (k int4range, {definition}) USING pgcolumnar")
+    race.watch.execute(f"INSERT INTO {t} SELECT int4range(g, g + 1) FROM generate_series(1,10) g")
+    race.watch.execute(f"DELETE FROM {t} WHERE lower(k) <> {keep}")
+    groups = f"FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('{t}')"
+    first = race.one(f"SELECT min(group_number) {groups}")
+    race.run(race.s2, "SET pgcolumnar.row_lock_hold_ms = 3000")
+    race.run(race.s2, "SET pgcolumnar.row_lock_count_hold = 'marks'")
+    race.s2.start(insert)
+    seen = _held(race)
+    race.watch.execute(maint)
+    gone = "yes" if race.one(f"SELECT count(*) {groups} AND group_number = {first}") == 0 else "no"
+    seen = f"{seen},{_held(race)},{gone}"
+    return seen, race.finish(race.s2)
+
+
+def test_a_vacuum_retires_a_deleted_rows_group(race, expect):
+    """#2721: the unique check reads a row's group and then its delete marks, each as
+    committed at that moment. VACUUM retired the group between the two, its marks went
+    with it, and the deleted row looked live: ON CONFLICT DO NOTHING lost the new row."""
+    seen, _ = _retired(race, "s_rv", "CONSTRAINT s_rv_u UNIQUE (k)", 0, "VACUUM s_rv",
+                       "INSERT INTO s_rv VALUES (int4range(7,8)) ON CONFLICT DO NOTHING")
+    expect.text(seen, "yes,yes,yes",
+                "premise: 16 VACUUM retires the group of a deleted row while T2's unique check has yet to read its delete marks")
+    expect.num(race.one("SELECT count(*) FROM s_rv WHERE lower(k) = 7"), 1,
+               "16 ON CONFLICT DO NOTHING keeps its row when VACUUM retires the group of a deleted row with the same key")
+
+
+def test_a_compact_retires_a_deleted_rows_group(race, expect):
+    """#2721: the same beside compact. A plain INSERT failed with a false 23505."""
+    seen, err = _retired(race, "s_rc", "CONSTRAINT s_rc_u UNIQUE (k)", 0, "SELECT pgcolumnar.compact('s_rc')",
+                         "INSERT INTO s_rc VALUES (int4range(7,8))")
+    expect.text(seen, "yes,yes,yes",
+                "premise: 17 compact retires the group of a deleted row while T2's unique check has yet to read its delete marks")
+    expect.text(f"{err.sqlstate if err else 'no'}|{race.one('SELECT count(*) FROM s_rc WHERE lower(k) = 7')}", "no|1",
+                "17 an INSERT gets no false unique_violation when compact retires the group of a deleted row with the same key")
+
+
+def test_a_rewrite_moves_the_conflicting_row(race, expect):
+    """#2721: a row that compact_rewrite moved is not deleted. Its new index entry may be on
+    a page the check has passed, so to call the old one gone would let both rows in."""
+    seen, err = _retired(race, "s_rx", "CONSTRAINT s_rx_x EXCLUDE USING gist (k WITH &&)", 7,
+                         "SELECT pgcolumnar.compact_rewrite('s_rx', 0.0, 0)", "INSERT INTO s_rx VALUES (int4range(7,8))")
+    expect.text(seen, "yes,yes,yes",
+                "premise: 18 compact_rewrite moves a live row while T2's exclusion check has yet to read its delete marks")
+    expect.text(f"{_refused(err, '23P01', 's_rx_x')}|{race.one('SELECT count(*) FROM s_rx WHERE lower(k) = 7')}", "yes|1",
+                "18 an exclusion constraint still refuses an overlapping row when compact_rewrite moves the live one")
+
+
+def test_a_delete_moves_the_marks_of_a_deleted_row(race, expect):
+    """#2721: the group stays, and ordinary DELETEs of other rows replace its marks row until a
+    new version is on another page, with an index entry of its own. T2 is paused with the old
+    entry in hand: it finds a dead version there and nothing else, so the deleted row looked live."""
+    race.watch.execute("CREATE TABLE s_rm (k int, CONSTRAINT s_rm_u UNIQUE (k)) USING pgcolumnar")
+    race.watch.execute("INSERT INTO s_rm SELECT generate_series(1,1000)")
+    race.watch.execute("DELETE FROM s_rm WHERE k = 7")
+    page = ("SELECT split_part(ctid::text, ',', 1) FROM pgcolumnar.delete_vector "
+            "WHERE storage_id = pgcolumnar.get_storage_id('s_rm')")
+    before = race.one(page)
+    race.run(race.s2, "SET pgcolumnar.row_lock_hold_ms = 5000")
+    race.run(race.s2, "SET pgcolumnar.row_lock_count_hold = 'markrow'")
+    race.s2.start("INSERT INTO s_rm VALUES (7) ON CONFLICT DO NOTHING")
+    seen = _held(race)
+    for k in range(101, 901):
+        race.watch.execute(f"DELETE FROM s_rm WHERE k = {k}")
+        if race.one(page) != before:
+            break
+    seen = f"{seen},{_held(race)},{'yes' if race.one(page) != before else 'no'}"
+    race.finish(race.s2)
+    expect.text(seen, "yes,yes,yes",
+                "premise: 19 a DELETE puts the group's marks on another page while T2's unique check holds their old index entry")
+    expect.num(race.one("SELECT count(*) FROM s_rm WHERE k = 7"), 1,
+               "19 ON CONFLICT DO NOTHING keeps its row when a DELETE of another row moves the marks of a deleted row with the same key")

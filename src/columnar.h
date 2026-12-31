@@ -421,6 +421,8 @@ typedef struct NativeRowGroupMetadata
 	TransactionId dirtyXmin;
 	TransactionId dirtyXmax;
 
+	ItemPointerData tid;		/* where the catalog row is, to ask for it again */
+
 	/*
 	 * This transaction wrote the group, so no other one can see it before the
 	 * commit (#2694). A row_group row is inserted and deleted, never updated.
@@ -774,6 +776,7 @@ extern List *PgColumnarReadOneRowGroup(uint64 storageId, uint64 groupNumber,
  * before it reads the storage's whole list instead (#2599).
  */
 #define PGCOLUMNAR_FIND_GROUPS_MAX 8
+extern bool PgColumnarRowGroupStillThere(const NativeRowGroupMetadata *rg);
 extern NativeRowGroupMetadata *PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber,
 													  Snapshot snapshot);
 extern TransactionId PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber);
@@ -941,6 +944,8 @@ extern Snapshot PgColumnarCatalogSnapshot(Snapshot base);
 extern void PgColumnarDvOwnForget(void);
 extern List *PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId,
 									 Snapshot snapshot);
+extern List *PgColumnarReadDeleteVectorListEx(uint64 storageId, uint64 stripeId,
+											  Snapshot snapshot, bool *sawEntry);
 extern void PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm);
 extern uint8 PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
 										   uint64 bitIndex, Snapshot snapshot);
@@ -1522,6 +1527,8 @@ extern void PgColumnarRowLockHold(void);
 #define PGCOLUMNAR_COUNT_HOLD_PREMARK	10	/* a writer, after its check, before its mark's pin (#2543) */
 #define PGCOLUMNAR_COUNT_HOLD_PRETAG	12	/* a locker, before it takes the row's tag (#2520) */
 #define PGCOLUMNAR_COUNT_HOLD_CAPTURE	13	/* a non-key UPDATE, reading the old row's tag holders (#2545) */
+#define PGCOLUMNAR_COUNT_HOLD_MARKS		15	/* a dirty read, between a row's group and its delete marks (#2721) */
+#define PGCOLUMNAR_COUNT_HOLD_MARKROW	16	/* a dirty read, between a marks row's index entry and the row (#2721) */
 extern int	pgcolumnar_row_lock_count_hold;
 extern void PgColumnarRowCountHold(int point);
 extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,

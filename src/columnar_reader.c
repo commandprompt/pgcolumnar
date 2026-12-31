@@ -6322,11 +6322,14 @@ static bool pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
  *		it for one row, PgColumnarRowsLive for a run of rows of the same
  *		group (#2108). *maskList holds the group's delete_vector rows once
  *		*masksRead is set, so a caller looping over one group reads them once.
+ *		A caller with a dirty snapshot can pass sawEntry, which a read of the
+ *		marks sets as PgColumnarReadDeleteVectorListEx says.
  */
 static bool
 pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
 					   Snapshot metaSnapshot, NativeRowGroupMetadata *rg,
-					   List **maskList, bool *masksRead, uint64 rowNumber)
+					   List **maskList, bool *masksRead, bool *sawEntry,
+					   uint64 rowNumber)
 {
 	uint64		rowInGrp = rowNumber - rg->firstRowNumber;
 	ListCell   *mlc;
@@ -6367,6 +6370,10 @@ pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
 				 metaSnapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE)
 			*maskList = pgcolumnar_endpoint_memo_marks(storageId, rg->groupNumber,
 													   metaSnapshot);
+		else if (sawEntry != NULL && metaSnapshot != NULL &&
+				 metaSnapshot->snapshot_type == SNAPSHOT_DIRTY)
+			*maskList = PgColumnarReadDeleteVectorListEx(storageId, rg->groupNumber,
+														 metaSnapshot, sawEntry);
 		else
 			*maskList = pgcolumnar_group_memo_marks(storageId, rg->groupNumber,
 													metaSnapshot);
@@ -6632,7 +6639,7 @@ PgColumnarRowsLive(Relation rel, Snapshot snapshot, uint64 storageId,
 		}
 		live[i] = rg != NULL &&
 			pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot, rg,
-								   &maskList, &masksRead, r);
+								   &maskList, &masksRead, NULL, r);
 	}
 	if (rg != NULL && masksRead && memo != NULL &&
 		!(memo->valid && memo->groupNumber == rg->groupNumber))
@@ -6885,15 +6892,41 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 		return false;
 	}
 	rowInGrp = rowNumber - rg->firstRowNumber;
+	if (dirty != NULL)
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_MARKS);	/* a test pauses here */
 
 	if (checkVisibility)
 	{
 		List	   *maskList = NIL;
 		bool		masksRead = false;
+		bool		sawEntry = true;
 		bool		visible;
 
 		visible = pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot,
-										 rg, &maskList, &masksRead, rowNumber);
+										 rg, &maskList, &masksRead, &sawEntry, rowNumber);
+
+		/*
+		 * #2721: under a dirty snapshot the group and its marks are two reads,
+		 * and VACUUM or compact can retire the group between them. It deletes
+		 * the marks with the group, so every row of the group then looks live.
+		 * Marks that were found were current when they were read. If there were
+		 * none, and the group is gone now, they prove nothing: the row was
+		 * deleted, unless a rewrite's map says that it moved the row. A moved
+		 * row stays live, as it was when the group was read. An index scan may
+		 * have passed the place of its new entry already. If the group had no
+		 * marks at all when they were read, the row was live, and there is
+		 * nothing more to ask.
+		 */
+		if (visible && dirty != NULL && maskList == NIL && sawEntry && !rg->own &&
+			!PgColumnarRowGroupStillThere(rg))
+		{
+			SnapshotData now;
+			PgColumnarRowForwardFate fate;
+
+			InitDirtySnapshot(now);
+			visible = PgColumnarRowForwardFind(storageId, rowNumber, &now, &fate) &&
+				fate.rewriteNext != 0;
+		}
 		if (dirty != NULL)
 			pgcolumnar_dirty_row_state(dirty, rg, maskList, rowInGrp);
 		if (!visible)
