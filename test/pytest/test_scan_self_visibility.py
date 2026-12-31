@@ -131,6 +131,20 @@ def _mixed_group(dsn, r):
             "FETCH ALL FROM k", "ROLLBACK"])
 
 
+def _later_runs(dsn, r):
+    """A cursor that the function itself opens sees the first rows of such a group and not
+    the later ones. A count from the group's metadata must look at every command that wrote
+    into it: looking at the first only answered 40 for heap's 24 (review of #2713)."""
+    _run(dsn, ["CREATE OR REPLACE FUNCTION open_then_ins(t regclass, g int) RETURNS int VOLATILE LANGUAGE plpgsql "
+               "AS $$ DECLARE k refcursor := 'kk'; BEGIN IF g = 5 THEN OPEN k FOR EXECUTE "
+               "format('SELECT count(*) || '':'' || min(v) || '':'' || max(v) FROM %s', t); END IF; "
+               "EXECUTE format('INSERT INTO %s VALUES (%s, %s)', t, -g, -g); RETURN g; END $$"])
+    _fresh(dsn, 0)
+    r["later runs"] = _same(dsn, ["BEGIN"] + _cs("on") + [
+        "INSERT INTO %t SELECT g, open_then_ins('%t', g) FROM generate_series(1, 20) g",
+        "FETCH ALL FROM kk", "ROLLBACK"])
+
+
 def _shape1_projection(dsn, r):
     for am in ("pgcolumnar", "heap"):
         _run(dsn, [f"DROP TABLE IF EXISTS ssv_{am} CASCADE",
@@ -329,6 +343,7 @@ def ssv(pgc_cluster):
             _shape1(dsn, r, cs)
         _other_table(dsn, r)
         _mixed_group(dsn, r)
+        _later_runs(dsn, r)
         _shape1_projection(dsn, r)
         _projection_long_write(dsn, r)
         _shape4(dsn, r)
@@ -397,6 +412,12 @@ def test_scan_cursor_does_not_lose_rows_to_another_table(ssv, expect, cs):
 def test_scan_cursor_reads_a_group_of_two_commands(ssv, expect, cs):
     expect.text(ssv[("mixed", cs)], "same",
                 f"a cursor between two INSERTs whose function also writes the table reads as heap does (custom scan {cs})")
+
+
+def test_scan_cursor_opened_inside_an_insert_counts_what_it_sees(ssv, expect):
+    expect.text(ssv["later runs"], "same",
+                "a cursor that a function opens while an INSERT writes, before the function's own INSERTs, counts the "
+                "rows it sees only, as heap does")
 
 
 def test_scan_projection_cursor_premise_plans_the_projection(ssv, expect):
