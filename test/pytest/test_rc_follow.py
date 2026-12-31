@@ -1732,6 +1732,53 @@ def _sparsemap(dsn, t):
 
 
 
+# 24. a row lock and an UPDATE that rolls back under it (#2722). b's open UPDATE changes no key
+# column and its new version is flushed, by the count b runs. a's FOR KEY SHARE does not wait
+# for it, but follows it, to lock that version too. pgcolumnar.row_lock_count_hold = 'marks'
+# pauses a in each read of who marked a row: first in those of row 1's old version, then in
+# that of the new one, once a holds its tag and its group's pin as well. b rolls back there,
+# and the new version's group is gone.
+ROLLEDBACK = ("FOR KEY SHARE that follows another session's open non-key UPDATE returns the row when that UPDATE "
+              "rolls back while the lock reads who marked the new version")
+ONNEW = ("SELECT count(*) FROM pg_stat_activity s WHERE s.pid = %s AND s.wait_event_type = 'Extension' "
+         "AND (SELECT count(*) FROM pg_locks l WHERE l.pid = s.pid AND l.locktype = 'advisory' AND l.granted) >= 4")
+
+
+def _rolledback(dsn, t, am):
+    """rolledback -> ("<a>|<count>:<v> of the row", "<a paused in the new version's read>")"""
+    _fresh(dsn, t, am)
+    a, b, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(3))
+    ta = None
+    try:
+        for conn in (a, b):
+            conn.execute("SET statement_timeout = '30s'")
+        b.execute("BEGIN")
+        b.execute(f"UPDATE {t} SET v = v + 1 WHERE id = 1")
+        b.execute(f"SELECT count(*) FROM {t}")
+        if am == "pgcolumnar":
+            a.execute("SET pgcolumnar.row_lock_hold_ms = 2000")
+            a.execute("SET pgcolumnar.row_lock_count_hold = 'marks'")
+        got = {}
+        ta = _start(a, [f"SELECT id || ':' || v FROM {t} WHERE id = 1 FOR KEY SHARE"], got, "a", f"{am} a")
+        pa = ""
+        if am == "pgcolumnar":
+            pa = _poll(watch, ONNEW, a.info.backend_pid, 20)
+        else:
+            ta.join(60)
+        b.execute("ROLLBACK")
+        ta.join(60)
+        if ta.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return "a never finished", pa
+        row = _read(dsn, f"SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 1")
+        return f"{got.get('a', 'no outcome')}|{row}", pa
+    finally:
+        for conn in (b, watch):
+            conn.close()
+        if ta is None or not ta.is_alive():
+            a.close()
+
+
 @pytest.fixture(scope="module")
 def rf(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -1823,6 +1870,9 @@ def rf(pgc_cluster):
                 r[(name, am)] = _bucketback(dsn, f"rf{n + i}_{am[0]}", am, shape)
         n += len(BB_ARMS)
         r["sparsemap"] = _sparsemap(dsn, f"rf{n}_p")
+        n += 1
+        for am in ("heap", "pgcolumnar"):
+            r[("rolledback", am)] = _rolledback(dsn, f"rf{n}_{am[0]}", am)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -2107,3 +2157,16 @@ def test_rc_follow_deleted_lock_on_conflict_premise(rf, expect):
 
 def test_rc_follow_deleted_lock_on_conflict(rf, expect):
     expect.text(rf[("onconf", "pgcolumnar")][0], "ok:INSERT 0 1|held:0|1:5", DH_ONCONF)
+
+
+def test_rc_follow_rolled_back_heap_control(rf, expect):
+    expect.text(rf[("rolledback", "heap")][0], "ok:1:0|1:0", f"heap control: {ROLLEDBACK}")
+
+
+def test_rc_follow_rolled_back_premise(rf, expect):
+    expect.text(rf[("rolledback", "pgcolumnar")][1], "yes",
+                "premise: a's FOR KEY SHARE pauses in its read of who marked the new version, and b rolls back inside the pause")
+
+
+def test_rc_follow_rolled_back(rf, expect):
+    expect.text(rf[("rolledback", "pgcolumnar")][0], "ok:1:0|1:0", ROLLEDBACK)

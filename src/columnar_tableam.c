@@ -4405,9 +4405,6 @@ static bool flushed_mark_free = false;
 static TransactionId
 pgcolumnar_flushed_mark_writer(Relation rel, uint64 storageId, uint64 rowNumber)
 {
-	int			natts;
-	Datum	   *values;
-	bool	   *nulls;
 	SnapshotData dirty;
 	TransactionId xwait;
 	uint64		count = PgColumnarRowMarkFlushCount();
@@ -4428,13 +4425,8 @@ pgcolumnar_flushed_mark_writer(Relation rel, uint64 storageId, uint64 rowNumber)
 		}
 	}
 
-	natts = RelationGetDescr(rel)->natts;
-	values = palloc(sizeof(Datum) * Max(natts, 1));
-	nulls = palloc(sizeof(bool) * Max(natts, 1));
 	InitDirtySnapshot(dirty);
-	(void) PgColumnarReadRowByNumberCols(rel, &dirty, rowNumber, values, nulls, NULL);
-	pfree(values);
-	pfree(nulls);
+	(void) PgColumnarRowIsLive(rel, &dirty, rowNumber);	/* the marker only (#2722) */
 	xwait = dirty.xmax;
 	if (!TransactionIdIsValid(xwait) || TransactionIdIsCurrentTransactionId(xwait))
 		return InvalidTransactionId;
@@ -5092,8 +5084,7 @@ pgcolumnar_store_own_row(Relation rel, ItemPointer tid, TupleTableSlot *slot)
  */
 static bool
 pgcolumnar_open_mark(Relation rel, uint64 storageId, uint64 row,
-					 TupleTableSlot *slot, TransactionId *xwait, uint8 *kind,
-					 uint64 *forward)
+					 TransactionId *xwait, uint8 *kind, uint64 *forward)
 {
 	SnapshotData dirty;
 	NativeRowGroupMetadata *rg;
@@ -5109,8 +5100,13 @@ pgcolumnar_open_mark(Relation rel, uint64 storageId, uint64 row,
 	*kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 	*forward = 0;
 	InitDirtySnapshot(dirty);
-	(void) PgColumnarReadRowByNumberCols(rel, &dirty, row, slot->tts_values,
-										 slot->tts_isnull, NULL);
+
+	/*
+	 * Only the marker is asked for, so nothing is decoded. A decode reads the
+	 * group's column chunks after the group, and the writer of this version can
+	 * roll back between the two (#2722).
+	 */
+	(void) PgColumnarRowIsLive(rel, &dirty, row);
 	*xwait = dirty.xmax;
 	if (!TransactionIdIsValid(*xwait) || TransactionIdIsCurrentTransactionId(*xwait))
 		return false;
@@ -5470,7 +5466,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 
 		row = forward;
 reread:
-		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
+		if (!pgcolumnar_open_mark(rel, storageId, row, &xwait, &kind, &forward))
 		{
 			bool		onward;
 			uint64		onwardNext;
@@ -5852,9 +5848,7 @@ next_version:
 			if (pgcolumnar_no_flushed_mark(storageId, rowNumber))
 				break;			/* no open writer: the usual case (#2712) */
 			InitDirtySnapshot(dirty);
-			(void) PgColumnarReadRowByNumberCols(rel, &dirty, rowNumber,
-												 slot->tts_values,
-												 slot->tts_isnull, NULL);
+			(void) PgColumnarRowIsLive(rel, &dirty, rowNumber);	/* the marker only (#2722) */
 			xwait = dirty.xmax;
 
 			/*

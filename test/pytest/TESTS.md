@@ -21077,6 +21077,9 @@ No arm runs on a still-buffered row. A premise shows why: an INSERT writes its r
 | `test_rc_follow_sparse_map_shape` | `recluster` of a table that keeps one row in eight writes a map for each of its 10 groups, offsets ascending from 0, holding the 1250 rows it moved (the `qsort` branch of `rewrite_map_sort`) |
 | `test_rc_follow_sparse_map_rows` | that map sends each kept row's old row number to the row that now holds its `id` |
 | `test_rc_follow_no_crash` | no backend was terminated by a signal |
+| `test_rc_follow_rolled_back_heap_control` | heap: `FOR KEY SHARE` beside an open non-key `UPDATE` that rolls back returns the row |
+| `test_rc_follow_rolled_back_premise` | premise: a pauses at the `marks` hold on the new version, and b rolls back there |
+| `test_rc_follow_rolled_back` | pgcolumnar: the new version's group is gone, and a returns the row, not XX001 (#2722) |
 
 ## 463. test_storage_id_cache.py: each session caches a table's storage id, and the cache follows every change of the table's storage
 

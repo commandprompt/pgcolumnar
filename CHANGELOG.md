@@ -2050,6 +2050,9 @@ true until the next version shipped.
 - `INSERT ... ON CONFLICT` no longer fails with `XX001`, "row group has no column chunks",
   when a `compact_rewrite` of the table commits at the same moment (#2718). The table was
   never damaged.
+- `SELECT ... FOR KEY SHARE` no longer fails with `XX001`, "row group has no column chunks",
+  when another session rolls back an `UPDATE` of the same row at the same moment (#2722).
+  The table was never damaged.
 - An `INSERT` beside `VACUUM`, `pgcolumnar.compact` or a `DELETE` of other rows no longer
   takes a deleted row for a live one with the same key (#2721). `INSERT ... ON CONFLICT DO NOTHING` could skip the new
   row with no error, and a plain `INSERT` could fail with a false `23505`, or `23P01` for an
