@@ -8176,6 +8176,8 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | `test_serializable_fetch_of_a_row_the_later_writer_deleted` | a fetch names the second of two writers when that one deleted its row (#2724) |
 | `test_serializable_fetches_that_change_the_row_group` | fetches that go from one row group to another and back do not read every version of the marks (#2724) |
 | `test_serializable_writers_of_separate_rows_all_commit` | three transactions that each read and update a row of their own all commit, also when other writers merge the column bounds in between (#2724) |
+| `test_serializable_read_of_a_row_with_many_old_versions` | two transactions that each read and update a row of their own both commit, also after 40 `SERIALIZABLE` updates of each row; red when such a read marks no index entry as dead (#2724) |
+| `test_serializable_reads_after_an_old_index_entry_are_reported` | a transaction that met the index entry of an old version still reports its later reads; red when the reports stay off after that look (#2724) |
 | `test_serializable_fetch_with_marks_out_of_order` | the same when the catalog gives the versions of the marks in another order than they were written, with its premise (#2724) |
 | `test_serializable_transactions_on_two_rows_do_not_conflict` | two overlapping transactions that each read and write a row of their own by key both commit; a read by key during a `DELETE` of the row, or at its place before a rewrite, is still caught (#2724) |
 | `test_serializable_transactions_on_two_tables_do_not_conflict` | two overlapping transactions that each read and write a table of their own both commit (#2724) |

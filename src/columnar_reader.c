@@ -6472,7 +6472,7 @@ pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
 }
 
 /*
- * PgColumnarRowDeadToAll
+ * row_dead_to_all
  *		Is the row's delete committed and older than every snapshot that can
  *		read the table (#2645)? The caller lets nbtree remove the row's index
  *		entry for good, so it takes proof: a stored delete mark that a snapshot at
@@ -6492,8 +6492,8 @@ pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
  *		groups in turn, whose rows an old snapshot still sees, would read the
  *		catalog again for every row.
  */
-bool
-PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
+static bool
+row_dead_to_all(Relation rel, uint64 rowNumber)
 {
 	static struct PgColumnarDeadMarks
 	{
@@ -6517,13 +6517,6 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 	bool		judged;
 	bool		gone = false;
 	int			i;
-
-	/*
-	 * Core's SERIALIZABLE conflict checks take an MVCC snapshot to be the
-	 * transaction's own, and assert what that implies. The one below is older.
-	 */
-	if (IsolationIsSerializable())
-		return false;
 
 	for (i = 0; i < lengthof(slots); i++)
 	{
@@ -6620,6 +6613,33 @@ PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
 		dv_row_deleted(kept->mask, kept->maskLen, rowNumber - kept->firstRowNumber))
 		kept->useful = true;
 	return kept->rowCount > 0 && kept->useful;
+}
+
+/*
+ * PgColumnarRowDeadToAll
+ *		row_dead_to_all, with nothing reported to SSI. Core's SERIALIZABLE checks
+ *		take an MVCC snapshot to be the transaction's own, and the one at the horizon
+ *		is older. Nothing is lost: who deleted such a row committed before every
+ *		snapshot, so nobody can conflict over it. Without this answer a SERIALIZABLE
+ *		read locked every old version of its row, and more than 32 locks became one
+ *		on the table (#2724).
+ */
+bool
+PgColumnarRowDeadToAll(Relation rel, uint64 rowNumber)
+{
+	bool		before = PgColumnarCatalogQuiet(true);
+	bool		dead;
+
+	PG_TRY();
+	{
+		dead = row_dead_to_all(rel, rowNumber);
+	}
+	PG_FINALLY();
+	{
+		PgColumnarCatalogQuiet(before);
+	}
+	PG_END_TRY();
+	return dead;
 }
 
 /*

@@ -705,6 +705,31 @@ sx="$(trio "a $KEY" "b $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT v
 check "three SERIALIZABLE transactions that each read and update a row of their own by key, far apart, all commit: the upkeep of the column bounds at commit is no read of theirs (#2724)" \
 	"$sx, $(q "SELECT sum(v) FROM sx") updates" "all commit, 82 updates"
 
+# An UPDATE of a row leaves an index entry for the old version. A SERIALIZABLE read by key
+# locks the row of each entry it meets, and core turns more than 32 locks into one on the
+# table. So such a read has to mark the entries that nobody needs, as it does on heap.
+for am in pgcolumnar heap; do
+	psql_run "CREATE TABLE hr_$am (id int PRIMARY KEY, v int) USING $am; INSERT INTO hr_$am SELECT g, 0 FROM generate_series(1, 6000) g; ANALYZE hr_$am;" >/dev/null
+	for id in 10 3000; do
+		PGOPTIONS="-c enable_seqscan=off -c enable_bitmapscan=off -c pgcolumnar.enable_custom_scan=off" psql_run "DO \$\$ BEGIN FOR i IN 1..40 LOOP COMMIT; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; UPDATE hr_$am SET v = v + 1 WHERE id = $id; END LOOP; END \$\$" >/dev/null
+	done
+	trio "a $KEY" "b $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" \
+		"a SELECT v FROM hr_$am WHERE id = 10;" "b SELECT v FROM hr_$am WHERE id = 3000;" \
+		"a UPDATE hr_$am SET v = v + 1 WHERE id = 10;" "a COMMIT;" "b UPDATE hr_$am SET v = v + 1 WHERE id = 3000;" "b COMMIT;" >"$W/hr_$am"
+done
+check "two overlapping SERIALIZABLE transactions that each read and update a row of their own by key both commit, when 40 SERIALIZABLE transactions updated each row before, as on heap (#2724)" \
+	"$(for am in pgcolumnar heap; do echo "$(cat "$W/hr_$am") $(q "SELECT sum(v) FROM hr_$am")"; done | paste -sd'|')" "all commit 82|all commit 82"
+
+# The look at such an entry reports nothing. The reads after it have to report again.
+check "a SERIALIZABLE transaction that met an index entry of an old version still reports its later reads: SSI refuses one of two with 40001, as on heap (#2724)" \
+	"$(for am in pgcolumnar heap; do
+		psql_run "CREATE TABLE hq_$am (id int PRIMARY KEY, v int) USING $am; INSERT INTO hq_$am SELECT g, 1 FROM generate_series(1, 2000) g; ANALYZE hq_$am;" >/dev/null
+		psql_run "UPDATE hq_$am SET v = 5 WHERE id = 10" >/dev/null
+		trio "a $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT v FROM hq_$am WHERE id = 10;" \
+			"b SELECT count(*) FROM hq_$am WHERE v = 2;" "b INSERT INTO hq_$am VALUES (3000, 3);" "b COMMIT;" \
+			"a SELECT count(*) FROM hq_$am WHERE v = 3;" "a INSERT INTO hq_$am VALUES (3001, 2);" "a COMMIT;"
+	done | paste -sd'~' | sed 's/~/  /g')" "$REFUSED"
+
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so
 # both transactions commit and the invariant breaks. A 40001 above that came from

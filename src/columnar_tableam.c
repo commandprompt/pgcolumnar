@@ -3103,8 +3103,7 @@ follow:
 
 	/*
 	 * No snapshot sees the row, and this session has proved it before (#2658). A
-	 * SERIALIZABLE read does not learn such rows (PgColumnarRowDeadToAll) and does
-	 * not use what the session learned either, so it always reads the same.
+	 * SERIALIZABLE read does not use this, and asks PgColumnarRowDeadToAll below.
 	 */
 	if (!IsolationIsSerializable() &&
 		PgColumnarRowKnownGone(rel, rowNumber))
