@@ -975,6 +975,7 @@ extern void PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot
 #define PGCOLUMNAR_EVERY_ROW PG_UINT64_MAX
 extern void PgColumnarReportUnseenMark(Relation rel, PgColumnarUnseenMarks *unseen,
 									   uint64 bit, Snapshot snapshot);
+extern bool PgColumnarCatalogQuiet(bool quiet);
 extern List *PgColumnarReadDeleteVectorListQuiet(uint64 storageId, uint64 groupNumber,
 												 Snapshot snapshot);
 extern List *PgColumnarReadForEstimate(uint64 storageId, Snapshot snapshot, uint64 *deleted);
