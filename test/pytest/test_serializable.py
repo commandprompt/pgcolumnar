@@ -1058,6 +1058,27 @@ def test_serializable_writers_of_separate_rows_all_commit(pgc_cluster, pgc_conn,
                 "all commit: the upkeep of the column bounds at commit is no read of theirs (#2724)")
 
 
+def test_serializable_range_readers_of_separate_rows_all_commit(pgc_cluster, pgc_conn, expect):
+    """A range of five rows is one lock on their page. Two rows that were deleted long ago are
+    on those pages too, one on each. A writer's flush merges their marks into its own, and has
+    to check for readers of the rows it marked alone (#2724)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    pgc_conn.execute("CREATE TABLE sr (id int PRIMARY KEY, v int) USING pgcolumnar")
+    pgc_conn.execute("INSERT INTO sr SELECT g, 0 FROM generate_series(1, 6000) g")
+    pgc_conn.execute("ANALYZE sr")
+    pgc_conn.execute("DELETE FROM sr WHERE id IN (20, 3020)")
+    got = _two(pgc_cluster, schema, NOT_BY_KEY, (
+        ("a", begin), ("a", "SELECT sum(v) FROM sr WHERE id BETWEEN 10 AND 14"),
+        ("b", begin), ("b", "SELECT sum(v) FROM sr WHERE id BETWEEN 3010 AND 3014"),
+        ("a", "UPDATE sr SET v = v + 1 WHERE id = 10"), ("a", "COMMIT"),
+        ("b", "UPDATE sr SET v = v + 1 WHERE id = 3010"), ("b", "COMMIT")))
+    expect.text(f"{got}, {_one(pgc_conn, 'SELECT sum(v) FROM sr')} updates", "all commit, 2 updates",
+                "two SERIALIZABLE transactions that each read five rows by key and update one of them, far apart "
+                "in one row group, both commit: a writer conflicts with no reader of a row that others deleted "
+                "before (#2724)")
+
+
 def test_serializable_reports_after_a_commit_that_failed(pgc_cluster, pgc_conn, expect):
     """A's commit fails in the upkeep of the column bounds. A report that stayed off would lose
     the next conflict of the session. A reads with a scan what B wrote, and B what A writes (#2724)."""
