@@ -3434,4 +3434,5 @@ guard_tests 982
 # #2724, OffgridwithJD: 12088 + 2 (test_serializable.py: a later fetch with unchanged marks; fetches that change the row group) = 12090.
 # #2724, OffgridwithJD: 12090 + 1 (test_serializable.py: a row that the later writer deleted) = 12091.
 # #2724, jdatcmd: 12091 + 1 (test_serializable.py: writers of separate rows all commit) = 12092.
-cluster_tests 12092
+# #2724, jdatcmd: 12092 + 1 (test_serializable.py: reports after a commit that failed) = 12093.
+cluster_tests 12093
