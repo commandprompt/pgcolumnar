@@ -3430,6 +3430,7 @@ guard_tests 982
 # #2724, OffgridwithJD: 12083 + 1 (test_serializable.py: transactions on two tables do not conflict) = 12084.
 # #2724, OffgridwithJD: 12084 + 1 (test_serializable.py: transactions on two rows do not conflict) = 12085.
 # #2724, OffgridwithJD: 12085 + 2 (test_serializable.py: a fetch reports the writer of its row; marks out of order) = 12087.
-# #2724, OffgridwithJD: 12087 + 1 (test_serializable.py: one report serves later reads) = 12088.
-# #2745, OffgridwithJD: 12088 + 3 (test_update_group_scaling.py: lookups under a snapshot older than a rewrite) = 12091.
-cluster_tests 12091
+# #2724, OffgridwithJD: 12087 + 2 (test_serializable.py: a later fetch with unchanged marks; fetches that change the row group) = 12089.
+# #2724, OffgridwithJD: 12089 + 1 (test_serializable.py: one report serves later reads) = 12090.
+# #2745, OffgridwithJD: 12090 + 3 (test_update_group_scaling.py: lookups under a snapshot older than a rewrite) = 12093.
+cluster_tests 12093
