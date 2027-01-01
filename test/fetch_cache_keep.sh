@@ -277,6 +277,32 @@ check "what is kept past the statement stays within pgcolumnar.fetch_cache_keep"
 check "under a setting smaller than the whole group, the columns that fit are still kept" \
 	"$(set -- $bound; [ "$#" -eq 2 ] && [ "$2" -gt 0 ] 2>/dev/null && echo kept || echo "got: $bound")" "kept"
 
+# ---- 7b. a kept column takes no more than its values (#2749) --------------------------
+ensure_session
+# Each column holds 8 bytes a row, 160,000 in the one row group. The decoder of evenly
+# spaced values (a, b and e) left its work array in the column's memory, which doubled it.
+# The other two columns take other decoders. Under 400 kB the key and b fit together
+# only when each takes its own size. Each lookup starts with nothing kept.
+q "CREATE TABLE fck_eight (a bigint, b bigint, e timestamptz, r bigint, f float8) USING pgcolumnar;
+   INSERT INTO fck_eight SELECT g, g, timestamptz '2026-01-01' + g * interval '1 s',
+          hashint8(g)::bigint * 4294967296, (g * 7919 % 20000) * 0.01
+     FROM generate_series(1, 20000) g;
+   CREATE INDEX ON fck_eight (a); ANALYZE fck_eight;" >/dev/null
+COLS="FROM pg_backend_memory_contexts WHERE name = 'columnar fetch column'"
+nothing_kept() { ask "SET pgcolumnar.fetch_cache_keep = 0; SELECT 1;" >/dev/null; }
+nothing_kept
+each="$(ask "SET pgcolumnar.fetch_cache_keep = '16MB'; SELECT a, b, r, f FROM fck_eight WHERE a = 9 AND e IS NOT NULL;
+             SELECT count(*), max(total_bytes) $COLS;")"
+nothing_kept
+both="$(ask "SET pgcolumnar.fetch_cache_keep = '400kB'; SELECT b FROM fck_eight WHERE a = 9;
+             SELECT count(*) $COLS; RESET pgcolumnar.fetch_cache_keep;")"
+echo "-- columns kept and the largest: $each; kept under 400 kB: $both"
+check "premise: a lookup of five columns of 8 bytes keeps all five" \
+	"$(n="${each##* }"; n="${n%%|*}"; [ "$n" = 5 ] && echo yes || echo "got: $each")" "yes"
+check "a kept column of 160,000 bytes of values takes at most 200,000 bytes, whatever its encoding" \
+	"$([ "${each##*|}" -le 200000 ] 2>/dev/null && echo yes || echo "got: $each")" "yes"
+check_text "two columns of 160,000 bytes are both kept under a setting of 400 kB" "$both" "9 2"
+
 # ---- 8. more than four groups, in turn (#2611) ---------------------------------------
 ensure_session
 # Eight groups of 2,000 rows, and a key whose consecutive values lie in consecutive

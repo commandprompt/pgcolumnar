@@ -197,6 +197,26 @@ def fck(pgc_cluster):
             r["bound kept"] = _one(a, KEPT)
             _set(a, "RESET pgcolumnar.fetch_cache_keep")
 
+            # 7b. a kept column takes no more than its values (#2749): 160,000 bytes each,
+            # from four decoders, and each lookup starts with nothing kept
+            a.execute("CREATE TABLE fckp_eight (a bigint, b bigint, e timestamptz, r bigint, f float8) "
+                      "USING pgcolumnar")
+            a.execute("INSERT INTO fckp_eight SELECT g, g, timestamptz '2026-01-01' + g * interval '1 s', "
+                      "hashint8(g)::bigint * 4294967296, (g * 7919 % 20000) * 0.01 "
+                      "FROM generate_series(1, 20000) g")
+            a.execute("CREATE INDEX ON fckp_eight (a)")
+            a.execute("ANALYZE fckp_eight")
+            cols = "FROM pg_backend_memory_contexts WHERE name = 'columnar fetch column'"
+            for key, size, look, count in (
+                    ("each", "16MB", "SELECT a, b, r, f FROM fckp_eight WHERE a = 9 AND e IS NOT NULL",
+                     f"SELECT count(*), max(total_bytes) {cols}"),
+                    ("both", "400kB", "SELECT b FROM fckp_eight WHERE a = 9", f"SELECT count(*) {cols}")):
+                _set(a, "SET pgcolumnar.fetch_cache_keep = 0")
+                a.execute("SELECT 1")
+                _set(a, f"SET pgcolumnar.fetch_cache_keep = '{size}'")
+                r[key] = (_row(a, look), _row(a, count))
+            _set(a, "RESET pgcolumnar.fetch_cache_keep")
+
             # 8. more than four groups, in turn (#2611): consecutive keys lie in
             # consecutive groups, and each statement starts with nothing decoded. The
             # index on b is in row order, so 80 of its keys lie in one group. The sum
@@ -354,6 +374,18 @@ def test_kept_stays_within_the_setting(fck, expect):
                 "within", "what is kept past the statement stays within pgcolumnar.fetch_cache_keep")
     expect.text("kept" if not err and bound else f"got: {err} {value} {bound}", "kept",
                 "under a setting smaller than the whole group, the columns that fit are still kept")
+
+
+def test_a_kept_column_takes_its_own_size(fck, expect):
+    each, both = fck["each"], fck["both"]
+    print(f"-- columns kept and the largest: {each}; kept under 400 kB: {both}")
+    count, largest = (each[1] or "0|0").split("|")
+    expect.text("yes" if count == "5" else f"got: {each}", "yes",
+                "premise: a lookup of five columns of 8 bytes keeps all five")
+    expect.text("yes" if largest and int(largest) <= 200000 else f"got: {each}", "yes",
+                "a kept column of 160,000 bytes of values takes at most 200,000 bytes, whatever its encoding")
+    expect.text(" ".join(str(v) for v in both), "9 2",
+                "two columns of 160,000 bytes are both kept under a setting of 400 kB")
 
 
 def test_more_than_four_groups_in_turn(fck, expect):
