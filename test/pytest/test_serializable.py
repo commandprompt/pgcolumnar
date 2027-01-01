@@ -1085,6 +1085,53 @@ def test_serializable_reports_after_a_commit_that_failed(pgc_cluster, pgc_conn, 
                 "of two SERIALIZABLE transactions in a write skew one fails (#2724)")
 
 
+def test_serializable_read_of_a_row_with_many_old_versions(pgc_cluster, pgc_conn, expect):
+    """An UPDATE of a row leaves an index entry for the old version. A SERIALIZABLE read by key
+    locks the row of each entry it meets, and core turns more than 32 locks into one on the
+    table. So such a read has to mark the entries that nobody needs, as it does on heap (#2724)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    begin, out = "BEGIN ISOLATION LEVEL SERIALIZABLE", []
+    for am in ("pgcolumnar", "heap"):
+        t = f"hr_{am}"
+        pgc_conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        pgc_conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 6000) g")
+        pgc_conn.execute(f"ANALYZE {t}")
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as d:
+            d.execute(f'SET search_path TO "{schema}", public')
+            for name in NOT_BY_KEY:
+                d.execute(f"SET {name} = off")
+            for i in (10, 3000):
+                d.execute("DO $$ BEGIN FOR i IN 1..40 LOOP COMMIT; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; "
+                          f"UPDATE {t} SET v = v + 1 WHERE id = {i}; END LOOP; END $$")
+        got = _two(pgc_cluster, schema, NOT_BY_KEY, (
+            ("a", begin), ("b", begin), ("a", f"SELECT v FROM {t} WHERE id = 10"), ("b", f"SELECT v FROM {t} WHERE id = 3000"),
+            ("a", f"UPDATE {t} SET v = v + 1 WHERE id = 10"), ("a", "COMMIT"),
+            ("b", f"UPDATE {t} SET v = v + 1 WHERE id = 3000"), ("b", "COMMIT")))
+        out.append(f"{got} {_one(pgc_conn, f'SELECT sum(v) FROM {t}')}")
+    expect.text("|".join(out), "all commit 82|all commit 82",
+                "two overlapping SERIALIZABLE transactions that each read and update a row of their own by key both commit, "
+                "when 40 SERIALIZABLE transactions updated each row before, as on heap (#2724)")
+
+
+def test_serializable_reads_after_an_old_index_entry_are_reported(pgc_cluster, pgc_conn, expect):
+    """The look at an index entry of an old version reports nothing to SSI. The reads of the
+    transaction after it have to report again (#2724)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    begin, out = "BEGIN ISOLATION LEVEL SERIALIZABLE", []
+    for am in AMS:
+        t = f"hq_{am}"
+        pgc_conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        pgc_conn.execute(f"INSERT INTO {t} SELECT g, 1 FROM generate_series(1, 2000) g")
+        pgc_conn.execute(f"ANALYZE {t}")
+        pgc_conn.execute(f"UPDATE {t} SET v = 5 WHERE id = 10")
+        out.append(_two(pgc_cluster, schema, NOT_BY_KEY, (
+            ("a", begin), ("b", begin), ("a", f"SELECT v FROM {t} WHERE id = 10"),
+            ("b", f"SELECT count(*) FROM {t} WHERE v = 2"), ("b", f"INSERT INTO {t} VALUES (3000, 3)"), ("b", "COMMIT"),
+            ("a", f"SELECT count(*) FROM {t} WHERE v = 3"), ("a", f"INSERT INTO {t} VALUES (3001, 2)"), ("a", "COMMIT"))))
+    expect.text("  ".join(out), "a:40001:ssi  a:40001:ssi",
+                "a SERIALIZABLE transaction that met an index entry of an old version still reports its later reads: SSI refuses one of two with 40001, as on heap (#2724)")
+
+
 def test_serializable_fetch_with_marks_out_of_order(pgc_cluster, pgc_conn, expect):
     """Six writers mark a row each. Their versions of the marks fill a page, and the later
     ones go to an earlier page that VACUUM freed, so the catalog gives them in another order

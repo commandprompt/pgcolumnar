@@ -975,7 +975,7 @@ true until the next version shipped.
   needed for this.
 - Index lookups are much faster in a transaction that began before an online rewrite such as
   `pgcolumnar.compact_rewrite` (#2745). Each lookup read the table's whole list of row groups
-  again. With 1,000 row groups, 2,000 lookups took 0.9 s and take 0.02 s.
+  again. With 1,000 row groups, 2,000 lookups took 0.6 s and take 0.03 s.
 - Updating one row many times, such as a counter, is much faster (#2634). Each `UPDATE`
   leaves an old version, and the unique check of the next one asks about them all. For
   each, it read the table's whole list of row groups. Now it reads one catalog row. In
@@ -2069,7 +2069,9 @@ true until the next version shipped.
   when they read the rows through an index or by `ctid`: such a read now locks the row and
   not the table, and conflicts only with a writer of that row. Transactions that update
   separate rows now rarely fail either. The upkeep of the column bounds at commit made each
-  writer depend on the others. They can still fail when their new index entries share a
+  writer depend on the others. A row that many `SERIALIZABLE` transactions have updated no
+  longer makes them fail: a read of it by key locked each old version, and after about 30
+  updates the whole table. They can still fail when their new index entries share a
   page, as on heap for an update that is not HOT.
   A scan, also a bitmap scan, still locks the table. A `SERIALIZABLE`
   read of a columnar table no longer conflicts with a transaction that only changes its
