@@ -2068,7 +2068,8 @@ true until the next version shipped.
   there. Transactions that read and delete separate rows of one table no longer fail either,
   when they read the rows through an index or by `ctid`: such a read now locks the row and
   not the table, and conflicts only with a writer of that row. Transactions that update
-  separate rows fail less often. They can still fail when their new index entries share a
+  separate rows now rarely fail either. The upkeep of the column bounds at commit made each
+  writer depend on the others. They can still fail when their new index entries share a
   page, as on heap for an update that is not HOT.
   A scan, also a bitmap scan, still locks the table. A `SERIALIZABLE`
   read of a columnar table no longer conflicts with a transaction that only changes its

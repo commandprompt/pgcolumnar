@@ -341,13 +341,9 @@ extent_recompute_storage(uint64 storageId)
 	relation_close(rel, AccessShareLock);
 }
 
-/*
- * PgColumnarExtentPreCommit
- *		Called at pre-commit and pre-prepare, after the pending writes are
- *		flushed: write this transaction's rows, then recompute what it marked.
- */
-void
-PgColumnarExtentPreCommit(void)
+/* write this transaction's rows, then recompute what it marked */
+static void
+extent_pre_commit(void)
 {
 	HASH_SEQ_STATUS st;
 	ExtentEntry *e;
@@ -434,6 +430,33 @@ PgColumnarExtentPreCommit(void)
 	if (pushed)
 		PopActiveSnapshot();
 	PgColumnarExtentAtXactEnd();
+}
+
+/*
+ * PgColumnarExtentPreCommit
+ *		Called at pre-commit and pre-prepare, after the pending writes are
+ *		flushed: write this transaction's rows, then recompute what it marked.
+ *
+ *		The rows of other writers are read only to keep them few. No answer of this
+ *		transaction depends on them, so none is reported to SSI. With a report, a
+ *		writer depended on each one whose row another had merged away since, or was
+ *		writing, and writers of separate rows failed (#2724). A query that reads a
+ *		bound does it in PgColumnarExtentBound, and still reports.
+ */
+void
+PgColumnarExtentPreCommit(void)
+{
+	bool		before = PgColumnarCatalogQuiet(true);
+
+	PG_TRY();
+	{
+		extent_pre_commit();
+	}
+	PG_FINALLY();
+	{
+		PgColumnarCatalogQuiet(before);
+	}
+	PG_END_TRY();
 }
 
 /*
