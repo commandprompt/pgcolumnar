@@ -451,6 +451,36 @@ oldplace() {	# oldplace STEM -> "<A read the old place> <row moved> <errors>"
 }
 check "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at its new place: SSI refuses one with 40001 (#2724)" \
 	"$(oldplace ol)" "1 1 a:40001:ssi"
+# The write commits first. It is on the new address, so the read has to look at the whole
+# table for writers. Planning does that too, so A runs a plan made before.
+# With COMPACT the group has marks before, and compact_rewrite moves it.
+movedthen() {	# movedthen STEM SETTINGS READ WRITE [COMPACT] -> "<row moved> <errors>"
+	local t=$1_pgcolumnar o=$1o at r move="recluster('$1_pgcolumnar', 'v')"
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar;
+	          INSERT INTO $t SELECT g, -g, now() - interval '30 days' FROM generate_series(1, 3000) g;
+	          CREATE TABLE $o (x int);
+	          SELECT pgcolumnar.set_options('$t', ttl_column => 'ts', ttl_interval => '1 day');
+	          ANALYZE $t;" >/dev/null
+	[ -n "${5:-}" ] && move="compact_rewrite('$t', 0.0, 0)" && psql_run "DELETE FROM $t WHERE id = 3;" >/dev/null
+	at="$(q "SELECT ctid FROM $t WHERE id = 1500")"
+	r="$(trio "a $2 SET plan_cache_mode = force_generic_plan; PREPARE q AS $3;" "a EXECUTE q;" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" "d SELECT pgcolumnar.$move;" \
+		"d CREATE TABLE $1at AS SELECT ctid::text AS c FROM $t WHERE id = 1500;" \
+		"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM $o;" \
+		"b ${4//%t/$t};" "b COMMIT;" "a EXECUTE q;" "a INSERT INTO $o VALUES (1);" "a COMMIT;")"
+	echo "$(q "SELECT count(*) FROM $1at WHERE c <> '$at'") $r"
+}
+DEL="DELETE FROM %t WHERE id = 1500"
+check "a read by key that stops at the old place of a row that an online recluster moved, with a plan from before, after a DELETE of the row at its new place committed: SSI refuses one with 40001 (#2742)" \
+	"$(movedthen ma "$IOS" "SELECT v FROM ma_pgcolumnar WHERE id = 1500 LIMIT 1" "$DEL")" "1 a:40001:ssi"
+check "the same when the read is a sequential scan (#2742)" \
+	"$(movedthen mb "SET enable_indexscan = off; SET enable_bitmapscan = off;" "SELECT sum(v) FROM mb_pgcolumnar WHERE v < 0" "$DEL")" "1 a:40001:ssi"
+check "the same when pgcolumnar.expire dropped the row's new row group (#2742)" \
+	"$(movedthen mc "$IOS" "SELECT v FROM mc_pgcolumnar WHERE id = 1500" "SELECT pgcolumnar.expire('%t')")" "1 a:40001:ssi"
+check "the same for a count(*) after compact_rewrite, in a row group that had marks before (#2742)" \
+	"$(movedthen me "" "SELECT count(*) FROM me_pgcolumnar" "$DEL" compact)" "1 a:40001:ssi"
+check "the same for an UPDATE of the row after compact_rewrite, and a read that stops at its old place (#2742)" \
+	"$(movedthen mf "$IOS" "SELECT v FROM mf_pgcolumnar WHERE id = 1500 LIMIT 1" "UPDATE %t SET v = 5 WHERE id = 1500" compact)" "1 a:40001:ssi"
 # A new library on an older installed SQL has no row_forward, so the recluster leaves no
 # map. Then nothing says that the row moved, and the read has to lock the table too.
 psql_run "ALTER TABLE pgcolumnar.row_forward RENAME TO row_forward_hidden;" >/dev/null

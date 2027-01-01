@@ -19,6 +19,7 @@
 #include "columnar_row_mark.h"	/* the kinds a delete records (#2095) */
 #include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/subtrans.h"
 #include "access/table.h"
 #include "access/heapam.h"
 #include "executor/tuptable.h"
@@ -51,6 +52,7 @@
 #include "utils/xid8.h"
 #include "access/transam.h"
 #include "storage/latch.h"
+#include "storage/predicate.h"
 #include "storage/proc.h"
 
 /* ----------
@@ -112,6 +114,16 @@ catalog_scan_is_serializable(SysScanDesc scan)
 		(scan->iscan != NULL ? scan->iscan->xs_snapshot : scan->scan->rs_snapshot) == SnapshotAny;
 }
 
+/*
+ * A version that the caller's snapshot sees was deleted or replaced by a
+ * transaction that it does not see. Who reads row_group clears and asks it.
+ */
+static bool catalogReplacedSeen = false;
+
+/* report_all_writers is at work: report who deleted an unseen version too */
+static bool catalogReportAll = false;
+static void report_all_writers(uint64 storageId, Snapshot snapshot);
+
 /* does the caller's snapshot see the version in the slot? Reports to SSI. */
 static bool
 catalog_version_visible(SysScanDesc scan, HeapTuple tuple)
@@ -123,6 +135,23 @@ catalog_version_visible(SysScanDesc scan, HeapTuple tuple)
 	visible = HeapTupleSatisfiesVisibility(tuple, scan->snapshot, buffer);
 	HeapCheckForSerializableConflictOut(visible, scan->heap_rel, tuple, buffer,
 										scan->snapshot);
+	if (!(tuple->t_data->t_infomask & HEAP_XMAX_INVALID) &&
+		!HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask))
+	{
+		TransactionId xid = HeapTupleHeaderGetUpdateXid(tuple->t_data);
+
+		if (visible)
+			catalogReplacedSeen = true;
+		else if (catalogReportAll && TransactionIdIsNormal(xid) &&
+				 !TransactionIdPrecedes(xid, TransactionXmin) &&
+				 !TransactionIdIsCurrentTransactionId(xid))
+		{
+			/* as HeapCheckForSerializableConflictOut does it */
+			xid = SubTransGetTopmostTransaction(xid);
+			if (!TransactionIdPrecedes(xid, TransactionXmin))
+				CheckForSerializableConflictOut(scan->heap_rel, xid, scan->snapshot);
+		}
+	}
 	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
 	return visible;
 }
@@ -6303,6 +6332,7 @@ PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 				F_INT8EQ, Int64GetDatum((int64) s->h[lo - 1].groupNumber));
 	rel = open_columnar_table("row_group", AccessShareLock);
 	rgIdx = pgcolumnar_index_oid("row_group_pkey");
+	catalogReplacedSeen = false;
 	scan = catalog_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 2, key);
 	if (HeapTupleIsValid(tuple = catalog_getnext(scan)))
 	{
@@ -6315,6 +6345,8 @@ PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 	}
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
+	if (catalogReplacedSeen)
+		report_all_writers(storageId, snapshot);
 
 	if (rg != NULL && (rowNumber < rg->firstRowNumber ||
 					   rowNumber - rg->firstRowNumber >= rg->rowCount))
@@ -6426,6 +6458,7 @@ read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)
 	 * last group read, whoever wrote it. Each group records its own pair below,
 	 * and pgcolumnar_fetch_row reports the pair of the row it fetched (#2390).
 	 */
+	catalogReplacedSeen = false;
 	scan = catalog_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot,
 							  groupNumber != NULL ? 2 : 1, key);
 	while (HeapTupleIsValid(tuple = catalog_getnext(scan)))
@@ -6448,10 +6481,48 @@ read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
 
+	if (catalogReplacedSeen && !catalogReportAll)
+		report_all_writers(storageId, snapshot);
+
 	list_sort(result, row_group_cmp);
 	if (groupNumber == NULL)
 		row_group_hint_learn(storageId, result);
 	return result;
+}
+
+/*
+ * report_all_writers
+ *		Report to SSI every writer of the storage that snapshot does not see
+ *		(#2742). For a SERIALIZABLE read that met a row group which a rewrite
+ *		retired after the snapshot. The rows have new addresses then, and a
+ *		writer that marked one there, or dropped its new group, is in no catalog
+ *		row that the read of the old group looks at.
+ *
+ *		A transaction that had read the table before the rewrite does not depend on
+ *		this: the rewrite turned its locks into one on the table (rewrite_map_end),
+ *		and the writer finds that.
+ */
+static void
+report_all_writers(uint64 storageId, Snapshot snapshot)
+{
+	MemoryContext cx = AllocSetContextCreate(CurrentMemoryContext,
+											 "columnar writer report",
+											 ALLOCSET_SMALL_SIZES);
+	MemoryContext oldcx = MemoryContextSwitchTo(cx);
+
+	catalogReportAll = true;
+	PG_TRY();
+	{
+		(void) read_row_groups(storageId, NULL, snapshot);
+		(void) PgColumnarStorageDeletedCount(storageId, snapshot);
+	}
+	PG_FINALLY();
+	{
+		catalogReportAll = false;
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcx);
+	MemoryContextDelete(cx);
 }
 
 /*
