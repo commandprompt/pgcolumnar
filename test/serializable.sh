@@ -376,6 +376,33 @@ check "the same when a read by key finds the index entry of a row whose INSERT s
 	"$(during wn "INSERT INTO %t VALUES (2001, 1)" "$KEY" 2001)" "$REFUSED"
 check "the same when a read by key finds the index entry of the new key that an UPDATE still writes (#2724)" \
 	"$(during wu "UPDATE %t SET id = 2001 WHERE id = 2" "$KEY" 2001)" "$REFUSED"
+
+# One statement fetches rows by key, the last one row 1508. B writes row 1508 and commits
+# before the last fetch. Columnar keeps the group's marks from the first fetch, and A had
+# no lock on row 1508 then. So a later fetch has to look at the marks again. With PRE, the
+# group has marks before: the second fetch then keeps their newest version to compare.
+fetches() {	# fetches STEM WRITE [PRE] -> per table "<rows A read> <errors>"
+	local am t o n=1 keys="(7), (1508)" out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;"
+	[ -n "${3:-}" ] && n=2 && keys="(7), (8), (1508)"
+	for am in pgcolumnar heap; do
+		t="$1_$am"; o="$1o_$am"
+		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;
+		          INSERT INTO $t SELECT g, g FROM generate_series(1, 2000) g;
+		          CREATE TABLE $o (x int); CREATE TABLE $1k_$am (i int);
+		          INSERT INTO $1k_$am VALUES $keys; ${3:+DELETE FROM $t WHERE id = 3;} ANALYZE $t; ANALYZE $1k_$am;" >/dev/null
+		out="$out$(trio "a $KEY SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off; RESET enable_seqscan;" \
+			"a $begin" "b $begin" "b SELECT count(*) FROM $o;" \
+			"a DECLARE c CURSOR FOR SELECT 'got=' || m.v FROM $1k_$am k JOIN $t m ON m.id = k.i;" "a FETCH $n FROM c;" \
+			"b ${2//%t/$t}" "b COMMIT;" "a FETCH 1 FROM c;" "a CLOSE c;" \
+			"a INSERT INTO $o VALUES (1);" "a COMMIT;")"
+		out="$out $(sed -n 's/^got=//p' "$W/to1" | paste -sd,)  "
+	done
+	echo "${out%  }"
+}
+check "one statement fetches two rows by key, and a DELETE of the second commits between the fetches: SSI refuses one with 40001, as on heap (#2724)" \
+	"$(fetches fd "DELETE FROM %t WHERE id = 1508;")" "a:40001:ssi 7,1508  a:40001:ssi 7,1508"
+check "the same with three rows and a row group that had marks before, when an UPDATE of the last row commits before its fetch (#2724)" \
+	"$(fetches fu "UPDATE %t SET v = -1 WHERE id = 1508;" pre)" "a:40001:ssi 7,8,1508  a:40001:ssi 7,8,1508"
 BMS="SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_custom_scan = off;"
 bm="$(between bm "SELECT v FROM %t WHERE id = 2;" 0 1 "$BMS")"
 bmp="$(for t in bm_pgcolumnar bm_heap; do q "$BMS EXPLAIN (COSTS OFF) SELECT v FROM $t WHERE id = 2" | grep -c 'Bitmap Heap Scan'; done | paste -sd'|')"

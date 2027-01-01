@@ -5246,6 +5246,8 @@ typedef struct PgColumnarGroupMemo
 	uint64		dvGroup;		/* the group dvList belongs to */
 	uint64		dvGeneration;	/* columnarSelfMemoGeneration when read */
 	List	   *dvList;			/* DeleteVectorMetadata nodes, in dvcx */
+	bool		dvNewestValid;	/* at SERIALIZABLE: dvNewest was found ... */
+	PgColumnarMarksVersion dvNewest;	/* ... before the last report (#2724) */
 	uint64		lastUsed;
 } PgColumnarGroupMemo;
 
@@ -5365,6 +5367,7 @@ pgcolumnar_group_memo_fill(PgColumnarGroupMemo *m, uint64 storageId,
 	m->lastGroup = NULL;
 	m->dvcx = NULL;				/* went with the reset of cx */
 	m->dvValid = false;
+	m->dvNewestValid = false;
 	m->dvList = NIL;
 	MemoryContextSwitchTo(oldcx);
 }
@@ -5942,9 +5945,29 @@ pgcolumnar_group_memo_marks(uint64 storageId, uint64 groupNumber,
 
 	if (m->dvValid && m->dvGroup == groupNumber &&
 		m->dvGeneration == columnarSelfMemoGeneration)
+	{
+		/*
+		 * At SERIALIZABLE the kept marks are still the answer, but they are older
+		 * than the lock on this row. A transaction that marked the row in between
+		 * found no lock. So read again, for the report of that writer alone, unless
+		 * nobody has written marks since the last report (#2724). Look for the
+		 * newest version first: a writer after that is seen by the next fetch.
+		 */
+		if (IsolationIsSerializable() &&
+			!(m->dvNewestValid && PgColumnarMarksUnchanged(&m->dvNewest)))
+		{
+			bool		any;
+
+			m->dvNewestValid = PgColumnarMarksNewest(storageId, groupNumber,
+													 &m->dvNewest, &any);
+			if (any)
+				(void) PgColumnarReadDeleteVectorList(storageId, groupNumber, metaSnapshot);
+		}
 		return m->dvList;
+	}
 
 	m->dvValid = false;
+	m->dvNewestValid = false;
 	m->dvList = NIL;
 	if (m->dvcx == NULL)
 		m->dvcx = AllocSetContextCreate(m->cx, "columnar group memo marks",

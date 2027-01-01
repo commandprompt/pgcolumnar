@@ -453,6 +453,61 @@ def _during(pgc_cluster, conn, schema, stem, write, key=None):
 
 
 
+def _fetches(pgc_cluster, conn, schema, stem, write, pre=False):
+    """One statement of A fetches rows by key, the last one row 1508. B writes row 1508
+    and commits before the last fetch (#2724). Columnar keeps the group's marks from the
+    first fetch, and A had no lock on row 1508 then. With `pre` the group has marks before,
+    and the second of three fetches keeps their newest version to compare. -> per table '<errors> <rows A read>'
+    """
+    out = []
+    for am in AMS:
+        t, o, k = f"{stem}_{am}", f"{stem}o_{am}", f"{stem}k_{am}"
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 2000) g")
+        conn.execute(f"CREATE TABLE {o} (x int)")
+        conn.execute(f"CREATE TABLE {k} (i int)")
+        conn.execute(f"INSERT INTO {k} VALUES " + ("(7), (8), (1508)" if pre else "(7), (1508)"))
+        if pre:
+            conn.execute(f"DELETE FROM {t} WHERE id = 3")
+        conn.execute(f"ANALYZE {t}, {k}")
+        a, b = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(2))
+        errs, got = [], []
+
+        def go(c, sql, tag):
+            if any(e.startswith(tag) for e in errs):
+                return
+            st = _error(c, sql, tag)
+            if st:
+                errs.append(st)
+
+        try:
+            for c in (a, b):
+                c.execute(f'SET search_path TO "{schema}", public')
+            for name in NOT_BY_KEY + ("enable_hashjoin", "enable_mergejoin", "enable_material"):
+                a.execute(f"SET {name} = off")
+            a.execute("RESET enable_seqscan")
+            for c in (a, b):
+                c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            b.execute(f"SELECT count(*) FROM {o}")
+            a.execute(f"DECLARE c CURSOR FOR SELECT m.v FROM {k} k JOIN {t} m ON m.id = k.i")
+            got += [str(r[0]) for r in a.execute(f"FETCH {2 if pre else 1} FROM c").fetchall()]
+            go(b, write.replace("%t", t), "b")
+            go(b, "COMMIT", "b")
+            try:
+                got += [str(r[0]) for r in a.execute("FETCH 1 FROM c").fetchall()]
+                a.execute("CLOSE c")
+            except psycopg.Error as e:
+                errs.append(f"a:{e.sqlstate}:" + ("ssi" if "read/write dependencies" in str(e) else "other"))
+                a.execute("ROLLBACK")
+            go(a, f"INSERT INTO {o} VALUES (1)", "a")
+            go(a, "COMMIT", "a")
+            out.append(f"{' '.join(errs) or 'all commit'} {','.join(got)}")
+        finally:
+            a.close()
+            b.close()
+    return "  ".join(out)
+
+
 def _moved(pgc_cluster, conn, schema, stem, move=True):
     """A reads id 1500 by a fetch-free index-only scan, which locks only the page of the
     row. `recluster` then moves the row, and B deletes it at its new place (#2733).
@@ -679,6 +734,14 @@ def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_
     expect.text(_during(pgc_cluster, pgc_conn, schema, "wu", "UPDATE %t SET id = 2001 WHERE id = 2", key=2001),
                 "a:40001:ssi  a:40001:ssi",
                 "the same when a read by key finds the index entry of the new key that an UPDATE still writes (#2724)")
+    expect.text(_fetches(pgc_cluster, pgc_conn, schema, "fd", "DELETE FROM %t WHERE id = 1508"),
+                "a:40001:ssi 7,1508  a:40001:ssi 7,1508",
+                "one statement fetches two rows by key, and a DELETE of the second commits between the fetches: SSI "
+                "refuses one with 40001, as on heap (#2724)")
+    expect.text(_fetches(pgc_cluster, pgc_conn, schema, "fu", "UPDATE %t SET v = -1 WHERE id = 1508", pre=True),
+                "a:40001:ssi 7,8,1508  a:40001:ssi 7,8,1508",
+                "the same with three rows and a row group that had marks before, when an UPDATE of the last row commits "
+                "before its fetch (#2724)")
     expect.text(_read_at_old_place(pgc_cluster, pgc_conn, schema, "ol"), "1 1 a:40001:ssi",
                 "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at "
                 "its new place: SSI refuses one with 40001 (#2724)")
