@@ -663,6 +663,17 @@ check "one statement fetches two rows of a row group by key, and the second was 
 			"a INSERT INTO lfo_$am VALUES (1);" "a COMMIT;"
 	done | paste -sd'~' | sed 's/~/  /g')" "$REFUSED"
 
+# Two transactions mark a row each, and the second one's row is fetched. The report has to
+# name the second, and not the first whose version it finds (jdatcmd, review of #2748).
+check "a row by key that the second of two transactions deleted after the reader's snapshot, when the first deleted another row of the row group: SSI refuses one with 40001, as on heap (#2724)" \
+	"$(for am in pgcolumnar heap; do
+		psql_run "CREATE TABLE lw_$am (id int PRIMARY KEY, v int) USING $am; CREATE TABLE lwo_$am (x int);
+		          INSERT INTO lw_$am SELECT g, g FROM generate_series(1, 2000) g; ANALYZE lw_$am;" >/dev/null
+		trio "a $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" \
+			"b SELECT count(*) FROM lwo_$am;" "d DELETE FROM lw_$am WHERE id = 5;" "b DELETE FROM lw_$am WHERE id = 1;" "b COMMIT;" \
+			"a SELECT v FROM lw_$am WHERE id = 1;" "a INSERT INTO lwo_$am VALUES (1);" "a COMMIT;"
+	done | paste -sd'~' | sed 's/~/  /g')" "$REFUSED"
+
 # 40 fetches by key go from one row group to another and back, and 40 transactions marked
 # other rows after the snapshot. Each version of the marks is in TOAST here, in three
 # chunks. A fetch that reads every version reads 5,160 (jdatcmd, review of #2748).

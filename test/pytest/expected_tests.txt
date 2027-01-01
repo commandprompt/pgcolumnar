@@ -3431,4 +3431,5 @@ guard_tests 982
 # #2724, OffgridwithJD: 12084 + 1 (test_serializable.py: transactions on two rows do not conflict) = 12085.
 # #2724, OffgridwithJD: 12085 + 2 (test_serializable.py: a fetch reports the writer of its row; marks out of order) = 12087.
 # #2724, OffgridwithJD: 12087 + 2 (test_serializable.py: a later fetch with unchanged marks; fetches that change the row group) = 12089.
-cluster_tests 12089
+# #2724, OffgridwithJD: 12089 + 1 (test_serializable.py: a row that the later writer deleted) = 12090.
+cluster_tests 12090
