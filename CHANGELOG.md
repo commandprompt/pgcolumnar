@@ -1014,6 +1014,12 @@ true until the next version shipped.
   the next 800 took 13.7 s and now take 4.2 s. That time includes the change above.
   A fetched row now costs more, so an index range of thousands of rows loses to a
   scan sooner.
+- A column kept in memory for index fetches takes no more than its values (#2749).
+  The decoder of evenly spaced integers and timestamps left its work array in the
+  column's memory, which doubled it. A `bigint` key and one more such column then
+  passed the 4 MB that `pgcolumnar.fetch_cache_keep` allows, and every one-row
+  lookup decoded one of them again. Such a lookup in a full row group took 1.65 ms,
+  and now takes 0.06 ms.
 - An index fetch keeps the row groups it decoded after its statement ends, up to
   the new `pgcolumnar.fetch_cache_keep` (4 MB per backend by default) (#2595).
   Before, the decoded group was dropped at the end of every statement, so a run of

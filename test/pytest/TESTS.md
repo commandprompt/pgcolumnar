@@ -8154,6 +8154,7 @@ The last row survives because an update or insert always adds a new row group. B
 | a bitmap scan reports the writer of its first row alone | a bitmap scan that reads the row after many others |
 | the versions of the marks are taken in the order the catalog gives them | six writers whose later marks are on an earlier page |
 | the report names the last version that holds the row's mark and not the first | the same |
+| the report names the first version and does not look for the row's mark (jdatcmd, #2748) | a row that the second of two transactions deleted |
 | a fetch reports the writer of its row only when it reads the marks again (jdatcmd, #2748) | one statement that fetches two rows when the marks do not change |
 | the marks of every unseen version are read when a fetch changes the row group | the count of 40 fetches that go from one row group to another and back: 5,160 chunks |
 | the report of who deleted an unseen row group names a savepoint and not its transaction (#2742) | `pgcolumnar.expire` in a savepoint |
@@ -8161,6 +8162,8 @@ The last row survives because an update or insert always adds a new row group. B
 | the one report of every writer for a table is made without a lock on the table | a read of a row that `expire` dropped, and a later one of a row that `recluster` moved |
 | a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
 | a catalog scan that stops at the visible version of a row | the same |
+
+No arm covers a version of the marks whose writer rolls back, and which a vacuum removes, between the list of the versions and the search in it (jdatcmd, #2748). It needs a server that waits there. On such a build the code before the fix let both transactions commit in 6 of 6 cases with one fetch of the row's state, and the fix refuses one in each. Three of the 6 have a writer that left several versions.
 
 The last two arms of #2733 run a prepared plan, because planning reads the catalog and leaves locks there. The `DELETE` pauses in its `RETURNING` list: in its `WHERE` clause it would pause before it marked the row.
 
@@ -8172,6 +8175,7 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | `test_serializable_fetch_reports_the_writer_of_its_row` | a read by key conflicts with the writer of that row, and with nobody who wrote another row of the group (#2724) |
 | `test_serializable_one_report_serves_later_reads` | the first read after a rewrite reports every writer and locks the table, so a later read need not look again (#2724) |
 | `test_serializable_later_fetch_with_unchanged_marks` | the second fetch of a statement reports its own writer when the marks did not change since the first (#2724) |
+| `test_serializable_fetch_of_a_row_the_later_writer_deleted` | a fetch names the second of two writers when that one deleted its row (#2724) |
 | `test_serializable_fetches_that_change_the_row_group` | fetches that go from one row group to another and back do not read every version of the marks (#2724) |
 | `test_serializable_fetch_with_marks_out_of_order` | the same when the catalog gives the versions of the marks in another order than they were written, with its premise (#2724) |
 | `test_serializable_transactions_on_two_rows_do_not_conflict` | two overlapping transactions that each read and write a row of their own by key both commit; a read by key during a `DELETE` of the row, or at its place before a rewrite, is still caught (#2724) |
@@ -21544,7 +21548,7 @@ Removal proof: on the workflows before the fix, the two property tests failed wi
 
 ## 472. test_fetch_cache_keep.py: an index fetch keeps the groups it decoded past the statement, and never returns a stale row
 
-The twin of `test/fetch_cache_keep.sh`, with the same 34 check names (#2595, #2611). An index fetch decodes a whole row group, and the group used to be dropped at the end of every statement, so a run of single-row lookups by key read and decoded the same group again each time. It is now kept up to `pgcolumnar.fetch_cache_keep`, 4 MB per backend by default. A kept group is found again only by the table's storage id, its file and the group number. The arms are the cases that give a table new bytes under a key a kept group could still match: the extension dropped and created again, which reuses the first storage id, by another session and by the same one; columns added with defaults, which keep the storage id and the file; a TRUNCATE of a table made in the same transaction, which keeps both; a rolled-back write; and a write in a savepoint that is rolled back, which keeps the cache. Then the setting at `0` against the default, by the table's buffers read in a later transaction. Then a function that catches an error per row of an outer scan, which aborts a subtransaction each time and must not cost the scan its group (#2595 review). Then the bound. The session turns the columnar custom scan off, so each lookup is an index fetch.
+The twin of `test/fetch_cache_keep.sh`, with the same 37 check names (#2595, #2611, #2749). An index fetch decodes a whole row group, and the group used to be dropped at the end of every statement, so a run of single-row lookups by key read and decoded the same group again each time. It is now kept up to `pgcolumnar.fetch_cache_keep`, 4 MB per backend by default. A kept group is found again only by the table's storage id, its file and the group number. The arms are the cases that give a table new bytes under a key a kept group could still match: the extension dropped and created again, which reuses the first storage id, by another session and by the same one; columns added with defaults, which keep the storage id and the file; a TRUNCATE of a table made in the same transaction, which keeps both; a rolled-back write; and a write in a savepoint that is rolled back, which keeps the cache. Then the setting at `0` against the default, by the table's buffers read in a later transaction. Then a function that catches an error per row of an outer scan, which aborts a subtransaction each time and must not cost the scan its group (#2595 review). Then the bound. The session turns the columnar custom scan off, so each lookup is an index fetch.
 
 Red on the base (`3b5765e8`, PG 19.0), the same checks in both harnesses: the shell suite passes 18 of 24 and fails 6. They are the group kept past the statement, the fewer buffers, the decoded group kept before the rollback, the whole group kept by default, and the two bound arms, where the base refuses the setting (`42602`). The pytest twin stops each test at its first failing check, so it fails 3 tests. Every arm that a stale row would fail passes on the base, which keeps nothing. So does the arm for a function that catches an error per row: the base keeps its group through the statement, and the arm holds that the change does not lose it.
 
@@ -21578,6 +21582,8 @@ Red on the base (`fedb1944`, PG 18), in both harnesses: 240 buffers against a bo
 
 A mutant that does not compare the storage id of the slot tried first stays green: a table's file has only one storage id.
 
+One test is about the size of a kept column (#2749). The decoder of evenly spaced values left its work array in the column's memory. A column of 160,000 bytes then took 328 kB, and now takes 168 kB. Under 400 kB the key and one more column now fit together. Red on the base (`eaa29c24`, PG 18) in both harnesses: the size of the largest column, and one column kept, where two are wanted.
+
 ### Every test
 
 | test | what it holds |
@@ -21591,6 +21597,7 @@ A mutant that does not compare the storage id of the slot tried first stays gree
 | `test_a_function_that_catches_per_row` | 32 lookups through a function that catches an error per row read no more of the table's buffers than through one that catches nothing |
 | `test_kept_past_the_statement` | with the setting at `0` nothing is kept; by default the group is kept, and a lookup in a later transaction reads fewer of the table's buffers |
 | `test_kept_stays_within_the_setting` | under half of a whole group's size, what is kept stays within the setting, and the columns that fit are still kept |
+| `test_a_kept_column_takes_its_own_size` | five columns of 160,000 bytes, from four decoders, are kept and none takes more than 200,000 bytes; two of them are both kept under 400 kB |
 | `test_more_than_four_groups_in_turn` | 80 index fetches that go through eight groups in turn read no more of the table's buffers than 80 in one group and a visit to each, and return the same sum as a scan |
 | `test_groups_held_at_once` | of 24 groups that decode to about 8 MB each, more than four are held, and all of them together stay within 128 MB |
 | `test_the_groups_used_last_are_held` | after a visit to each of the 24 groups in turn, reading the last four reads fewer of the table's buffers than with nothing held |

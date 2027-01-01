@@ -1609,11 +1609,18 @@ pgcolumnar_native_decode_chunk(MemoryContext cx, Form_pg_attribute att,
 			}
 			else
 			{
+				/*
+				 * Current for the call too (#2749): some decoders take a work
+				 * array with plain palloc and do not free it. Left in cx, the
+				 * one of decode_dod doubled the size of a cached column.
+				 */
+				MemoryContext old = MemoryContextSwitchTo(decodeScratch);
 				char	   *rawVec = PgColumnarDecodeChunk(encCursor, encLen, encType,
 														 att, valueCount, rawLen,
 														 sharedTable, sharedTableLen,
 														 decodeScratch);
 
+				MemoryContextSwitchTo(old);
 				memcpy(rawCursor, rawVec, rawLen);
 				rawCursor += rawLen;
 				decodedCount++;
