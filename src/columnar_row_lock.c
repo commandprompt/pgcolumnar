@@ -116,12 +116,6 @@ int			pgcolumnar_row_lock_count_hold = PGCOLUMNAR_COUNT_HOLD_NONE;
 static uint64 rowLockGranted = 0;
 static LocalTransactionId rowLockLxid = InvalidLocalTransactionId;
 
-#if PG_VERSION_NUM >= 170000
-#define PGC_MY_LXID (MyProc->vxid.lxid)
-#else
-#define PGC_MY_LXID (MyProc->lxid)
-#endif
-
 /*
  * row_lock_granted
  *		This transaction's count of granted buckets, reset at a new transaction.

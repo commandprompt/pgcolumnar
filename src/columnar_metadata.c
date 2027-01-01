@@ -129,6 +129,8 @@ static bool catalogReportAll = false;
 /* a read that the query's answer does not depend on: report nothing (#2724) */
 static bool catalogQuiet = false;
 static void report_all_writers(uint64 storageId, Snapshot snapshot);
+static void report_all_writers_now(uint64 storageId, Snapshot snapshot);
+static bool lock_whole_table(uint64 storageId, Snapshot snapshot);
 
 /*
  * PgColumnarCatalogQuiet
@@ -6937,6 +6939,15 @@ read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)
 	return result;
 }
 
+/* a table whose writers report_all_writers has reported, and for which snapshot */
+typedef struct ReportedTable
+{
+	uint64		storageId;
+	TransactionId xmin;
+	TransactionId xmax;
+	uint32		xcnt;
+} ReportedTable;
+
 /*
  * report_all_writers
  *		Report to SSI every writer of the storage that snapshot does not see
@@ -6948,9 +6959,68 @@ read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)
  *		A transaction that had read the table before the rewrite does not depend on
  *		this: the rewrite turned its locks into one on the table (rewrite_map_end),
  *		and the writer finds that.
+ *
+ *		One report for each storage and snapshot is enough in a transaction, for a
+ *		nested loop can come here for each of its lookups. So lock the whole table
+ *		first. A writer then marks its row before this looks, and is reported, or it
+ *		checks for readers later and finds the lock.
  */
 static void
 report_all_writers(uint64 storageId, Snapshot snapshot)
+{
+	static ReportedTable done[8];
+	static int	ndone = 0;		/* how many were ever added in this transaction */
+	static LocalTransactionId doneLxid = InvalidLocalTransactionId;
+	ReportedTable *t;
+	bool		locked;
+	int			i;
+
+	if (doneLxid != PGC_MY_LXID)
+		ndone = 0;
+	doneLxid = PGC_MY_LXID;
+	for (i = 0; i < Min(ndone, (int) lengthof(done)); i++)
+		if (done[i].storageId == storageId && done[i].xmin == snapshot->xmin &&
+			done[i].xmax == snapshot->xmax && done[i].xcnt == snapshot->xcnt)
+			return;
+	locked = lock_whole_table(storageId, snapshot);
+	report_all_writers_now(storageId, snapshot);
+	if (!locked)
+		return;
+	t = &done[ndone++ % lengthof(done)];
+	t->storageId = storageId;
+	t->xmin = snapshot->xmin;
+	t->xmax = snapshot->xmax;
+	t->xcnt = snapshot->xcnt;
+}
+
+/* take the predicate lock on the table of storageId; false if there is no table */
+static bool
+lock_whole_table(uint64 storageId, Snapshot snapshot)
+{
+	Oid			relid;
+	Relation	rel;
+	bool		before = catalogQuiet;
+
+	catalogQuiet = true;		/* the table's name is no read of the query */
+	PG_TRY();
+	{
+		relid = PgColumnarStorageRelationOid(storageId, snapshot);
+	}
+	PG_FINALLY();
+	{
+		catalogQuiet = before;
+	}
+	PG_END_TRY();
+	rel = OidIsValid(relid) ? try_table_open(relid, AccessShareLock) : NULL;
+	if (rel == NULL)
+		return false;
+	PredicateLockRelation(rel, snapshot);
+	table_close(rel, AccessShareLock);
+	return true;
+}
+
+static void
+report_all_writers_now(uint64 storageId, Snapshot snapshot)
 {
 	MemoryContext cx = AllocSetContextCreate(CurrentMemoryContext,
 											 "columnar writer report",
