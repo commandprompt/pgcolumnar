@@ -2061,7 +2061,7 @@ true until the next version shipped.
 - At `SERIALIZABLE`, two conflicting transactions can no longer both commit when an online
   rewrite such as `pgcolumnar.recluster` moved the row before the read (#2742). One read the
   row under an older snapshot with a prepared plan, and one had deleted it. One of them now
-  fails with `40001`.
+  fails with `40001`. `1.0-alpha6` is affected.
 - At `SERIALIZABLE`, two conflicting transactions can no longer both commit when another
   transaction changes the same row group in between (#2733). One reads the table and one
   deletes a row it read. One of them now fails with `40001`, as on heap. It could happen in
