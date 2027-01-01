@@ -105,20 +105,38 @@ columns. Measured at the
 accepted minimum of 1000, a text column stored at 106.4% of its raw bytes against
 54.7% at 1200 (#1017). Lower it to 1024 or above, not to the floor.
 
-Measured on 500,000 rows of 1 KiB incompressible data, which is the shape where
-the effect is largest:
+**Use about 20,000 rows if your queries read or update whole rows by key**
+(#2751). An `UPDATE` of one row reads every column too.
+Measured on 600,000 rows with 14 columns of usual types. Each statement reads or
+updates one random row in its own transaction:
 
-| `stripe_row_limit` | total size | point lookup | full aggregate scan |
-| --- | ---: | ---: | ---: |
-| 150000 (default) | 527.0 MB | 244.1 ms | 38.7 ms |
-| 50000 | 527.1 MB | 80.0 ms | 37.9 ms |
-| 10000 | 527.3 MB | 18.5 ms | 35.4 ms |
-| 2000 | 529.4 MB | 5.6 ms | 37.9 ms |
+| `stripe_row_limit` | `SELECT *` | `UPDATE` | table size | scan of 3 columns |
+| --- | ---: | ---: | ---: | ---: |
+| 150000 (default) | 39.3 ms | 41.5 ms | 33.7 MB | 351 ms |
+| 50000 | 11.9 ms | 11.6 ms | 33.5 MB | 347 ms |
+| 20000 | 3.5 ms | 4.0 ms | 33.7 MB | 343 ms |
+| 10000 | 1.9 ms | 2.3 ms | 33.8 MB | 346 ms |
+| 5000 | 1.1 ms | 1.5 ms | 33.8 MB | 346 ms |
 
-The cost of a smaller row group is small on this data. Size grows by 0.4 percent
-at 2000 rows. Scan throughput does not change. There is a floor, so do not go
-lower than needed. A selective range query was slower at 2000 rows than at 10000.
-A smaller row group makes more metadata to read.
+A smaller row group has a cost on other data. On 10 million rows of very regular
+data, the table grew from 9 MB to 19 MB at 20000, and to 23 MB at 10000. The load
+took about a quarter longer at 10000. A sum over the whole table took the same
+time. A range of two hours took 3.7 ms, 4.0 ms and 4.9 ms. A smaller row group
+makes more metadata to read, so do not go lower than needed.
+
+Change the setting of a table, and then rewrite the rows it already has:
+
+```sql
+SELECT pgcolumnar.set_options('events', stripe_row_limit => 20000);
+SELECT pgcolumnar.vacuum('events');
+```
+
+`pgcolumnar.vacuum` holds `AccessExclusiveLock` for its whole run. Without it, only
+new rows go into smaller row groups.
+
+`pgcolumnar.fetch_cache_keep` can help too. A backend keeps up to 4 MB of decoded
+columns for its next statement. A larger value helps when the decoded columns of
+the rows it reads fit in it. Every backend can then hold that much memory.
 
 ## Compaction and vacuum
 
