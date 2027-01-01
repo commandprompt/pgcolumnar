@@ -819,6 +819,10 @@ def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_
                             "SELECT v FROM mc_pgcolumnar WHERE id = 1500",
                             "SELECT pgcolumnar.expire('%t')"), "1 a:40001:ssi",
                 "the same when pgcolumnar.expire dropped the row's new row group (#2742)")
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "mg", NOT_BY_KEY,
+                            "SELECT v FROM mg_pgcolumnar WHERE id = 1500",
+                            "SAVEPOINT s; SELECT pgcolumnar.expire('%t'); RELEASE s"), "1 a:40001:ssi",
+                "the same when pgcolumnar.expire ran in a savepoint (#2742)")
     expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "me", (),
                             "SELECT count(*) FROM me_pgcolumnar",
                             delete, compact=True), "1 a:40001:ssi",
@@ -911,7 +915,7 @@ def _cross(pgc_cluster, conn, schema, stem, write, plan=False):
     return "  ".join(out)
 
 
-def _own_row(pgc_cluster, conn, schema, stem, read, settings):
+def _own_row(pgc_cluster, conn, schema, stem, read, settings, write="DELETE FROM %t WHERE id = 1508"):
     """B deletes row 1508 and commits. A deletes row 20 of the group, so A's own version
     of the marks holds B's too, and then reads row 1508 (#2724). -> '<columnar>  <heap>'"""
     out = []
@@ -926,7 +930,7 @@ def _own_row(pgc_cluster, conn, schema, stem, read, settings):
         out.append(_two(pgc_cluster, schema, settings, (
             ("a", f"PREPARE q AS {read.replace('%t', t)}"), ("a", "EXECUTE q"), ("a", begin), ("b", begin),
             ("a", "SELECT count(*) FROM pg_am"), ("b", f"SELECT count(*) FROM {o}"),
-            ("b", f"DELETE FROM {t} WHERE id = 1508"), ("b", "COMMIT"), ("a", f"DELETE FROM {t} WHERE id = 20"),
+            ("b", write.replace("%t", t)), ("b", "COMMIT"), ("a", f"DELETE FROM {t} WHERE id = 20"),
             ("a", "EXECUTE q"), ("a", f"INSERT INTO {o} VALUES (1)"), ("a", "COMMIT"))))
     return "  ".join(out)
 
@@ -946,6 +950,10 @@ def test_serializable_fetch_reports_the_writer_of_its_row(pgc_cluster, pgc_conn,
                 "a:40001:ssi  a:40001:ssi",
                 "a row by key that another transaction deleted and committed, read after this transaction "
                 "deleted another row of the row group: SSI refuses one with 40001, as on heap (#2724)")
+    expect.text(_own_row(pgc_cluster, pgc_conn, schema, "os", "SELECT v FROM %t WHERE id = 1508", NOT_BY_KEY,
+                         "SAVEPOINT s; DELETE FROM %t WHERE id = 1508; RELEASE s"),
+                "a:40001:ssi  a:40001:ssi",
+                "the same when the other transaction deleted the row in a savepoint (#2724)")
     expect.text(_own_row(pgc_cluster, pgc_conn, schema, "oc", "SELECT sum(v) FROM %t WHERE id BETWEEN 1400 AND 1600",
                          ("enable_seqscan", "enable_indexscan", "pgcolumnar.enable_custom_scan")),
                 "a:40001:ssi  a:40001:ssi",

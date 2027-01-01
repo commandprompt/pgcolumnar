@@ -8153,6 +8153,8 @@ The last row survives because an update or insert always adds a new row group. B
 | a fetch takes this transaction's own version of the marks as what its snapshot sees | a read of a row that another transaction deleted, after a `DELETE` of its own in the group |
 | a bitmap scan reports the writer of its first row alone | a bitmap scan that reads the row after many others |
 | the versions of the marks are taken in the order the catalog gives them | six writers whose later marks are on an earlier page |
+| the report of who deleted an unseen row group names a savepoint and not its transaction (#2742) | `pgcolumnar.expire` in a savepoint |
+| the report of the writer of a row names a savepoint and not its transaction | a read of a row that another transaction deleted in a savepoint |
 | a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
 | a catalog scan that stops at the visible version of a row | the same |
 

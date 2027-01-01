@@ -483,6 +483,8 @@ check "the same when the read is a sequential scan (#2742)" \
 	"$(movedthen mb "SET enable_indexscan = off; SET enable_bitmapscan = off;" "SELECT sum(v) FROM mb_pgcolumnar WHERE v < 0" "$DEL")" "1 a:40001:ssi"
 check "the same when pgcolumnar.expire dropped the row's new row group (#2742)" \
 	"$(movedthen mc "$IOS" "SELECT v FROM mc_pgcolumnar WHERE id = 1500" "SELECT pgcolumnar.expire('%t')")" "1 a:40001:ssi"
+check "the same when pgcolumnar.expire ran in a savepoint (#2742)" \
+	"$(movedthen mg "$IOS" "SELECT v FROM mg_pgcolumnar WHERE id = 1500" "SAVEPOINT s; SELECT pgcolumnar.expire('%t'); RELEASE s")" "1 a:40001:ssi"
 check "the same for a count(*) after compact_rewrite, in a row group that had marks before (#2742)" \
 	"$(movedthen me "" "SELECT count(*) FROM me_pgcolumnar" "$DEL" compact)" "1 a:40001:ssi"
 check "the same for an UPDATE of the row after compact_rewrite, and a read that stops at its old place (#2742)" \
@@ -583,7 +585,7 @@ check "the same when each updates its row (#2724)" \
 # The other side: the writer of the row itself must be reported. B deletes row 1508 and
 # commits. A deletes row 20 of the group, so A's own version of the marks holds B's too.
 # Then A reads row 1508.
-ownrow() {	# ownrow STEM READ [SETTINGS] -> "<columnar>  <heap>"
+ownrow() {	# ownrow STEM READ [SETTINGS] [SAVEPOINT] -> "<columnar>  <heap>"
 	local am t o out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;"
 	for am in pgcolumnar heap; do
 		t="$1_$am"; o="$1o_$am"
@@ -592,13 +594,15 @@ ownrow() {	# ownrow STEM READ [SETTINGS] -> "<columnar>  <heap>"
 		          CREATE TABLE $o (x int); DELETE FROM $t WHERE id = 3; ANALYZE $t;" >/dev/null
 		out="$out$(trio "a ${3:-$KEY} SET plan_cache_mode = force_generic_plan; PREPARE q AS ${2//%t/$t};" "a EXECUTE q;" \
 			"a $begin" "b $begin" "a SELECT count(*) FROM pg_am;" "b SELECT count(*) FROM $o;" \
-			"b DELETE FROM $t WHERE id = 1508;" "b COMMIT;" "a DELETE FROM $t WHERE id = 20;" "a EXECUTE q;" \
+			"b ${4:+SAVEPOINT s;} DELETE FROM $t WHERE id = 1508; ${4:+RELEASE s;}" "b COMMIT;" "a DELETE FROM $t WHERE id = 20;" "a EXECUTE q;" \
 			"a INSERT INTO $o VALUES (1);" "a COMMIT;")  "
 	done
 	echo "${out%  }"
 }
 check "a row by key that another transaction deleted and committed, read after this transaction deleted another row of the row group: SSI refuses one with 40001, as on heap (#2724)" \
 	"$(ownrow oa "SELECT v FROM %t WHERE id = 1508")" "$REFUSED"
+check "the same when the other transaction deleted the row in a savepoint (#2724)" \
+	"$(ownrow os "SELECT v FROM %t WHERE id = 1508" "" savepoint)" "$REFUSED"
 check "the same when a bitmap scan reads the row after many others (#2724)" \
 	"$(ownrow oc "SELECT sum(v) FROM %t WHERE id BETWEEN 1400 AND 1600" "SET enable_seqscan = off; SET enable_indexscan = off; SET pgcolumnar.enable_custom_scan = off;")" "$REFUSED"
 
