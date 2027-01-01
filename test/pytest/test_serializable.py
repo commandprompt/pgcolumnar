@@ -218,7 +218,8 @@ def test_serializable_refuses_a_write_skew(pgc_cluster, pgc_conn, expect):
             c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
             for sql in read:
                 c.execute(sql)
-            n = c.execute("SELECT count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND locktype = 'relation' "
+            n = c.execute("SELECT count(*) FILTER (WHERE locktype = 'relation') || ':' || "
+                          "count(*) FILTER (WHERE locktype = 'tuple') FROM pg_locks WHERE mode = 'SIReadLock' "
                           "AND relation = %s::regclass AND pid = pg_backend_pid()", (table,)).fetchone()[0]
             c.execute("COMMIT")
             return str(n)
@@ -244,8 +245,8 @@ def test_serializable_refuses_a_write_skew(pgc_cluster, pgc_conn, expect):
                 + siread_rel("ddi_pgcolumnar", *noidx, "SELECT count(*) FROM ddi_pgcolumnar WHERE on_call AND id <= 2")
                 + "/" + siread_rel("dd1_pgcolumnar", "SET LOCAL pgcolumnar.enable_custom_scan = off", "SET LOCAL enable_seqscan = off",
                                    f"SELECT count(*) FROM dd1_pgcolumnar WHERE ctid = '{tid}'"),
-                "1/1/1", "a serializable read of a columnar table holds a relation-level SIRead lock on the table, by a "
-                "scan, through an index and by ctid (#2498)")
+                "1:0/0:2/0:1", "a serializable read of a columnar table holds a SIRead lock on the table by a scan, and "
+                "on the rows alone through an index and by ctid (#2498, #2724)")
     # A fetch-free index-only read takes no relation lock: core locks the page of each
     # TID it returns, and a delete's check names the row's page to see it.
     with pgc_conn.cursor() as cur:
@@ -381,12 +382,15 @@ def _between(pgc_cluster, conn, schema, stem, read, late, marks, bitmap=False):
 
 
 
-def _during(pgc_cluster, conn, schema, stem, write):
+NOT_BY_KEY = ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan")
+
+
+def _during(pgc_cluster, conn, schema, stem, write, key=None):
     """As `_between`, but A reads while B's `write` still runs (#2733, #2724).
 
     The write has taken its row and waits in its RETURNING list for an advisory lock,
     so nothing of it is in the catalog yet. D commits before the write starts, and
-    A's snapshot is older than D's.
+    A's snapshot is older than D's. With `key`, A reads that id alone, by an index scan.
     """
     import threading
     import time
@@ -397,6 +401,8 @@ def _during(pgc_cluster, conn, schema, stem, write):
         conn.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
         conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 1000) g")
         conn.execute(f"CREATE TABLE {o} (x int)")
+        if key:
+            conn.execute(f"CREATE INDEX {t}_id ON {t} (id)")
         a, b, h = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(3))
         try:
             errs = []
@@ -415,7 +421,7 @@ def _during(pgc_cluster, conn, schema, stem, write):
                 c.execute(f"SELECT count(*) FROM {o}")
             conn.execute(f"DELETE FROM {t} WHERE id = 3")
             w = threading.Thread(target=go, args=(
-                b, write.replace("%t", t) + " RETURNING pg_advisory_xact_lock(2733)", "b"))
+                b, write.replace("%t", t) + ("" if "RETURNING" in write else " RETURNING pg_advisory_xact_lock(2733)"), "b"))
             w.start()
             waits = 0
             for _ in range(300):
@@ -426,7 +432,14 @@ def _during(pgc_cluster, conn, schema, stem, write):
                 time.sleep(0.1)
             if not waits:
                 errs.append("the write did not wait")
-            go(a, f"SELECT count(*) FROM {t} WHERE v > 0", "a")
+            read = f"SELECT sum(v) FROM {t} WHERE " + (f"id = {key}" if key else "v > 0")
+            if key:
+                for name in NOT_BY_KEY:
+                    a.execute(f"SET LOCAL {name} = off")
+                plan = "\n".join(r[0] for r in a.execute(f"EXPLAIN (COSTS OFF) {read}").fetchall())
+                if f"Index Scan using {t}_id" not in plan:
+                    errs.append("A does not read by an index scan")
+            go(a, read, "a")
             h.execute("SELECT pg_advisory_unlock(2733)")
             w.join(60)
             go(b, "COMMIT", "b")
@@ -438,6 +451,61 @@ def _during(pgc_cluster, conn, schema, stem, write):
                 c.close()
     return "  ".join(out)
 
+
+
+def _fetches(pgc_cluster, conn, schema, stem, write, pre=False):
+    """One statement of A fetches rows by key, the last one row 1508. B writes row 1508
+    and commits before the last fetch (#2724). Columnar keeps the group's marks from the
+    first fetch, and A had no lock on row 1508 then. With `pre` the group has marks before,
+    and the second of three fetches keeps their newest version to compare. -> per table '<errors> <rows A read>'
+    """
+    out = []
+    for am in AMS:
+        t, o, k = f"{stem}_{am}", f"{stem}o_{am}", f"{stem}k_{am}"
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 2000) g")
+        conn.execute(f"CREATE TABLE {o} (x int)")
+        conn.execute(f"CREATE TABLE {k} (i int)")
+        conn.execute(f"INSERT INTO {k} VALUES " + ("(7), (8), (1508)" if pre else "(7), (1508)"))
+        if pre:
+            conn.execute(f"DELETE FROM {t} WHERE id = 3")
+        conn.execute(f"ANALYZE {t}, {k}")
+        a, b = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(2))
+        errs, got = [], []
+
+        def go(c, sql, tag):
+            if any(e.startswith(tag) for e in errs):
+                return
+            st = _error(c, sql, tag)
+            if st:
+                errs.append(st)
+
+        try:
+            for c in (a, b):
+                c.execute(f'SET search_path TO "{schema}", public')
+            for name in NOT_BY_KEY + ("enable_hashjoin", "enable_mergejoin", "enable_material"):
+                a.execute(f"SET {name} = off")
+            a.execute("RESET enable_seqscan")
+            for c in (a, b):
+                c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            b.execute(f"SELECT count(*) FROM {o}")
+            a.execute(f"DECLARE c CURSOR FOR SELECT m.v FROM {k} k JOIN {t} m ON m.id = k.i")
+            got += [str(r[0]) for r in a.execute(f"FETCH {2 if pre else 1} FROM c").fetchall()]
+            go(b, write.replace("%t", t), "b")
+            go(b, "COMMIT", "b")
+            try:
+                got += [str(r[0]) for r in a.execute("FETCH 1 FROM c").fetchall()]
+                a.execute("CLOSE c")
+            except psycopg.Error as e:
+                errs.append(f"a:{e.sqlstate}:" + ("ssi" if "read/write dependencies" in str(e) else "other"))
+                a.execute("ROLLBACK")
+            go(a, f"INSERT INTO {o} VALUES (1)", "a")
+            go(a, "COMMIT", "a")
+            out.append(f"{' '.join(errs) or 'all commit'} {','.join(got)}")
+        finally:
+            a.close()
+            b.close()
+    return "  ".join(out)
 
 
 def _moved(pgc_cluster, conn, schema, stem, move=True):
@@ -485,6 +553,44 @@ def _moved(pgc_cluster, conn, schema, stem, move=True):
         a.close()
         b.close()
 
+
+
+def _read_at_old_place(pgc_cluster, conn, schema, stem):
+    """`recluster` moves id 1500, and then A, whose snapshot is older, reads it by key at
+    its old place and stops there. B deletes the row at its new place (#2724).
+    -> '<A read the old place> <row moved> <errors>'
+    """
+    t, o = f"{stem}_pgcolumnar", f"{stem}o"
+    conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
+    conn.execute(f"INSERT INTO {t} SELECT g, -g FROM generate_series(1, 3000) g")
+    conn.execute(f"CREATE TABLE {o} (x int)")
+    conn.execute(f"ANALYZE {t}")
+    where = f"SELECT ctid::text FROM {t} WHERE id = 1500"
+    a, b = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(2))
+    try:
+        for c in (a, b):
+            c.execute(f'SET search_path TO "{schema}", public')
+        for name in NOT_BY_KEY:
+            a.execute(f"SET {name} = off")
+        before = _one(conn, where)
+        for c in (a, b):
+            c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        a.execute("SELECT count(*) FROM pg_am")
+        conn.execute(f"SELECT pgcolumnar.recluster('{t}', 'v')")
+        moved = _one(conn, where) != before
+        b.execute(f"SELECT count(*) FROM {o}")
+        old = a.execute(f"SELECT ctid::text, v FROM {t} WHERE id = 1500 LIMIT 1").fetchone() == (before, -1500)
+        errs = []
+        for c, sql, tag in ((b, f"DELETE FROM {t} WHERE id = 1500", "b"), (b, "COMMIT", "b"),
+                            (a, f"INSERT INTO {o} VALUES (1)", "a"), (a, "COMMIT", "a")):
+            if not any(e.startswith(tag) for e in errs):
+                st = _error(c, sql, tag)
+                if st:
+                    errs.append(st)
+        return f"{int(old)} {int(moved)} {' '.join(errs) or 'all commit'}"
+    finally:
+        a.close()
+        b.close()
 
 
 def _expired(pgc_cluster, conn, schema, stem):
@@ -584,3 +690,72 @@ def test_serializable_transactions_on_two_tables_do_not_conflict(pgc_cluster, pg
     expect.text(", ".join(out), "both commit, both commit, both commit",
                 "two overlapping serializable transactions that each read and write a columnar table of their own both "
                 "commit, for an UPDATE, a DELETE and an INSERT (#2724)")
+
+
+def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_conn, expect):
+    """A read by key locks the row alone (#2724): what that lets through, and what it
+    must still refuse."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    pgc_conn.execute("CREATE TABLE ttr (id int PRIMARY KEY, v int) USING pgcolumnar")
+    pgc_conn.execute("INSERT INTO ttr SELECT g, 1 FROM generate_series(1, 2000) g")
+    pgc_conn.execute("ANALYZE ttr")
+    out = []
+    for write in ("UPDATE ttr SET v = v + 1 WHERE id = %i", "DELETE FROM ttr WHERE id = %i",
+                  "INSERT INTO ttr VALUES (%i + 20000, 1)"):
+        a, b = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(2))
+        try:
+            for c in (a, b):
+                c.execute(f'SET search_path TO "{schema}", public')
+                for name in NOT_BY_KEY:
+                    c.execute(f"SET {name} = off")
+                c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            errs = []
+            for c, sql, tag in ((a, "SELECT v FROM ttr WHERE id = 8", "a"), (b, "SELECT v FROM ttr WHERE id = 1508", "b"),
+                                (a, write.replace("%i", "8"), "a"), (a, "COMMIT", "a"),
+                                (b, write.replace("%i", "1508"), "b"), (b, "COMMIT", "b")):
+                if not any(e.startswith(tag) for e in errs):
+                    st = _error(c, sql, tag)
+                    if st:
+                        errs.append(st)
+            out.append(" ".join(errs) or "both commit")
+        finally:
+            a.close()
+            b.close()
+    expect.text(", ".join(out), "both commit, both commit, both commit",
+                "two overlapping serializable transactions that each read and write a row of their own in one row group "
+                "both commit, for an UPDATE, a DELETE and an INSERT (#2724)")
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "wk", "DELETE FROM %t WHERE id = 2", key=2),
+                "a:40001:ssi  a:40001:ssi",
+                "the same when a read of the row by its key comes while the DELETE of the row still runs (#2724)")
+    # The index entry of a new row is there before the row is in the catalog.
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "wn", "INSERT INTO %t VALUES (2001, 1)", key=2001),
+                "a:40001:ssi  a:40001:ssi",
+                "the same when a read by key finds the index entry of a row whose INSERT still runs (#2724)")
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "wu", "UPDATE %t SET id = 2001 WHERE id = 2", key=2001),
+                "a:40001:ssi  a:40001:ssi",
+                "the same when a read by key finds the index entry of the new key that an UPDATE still writes (#2724)")
+    # No later index entry meets the lock on the index page here.
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "w2",
+                        "INSERT INTO %t VALUES (2001, 1), (2002, 1) "
+                        "RETURNING CASE WHEN id = 2002 THEN pg_advisory_xact_lock(2733) END", key=2002),
+                "a:40001:ssi  a:40001:ssi",
+                "the same when the read finds the second new row of an INSERT that waits after both (#2724)")
+    expect.text(_fetches(pgc_cluster, pgc_conn, schema, "fd", "DELETE FROM %t WHERE id = 1508"),
+                "a:40001:ssi 7,1508  a:40001:ssi 7,1508",
+                "one statement fetches two rows by key, and a DELETE of the second commits between the fetches: SSI "
+                "refuses one with 40001, as on heap (#2724)")
+    expect.text(_fetches(pgc_cluster, pgc_conn, schema, "fu", "UPDATE %t SET v = -1 WHERE id = 1508", pre=True),
+                "a:40001:ssi 7,8,1508  a:40001:ssi 7,8,1508",
+                "the same with three rows and a row group that had marks before, when an UPDATE of the last row commits "
+                "before its fetch (#2724)")
+    expect.text(_read_at_old_place(pgc_cluster, pgc_conn, schema, "ol"), "1 1 a:40001:ssi",
+                "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at "
+                "its new place: SSI refuses one with 40001 (#2724)")
+    # A new library on an older installed SQL has no row_forward, so there is no map.
+    pgc_conn.execute("ALTER TABLE pgcolumnar.row_forward RENAME TO row_forward_hidden")
+    try:
+        on = _read_at_old_place(pgc_cluster, pgc_conn, schema, "on")
+    finally:
+        pgc_conn.execute("ALTER TABLE pgcolumnar.row_forward_hidden RENAME TO row_forward")
+    expect.text(on, "1 1 a:40001:ssi",
+                "the same with an older installed SQL, where the recluster leaves no map of the move (#2724)")

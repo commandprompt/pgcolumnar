@@ -199,22 +199,22 @@ check "premise: the delete-skew tables hold their rows in one row group, except 
 	        || '/' || (SELECT count(*) FROM pgcolumnar.delete_vector WHERE storage_id = pgcolumnar.get_storage_id('ddv_pgcolumnar'))
 	      FROM unnest(ARRAY['dd1','dd2','ddi','ddn','ddr','dds','ddu','ddv','ddw']) t")" \
 	"dd1=1,dd2=2,ddi=1,ddn=1,ddr=1,dds=1,ddu=1,ddv=1,ddw=1/1"
-# The protection is a predicate lock on the whole columnar table, taken by every
-# serializable read, which each write then checks, as heap's sequential scan does.
-# Through an index too: the btree locks its own pages, and the fetch locks the table.
-sireadrel() {	# sireadrel TABLE READ -> the relation-level SIReadLocks READ leaves on TABLE
+# The protection is a predicate lock that each write then checks, as on heap. A scan
+# locks the whole table. A read by address locks the rows it fetches, so that a write
+# of another row does not conflict (#2724); the btree locks its own pages.
+sireadrel() {	# sireadrel TABLE READ -> the SIReadLocks READ leaves on TABLE, as RELATION:TUPLE
 	q "BEGIN ISOLATION LEVEL SERIALIZABLE; $2
-	   SELECT 'locks=' || count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND locktype = 'relation'
-	      AND relation = '$1'::regclass AND pid = pg_backend_pid(); COMMIT;" | sed -n 's/^locks=//p'
+	   SELECT 'locks=' || count(*) FILTER (WHERE locktype = 'relation') || ':' || count(*) FILTER (WHERE locktype = 'tuple')
+	     FROM pg_locks WHERE mode = 'SIReadLock' AND relation = '$1'::regclass AND pid = pg_backend_pid(); COMMIT;" | sed -n 's/^locks=//p'
 }
 # A TID scan reads by the row-version fetch, which takes the lock too. The custom
 # scan or a sequential scan would answer a ctid qual itself, so both are off for this read.
 TID="$(q "SELECT ctid FROM dd1_pgcolumnar WHERE id = 2")"
 check "premise: a read by ctid of the doctors table is a TID scan that finds one row" \
 	"$(q "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; EXPLAIN (COSTS OFF) SELECT count(*) FROM dd1_pgcolumnar WHERE ctid = '$TID'" | grep -c 'Tid Scan')/$(q "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; SELECT count(*) FROM dd1_pgcolumnar WHERE ctid = '$TID'" | tail -1)" "1/1"
-check "a serializable read of a columnar table holds a relation-level SIRead lock on the table, by a scan, through an index and by ctid (#2498)" \
+check "a serializable read of a columnar table holds a SIRead lock on the table by a scan, and on the rows alone through an index and by ctid (#2498, #2724)" \
 	"$(sireadrel dd1_pgcolumnar "SELECT count(*) FROM dd1_pgcolumnar WHERE on_call AND id > 0;")/$(sireadrel ddi_pgcolumnar "${IDX//LOCAL /} SELECT count(*) FROM ddi_pgcolumnar WHERE on_call AND id <= 2;")/$(sireadrel dd1_pgcolumnar "SET LOCAL pgcolumnar.enable_custom_scan = off; SET LOCAL enable_seqscan = off; SELECT count(*) FROM dd1_pgcolumnar WHERE ctid = '$TID';")" \
-	"1/1/1"
+	"1:0/0:2/0:1"
 # A FETCH-FREE INDEX-ONLY READ never reaches the index fetch, so it takes no relation
 # lock. Core locks the page of each TID it returns instead (PredicateLockPage), and a
 # write's check must name the row's page to see it. Before #2724 the catalog caught this
@@ -341,17 +341,21 @@ check "the same when a scan reads after the delete committed, under an older sna
 
 # during STEM WRITE: the write has taken its row and waits in its RETURNING list for an
 # advisory lock, so nothing of it is in the catalog yet when A reads. A's snapshot is
-# older than D's.
-during() {
-	local am t o out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;"
+# older than D's. With SETTINGS, A reads the row ID alone, by its key.
+during() {	# during STEM WRITE [SETTINGS ID]
+	local am t o out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;" qual="v > 0"
+	[ -n "${3:-}" ] && qual="id = $4"
+	local write="$2"
+	case $write in *RETURNING*) ;; *) write="$write RETURNING pg_advisory_xact_lock(2733)" ;; esac
 	for am in pgcolumnar heap; do
 		t="$1_$am"; o="$1o_$am"
 		psql_run "CREATE TABLE $t (id int, v int) USING $am;
 		          INSERT INTO $t SELECT g, g FROM generate_series(1, 1000) g;
 		          CREATE TABLE $o (x int);"
-		out="$out$(trio "a SELECT pg_advisory_lock(2733);" "a $begin" "b $begin" "a SELECT count(*) FROM $o;" "b SELECT count(*) FROM $o;" \
-			"d DELETE FROM $t WHERE id = 3;" "B ${2//%t/$t} RETURNING pg_advisory_xact_lock(2733);" \
-			"a SELECT count(*) FROM $t WHERE v > 0;" "a SELECT pg_advisory_unlock(2733);" "b COMMIT;" \
+		[ -n "${3:-}" ] && psql_run "CREATE INDEX ${t}_id ON $t (id);"
+		out="$out$(trio "a ${3:-} SELECT pg_advisory_lock(2733);" "a $begin" "b $begin" "a SELECT count(*) FROM $o;" "b SELECT count(*) FROM $o;" \
+			"d DELETE FROM $t WHERE id = 3;" "B ${write//%t/$t};" \
+			"a SELECT sum(v) FROM $t WHERE $qual;" "a SELECT pg_advisory_unlock(2733);" "b COMMIT;" \
 			"a INSERT INTO $o VALUES (1);" "a COMMIT;")  "
 	done
 	echo "${out%  }"
@@ -360,6 +364,51 @@ check "the same when the scan reads while the DELETE still runs, after it marked
 	"$(during wc "DELETE FROM %t WHERE id = 2")" "$REFUSED"
 check "the same when the scan reads while an INSERT still runs, before its row is in the catalog (#2724)" \
 	"$(during wi "INSERT INTO %t VALUES (2001, 1)")" "$REFUSED"
+# A read by key locks the row alone, so the check after the marks are written has to
+# name each row.
+KEY="SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;"
+wk="$(during wk "DELETE FROM %t WHERE id = 2" "$KEY" 2)"
+wkp="$(for t in wk_pgcolumnar wk_heap; do q "$KEY EXPLAIN (COSTS OFF) SELECT sum(v) FROM $t WHERE id = 2" | grep -c "Index Scan using ${t}_id"; done | paste -sd'|')"
+[ "$wkp" = "1|1" ] || wk="A does not read by an index scan: $wkp"
+check "the same when a read of the row by its key comes while the DELETE of the row still runs (#2724)" "$wk" "$REFUSED"
+# The index entry of a new row is there before the row is in the catalog. A finds the
+# entry, locks the row's address and sees no row. So the check after the row group is
+# written has to name each row too.
+check "the same when a read by key finds the index entry of a row whose INSERT still runs (#2724)" \
+	"$(during wn "INSERT INTO %t VALUES (2001, 1)" "$KEY" 2001)" "$REFUSED"
+check "the same when a read by key finds the index entry of the new key that an UPDATE still writes (#2724)" \
+	"$(during wu "UPDATE %t SET id = 2001 WHERE id = 2" "$KEY" 2001)" "$REFUSED"
+# No later index entry meets the lock on the index page here, so the check has to name
+# every new row, and not the first alone.
+check "the same when the read finds the second new row of an INSERT that waits after both (#2724)" \
+	"$(during w2 "INSERT INTO %t VALUES (2001, 1), (2002, 1) RETURNING CASE WHEN id = 2002 THEN pg_advisory_xact_lock(2733) END" "$KEY" 2002)" "$REFUSED"
+
+# One statement fetches rows by key, the last one row 1508. B writes row 1508 and commits
+# before the last fetch. Columnar keeps the group's marks from the first fetch, and A had
+# no lock on row 1508 then. So a later fetch has to look at the marks again. With PRE, the
+# group has marks before: the second fetch then keeps their newest version to compare.
+fetches() {	# fetches STEM WRITE [PRE] -> per table "<rows A read> <errors>"
+	local am t o n=1 keys="(7), (1508)" out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;"
+	[ -n "${3:-}" ] && n=2 && keys="(7), (8), (1508)"
+	for am in pgcolumnar heap; do
+		t="$1_$am"; o="$1o_$am"
+		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;
+		          INSERT INTO $t SELECT g, g FROM generate_series(1, 2000) g;
+		          CREATE TABLE $o (x int); CREATE TABLE $1k_$am (i int);
+		          INSERT INTO $1k_$am VALUES $keys; ${3:+DELETE FROM $t WHERE id = 3;} ANALYZE $t; ANALYZE $1k_$am;" >/dev/null
+		out="$out$(trio "a $KEY SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off; RESET enable_seqscan;" \
+			"a $begin" "b $begin" "b SELECT count(*) FROM $o;" \
+			"a DECLARE c CURSOR FOR SELECT 'got=' || m.v FROM $1k_$am k JOIN $t m ON m.id = k.i;" "a FETCH $n FROM c;" \
+			"b ${2//%t/$t}" "b COMMIT;" "a FETCH 1 FROM c;" "a CLOSE c;" \
+			"a INSERT INTO $o VALUES (1);" "a COMMIT;")"
+		out="$out $(sed -n 's/^got=//p' "$W/to1" | paste -sd,)  "
+	done
+	echo "${out%  }"
+}
+check "one statement fetches two rows by key, and a DELETE of the second commits between the fetches: SSI refuses one with 40001, as on heap (#2724)" \
+	"$(fetches fd "DELETE FROM %t WHERE id = 1508;")" "a:40001:ssi 7,1508  a:40001:ssi 7,1508"
+check "the same with three rows and a row group that had marks before, when an UPDATE of the last row commits before its fetch (#2724)" \
+	"$(fetches fu "UPDATE %t SET v = -1 WHERE id = 1508;" pre)" "a:40001:ssi 7,8,1508  a:40001:ssi 7,8,1508"
 BMS="SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_custom_scan = off;"
 bm="$(between bm "SELECT v FROM %t WHERE id = 2;" 0 1 "$BMS")"
 bmp="$(for t in bm_pgcolumnar bm_heap; do q "$BMS EXPLAIN (COSTS OFF) SELECT v FROM $t WHERE id = 2" | grep -c 'Bitmap Heap Scan'; done | paste -sd'|')"
@@ -384,6 +433,31 @@ mv="$(trio "a $PREP EXECUTE q;" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN
 	"a INSERT INTO mvo VALUES (1);" "a COMMIT;")"
 check "a fetch-free index-only read of a row, which an online recluster then moves, and a delete of the row at its new place: SSI refuses one with 40001 (#2733)" \
 	"$ff $(q "SELECT count(*) FROM mvat WHERE c <> '$at'") $mv" "1 1 a:40001:ssi"
+
+# A read by key after the move, under an older snapshot. It stops at the row's old
+# place, and B deletes the row at the new one. So the read has to lock the table.
+oldplace() {	# oldplace STEM -> "<A read the old place> <row moved> <errors>"
+	local t=$1_pgcolumnar o=$1o at r
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING pgcolumnar;
+	          INSERT INTO $t SELECT g, -g FROM generate_series(1, 3000) g;
+	          CREATE TABLE $o (x int); ANALYZE $t;" >/dev/null
+	at="$(q "SELECT ctid FROM $t WHERE id = 1500")"
+	r="$(trio "a $IOS BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" \
+		"d SELECT pgcolumnar.recluster('$t', 'v');" \
+		"d CREATE TABLE $1at AS SELECT ctid::text AS c FROM $t WHERE id = 1500;" \
+		"b SELECT count(*) FROM $o;" "a SELECT 'read=' || ctid || v FROM $t WHERE id = 1500 LIMIT 1;" \
+		"b DELETE FROM $t WHERE id = 1500;" "b COMMIT;" "a INSERT INTO $o VALUES (1);" "a COMMIT;")"
+	echo "$(grep -cxF "read=$at-1500" "$W/to1") $(q "SELECT count(*) FROM $1at WHERE c <> '$at'") $r"
+}
+check "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at its new place: SSI refuses one with 40001 (#2724)" \
+	"$(oldplace ol)" "1 1 a:40001:ssi"
+# A new library on an older installed SQL has no row_forward, so the recluster leaves no
+# map. Then nothing says that the row moved, and the read has to lock the table too.
+psql_run "ALTER TABLE pgcolumnar.row_forward RENAME TO row_forward_hidden;" >/dev/null
+on="$(oldplace on)"
+psql_run "ALTER TABLE pgcolumnar.row_forward_hidden RENAME TO row_forward;" >/dev/null
+check "the same with an older installed SQL, where the recluster leaves no map of the move (#2724)" \
+	"$on" "1 1 a:40001:ssi"
 
 # The same read, and B deletes the row where it is: nothing moves. The
 # check of the delete has to name the page that the read locked.
@@ -429,6 +503,20 @@ apart() {	# apart WRITE...
 }
 check "two overlapping serializable transactions that each read and write a columnar table of their own both commit, for an UPDATE, a DELETE and an INSERT (#2724)" \
 	"$(apart "UPDATE %t SET v = v + 1 WHERE id = 7;" "DELETE FROM %t WHERE id = 7;" "INSERT INTO %t VALUES (9001, 1);")" \
+	"both commit, both commit, both commit"
+
+# The same on two rows of ONE table, each read and written by its key (#2724).
+rows() {	# rows WRITE...
+	local w out=""
+	for w in "$@"; do
+		out="$out, $(trio "a $KEY BEGIN ISOLATION LEVEL SERIALIZABLE;" "b $KEY BEGIN ISOLATION LEVEL SERIALIZABLE;" \
+			"a SELECT v FROM tta WHERE id = 8;" "b SELECT v FROM tta WHERE id = 1508;" \
+			"a ${w//%i/8}" "a COMMIT;" "b ${w//%i/1508}" "b COMMIT;" | sed 's/^all commit$/both commit/')"
+	done
+	echo "${out#, }"
+}
+check "two overlapping serializable transactions that each read and write a row of their own in one row group both commit, for an UPDATE, a DELETE and an INSERT (#2724)" \
+	"$(rows "UPDATE tta SET v = v + 1 WHERE id = %i;" "DELETE FROM tta WHERE id = %i;" "INSERT INTO tta VALUES (%i + 20000, 1);")" \
 	"both commit, both commit, both commit"
 
 # ---- the control: REPEATABLE READ lets both commit --------------------------------

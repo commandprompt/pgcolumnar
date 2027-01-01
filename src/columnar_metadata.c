@@ -2492,6 +2492,83 @@ reread:
 }
 
 /*
+ * PgColumnarMarksNewest
+ *		Find the version of a group's marks that nobody has replaced, for
+ *		PgColumnarMarksUnchanged (#2724). False when there is none, or when its
+ *		writer or its replacement has not ended. *any says whether the group has
+ *		any version at all.
+ */
+bool
+PgColumnarMarksNewest(uint64 storageId, uint64 groupNumber, PgColumnarMarksVersion *newest,
+					  bool *any)
+{
+	Relation	rel = open_columnar_table("delete_vector", AccessShareLock);
+	Oid			dvIdx = pgcolumnar_index_oid("delete_vector_pkey");
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	bool		found = false;
+
+	ScanKeyInit(&key[0], Anum_delete_vector_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) groupNumber));
+	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
+	*any = false;
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Buffer		buffer = ((BufferHeapTupleTableSlot *) scan->slot)->buffer;
+		bool		replaced;
+		TransactionId xmin;
+
+		*any = true;
+		LockBuffer(buffer, BUFFER_LOCK_SHARE);
+		replaced = !(tuple->t_data->t_infomask & HEAP_XMAX_INVALID) &&
+			!HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask);
+		xmin = HeapTupleHeaderGetXmin(tuple->t_data);
+		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+		if (replaced ||
+			(!TransactionIdIsCurrentTransactionId(xmin) && !TransactionIdDidCommit(xmin)))
+			continue;
+		newest->tid = tuple->t_self;
+		newest->xmin = xmin;
+		found = true;
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return found;
+}
+
+/*
+ * PgColumnarMarksUnchanged
+ *		Is that version still the newest? A group has one delete_vector row, and
+ *		a writer of marks replaces it, so an untouched version says that nobody
+ *		has written marks since. The caller's snapshot is older than any
+ *		replacement, so no vacuum can have removed a replaced version.
+ */
+bool
+PgColumnarMarksUnchanged(const PgColumnarMarksVersion *newest)
+{
+	Relation	rel = open_columnar_table("delete_vector", AccessShareLock);
+	HeapTupleData tup;
+	Buffer		buf;
+	bool		unchanged = false;
+
+	tup.t_self = newest->tid;
+	if (heap_fetch(rel, SnapshotAny, &tup, &buf, false))
+	{
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		unchanged = HeapTupleHeaderGetXmin(tup.t_data) == newest->xmin &&
+			((tup.t_data->t_infomask & HEAP_XMAX_INVALID) ||
+			 HEAP_XMAX_IS_LOCKED_ONLY(tup.t_data->t_infomask));
+		LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+		ReleaseBuffer(buf);
+	}
+	table_close(rel, AccessShareLock);
+	return unchanged;
+}
+
+/*
  * PgColumnarStorageHasDeleteVector
  *		True when the storage has any delete_vector row, i.e. at least one delete has
  *		been recorded. Used to decide whether the native zone-map-only aggregate

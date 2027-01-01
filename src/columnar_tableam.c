@@ -1814,10 +1814,11 @@ pgcolumnar_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
  * pgcolumnar_serializable_conflict_in
  *		Report a write to a columnar table to SSI (#2498).
  *
- * A serializable read of a columnar table takes a predicate lock on the whole
- * relation (PgColumnarBeginReadWithStorage, the index and row-version fetches,
- * and since #2733 bitmap scans and metadata aggregates), as heap's sequential scan does. Each write checks it here, as
- * heap_insert, heap_delete and heap_update do with their own checks. Without
+ * A serializable scan of a columnar table takes a predicate lock on the whole
+ * relation (PgColumnarBeginReadWithStorage, and since #2733 bitmap scans and
+ * metadata aggregates), as heap's sequential scan does. The index and row-version
+ * fetches lock the row (pgcolumnar_serializable_lock_row, #2724). Each write checks
+ * both here, as heap_insert, heap_delete and heap_update do with their own checks. Without
  * this the only protection was heap SSI on columnar's catalog. That missed a
  * write skew of two DELETEs in one row group: the second delete updates the
  * first one's newer delete_vector row in place, which the first reader never read.
@@ -1825,7 +1826,7 @@ pgcolumnar_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
  *
  * A delete or update names its row: tid, and so the row's synthetic block. A
  * fetch-free index-only read never reaches the index fetch, so it takes no
- * relation lock. Core locks the page of each TID it returns instead
+ * lock there. Core locks the page of each TID it returns instead
  * (PredicateLockPage in nodeIndexonlyscan.c), and only a check that names the
  * page sees that lock, as heap_delete's does. An insert names no row, as in
  * heap_insert.
@@ -3003,6 +3004,32 @@ pgcolumnar_moved_to(Relation rel, uint64 rowNumber)
 }
 
 /*
+ * pgcolumnar_serializable_lock_row
+ *		Take the predicate lock of a serializable read of one row (#2724).
+ *
+ * An online rewrite can have moved the row since this snapshot. A writer then
+ * marks the row at its new place, and does not check the lock on the old one. So
+ * lock the table when a rewrite moved the row. The order closes the race: a
+ * rewrite writes its map first, and moves the predicate locks to the table after
+ * (rewrite_map_end). So it finds the lock taken here, or this finds its map, which
+ * a dirty snapshot shows before the rewrite commits. An older installed SQL has no
+ * map, so nothing says whether the row moved: lock the table there.
+ */
+static inline void
+pgcolumnar_serializable_lock_row(Relation rel, uint64 rowNumber, Snapshot snapshot)
+{
+	ItemPointerData tid;
+
+	if (!IsolationIsSerializable() ||
+		snapshot == NULL || snapshot->snapshot_type != SNAPSHOT_MVCC)
+		return;
+	PgColumnarRowNumberToItemPointer(rowNumber, &tid);
+	PredicateLockTID(rel, &tid, snapshot, InvalidTransactionId);
+	if (!PgColumnarRowForwardPresent() || pgcolumnar_moved_to(rel, rowNumber) != 0)
+		PredicateLockRelation(rel, snapshot);
+}
+
+/*
  * pgcolumnar_index_fetch_tuple
  *		Fetch the columnar row addressed by an index item pointer (spec 6) into
  *		the slot. Returns false when the row is marked deleted in the delete vector
@@ -3034,12 +3061,15 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
 		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_ENTRY);	/* a test pauses here */
 
-	/* a serializable read locks the relation, as a scan does (#2498) */
-	PredicateLockRelation(rel, snapshot);
-
 	ExecClearTuple(slot);
 
 follow:
+
+	/*
+	 * A serializable read by address locks the row, as heap's does (#2724), and
+	 * before it reads. The index's own locks cover the rows it did not find.
+	 */
+	pgcolumnar_serializable_lock_row(rel, rowNumber, snapshot);
 
 	/*
 	 * Honour the dirty-snapshot contract. _bt_check_unique() hands us its own
@@ -3410,8 +3440,8 @@ pgcolumnar_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 {
 	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
 
-	/* a serializable read locks the relation, as a scan does (#2498) */
-	PredicateLockRelation(rel, snapshot);
+	/* a serializable read by address locks the row, as heap's does (#2724) */
+	pgcolumnar_serializable_lock_row(rel, rowNumber, snapshot);
 
 	ExecClearTuple(slot);
 

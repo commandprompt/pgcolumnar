@@ -8098,7 +8098,7 @@ The same doctors are then deleted rather than updated (#2498). The shapes:
 Before #2498 a skew of two DELETEs in one row group committed both transactions. The second delete updates the first one's newer `delete_vector` row in place, and the first reader never read that version.
 
 The protection has two parts:
-- a serializable read takes a relation-level SIRead lock on the columnar table, by a scan, through an index and by ctid. Every write checks it. An arm pins the lock;
+- a serializable scan takes a relation-level SIRead lock on the columnar table. Since #2724 a read through an index or by ctid locks the rows it fetches instead. Every write checks both. An arm pins the locks;
 - the read also reports each writer in the catalog that it does not see. Since #2724 it leaves no lock there, and an arm pins that. Before, it left SIRead locks on the `row_group` and `delete_vector` catalog tables. Every columnar table shares them, so transactions on two tables conflicted.
 
 **Removal proof for #2498, PG 18, both harnesses, before #2724:**
@@ -8134,6 +8134,14 @@ The last row survives because an update or insert always adds a new row group. B
 | the source before #2724 | the arm for no lock on the catalog, and the arm for transactions on two tables |
 | no check for readers after a row group is written | a scan while an `INSERT` still runs |
 | the checks of a `DELETE` name no page | a fetch-free index-only read of a row, and a delete of it |
+| a fetch by address locks the table and not the row | the arm for the locks, and the arm for transactions on two rows |
+| the check after the marks are written names the page and not the row | a read by key while the `DELETE` still runs |
+| the check after a row group is written names no row | a read by key while an `INSERT` of the row, or an `UPDATE` to its key, still runs |
+| a fetch by address does not look for a rewrite's map | a read by key at the row's old place |
+| the check after a row group is written names its first row alone | a read by key of the second new row of a running `INSERT` |
+| a later fetch of a statement answers from the kept marks and reports nobody | one statement that fetches two rows, or three, with a write of the last row between |
+| the kept marks are always taken as unchanged | the same with three rows and marks before |
+| a fetch by address trusts a missing `row_forward` table to say that no row moved | a read at the old place, with the map table hidden as on an older installed SQL |
 | a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
 | a catalog scan that stops at the visible version of a row | the same |
 
@@ -8144,6 +8152,7 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | test | what it holds |
 | --- | --- |
 | `test_serializable_sees_a_delete_behind_another` | the six arms of #2733, and a scan while an `INSERT` still runs (#2724): SSI refuses one of the two transactions with 40001, as on heap |
+| `test_serializable_transactions_on_two_rows_do_not_conflict` | two overlapping transactions that each read and write a row of their own by key both commit; a read by key during a `DELETE` of the row, or at its place before a rewrite, is still caught (#2724) |
 | `test_serializable_transactions_on_two_tables_do_not_conflict` | two overlapping transactions that each read and write a table of their own both commit (#2724) |
 | `test_serializable_refuses_a_write_skew` | the SIRead lock on the table and none on the catalog, the update, insert and delete write skews refused by SSI with 40001 against heap, and the REPEATABLE READ controls |
 

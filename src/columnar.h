@@ -944,6 +944,15 @@ extern Snapshot PgColumnarCatalogSnapshot(Snapshot base);
 extern void PgColumnarDvOwnForget(void);
 extern List *PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId,
 									 Snapshot snapshot);
+/* the newest version of a group's marks (#2724) */
+typedef struct PgColumnarMarksVersion
+{
+	ItemPointerData tid;
+	TransactionId xmin;
+} PgColumnarMarksVersion;
+extern bool PgColumnarMarksNewest(uint64 storageId, uint64 groupNumber,
+								  PgColumnarMarksVersion *newest, bool *any);
+extern bool PgColumnarMarksUnchanged(const PgColumnarMarksVersion *newest);
 extern List *PgColumnarReadDeleteVectorListEx(uint64 storageId, uint64 stripeId,
 											  Snapshot snapshot, bool *sawEntry);
 extern void PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm);

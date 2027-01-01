@@ -210,7 +210,7 @@ in [limitations](limitations.md#gin-and-brin-are-read-through-bitmap-heap-scans)
 - `INSERT ... ON CONFLICT DO NOTHING` and `DO UPDATE`.
 - Primary keys, unique and exclusion constraints, and foreign keys in both directions.
 - `UPDATE` and `DELETE ... WHERE CURRENT OF` a cursor.
-- All four isolation levels. `SERIALIZABLE` takes a predicate lock on the whole table.
+- All four isolation levels. `SERIALIZABLE` takes a predicate lock on the whole table for a scan, and on the row for a read by key.
 - A columnar table can receive logical replication, with inserts, updates and deletes.
   It cannot be the source; see [limitations](limitations.md).
 

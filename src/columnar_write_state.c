@@ -4569,6 +4569,25 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 	CheckForSerializableConflictIn(rel, NULL, InvalidBlockNumber);
 
 	/*
+	 * And each new row by its address. Its index entry is there from the moment
+	 * the row was buffered, so a read by key can have found the entry, locked the
+	 * address and seen no row. Without an index there is no entry to find.
+	 */
+	if (IsolationIsSerializable() && writeState->tupdescIsRel &&
+		rel->rd_rel->relhasindex)
+	{
+		uint64		i;
+
+		for (i = 0; i < rowCount; i++)
+		{
+			ItemPointerData tid;
+
+			PgColumnarRowNumberToItemPointer(writeState->stripeFirstRowNumber + i, &tid);
+			CheckForSerializableConflictIn(rel, &tid, ItemPointerGetBlockNumber(&tid));
+		}
+	}
+
+	/*
 	 * Record which command wrote each run of these rows (#2247), so a fetch
 	 * can hide them from a snapshot of that command or an earlier one. Under
 	 * the subtransaction the catalog rows went under, so an abort of it
