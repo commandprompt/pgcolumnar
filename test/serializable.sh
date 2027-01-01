@@ -496,6 +496,22 @@ check "a read by key of a row that pgcolumnar.expire dropped, and a later one of
 		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" "d CREATE TABLE mhe AS SELECT pgcolumnar.expire('mh') AS n;" \
 		"d SELECT pgcolumnar.recluster('mh', 'v');" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM mho;" \
 		"a EXECUTE q(1500);" "b DELETE FROM mh WHERE id = 4500;" "b COMMIT;" "a EXECUTE q(4500);" "a INSERT INTO mho VALUES (1);" "a COMMIT;") $(q "SELECT n FROM mhe")" "a:40001:ssi 1"
+# The report of one table says nothing of another one, and nothing in the next transaction.
+psql_run "CREATE TABLE mi (id int PRIMARY KEY, v int) USING pgcolumnar; CREATE TABLE mj (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO mi SELECT g, -g FROM generate_series(1, 6000) g; INSERT INTO mj SELECT g, -g FROM generate_series(1, 6000) g;
+          CREATE TABLE mjo (x int); ANALYZE mi, mj;" >/dev/null
+BYKEY="SET plan_cache_mode = force_generic_plan; PREPARE p(int) AS SELECT v FROM mi WHERE id = \$1 LIMIT 1; PREPARE q(int) AS SELECT v FROM mj WHERE id = \$1 LIMIT 1;"
+check "a read by key of a row that an online recluster moved and a DELETE then removed, after a read of another table that a recluster moved: SSI refuses one with 40001 (#2724)" \
+	"$(trio "a $IOS $BYKEY" "a EXECUTE p(1);" "a EXECUTE q(1);" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" \
+		"d SELECT pgcolumnar.recluster('mi', 'v');" "d SELECT pgcolumnar.recluster('mj', 'v');" \
+		"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM mjo;" "b DELETE FROM mj WHERE id = 4500;" "b COMMIT;" \
+		"a EXECUTE p(1500);" "a EXECUTE q(4500);" "a INSERT INTO mjo VALUES (1);" "a COMMIT;")" "a:40001:ssi"
+check "the same when the session's transaction before read the table after a recluster too (#2724)" \
+	"$(trio "a $IOS $BYKEY" "a EXECUTE q(1);" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" \
+		"d SELECT pgcolumnar.recluster('mj', 'id');" "a EXECUTE q(1500);" "a COMMIT;" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" "d SELECT pgcolumnar.recluster('mj', 'v');" \
+		"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM mjo;" "b DELETE FROM mj WHERE id = 4000;" "b COMMIT;" \
+		"a EXECUTE q(4000);" "a INSERT INTO mjo VALUES (1);" "a COMMIT;")" "a:40001:ssi"
 check "the same for a count(*) after compact_rewrite, in a row group that had marks before (#2742)" \
 	"$(movedthen me "" "SELECT count(*) FROM me_pgcolumnar" "$DEL" compact)" "1 a:40001:ssi"
 check "the same for an UPDATE of the row after compact_rewrite, and a read that stops at its old place (#2742)" \
