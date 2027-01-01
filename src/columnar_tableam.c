@@ -3012,7 +3012,8 @@ pgcolumnar_moved_to(Relation rel, uint64 rowNumber)
  * lock the table when a rewrite moved the row. The order closes the race: a
  * rewrite writes its map first, and moves the predicate locks to the table after
  * (rewrite_map_end). So it finds the lock taken here, or this finds its map, which
- * a dirty snapshot shows before the rewrite commits.
+ * a dirty snapshot shows before the rewrite commits. An older installed SQL has no
+ * map, so nothing says whether the row moved: lock the table there.
  */
 static inline void
 pgcolumnar_serializable_lock_row(Relation rel, uint64 rowNumber, Snapshot snapshot)
@@ -3024,7 +3025,7 @@ pgcolumnar_serializable_lock_row(Relation rel, uint64 rowNumber, Snapshot snapsh
 		return;
 	PgColumnarRowNumberToItemPointer(rowNumber, &tid);
 	PredicateLockTID(rel, &tid, snapshot, InvalidTransactionId);
-	if (pgcolumnar_moved_to(rel, rowNumber) != 0)
+	if (!PgColumnarRowForwardPresent() || pgcolumnar_moved_to(rel, rowNumber) != 0)
 		PredicateLockRelation(rel, snapshot);
 }
 

@@ -403,17 +403,28 @@ check "a fetch-free index-only read of a row, which an online recluster then mov
 
 # A read by key after the move, under an older snapshot. It stops at the row's old
 # place, and B deletes the row at the new one. So the read has to lock the table.
-psql_run "CREATE TABLE ol_pgcolumnar (id int PRIMARY KEY, v int) USING pgcolumnar;
-          INSERT INTO ol_pgcolumnar SELECT g, -g FROM generate_series(1, 3000) g;
-          CREATE TABLE olo (x int); ANALYZE ol_pgcolumnar;"
-at="$(q "SELECT ctid FROM ol_pgcolumnar WHERE id = 1500")"
-ol="$(trio "a $IOS BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" \
-	"d SELECT pgcolumnar.recluster('ol_pgcolumnar', 'v');" \
-	"d CREATE TABLE olat AS SELECT ctid::text AS c FROM ol_pgcolumnar WHERE id = 1500;" \
-	"b SELECT count(*) FROM olo;" "a SELECT 'read=' || ctid || v FROM ol_pgcolumnar WHERE id = 1500 LIMIT 1;" \
-	"b DELETE FROM ol_pgcolumnar WHERE id = 1500;" "b COMMIT;" "a INSERT INTO olo VALUES (1);" "a COMMIT;")"
+oldplace() {	# oldplace STEM -> "<A read the old place> <row moved> <errors>"
+	local t=$1_pgcolumnar o=$1o at r
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING pgcolumnar;
+	          INSERT INTO $t SELECT g, -g FROM generate_series(1, 3000) g;
+	          CREATE TABLE $o (x int); ANALYZE $t;" >/dev/null
+	at="$(q "SELECT ctid FROM $t WHERE id = 1500")"
+	r="$(trio "a $IOS BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" \
+		"d SELECT pgcolumnar.recluster('$t', 'v');" \
+		"d CREATE TABLE $1at AS SELECT ctid::text AS c FROM $t WHERE id = 1500;" \
+		"b SELECT count(*) FROM $o;" "a SELECT 'read=' || ctid || v FROM $t WHERE id = 1500 LIMIT 1;" \
+		"b DELETE FROM $t WHERE id = 1500;" "b COMMIT;" "a INSERT INTO $o VALUES (1);" "a COMMIT;")"
+	echo "$(grep -cxF "read=$at-1500" "$W/to1") $(q "SELECT count(*) FROM $1at WHERE c <> '$at'") $r"
+}
 check "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at its new place: SSI refuses one with 40001 (#2724)" \
-	"$(grep -cxF "read=$at-1500" "$W/to1") $(q "SELECT count(*) FROM olat WHERE c <> '$at'") $ol" "1 1 a:40001:ssi"
+	"$(oldplace ol)" "1 1 a:40001:ssi"
+# A new library on an older installed SQL has no row_forward, so the recluster leaves no
+# map. Then nothing says that the row moved, and the read has to lock the table too.
+psql_run "ALTER TABLE pgcolumnar.row_forward RENAME TO row_forward_hidden;" >/dev/null
+on="$(oldplace on)"
+psql_run "ALTER TABLE pgcolumnar.row_forward_hidden RENAME TO row_forward;" >/dev/null
+check "the same with an older installed SQL, where the recluster leaves no map of the move (#2724)" \
+	"$on" "1 1 a:40001:ssi"
 
 # The same read, and B deletes the row where it is: nothing moves. The
 # check of the delete has to name the page that the read locked.

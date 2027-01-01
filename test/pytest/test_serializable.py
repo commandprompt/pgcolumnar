@@ -682,3 +682,11 @@ def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_
     expect.text(_read_at_old_place(pgc_cluster, pgc_conn, schema, "ol"), "1 1 a:40001:ssi",
                 "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at "
                 "its new place: SSI refuses one with 40001 (#2724)")
+    # A new library on an older installed SQL has no row_forward, so there is no map.
+    pgc_conn.execute("ALTER TABLE pgcolumnar.row_forward RENAME TO row_forward_hidden")
+    try:
+        on = _read_at_old_place(pgc_cluster, pgc_conn, schema, "on")
+    finally:
+        pgc_conn.execute("ALTER TABLE pgcolumnar.row_forward_hidden RENAME TO row_forward")
+    expect.text(on, "1 1 a:40001:ssi",
+                "the same with an older installed SQL, where the recluster leaves no map of the move (#2724)")
