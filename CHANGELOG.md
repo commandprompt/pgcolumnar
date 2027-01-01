@@ -973,6 +973,9 @@ true until the next version shipped.
   those of the table it is writing. An `UPDATE` of 128,000 rows in 10 partitions took
   163 s and now takes 0.5 to 0.7 s. Raising `pgcolumnar.row_lock_marks` is no longer
   needed for this.
+- Index lookups are much faster in a transaction that began before an online rewrite such as
+  `pgcolumnar.compact_rewrite` (#2745). Each lookup read the table's whole list of row groups
+  again. With 1,000 row groups, 2,000 lookups took 0.9 s and take 0.02 s.
 - Updating one row many times, such as a counter, is much faster (#2634). Each `UPDATE`
   leaves an old version, and the unique check of the next one asks about them all. For
   each, it read the table's whole list of row groups. Now it reads one catalog row. In

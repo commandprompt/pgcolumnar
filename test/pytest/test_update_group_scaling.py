@@ -206,6 +206,33 @@ def _six_partitions(conn):
     return read if rows == "300" else f"the trigger got {rows} rows"
 
 
+def _old_snapshot(dsn, am):
+    """An online rewrite gives each row a new index entry, in a row group that an older
+    snapshot does not see (#2745). Each lookup that met one read the whole list again.
+    OFFSET 0 keeps the lookup from stopping at the row's first entry. -> (the row groups
+    rewritten, the row_group tuples that 200 lookups read, 'rows/sum' of their values)"""
+    t, rewrote = f"ugs_old_{am}", None
+    with psycopg.connect(dsn, autocommit=True) as conn, psycopg.connect(dsn, autocommit=True) as other:
+        other.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        _limits(other)
+        other.execute(f"INSERT INTO {t} SELECT g, 1 FROM generate_series(1, {LARGE}) g")
+        other.execute(f"DELETE FROM {t} WHERE id % 1000 = 1")
+        other.execute(f"ANALYZE {t}")
+        for name in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            conn.execute(f"SET {name} = off")
+        conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        conn.execute("SELECT count(*) FROM pg_am")
+        if am == "pgcolumnar":
+            rewrote = other.execute(f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0, 0)").fetchone()[0]
+        other.execute(f"UPDATE {t} SET v = 5 WHERE id % 320 = 7")
+        before = conn.execute(WORK).fetchone()[0]
+        got = conn.execute("SELECT count(z.v) || '/' || sum(z.v) FROM generate_series(1, 200) g CROSS JOIN LATERAL "
+                           f"(SELECT v FROM {t} WHERE id = g * 320 - 313 OFFSET 0) z").fetchone()[0]
+        read = int(conn.execute(WORK).fetchone()[0] - before)
+        conn.execute("COMMIT")
+    return rewrote, read, got
+
+
 def _two_parts(dsn, am):
     """Every table numbers its rows from 1, and each later row group starts at a multiple of 291.
     The first partition's new rows, from 2328, are in the write buffer while the second
@@ -718,6 +745,7 @@ def ugs(pgc_cluster):
     r["steps 256"], r["steps 1024"] = _steps(dsn, 256), _steps(dsn, 1024)
     r["reverse"] = {am: _reverse(dsn, am) for am in ("heap", "pgcolumnar")}
     r["after row"] = {am: _after_row(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["old snapshot"] = {am: _old_snapshot(dsn, am) for am in ("heap", "pgcolumnar")}
     r["two parts"] = {am: _two_parts(dsn, am) for am in ("heap", "pgcolumnar")}
     r["one row 200"], r["one row 800"] = _own_mark_steps(dsn, 200), _own_mark_steps(dsn, 800)
     r["large 40"], r["large 160"] = _own_mark_steps(dsn, 40, 100), _own_mark_steps(dsn, 160, 100)
@@ -877,6 +905,22 @@ def test_after_row_trigger_values_heap(ugs, expect):
 def test_after_row_trigger_values(ugs, expect):
     expect.text(ugs["after row"]["pgcolumnar"][1], "300/45150 300/45195450",
                 "an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote")
+
+
+def test_lookups_under_a_snapshot_older_than_a_rewrite(ugs, expect):
+    rewrote, read, _ = ugs["old snapshot"]["pgcolumnar"]
+    expect.text("yes" if rewrote == 64 and 0 < read < 600 else f"no ({rewrote}, {read})", "yes",
+                "a transaction older than compact_rewrite reads fewer than 600 row-group catalog rows for 200 lookups by key with 64 groups")
+
+
+def test_values_under_an_older_snapshot_heap(ugs, expect):
+    expect.text(ugs["old snapshot"]["heap"][2], "200/200",
+                "heap control: a transaction reads the old values of 200 rows by key that another session updated since")
+
+
+def test_values_under_a_snapshot_older_than_a_rewrite(ugs, expect):
+    expect.text(ugs["old snapshot"]["pgcolumnar"][2], "200/200",
+                "a transaction older than compact_rewrite reads the old values of 200 rows by key that another session updated since")
 
 
 def test_two_partitions_heap(ugs, expect):
