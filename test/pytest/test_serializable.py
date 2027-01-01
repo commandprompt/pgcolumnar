@@ -805,22 +805,29 @@ def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_
                 "its new place: SSI refuses one with 40001 (#2724)")
     # The write is on the new address, and planning would report its writer by chance.
     delete = "DELETE FROM %t WHERE id = 1500"
-    for stem, settings, read, write, compact, name in (
-        ("ma", NOT_BY_KEY, "SELECT v FROM ma_pgcolumnar WHERE id = 1500 LIMIT 1", delete, False,
-         "a read by key that stops at the old place of a row that an online recluster moved, with a plan "
-         "from before, after a DELETE of the row at its new place committed: SSI refuses one with 40001 "
-         "(#2742)"),
-        ("mb", ("enable_indexscan", "enable_bitmapscan"), "SELECT sum(v) FROM mb_pgcolumnar WHERE v < 0", delete, False,
-         "the same when the read is a sequential scan (#2742)"),
-        ("mc", NOT_BY_KEY, "SELECT v FROM mc_pgcolumnar WHERE id = 1500", "SELECT pgcolumnar.expire('%t')", False,
-         "the same when pgcolumnar.expire dropped the row's new row group (#2742)"),
-        ("me", (), "SELECT count(*) FROM me_pgcolumnar", delete, True,
-         "the same for a count(*) after compact_rewrite, in a row group that had marks before (#2742)"),
-        ("mf", NOT_BY_KEY, "SELECT v FROM mf_pgcolumnar WHERE id = 1500 LIMIT 1",
-         "UPDATE %t SET v = 5 WHERE id = 1500", True,
-         "the same for an UPDATE of the row after compact_rewrite, and a read that stops at its old place (#2742)"),
-    ):
-        expect.text(_moved_then(pgc_cluster, pgc_conn, schema, stem, settings, read, write, compact), "1 a:40001:ssi", name)
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "ma", NOT_BY_KEY,
+                            "SELECT v FROM ma_pgcolumnar WHERE id = 1500 LIMIT 1",
+                            delete), "1 a:40001:ssi",
+                "a read by key that stops at the old place of a row that an online recluster moved, with a "
+                "plan from before, after a DELETE of the row at its new place committed: SSI refuses one with "
+                "40001 (#2742)")
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "mb", ("enable_indexscan", "enable_bitmapscan"),
+                            "SELECT sum(v) FROM mb_pgcolumnar WHERE v < 0",
+                            delete), "1 a:40001:ssi",
+                "the same when the read is a sequential scan (#2742)")
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "mc", NOT_BY_KEY,
+                            "SELECT v FROM mc_pgcolumnar WHERE id = 1500",
+                            "SELECT pgcolumnar.expire('%t')"), "1 a:40001:ssi",
+                "the same when pgcolumnar.expire dropped the row's new row group (#2742)")
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "me", (),
+                            "SELECT count(*) FROM me_pgcolumnar",
+                            delete, compact=True), "1 a:40001:ssi",
+                "the same for a count(*) after compact_rewrite, in a row group that had marks before (#2742)")
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "mf", NOT_BY_KEY,
+                            "SELECT v FROM mf_pgcolumnar WHERE id = 1500 LIMIT 1",
+                            "UPDATE %t SET v = 5 WHERE id = 1500", compact=True), "1 a:40001:ssi",
+                "the same for an UPDATE of the row after compact_rewrite, and a read that stops at its old "
+                "place (#2742)")
     # A new library on an older installed SQL has no row_forward, so there is no map.
     pgc_conn.execute("ALTER TABLE pgcolumnar.row_forward RENAME TO row_forward_hidden")
     try:
