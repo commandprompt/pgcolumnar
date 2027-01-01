@@ -387,15 +387,19 @@ check "the same when the read finds the second new row of an INSERT that waits a
 # before the last fetch. Columnar keeps the group's marks from the first fetch, and A had
 # no lock on row 1508 then. So a later fetch has to look at the marks again. With PRE, the
 # group has marks before: the second fetch then keeps their newest version to compare.
+# With PRE = groups, two rows of a second group come first, so that version is another group's.
 fetches() {	# fetches STEM WRITE [PRE] -> per table "<rows A read> <errors>"
 	local am t o n=1 keys="(7), (1508)" out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;"
 	[ -n "${3:-}" ] && n=2 && keys="(7), (8), (1508)"
+	[ "${3:-}" = groups ] && n=4 && keys="(2007), (2008), $keys"
 	for am in pgcolumnar heap; do
 		t="$1_$am"; o="$1o_$am"
 		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;
 		          INSERT INTO $t SELECT g, g FROM generate_series(1, 2000) g;
 		          CREATE TABLE $o (x int); CREATE TABLE $1k_$am (i int);
-		          INSERT INTO $1k_$am VALUES $keys; ${3:+DELETE FROM $t WHERE id = 3;} ANALYZE $t; ANALYZE $1k_$am;" >/dev/null
+		          INSERT INTO $1k_$am VALUES $keys;
+		          INSERT INTO $t SELECT g, g FROM generate_series(2001, 4000) g;
+		          ${3:+DELETE FROM $t WHERE id IN (3, 2003);} ANALYZE $t; ANALYZE $1k_$am;" >/dev/null
 		out="$out$(trio "a $KEY SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off; RESET enable_seqscan;" \
 			"a $begin" "b $begin" "b SELECT count(*) FROM $o;" \
 			"a DECLARE c CURSOR FOR SELECT 'got=' || m.v FROM $1k_$am k JOIN $t m ON m.id = k.i;" "a FETCH $n FROM c;" \
@@ -409,6 +413,8 @@ check "one statement fetches two rows by key, and a DELETE of the second commits
 	"$(fetches fd "DELETE FROM %t WHERE id = 1508;")" "a:40001:ssi 7,1508  a:40001:ssi 7,1508"
 check "the same with three rows and a row group that had marks before, when an UPDATE of the last row commits before its fetch (#2724)" \
 	"$(fetches fu "UPDATE %t SET v = -1 WHERE id = 1508;" pre)" "a:40001:ssi 7,8,1508  a:40001:ssi 7,8,1508"
+check "the same when the statement fetched two rows of another row group first, and both groups had marks before (#2724)" \
+	"$(fetches fg "DELETE FROM %t WHERE id = 1508;" groups)" "a:40001:ssi 2007,2008,7,8,1508  a:40001:ssi 2007,2008,7,8,1508"
 BMS="SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_custom_scan = off;"
 bm="$(between bm "SELECT v FROM %t WHERE id = 2;" 0 1 "$BMS")"
 bmp="$(for t in bm_pgcolumnar bm_heap; do q "$BMS EXPLAIN (COSTS OFF) SELECT v FROM $t WHERE id = 2" | grep -c 'Bitmap Heap Scan'; done | paste -sd'|')"
@@ -451,6 +457,36 @@ oldplace() {	# oldplace STEM -> "<A read the old place> <row moved> <errors>"
 }
 check "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at its new place: SSI refuses one with 40001 (#2724)" \
 	"$(oldplace ol)" "1 1 a:40001:ssi"
+# The write commits first. It is on the new address, so the read has to look at the whole
+# table for writers. Planning does that too, so A runs a plan made before.
+# With COMPACT the group has marks before, and compact_rewrite moves it.
+movedthen() {	# movedthen STEM SETTINGS READ WRITE [COMPACT] -> "<row moved> <errors>"
+	local t=$1_pgcolumnar o=$1o at r move="recluster('$1_pgcolumnar', 'v')"
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar;
+	          INSERT INTO $t SELECT g, -g, now() - interval '30 days' FROM generate_series(1, 3000) g;
+	          CREATE TABLE $o (x int);
+	          SELECT pgcolumnar.set_options('$t', ttl_column => 'ts', ttl_interval => '1 day');
+	          ANALYZE $t;" >/dev/null
+	[ -n "${5:-}" ] && move="compact_rewrite('$t', 0.0, 0)" && psql_run "DELETE FROM $t WHERE id = 3;" >/dev/null
+	at="$(q "SELECT ctid FROM $t WHERE id = 1500")"
+	r="$(trio "a $2 SET plan_cache_mode = force_generic_plan; PREPARE q AS $3;" "a EXECUTE q;" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" "d SELECT pgcolumnar.$move;" \
+		"d CREATE TABLE $1at AS SELECT ctid::text AS c FROM $t WHERE id = 1500;" \
+		"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM $o;" \
+		"b ${4//%t/$t};" "b COMMIT;" "a EXECUTE q;" "a INSERT INTO $o VALUES (1);" "a COMMIT;")"
+	echo "$(q "SELECT count(*) FROM $1at WHERE c <> '$at'") $r"
+}
+DEL="DELETE FROM %t WHERE id = 1500"
+check "a read by key that stops at the old place of a row that an online recluster moved, with a plan from before, after a DELETE of the row at its new place committed: SSI refuses one with 40001 (#2742)" \
+	"$(movedthen ma "$IOS" "SELECT v FROM ma_pgcolumnar WHERE id = 1500 LIMIT 1" "$DEL")" "1 a:40001:ssi"
+check "the same when the read is a sequential scan (#2742)" \
+	"$(movedthen mb "SET enable_indexscan = off; SET enable_bitmapscan = off;" "SELECT sum(v) FROM mb_pgcolumnar WHERE v < 0" "$DEL")" "1 a:40001:ssi"
+check "the same when pgcolumnar.expire dropped the row's new row group (#2742)" \
+	"$(movedthen mc "$IOS" "SELECT v FROM mc_pgcolumnar WHERE id = 1500" "SELECT pgcolumnar.expire('%t')")" "1 a:40001:ssi"
+check "the same for a count(*) after compact_rewrite, in a row group that had marks before (#2742)" \
+	"$(movedthen me "" "SELECT count(*) FROM me_pgcolumnar" "$DEL" compact)" "1 a:40001:ssi"
+check "the same for an UPDATE of the row after compact_rewrite, and a read that stops at its old place (#2742)" \
+	"$(movedthen mf "$IOS" "SELECT v FROM mf_pgcolumnar WHERE id = 1500 LIMIT 1" "UPDATE %t SET v = 5 WHERE id = 1500" compact)" "1 a:40001:ssi"
 # A new library on an older installed SQL has no row_forward, so the recluster leaves no
 # map. Then nothing says that the row moved, and the read has to lock the table too.
 psql_run "ALTER TABLE pgcolumnar.row_forward RENAME TO row_forward_hidden;" >/dev/null

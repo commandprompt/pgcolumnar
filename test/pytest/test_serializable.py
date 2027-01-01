@@ -453,11 +453,12 @@ def _during(pgc_cluster, conn, schema, stem, write, key=None):
 
 
 
-def _fetches(pgc_cluster, conn, schema, stem, write, pre=False):
+def _fetches(pgc_cluster, conn, schema, stem, write, pre=False, groups=False):
     """One statement of A fetches rows by key, the last one row 1508. B writes row 1508
     and commits before the last fetch (#2724). Columnar keeps the group's marks from the
     first fetch, and A had no lock on row 1508 then. With `pre` the group has marks before,
-    and the second of three fetches keeps their newest version to compare. -> per table '<errors> <rows A read>'
+    and the second of three fetches keeps their newest version to compare. With `groups`
+    two rows of a second group come first, so that version is another group's. -> per table '<errors> <rows A read>'
     """
     out = []
     for am in AMS:
@@ -466,9 +467,11 @@ def _fetches(pgc_cluster, conn, schema, stem, write, pre=False):
         conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 2000) g")
         conn.execute(f"CREATE TABLE {o} (x int)")
         conn.execute(f"CREATE TABLE {k} (i int)")
-        conn.execute(f"INSERT INTO {k} VALUES " + ("(7), (8), (1508)" if pre else "(7), (1508)"))
+        conn.execute(f"INSERT INTO {k} VALUES " + ("(2007), (2008), " if groups else "")
+                     + ("(7), (8), (1508)" if pre else "(7), (1508)"))
+        conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(2001, 4000) g")
         if pre:
-            conn.execute(f"DELETE FROM {t} WHERE id = 3")
+            conn.execute(f"DELETE FROM {t} WHERE id IN (3, 2003)")
         conn.execute(f"ANALYZE {t}, {k}")
         a, b = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(2))
         errs, got = [], []
@@ -490,7 +493,7 @@ def _fetches(pgc_cluster, conn, schema, stem, write, pre=False):
                 c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
             b.execute(f"SELECT count(*) FROM {o}")
             a.execute(f"DECLARE c CURSOR FOR SELECT m.v FROM {k} k JOIN {t} m ON m.id = k.i")
-            got += [str(r[0]) for r in a.execute(f"FETCH {2 if pre else 1} FROM c").fetchall()]
+            got += [str(r[0]) for r in a.execute(f"FETCH {4 if groups else 2 if pre else 1} FROM c").fetchall()]
             go(b, write.replace("%t", t), "b")
             go(b, "COMMIT", "b")
             try:
@@ -553,6 +556,51 @@ def _moved(pgc_cluster, conn, schema, stem, move=True):
         a.close()
         b.close()
 
+
+
+def _moved_then(pgc_cluster, conn, schema, stem, settings, read, write, compact=False):
+    """`recluster` moves id 1500, B writes it at its new place and commits, and then A,
+    whose snapshot is older, runs `read` with a plan made before (#2742). With `compact` the
+    group has marks before, and compact_rewrite moves it.
+    -> '<row moved> <errors>'
+    """
+    t, o = f"{stem}_pgcolumnar", f"{stem}o"
+    conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar")
+    conn.execute(f"INSERT INTO {t} SELECT g, -g, now() - interval '30 days' FROM generate_series(1, 3000) g")
+    conn.execute(f"CREATE TABLE {o} (x int)")
+    conn.execute(f"SELECT pgcolumnar.set_options('{t}', ttl_column => 'ts', ttl_interval => '1 day')")
+    conn.execute(f"ANALYZE {t}")
+    if compact:
+        conn.execute(f"DELETE FROM {t} WHERE id = 3")
+    where = f"SELECT ctid::text FROM {t} WHERE id = 1500"
+    a, b = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(2))
+    try:
+        for c in (a, b):
+            c.execute(f'SET search_path TO "{schema}", public')
+        for name in settings:
+            a.execute(f"SET {name} = off")
+        a.execute("SET plan_cache_mode = force_generic_plan")
+        a.execute(f"PREPARE q AS {read}")
+        a.execute("EXECUTE q")
+        before = _one(conn, where)
+        a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        a.execute("SELECT count(*) FROM pg_am")
+        move = f"compact_rewrite('{t}', 0.0, 0)" if compact else f"recluster('{t}', 'v')"
+        conn.execute(f"SELECT pgcolumnar.{move}")
+        moved = _one(conn, where) != before
+        b.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        errs = []
+        for c, sql, tag in ((b, f"SELECT count(*) FROM {o}", "b"), (b, write.replace("%t", t), "b"), (b, "COMMIT", "b"),
+                            (a, "EXECUTE q", "a"),
+                            (a, f"INSERT INTO {o} VALUES (1)", "a"), (a, "COMMIT", "a")):
+            if not any(e.startswith(tag) for e in errs):
+                st = _error(c, sql, tag)
+                if st:
+                    errs.append(st)
+        return f"{int(moved)} {' '.join(errs) or 'all commit'}"
+    finally:
+        a.close()
+        b.close()
 
 
 def _read_at_old_place(pgc_cluster, conn, schema, stem):
@@ -748,9 +796,38 @@ def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_
                 "a:40001:ssi 7,8,1508  a:40001:ssi 7,8,1508",
                 "the same with three rows and a row group that had marks before, when an UPDATE of the last row commits "
                 "before its fetch (#2724)")
+    expect.text(_fetches(pgc_cluster, pgc_conn, schema, "fg", "DELETE FROM %t WHERE id = 1508", pre=True, groups=True),
+                "a:40001:ssi 2007,2008,7,8,1508  a:40001:ssi 2007,2008,7,8,1508",
+                "the same when the statement fetched two rows of another row group first, and both groups had marks "
+                "before (#2724)")
     expect.text(_read_at_old_place(pgc_cluster, pgc_conn, schema, "ol"), "1 1 a:40001:ssi",
                 "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at "
                 "its new place: SSI refuses one with 40001 (#2724)")
+    # The write is on the new address, and planning would report its writer by chance.
+    delete = "DELETE FROM %t WHERE id = 1500"
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "ma", NOT_BY_KEY,
+                            "SELECT v FROM ma_pgcolumnar WHERE id = 1500 LIMIT 1",
+                            delete), "1 a:40001:ssi",
+                "a read by key that stops at the old place of a row that an online recluster moved, with a "
+                "plan from before, after a DELETE of the row at its new place committed: SSI refuses one with "
+                "40001 (#2742)")
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "mb", ("enable_indexscan", "enable_bitmapscan"),
+                            "SELECT sum(v) FROM mb_pgcolumnar WHERE v < 0",
+                            delete), "1 a:40001:ssi",
+                "the same when the read is a sequential scan (#2742)")
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "mc", NOT_BY_KEY,
+                            "SELECT v FROM mc_pgcolumnar WHERE id = 1500",
+                            "SELECT pgcolumnar.expire('%t')"), "1 a:40001:ssi",
+                "the same when pgcolumnar.expire dropped the row's new row group (#2742)")
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "me", (),
+                            "SELECT count(*) FROM me_pgcolumnar",
+                            delete, compact=True), "1 a:40001:ssi",
+                "the same for a count(*) after compact_rewrite, in a row group that had marks before (#2742)")
+    expect.text(_moved_then(pgc_cluster, pgc_conn, schema, "mf", NOT_BY_KEY,
+                            "SELECT v FROM mf_pgcolumnar WHERE id = 1500 LIMIT 1",
+                            "UPDATE %t SET v = 5 WHERE id = 1500", compact=True), "1 a:40001:ssi",
+                "the same for an UPDATE of the row after compact_rewrite, and a read that stops at its old "
+                "place (#2742)")
     # A new library on an older installed SQL has no row_forward, so there is no map.
     pgc_conn.execute("ALTER TABLE pgcolumnar.row_forward RENAME TO row_forward_hidden")
     try:
