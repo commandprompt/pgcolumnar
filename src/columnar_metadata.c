@@ -131,6 +131,19 @@ static bool catalogQuiet = false;
 static void report_all_writers(uint64 storageId, Snapshot snapshot);
 static void report_all_writers_now(uint64 storageId, Snapshot snapshot);
 static bool lock_whole_table(uint64 storageId, Snapshot snapshot);
+
+/*
+ * PgColumnarCatalogQuiet
+ *		Turn the reports of catalog reads to SSI off or on again. Returns what it was.
+ */
+bool
+PgColumnarCatalogQuiet(bool quiet)
+{
+	bool		before = catalogQuiet;
+
+	catalogQuiet = quiet;
+	return before;
+}
 static List *read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot);
 
 /* does the caller's snapshot see the version in the slot? Reports to SSI. */
