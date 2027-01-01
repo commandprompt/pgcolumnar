@@ -15149,7 +15149,7 @@ serializable	serializable	at REPEATABLE READ both ward transactions commit and t
 serializable	serializable	one statement fetches two rows by key, and a DELETE of the second commits between the fetches: SSI refuses one with 40001, as on heap (#2724)	15;16;17;18;19	2026-12-31	pgcolumnar_group_memo_marks answers from the kept marks without a report at SERIALIZABLE (columnar_reader.c)
 serializable	serializable	premise: a read by ctid of the doctors table is a TID scan that finds one row	15;16;17;18;19	never	-
 serializable	serializable	premise: a read of a few ids is an index-only scan with no heap fetch	15;16;17;18;19	never	-
-serializable	serializable	premise: later marks of the row group are on an earlier page of the catalog than its first marks (#2724)	15;16;17;18;19	2026-12-31	the setup without its VACUUM of pgcolumnar.delete_vector
+serializable	serializable	premise: later marks of the row group are on an earlier page of the catalog than its first marks (#2724)	15;16;17;18;19	never	-
 serializable	serializable	premise: the delete-skew tables hold their rows in one row group, except dd2's two, and ddv's group already has a delete vector	15;16;17;18;19	never	-
 serializable	serializable	premise: the doctors lookup by id is an index scan on both tables	15;16;17;18;19	never	-
 serializable	serializable	premise: the second doctors table holds its two rows in two row groups, the first in one	15;16;17;18;19	never	-
