@@ -22,6 +22,9 @@
 #include "access/subtrans.h"
 #include "access/table.h"
 #include "access/heapam.h"
+#include "access/detoast.h"
+#include "access/heaptoast.h"
+#include "access/toast_internals.h"
 #include "executor/tuptable.h"
 #include "access/transam.h"
 #include "access/xact.h"
@@ -1992,7 +1995,103 @@ PgColumnarRetireFullyDeletedGroups(Relation rel)
 
 
 
-/* one delete_vector tuple as DeleteVectorMetadata, palloc'd */
+/*
+ * The value that attr points to in TOAST, still compressed if it is stored so, or
+ * NULL when not every chunk is there.
+ */
+static struct varlena *
+dv_toast_read(struct varlena *attr)
+{
+	struct varatt_external ptr;
+	struct varlena *result;
+	Relation	toastrel;
+	Relation   *idx;
+	int			nidx;
+	int			valid;
+	ScanKeyData key[1];
+	SnapshotData snap;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	int32		size;
+	int32		done = 0;
+	int32		next = 0;
+
+	VARATT_EXTERNAL_GET_POINTER(ptr, attr);
+	size = VARATT_EXTERNAL_GET_EXTSIZE(ptr);
+	result = (struct varlena *) palloc(size + VARHDRSZ);
+	if (VARATT_EXTERNAL_IS_COMPRESSED(ptr))
+		SET_VARSIZE_COMPRESSED(result, size + VARHDRSZ);
+	else
+		SET_VARSIZE(result, size + VARHDRSZ);
+
+	memset(&snap, 0, sizeof(snap));
+	snap.snapshot_type = SNAPSHOT_TOAST;
+	toastrel = table_open(ptr.va_toastrelid, AccessShareLock);
+	valid = toast_open_indexes(toastrel, AccessShareLock, &idx, &nidx);
+	ScanKeyInit(&key[0], (AttrNumber) 1, BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(ptr.va_valueid));
+	scan = systable_beginscan_ordered(toastrel, idx[valid], &snap, 1, key);
+	while ((tup = systable_getnext_ordered(scan, ForwardScanDirection)) != NULL)
+	{
+		bool		isnull;
+		int32		seq = DatumGetInt32(heap_getattr(tup, 2, RelationGetDescr(toastrel), &isnull));
+		struct varlena *chunk = (struct varlena *)
+			DatumGetPointer(heap_getattr(tup, 3, RelationGetDescr(toastrel), &isnull));
+		int32		len = (int32) VARSIZE_ANY_EXHDR(chunk);
+
+		if (seq != next || len != Min((int32) TOAST_MAX_CHUNK_SIZE, size - done))
+			break;
+		memcpy(VARDATA(result) + done, VARDATA_ANY(chunk), len);
+		done += len;
+		next++;
+	}
+	systable_endscan_ordered(scan);
+	toast_close_indexes(idx, nidx, AccessShareLock);
+	table_close(toastrel, AccessShareLock);
+	if (done == size)
+		return result;
+	pfree(result);
+	return NULL;
+}
+
+/*
+ * dv_mask
+ *		DatumGetByteaP for a mask in a delete_vector tuple. NULL when the tuple's
+ *		writer has rolled back (#2753).
+ *
+ *		A dirty read, and a SERIALIZABLE fetch that looks for the writer of a row,
+ *		read the version of a writer that is still open. It can roll back at any
+ *		moment. No snapshot keeps the TOAST of its version then, so a vacuum can
+ *		remove that before or while it is read here, and the version itself can
+ *		outlive it. So let chunks be missing, and ask how the writer ended after the
+ *		read: to ask before it is too early. A version like that was never there.
+ */
+static bytea *
+dv_mask(HeapTuple tuple, Datum mask)
+{
+	struct varlena *attr = (struct varlena *) DatumGetPointer(mask);
+	TransactionId xmin = HeapTupleHeaderGetXmin(tuple->t_data);
+	struct varlena *stored;
+	bytea	   *result;
+
+	if (!VARATT_IS_EXTERNAL_ONDISK(attr) || TransactionIdIsCurrentTransactionId(xmin) ||
+		TransactionIdDidCommit(xmin))
+		return DatumGetByteaP(mask);
+	stored = dv_toast_read(attr);
+	if (TransactionIdDidAbort(xmin))
+		return NULL;
+	if (stored == NULL)
+		return DatumGetByteaP(mask);	/* damaged: let core say so */
+	result = DatumGetByteaP(PointerGetDatum(stored));
+	if (result != stored)
+		pfree(stored);
+	return result;
+}
+
+/*
+ * One delete_vector tuple as DeleteVectorMetadata, palloc'd. NULL when its writer
+ * has rolled back, which can only be for a writer that the caller saw as open.
+ */
 static DeleteVectorMetadata *
 dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
 {
@@ -2007,8 +2106,13 @@ dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
 	bitmapDatum = heap_getattr(tuple, Anum_delete_vector_bitmap, tupdesc, &isnull);
 	if (!isnull)
 	{
-		bytea	   *bitmapb = DatumGetByteaP(bitmapDatum);
+		bytea	   *bitmapb = dv_mask(tuple, bitmapDatum);
 
+		if (bitmapb == NULL)
+		{
+			pfree(rm);
+			return NULL;
+		}
 		rm->bitmapLen = VARSIZE(bitmapb) >= VARHDRSZ ?
 			(uint32) (VARSIZE(bitmapb) - VARHDRSZ) : 0;
 		rm->bitmap = palloc(rm->bitmapLen + 1);
@@ -2499,6 +2603,9 @@ reread:
 	{
 		DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
 
+		if (rm == NULL)
+			continue;			/* its writer rolled back meanwhile (#2753) */
+
 		/*
 		 * HeapTupleSatisfiesDirty judged this tuple just now and left its
 		 * in-progress inserter in the snapshot; the next tuple resets it (#2390).
@@ -2731,8 +2838,8 @@ PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot snapshot,
 /*
  * Does version i hold the mark of row bit? Keeps the marks it read while all that are
  * kept fit in work_mem. Sets *gone when the version's writer rolled back since the
- * list was made. A vacuum may have removed it then. No vacuum removes another one,
- * for a snapshot in use does not see it.
+ * list was made and a vacuum may have removed it, or its TOAST alone (dv_mask). No
+ * vacuum removes another one, for a snapshot in use does not see it.
  */
 static bool
 unseen_version_has(PgColumnarUnseenMarks *unseen, int i, uint64 bit, bool *gone)
@@ -2749,12 +2856,6 @@ unseen_version_has(PgColumnarUnseenMarks *unseen, int i, uint64 bit, bool *gone)
 		HeapTupleData tup;
 		Buffer		buf;
 
-		/* look at the writer first: the TOAST of its version may be gone alone */
-		if (TransactionIdDidAbort(v->at.xmin))
-		{
-			*gone = true;
-			return false;
-		}
 		rel = open_columnar_table("delete_vector", AccessShareLock);
 		oldcx = MemoryContextSwitchTo(unseen->cx);
 		tup.t_self = v->at.tid;
@@ -3478,7 +3579,13 @@ PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
 					break;		/* no bitmap: nothing is marked */
 				continue;
 			}
-			b = DatumGetByteaP(d);
+			b = dv_mask(tuple, d);
+			if (b == NULL)
+			{
+				/* its writer rolled back meanwhile: no mark of it counts (#2753) */
+				kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+				break;
+			}
 			len = VARSIZE(b) >= VARHDRSZ ? (uint32) (VARSIZE(b) - VARHDRSZ) : 0;
 			if (!dv_row_deleted(VARDATA(b), len, bitIndex))
 			{
@@ -6819,6 +6926,15 @@ read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)
 	return result;
 }
 
+/* a table whose writers report_all_writers has reported, and for which snapshot */
+typedef struct ReportedTable
+{
+	uint64		storageId;
+	TransactionId xmin;
+	TransactionId xmax;
+	uint32		xcnt;
+} ReportedTable;
+
 /*
  * report_all_writers
  *		Report to SSI every writer of the storage that snapshot does not see
@@ -6839,26 +6955,29 @@ read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)
 static void
 report_all_writers(uint64 storageId, Snapshot snapshot)
 {
-	static uint64 doneStorage = 0;
+	static ReportedTable done[8];
+	static int	ndone = 0;		/* how many were ever added in this transaction */
 	static LocalTransactionId doneLxid = InvalidLocalTransactionId;
-	static TransactionId doneXmin;
-	static TransactionId doneXmax;
-	static uint32 doneXcnt;
+	ReportedTable *t;
 	bool		locked;
+	int			i;
 
-	if (doneStorage == storageId && doneLxid == PGC_MY_LXID &&
-		doneXmin == snapshot->xmin && doneXmax == snapshot->xmax &&
-		doneXcnt == snapshot->xcnt)
-		return;
+	if (doneLxid != PGC_MY_LXID)
+		ndone = 0;
+	doneLxid = PGC_MY_LXID;
+	for (i = 0; i < Min(ndone, (int) lengthof(done)); i++)
+		if (done[i].storageId == storageId && done[i].xmin == snapshot->xmin &&
+			done[i].xmax == snapshot->xmax && done[i].xcnt == snapshot->xcnt)
+			return;
 	locked = lock_whole_table(storageId, snapshot);
 	report_all_writers_now(storageId, snapshot);
 	if (!locked)
 		return;
-	doneStorage = storageId;
-	doneLxid = PGC_MY_LXID;
-	doneXmin = snapshot->xmin;
-	doneXmax = snapshot->xmax;
-	doneXcnt = snapshot->xcnt;
+	t = &done[ndone++ % lengthof(done)];
+	t->storageId = storageId;
+	t->xmin = snapshot->xmin;
+	t->xmax = snapshot->xmax;
+	t->xcnt = snapshot->xcnt;
 }
 
 /* take the predicate lock on the table of storageId; false if there is no table */

@@ -313,6 +313,78 @@ check "a unique check of a row that two row groups cover reports the damage, aft
 	   sed -n 's/^ERROR: .*is covered by row groups \(.*\) under a dirty snapshot.*/\1/p' | paste -sd '|')" \
 	"1 and 900|1 and 900"
 
+# ---- the marks of a writer that rolls back while they are read (#2753) ---------------------
+# b's version of a row group's marks is in TOAST here. When b rolls back, no snapshot keeps
+# that TOAST, and the version itself can outlive it. So a reader that saw b as open can find
+# chunks missing, and that is no damage. To get there every time, c's VACUUM FULL of the
+# TOAST table queues behind b, and a's read of it queues behind c: a has looked at b, and
+# reads b's marks only after they are gone. a's wait has to be "relation", or the check
+# tests nothing. Heap keeps no such marks, and gives the same outcomes.
+TOAST="$(q "SELECT reltoastrelid::regclass FROM pg_class WHERE oid = 'pgcolumnar.delete_vector'::regclass")"
+# vanish BSQL ASQL [APRE] [CSQL] [APOST] [stays] -> as scen, and b rolls back. With "stays",
+# c does nothing, a reads b's marks while b is open, and b commits.
+vanish() {
+	local t="v$N" w out i
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING pgcolumnar; CREATE TABLE ${t}o (x int);
+	          INSERT INTO $t SELECT g, 0 FROM generate_series(1, 24000) g; ANALYZE $t;" >/dev/null
+	[ -n "${3:-}" ] && send a "${3//%s/$t}"
+	sess_sync a "p$N" >/dev/null
+	[ -n "${4:-}" ] && { send c "${4//%s/$t}"; sess_sync c "c$N" >/dev/null; }
+	send b "\\echo <<b$N>>"
+	send b "BEGIN; ${1//%s/$t}"
+	sess_sync b "bd$N" >/dev/null
+	send c "\\echo <<cv$N>>"
+	[ -n "${6:-}" ] || send c "VACUUM FULL $TOAST;"
+	for i in $(seq 1 200); do
+		[ -n "${6:-}" ] && break
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'dfx_c' AND NOT l.granted")" = 1 ] && break
+		sleep 0.05
+	done
+	send a "\\echo <<a$N>>"
+	send a "${2//%s/$t}"
+	send a "\\echo <<ad$N>>"
+	w="$(observe "ad$N")"
+	if [ -n "${6:-}" ]; then send b "COMMIT;"; else send b "ROLLBACK;"; fi
+	sess_sync b "be$N" >/dev/null
+	sess_sync c "ce$N" >/dev/null
+	[ -n "${5:-}" ] && send a "${5//%s/$t}"
+	[ "$(sess_sync a "ae$N")" = yes ] || w="$w,a never finished"
+	out="$(since a "a$N")"
+	[ "$(since b "b$N")" = ok ] || out="$out,b failed: $(since b "b$N")"
+	[ "$(since c "cv$N")" = ok ] || out="$out,c failed: $(since c "cv$N")"
+	echo "$w|$out|$(q "SELECT count(*) || ':' || coalesce(min(v), -1) FROM $t WHERE id = 7")"
+}
+HALF="DELETE FROM %s WHERE id = 7 OR (id > 10 AND hashint4(id) % 2 = 0);"
+N=$((N + 1))
+check "an INSERT of key 7 that reads the marks of an open DELETE of it fails with 23505 when that rolls back and their TOAST is gone (#2753)" \
+	"$(vanish "$HALF" "$I7")" "relation|23505|1:0"
+N=$((N + 1))
+check "an INSERT of key 7, deleted and committed before, that reads the marks of an open DELETE succeeds when that rolls back and their TOAST is gone (#2753)" \
+	"$(vanish "DELETE FROM %s WHERE id > 10 AND hashint4(id) % 2 = 0;" "$I7" "" "DELETE FROM %s WHERE id = 7;")" "relation|ok|1:9"
+# b updates every row, and gives half of them a new key. So the bitmap of the marks is all
+# ones and stays out of TOAST, and only the mask of the changed keys is there.
+N=$((N + 1))
+check "a FOR KEY SHARE of key 7 that reads how an open UPDATE marked it succeeds when that rolls back and the TOAST of it is gone (#2753)" \
+	"$(vanish "UPDATE %s SET v = 1, id = CASE WHEN id > 10 AND hashint4(id) % 2 = 0 THEN -id ELSE id END;" \
+		"SELECT v FROM %s WHERE id = 7 FOR KEY SHARE;")" "relation|ok|1:0"
+# b leaves three versions, and c's committed one before them names the writer of key 7. A
+# read that returns v asks for the marks twice, and the second time hides a fault here.
+N=$((N + 1))
+check "SERIALIZABLE: a read by key of a row that another transaction deleted fails with 40001 when a later writer of the row group rolls back and the TOAST of its three versions is gone (#2753)" \
+	"$(vanish "DELETE FROM %s WHERE id > 10 AND hashint4(id) % 4 = 0; DELETE FROM %s WHERE id > 10 AND hashint4(id) % 4 = 1; DELETE FROM %s WHERE id > 10 AND hashint4(id) % 4 = 2;" \
+		"SELECT 1 FROM %s WHERE id = 7;" \
+		"BEGIN ISOLATION LEVEL SERIALIZABLE; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL pgcolumnar.enable_custom_scan = off; SELECT count(*) FROM pg_am;" \
+		"BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM %so; DELETE FROM %s WHERE id = 7; COMMIT;" \
+		"INSERT INTO %so VALUES (1); COMMIT;")" "relation|40001|0:-1"
+
+# The same read of TOAST, when the writer stays open: key 23999 is in the last of two chunks.
+N=$((N + 1))
+check "an INSERT of key 23999 reads the marks of an open DELETE of it from TOAST, waits for it and succeeds when it commits (#2753)" \
+	"$(vanish "DELETE FROM %s WHERE id = 23999 OR (id > 10 AND hashint4(id) % 2 = 0);" "INSERT INTO %s VALUES (23999, 9);" "" "" "" stays)" "transactionid|ok|1:0"
+N=$((N + 1))
+check "the same when the marks are compressed in TOAST (#2753)" \
+	"$(vanish "DELETE FROM %s WHERE id = 23999 OR (id > 6000 AND hashint4(id) % 2 = 0);" "INSERT INTO %s VALUES (23999, 9);" "" "" "" stays)" "transactionid|ok|1:0"
+
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
 sess_close b

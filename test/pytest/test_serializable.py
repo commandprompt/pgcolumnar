@@ -1006,6 +1006,38 @@ def test_serializable_one_report_serves_later_reads(pgc_cluster, pgc_conn, expec
                 "with 40001 (#2724)")
 
 
+def test_serializable_one_report_is_for_one_table_and_transaction(pgc_cluster, pgc_conn, expect):
+    """The report of one table says nothing of another one, and nothing in the next
+    transaction (jdatcmd, review of #2755)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    begin, look = "BEGIN ISOLATION LEVEL SERIALIZABLE", "SELECT count(*) FROM pg_am"
+    for t in ("mi", "mj"):
+        pgc_conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
+        pgc_conn.execute(f"INSERT INTO {t} SELECT g, -g FROM generate_series(1, 6000) g")
+    pgc_conn.execute("CREATE TABLE mjo (x int)")
+    pgc_conn.execute("ANALYZE mi, mj")
+    prepare = [("a", f"PREPARE {q}(int) AS SELECT v FROM {t} WHERE id = $1 LIMIT 1") for q, t in (("p", "mi"), ("q", "mj"))]
+    prepare += [("a", "EXECUTE p(1)"), ("a", "EXECUTE q(1)")]
+
+    def removed(key):
+        return [("b", begin), ("b", "SELECT count(*) FROM mjo"), ("b", f"DELETE FROM mj WHERE id = {key}"), ("b", "COMMIT")]
+
+    end = [("a", "INSERT INTO mjo VALUES (1)"), ("a", "COMMIT")]
+    got = _two(pgc_cluster, schema, NOT_BY_KEY, prepare + [
+        ("a", begin), ("a", look), ("d", "SELECT pgcolumnar.recluster('mi', 'v')"),
+        ("d", "SELECT pgcolumnar.recluster('mj', 'v')")] + removed(4500)
+        + [("a", "EXECUTE p(1500)"), ("a", "EXECUTE q(4500)")] + end)
+    expect.text(got, "a:40001:ssi",
+                "a read by key of a row that an online recluster moved and a DELETE then removed, after a read of "
+                "another table that a recluster moved: SSI refuses one with 40001 (#2724)")
+    got = _two(pgc_cluster, schema, NOT_BY_KEY, prepare + [
+        ("a", begin), ("a", look), ("d", "SELECT pgcolumnar.recluster('mj', 'id')"), ("a", "EXECUTE q(1500)"),
+        ("a", "COMMIT"), ("a", begin), ("a", look), ("d", "SELECT pgcolumnar.recluster('mj', 'v')")] + removed(4000)
+        + [("a", "EXECUTE q(4000)")] + end)
+    expect.text(got, "a:40001:ssi",
+                "the same when the session's transaction before read the table after a recluster too (#2724)")
+
+
 def test_serializable_fetch_with_marks_out_of_order(pgc_cluster, pgc_conn, expect):
     """Six writers mark a row each. Their versions of the marks fill a page, and the later
     ones go to an earlier page that VACUUM freed, so the catalog gives them in another order

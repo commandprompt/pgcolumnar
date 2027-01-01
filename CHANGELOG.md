@@ -2056,6 +2056,10 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- A statement no longer fails with `missing chunk number 0 for toast value ...` (`XX001`)
+  when another transaction rolls back (#2753). No data was damaged. It could happen to an
+  `INSERT`, `UPDATE`, `DELETE` or row lock that looked at the open transaction's deletes in a
+  large row group, while a vacuum removed them. It was very rare, and `1.0-alpha6` is affected.
 - Single `INSERT ... ON CONFLICT DO UPDATE` statements for the same rows no longer deadlock
   with each other, or with an `UPDATE` of those rows (#2736). Now and then one of them failed
   with `40P01`. No update was lost.

@@ -13,7 +13,9 @@ pgColumnar suits wide, append-mostly, analytical tables. These tables are scanne
 by ranges and aggregates far more often than they are updated row by row. It is not
 a replacement for a narrow, write-hot, point-lookup table. Use this test: if a query
 reads a few columns out of many and touches a range of rows, columnar wins. If a
-query fetches whole rows by primary key at high frequency, keep the heap. The
+query fetches whole rows by primary key at high frequency, keep the heap. If a
+columnar table must serve some of these queries, [use smaller row
+groups](administration.md#row-group-sizing). The
 [limitations](limitations.md) page lists the features a columnar table does not
 support. Read it before you migrate a table you cannot easily migrate back.
 
