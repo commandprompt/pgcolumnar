@@ -3433,6 +3433,6 @@ guard_tests 982
 # #2724, OffgridwithJD: 12086 + 2 (test_serializable.py: a fetch reports the writer of its row; marks out of order) = 12088.
 # #2724, OffgridwithJD: 12088 + 2 (test_serializable.py: a later fetch with unchanged marks; fetches that change the row group) = 12090.
 # #2724, OffgridwithJD: 12090 + 1 (test_serializable.py: a row that the later writer deleted) = 12091.
-# #2724, jdatcmd: 12091 + 1 (test_serializable.py: writers of separate rows all commit) = 12092.
-# #2724, jdatcmd: 12092 + 1 (test_serializable.py: reports after a commit that failed) = 12093.
-cluster_tests 12093
+# #2753, OffgridwithJD: 12091 + 4 (test_dirty_fetch_xid.py: marks that are gone with their writer, and marks read from TOAST) = 12095.
+# restated by jdatcmd onto 59fcc141: 12095 + 2 (this branch's tests) = 12097.
+cluster_tests 12097
