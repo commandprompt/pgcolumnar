@@ -276,6 +276,71 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
             conn.close()
 
 
+def _vanish(dsn, t, bsql, asql, pre=None, csql=None, post=None, stays=False):
+    """As _scenario, and b rolls back while a is about to read b's marks from TOAST (#2753).
+
+    No snapshot keeps that TOAST then, and b's version of the marks can outlive it. So a
+    reader that saw b as open can find chunks missing, and that is no damage. To get there
+    every time, c's VACUUM FULL of the TOAST table queues behind b, and a's read of it
+    queues behind c: a has looked at b, and reads b's marks only after they are gone. a's
+    wait has to be "relation", or the check tests nothing. With stays, c does nothing, a
+    reads b's marks while b is open, and b commits."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
+        conn.execute(f"CREATE TABLE {t}o (x int)")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 24000) g")
+        conn.execute(f"ANALYZE {t}")
+    toast = _one(dsn, "SELECT reltoastrelid::regclass FROM pg_class WHERE oid = 'pgcolumnar.delete_vector'::regclass")
+    got = {}
+
+    def run(who, conn, sql):
+        try:
+            conn.execute(sql)
+            got.setdefault(who, "ok")
+        except psycopg.Error as exc:
+            got[who] = _err(exc)
+
+    def waits(conn, th):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if not th.is_alive():
+                return "none"
+            held = watch.execute(LOCKS, (conn.info.backend_pid,)).fetchone()[0]
+            if held:
+                return held
+            time.sleep(0.05)
+        return "timeout"
+
+    a, b, c, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        for sql in pre or ():
+            a.execute(sql.format(t=t))
+        for sql in csql or ():
+            c.execute(sql.format(t=t))
+        b.execute("BEGIN")
+        for sql in bsql:
+            b.execute(sql.format(t=t))
+        vacuum = threading.Thread(target=run, args=("c", c, "SELECT 1" if stays else f"VACUUM FULL {toast}"), daemon=True)
+        vacuum.start()
+        waits(c, vacuum)
+        reader = threading.Thread(target=run, args=("a", a, asql.format(t=t)), daemon=True)
+        reader.start()
+        wait = waits(a, reader)
+        b.execute("COMMIT" if stays else "ROLLBACK")
+        vacuum.join(60)
+        reader.join(60)
+        for sql in post or ():
+            if got.get("a") == "ok":
+                run("a", a, sql.format(t=t))
+        if got.get("c") != "ok":
+            got["a"] = f"{got.get('a')},c failed: {got.get('c')}"
+        return f"{wait}|{got.get('a')}|{_one(dsn, ROW7.format(t=t))}"
+    finally:
+        for conn in (a, b, c, watch):
+            conn.close()
+
+
 def _moves(dsn):
     """compact_rewrite in an open transaction: groups rewritten | did key 8 move"""
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -333,6 +398,22 @@ def dfx(pgc_cluster):
             for am in ("heap", "pgcolumnar"):
                 r[(name, am)] = _scenario(dsn, f"s{i}_{am[0]}", am, bsql, bend, asql, opt)
         r["damage"] = _damage(dsn)
+        r["gone dup"] = _vanish(dsn, "v0", ["DELETE FROM {t} WHERE id = 7 OR (id > 10 AND hashint4(id) % 2 = 0)"], I7)
+        r["gone ins"] = _vanish(dsn, "v1", ["DELETE FROM {t} WHERE id > 10 AND hashint4(id) % 2 = 0"], I7, csql=[D7])
+        for key, above in (("toast", 10), ("toast compressed", 6000)):
+            r[key] = _vanish(dsn, f"w{above}",
+                             [f"DELETE FROM {{t}} WHERE id = 23999 OR (id > {above} AND hashint4(id) % 2 = 0)"],
+                             "INSERT INTO {t} VALUES (23999, 9)", stays=True)
+        r["gone kind"] = _vanish(dsn, "v2", ["UPDATE {t} SET v = 1, id = CASE WHEN id > 10 AND hashint4(id) % 2 = 0 "
+                                             "THEN -id ELSE id END"],
+                                 "SELECT v FROM {t} WHERE id = 7 FOR KEY SHARE")
+        r["gone ssi"] = _vanish(
+            dsn, "v3", [f"DELETE FROM {{t}} WHERE id > 10 AND hashint4(id) % 4 = {i}" for i in range(3)],
+            "SELECT 1 FROM {t} WHERE id = 7",
+            pre=["BEGIN ISOLATION LEVEL SERIALIZABLE", "SET LOCAL enable_seqscan = off", "SET LOCAL enable_bitmapscan = off",
+                 "SET LOCAL pgcolumnar.enable_custom_scan = off", "SELECT count(*) FROM pg_am"],
+            csql=["BEGIN ISOLATION LEVEL SERIALIZABLE", "SELECT count(*) FROM {t}o", D7, "COMMIT"],
+            post=["INSERT INTO {t}o VALUES (1)", "COMMIT"])
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -374,6 +455,39 @@ def test_dirty_fetch_premise_rewrite_moves(dfx, expect):
 def test_dirty_fetch_reports_two_groups_for_one_row(dfx, expect):
     expect.text(dfx["damage"], "1 and 900|1 and 900",
                 "a unique check of a row that two row groups cover reports the damage, after a read of the list and again")
+
+
+def test_dirty_fetch_marks_gone_with_their_writer(dfx, expect):
+    expect.text(dfx["gone dup"], "relation|23505|1:0",
+                "an INSERT of key 7 that reads the marks of an open DELETE of it fails with 23505 when that "
+                "rolls back and their TOAST is gone (#2753)")
+    expect.text(dfx["gone ins"], "relation|ok|1:9",
+                "an INSERT of key 7, deleted and committed before, that reads the marks of an open DELETE "
+                "succeeds when that rolls back and their TOAST is gone (#2753)")
+
+
+def test_dirty_fetch_reads_open_marks_from_toast(dfx, expect):
+    """The same read of TOAST, when the writer stays open: key 23999 is in the last of two chunks."""
+    expect.text(dfx["toast"], "transactionid|ok|1:0",
+                "an INSERT of key 23999 reads the marks of an open DELETE of it from TOAST, waits for it and "
+                "succeeds when it commits (#2753)")
+    expect.text(dfx["toast compressed"], "transactionid|ok|1:0", "the same when the marks are compressed in TOAST (#2753)")
+
+
+def test_dirty_fetch_kind_gone_with_its_writer(dfx, expect):
+    """b updates every row, and gives half of them a new key. So the bitmap of the marks is all
+    ones and stays out of TOAST, and only the mask of the changed keys is there."""
+    expect.text(dfx["gone kind"], "relation|ok|1:0",
+                "a FOR KEY SHARE of key 7 that reads how an open UPDATE marked it succeeds when that rolls "
+                "back and the TOAST of it is gone (#2753)")
+
+
+def test_serializable_fetch_marks_gone_with_their_writer(dfx, expect):
+    """b leaves three versions, and c's committed one before them names the writer of key 7.
+    A read that returns v asks for the marks twice, and the second time hides a fault here."""
+    expect.text(dfx["gone ssi"], "relation|40001|0:-1",
+                "SERIALIZABLE: a read by key of a row that another transaction deleted fails with 40001 when "
+                "a later writer of the row group rolls back and the TOAST of its three versions is gone (#2753)")
 
 
 def test_dirty_fetch_no_backend_crashed(dfx, expect):
