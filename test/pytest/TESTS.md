@@ -8138,6 +8138,7 @@ The last row survives because an update or insert always adds a new row group. B
 | the check after the marks are written names the page and not the row | a read by key while the `DELETE` still runs |
 | the check after a row group is written names no row | a read by key while an `INSERT` of the row, or an `UPDATE` to its key, still runs |
 | a fetch by address does not look for a rewrite's map | a read by key at the row's old place |
+| the check after a row group is written names its first row alone | a read by key of the second new row of a running `INSERT` |
 | a later fetch of a statement answers from the kept marks and reports nobody | one statement that fetches two rows, or three, with a write of the last row between |
 | the kept marks are always taken as unchanged | the same with three rows and marks before |
 | a fetch by address trusts a missing `row_forward` table to say that no row moved | a read at the old place, with the map table hidden as on an older installed SQL |

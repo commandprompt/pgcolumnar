@@ -421,7 +421,7 @@ def _during(pgc_cluster, conn, schema, stem, write, key=None):
                 c.execute(f"SELECT count(*) FROM {o}")
             conn.execute(f"DELETE FROM {t} WHERE id = 3")
             w = threading.Thread(target=go, args=(
-                b, write.replace("%t", t) + " RETURNING pg_advisory_xact_lock(2733)", "b"))
+                b, write.replace("%t", t) + ("" if "RETURNING" in write else " RETURNING pg_advisory_xact_lock(2733)"), "b"))
             w.start()
             waits = 0
             for _ in range(300):
@@ -734,6 +734,12 @@ def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_
     expect.text(_during(pgc_cluster, pgc_conn, schema, "wu", "UPDATE %t SET id = 2001 WHERE id = 2", key=2001),
                 "a:40001:ssi  a:40001:ssi",
                 "the same when a read by key finds the index entry of the new key that an UPDATE still writes (#2724)")
+    # No later index entry meets the lock on the index page here.
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "w2",
+                        "INSERT INTO %t VALUES (2001, 1), (2002, 1) "
+                        "RETURNING CASE WHEN id = 2002 THEN pg_advisory_xact_lock(2733) END", key=2002),
+                "a:40001:ssi  a:40001:ssi",
+                "the same when the read finds the second new row of an INSERT that waits after both (#2724)")
     expect.text(_fetches(pgc_cluster, pgc_conn, schema, "fd", "DELETE FROM %t WHERE id = 1508"),
                 "a:40001:ssi 7,1508  a:40001:ssi 7,1508",
                 "one statement fetches two rows by key, and a DELETE of the second commits between the fetches: SSI "

@@ -345,6 +345,8 @@ check "the same when a scan reads after the delete committed, under an older sna
 during() {	# during STEM WRITE [SETTINGS ID]
 	local am t o out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;" qual="v > 0"
 	[ -n "${3:-}" ] && qual="id = $4"
+	local write="$2"
+	case $write in *RETURNING*) ;; *) write="$write RETURNING pg_advisory_xact_lock(2733)" ;; esac
 	for am in pgcolumnar heap; do
 		t="$1_$am"; o="$1o_$am"
 		psql_run "CREATE TABLE $t (id int, v int) USING $am;
@@ -352,7 +354,7 @@ during() {	# during STEM WRITE [SETTINGS ID]
 		          CREATE TABLE $o (x int);"
 		[ -n "${3:-}" ] && psql_run "CREATE INDEX ${t}_id ON $t (id);"
 		out="$out$(trio "a ${3:-} SELECT pg_advisory_lock(2733);" "a $begin" "b $begin" "a SELECT count(*) FROM $o;" "b SELECT count(*) FROM $o;" \
-			"d DELETE FROM $t WHERE id = 3;" "B ${2//%t/$t} RETURNING pg_advisory_xact_lock(2733);" \
+			"d DELETE FROM $t WHERE id = 3;" "B ${write//%t/$t};" \
 			"a SELECT sum(v) FROM $t WHERE $qual;" "a SELECT pg_advisory_unlock(2733);" "b COMMIT;" \
 			"a INSERT INTO $o VALUES (1);" "a COMMIT;")  "
 	done
@@ -376,6 +378,10 @@ check "the same when a read by key finds the index entry of a row whose INSERT s
 	"$(during wn "INSERT INTO %t VALUES (2001, 1)" "$KEY" 2001)" "$REFUSED"
 check "the same when a read by key finds the index entry of the new key that an UPDATE still writes (#2724)" \
 	"$(during wu "UPDATE %t SET id = 2001 WHERE id = 2" "$KEY" 2001)" "$REFUSED"
+# No later index entry meets the lock on the index page here, so the check has to name
+# every new row, and not the first alone.
+check "the same when the read finds the second new row of an INSERT that waits after both (#2724)" \
+	"$(during w2 "INSERT INTO %t VALUES (2001, 1), (2002, 1) RETURNING CASE WHEN id = 2002 THEN pg_advisory_xact_lock(2733) END" "$KEY" 2002)" "$REFUSED"
 
 # One statement fetches rows by key, the last one row 1508. B writes row 1508 and commits
 # before the last fetch. Columnar keeps the group's marks from the first fetch, and A had
