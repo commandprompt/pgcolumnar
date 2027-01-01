@@ -705,6 +705,17 @@ sx="$(trio "a $KEY" "b $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT v
 check "three SERIALIZABLE transactions that each read and update a row of their own by key, far apart, all commit: the upkeep of the column bounds at commit is no read of theirs (#2724)" \
 	"$sx, $(q "SELECT sum(v) FROM sx") updates" "all commit, 82 updates"
 
+# A's commit fails in that upkeep. A report that stayed off would lose the next conflict of
+# the session, so A reads with a scan what B wrote, and B read what A writes.
+psql_run "CREATE TABLE er (id int PRIMARY KEY, v int) USING pgcolumnar; INSERT INTO er SELECT g, 1 FROM generate_series(1, 6000) g;" >/dev/null
+check "after a commit that failed in the upkeep of the column bounds, the session still reports its reads: of two SERIALIZABLE transactions in a write skew one fails (#2724)" \
+	"$(trio "a SET lock_timeout = '300ms'; BEGIN; INSERT INTO er VALUES (7000, 1);" \
+		"b BEGIN; LOCK TABLE pgcolumnar.column_extent IN ACCESS EXCLUSIVE MODE;" "a COMMIT;" "b ROLLBACK;" "a RESET lock_timeout;" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT pg_current_xact_id();" "b BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT pg_current_xact_id();" \
+		"b SELECT sum(v) FROM er WHERE v = 2; INSERT INTO er VALUES (8000, 3); COMMIT;" \
+		"a SELECT sum(v) FROM er WHERE v = 3; INSERT INTO er VALUES (8001, 2); COMMIT;")" \
+	"a:55P03:canceling statement due to lock timeout a:40001:ssi"
+
 # An UPDATE of a row leaves an index entry for the old version. A SERIALIZABLE read by key
 # locks the row of each entry it meets, and core turns more than 32 locks into one on the
 # table. So such a read has to mark the entries that nobody needs, as it does on heap.

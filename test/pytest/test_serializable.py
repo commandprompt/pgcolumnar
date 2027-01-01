@@ -1003,6 +1003,33 @@ def test_serializable_writers_of_separate_rows_all_commit(pgc_cluster, pgc_conn,
                 "all commit: the upkeep of the column bounds at commit is no read of theirs (#2724)")
 
 
+def test_serializable_reports_after_a_commit_that_failed(pgc_cluster, pgc_conn, expect):
+    """A's commit fails in the upkeep of the column bounds. A report that stayed off would lose
+    the next conflict of the session. A reads with a scan what B wrote, and B what A writes (#2724)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    pgc_conn.execute("CREATE TABLE er (id int PRIMARY KEY, v int) USING pgcolumnar")
+    pgc_conn.execute("INSERT INTO er SELECT g, 1 FROM generate_series(1, 6000) g")
+    got = []
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a, psycopg.connect(pgc_cluster.dsn(), autocommit=True) as b:
+        begin = ("BEGIN ISOLATION LEVEL SERIALIZABLE", "SELECT pg_current_xact_id()")
+        for who, steps in (
+                ("a", (f'SET search_path TO "{schema}", public', "SET lock_timeout = '300ms'", "BEGIN",
+                       "INSERT INTO er VALUES (7000, 1)")),
+                ("b", (f'SET search_path TO "{schema}", public', "BEGIN",
+                       "LOCK TABLE pgcolumnar.column_extent IN ACCESS EXCLUSIVE MODE")),
+                ("a", ("COMMIT",)), ("b", ("ROLLBACK",)), ("a", ("RESET lock_timeout",) + begin), ("b", begin),
+                ("b", ("SELECT sum(v) FROM er WHERE v = 2", "INSERT INTO er VALUES (8000, 3)", "COMMIT")),
+                ("a", ("SELECT sum(v) FROM er WHERE v = 3", "INSERT INTO er VALUES (8001, 2)", "COMMIT"))):
+            for sql in steps:
+                err = _error({"a": a, "b": b}[who], sql, who)
+                if err:
+                    got.append(err)
+                    break
+    expect.text(" ".join(got), "a:55P03:canceling statement due to lock timeout a:40001:ssi",
+                "after a commit that failed in the upkeep of the column bounds, the session still reports its reads: "
+                "of two SERIALIZABLE transactions in a write skew one fails (#2724)")
+
+
 def test_serializable_read_of_a_row_with_many_old_versions(pgc_cluster, pgc_conn, expect):
     """An UPDATE of a row leaves an index entry for the old version. A SERIALIZABLE read by key
     locks the row of each entry it meets, and core turns more than 32 locks into one on the
