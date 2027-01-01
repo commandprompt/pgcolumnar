@@ -68,15 +68,19 @@ def _fresh(conn, t, am):
     conn.execute(f"CREATE INDEX ON {t} (v)")    # keeps heap's updates from being HOT
 
 
-def _horizon(cluster, node, start, end, x0):
+def _horizon(cluster, node, start, end, x0, heap=None):
     """-> yes, or what is wrong with the conflict horizons of the index's DELETE records.
     Each update is one transaction, so a removal of n entries in all covers a deleter
-    numbered at least x0 + n."""
-    dump = _asroot(["pg_waldump", "-r", "Btree", "-s", start, "-e", end, "-p", str(cluster.datadir / "pg_wal")],
+    numbered at least x0 + n. heap is a heap table's own file: PostgreSQL may prune its page
+    first. The PRUNE record has the horizon then, and the index's record says 0 (#2746)."""
+    dump = _asroot(["pg_waldump", "-s", start, "-e", end, "-p", str(cluster.datadir / "pg_wal")],
                    cluster.bindir, cluster.datadir, check=False)
-    n, seen, bad = 0, 0, []
+    n, seen, bad, newest = 0, 0, [], 0
     for line in dump.splitlines():
-        if "desc: DELETE " not in line or not re.search(rf"/{node}[ ;,]", line):
+        if heap and re.search(rf"desc: PRUNE.*/{heap}[ ;,]", line):
+            xid = re.search(r"(?:latestRemovedXid|snapshotConflictHorizon:?) (\d+)", line)
+            newest = max(newest, int(xid.group(1)) if xid else 0)
+        if "rmgr: Btree" not in line or "desc: DELETE " not in line or not re.search(rf"/{node}[ ;,]", line):
             continue
         xid = re.search(r"(?:latestRemovedXid|snapshotConflictHorizon:?) (\d+)", line)
         gone = re.search(r"ndeleted:? (\d+)", line)
@@ -85,9 +89,23 @@ def _horizon(cluster, node, start, end, x0):
             continue
         seen += 1
         n += int(gone.group(1))
-        if int(xid.group(1)) < x0 + n:
-            bad.append(f"{xid.group(1)}<{x0 + n}")
+        newest = max(newest, int(xid.group(1))) if heap else int(xid.group(1))
+        if newest < x0 + n:
+            bad.append(f"{newest}<{x0 + n}")
     return f"bad: {bad}" if bad else "yes" if seen else "no removal"
+
+
+def _removal(cluster, b, t, am):
+    """-> the row after UPDATES transactions updated it, and what the removal of its index entries logged"""
+    node = _one(b, f"SELECT pg_relation_filenode('{t}_pkey')")
+    heap = _one(b, f"SELECT pg_relation_filenode('{t}')") if am == "heap" else None
+    lsn0 = str(_one(b, "SELECT pg_current_wal_insert_lsn()::text"))
+    x0 = int(_one(b, "SELECT pg_current_xact_id()::text"))
+    b.execute(MANY.format(t))
+    row = _look(b, t, 7)
+    lsn1 = str(_one(b, "SELECT pg_current_wal_insert_lsn()::text"))
+    b.execute("SELECT pg_switch_wal()")
+    return row, _horizon(cluster, node, lsn0, lsn1, x0, heap)
 
 
 def _arms(cluster, dsn, am):
@@ -99,14 +117,12 @@ def _arms(cluster, dsn, am):
                 c.execute(s)
         _fresh(b, t, am)
         r["plan"] = " ".join(x[0] for x in b.execute(f"EXPLAIN (COSTS OFF) SELECT v FROM {t} WHERE id = 7"))
-        node = _one(b, f"SELECT pg_relation_filenode('{t}_pkey')")
-        lsn0 = str(_one(b, "SELECT pg_current_wal_insert_lsn()::text"))
-        x0 = int(_one(b, "SELECT pg_current_xact_id()::text"))
-        b.execute(MANY.format(t))
-        r["row"] = _look(b, t, 7)
-        lsn1 = str(_one(b, "SELECT pg_current_wal_insert_lsn()::text"))
-        b.execute("SELECT pg_switch_wal()")
-        r["horizon"] = _horizon(cluster, node, lsn0, lsn1, x0)
+        # another session's snapshot can delay the removal past the last update: do them again
+        for _ in range(20):
+            r["row"], r["horizon"] = _removal(cluster, b, t, am)
+            if r["horizon"] != "no removal":
+                break
+            _fresh(b, t, am)
         # another session's snapshot, such as autovacuum's, delays the marks: ask again
         for _ in range(100):
             r["touched"], r["plain"] = _bufs(b, t, 7), _bufs(b, t, 8)

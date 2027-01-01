@@ -1043,3 +1043,58 @@ def test_serializable_fetch_with_marks_out_of_order(pgc_cluster, pgc_conn, expec
     expect.text("  ".join(out), "a:40001:ssi  a:40001:ssi",
                 "a row by key that the first of six transactions deleted after the reader's snapshot, when "
                 "later marks are on an earlier page: SSI refuses one with 40001, as on heap (#2724)")
+
+
+LATERAL = "(SELECT v FROM %t t WHERE t.id = k.id OFFSET 0) s"
+
+
+def test_serializable_later_fetch_with_unchanged_marks(pgc_cluster, pgc_conn, expect):
+    """The marks do not change while one statement fetches two rows. The second fetch has to
+    report its own writer, and not only the first (jdatcmd, review of #2748)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    begin, out = "BEGIN ISOLATION LEVEL SERIALIZABLE", []
+    for am in AMS:
+        t, o = f"lf_{am}", f"lfo_{am}"
+        pgc_conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        pgc_conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 2000) g")
+        pgc_conn.execute(f"CREATE TABLE {o} (x int)")
+        pgc_conn.execute(f"ANALYZE {t}")
+        out.append(_two(pgc_cluster, schema, NOT_BY_KEY, (
+            ("a", begin), ("b", begin), ("a", "SELECT count(*) FROM pg_am"), ("b", f"SELECT count(*) FROM {o}"),
+            ("b", f"DELETE FROM {t} WHERE id = 2"), ("b", "COMMIT"),
+            ("a", "SELECT s.v FROM (VALUES (9), (2)) k(id) CROSS JOIN LATERAL " + LATERAL.replace("%t", t)),
+            ("a", f"INSERT INTO {o} VALUES (1)"), ("a", "COMMIT"))))
+    expect.text("  ".join(out), "a:40001:ssi  a:40001:ssi",
+                "one statement fetches two rows of a row group by key, and the second was deleted after its "
+                "snapshot: SSI refuses one with 40001, as on heap (#2724)")
+
+
+def test_serializable_fetches_that_change_the_row_group(pgc_cluster, pgc_conn, expect):
+    """40 fetches by key go from one row group to another and back, and 40 transactions marked
+    other rows after the snapshot. Each version of the marks is in TOAST here, in three chunks.
+    A fetch that reads every version reads 5,160 (jdatcmd, review of #2748)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    pgc_conn.execute("CREATE TABLE sw (id int PRIMARY KEY, v int) USING pgcolumnar")
+    for lo in (1, 40001):
+        pgc_conn.execute(f"INSERT INTO sw SELECT g, g FROM generate_series({lo}, {lo + 39999}) g")
+    pgc_conn.execute("DELETE FROM sw WHERE id % 40000 > 4000 AND hashint4(id) % 2 = 0")
+    pgc_conn.execute("CREATE TABLE swk AS SELECT n, (n % 2) * 40000 + n AS id FROM generate_series(1, 40) n")
+    pgc_conn.execute("ANALYZE sw, swk")
+    chunks = ("SELECT pg_stat_get_xact_tuples_returned(i.indexrelid) FROM pg_class c JOIN pg_index i "
+              "ON i.indrelid = c.reltoastrelid WHERE c.oid = 'pgcolumnar.delete_vector'::regclass")
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f'SET search_path TO "{schema}", public')
+        for name in NOT_BY_KEY:
+            a.execute(f"SET {name} = off")
+        a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        a.execute("SELECT count(*) FROM pg_am")
+        for i in range(1, 41):
+            pgc_conn.execute(f"DELETE FROM sw WHERE id = {(i % 2) * 40000 + 1000 + i}")
+        before = _one(a, chunks)
+        rows = _one(a, "SELECT count(s.v) FROM (SELECT * FROM swk ORDER BY n) k CROSS JOIN LATERAL "
+                    + LATERAL.replace("%t", "sw"))
+        read = _one(a, chunks) - before
+        a.execute("ROLLBACK")
+    expect.text(f"{rows} rows, {'few' if 0 < read < 1600 else read} chunks", "40 rows, few chunks",
+                "fetches by key that go from one row group to another and back, after 40 transactions that the "
+                "snapshot does not see marked other rows, do not read every version of the marks (#2724)")

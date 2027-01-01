@@ -80,25 +80,42 @@ say() {
 sess_open a
 sess_open c
 
-# arms NAME AM: every reading for one access method, in the R_* variables
-arms() {
-	local t="$1" i node lsn0 lsn1 x0 seen every again
-	fresh "$t" "$2"
-
-	# the removal's WAL record, and what lookups cost afterwards
+# removal NAME AM: update one row in many transactions. R_row is the row afterwards, and
+# R_horizon says if the removal of its index entries logged a conflict horizon.
+# Each update is one transaction, so a removal of n entries in all covers a deleter
+# numbered at least x0 + n. PostgreSQL may prune a heap page first. The table's PRUNE record
+# has the horizon then, and the index's record says 0 (#2746).
+removal() {
+	local t="$1" node heap=none lsn0 lsn1 x0
 	node="$(q "SELECT pg_relation_filenode('${t}_pkey')")"
+	[ "$2" = heap ] && heap="$(q "SELECT pg_relation_filenode('$t')")"
 	lsn0="$(q "SELECT pg_current_wal_insert_lsn()")"
 	x0="$(q "SELECT pg_current_xact_id()::text")"
 	many "$t"
 	R_row="$(look "$t" 7)"
 	lsn1="$(q "SELECT pg_current_wal_insert_lsn()")"
 	psql_run "SELECT pg_switch_wal();" >/dev/null
-	# each update is one transaction, so a removal of n entries in all covers a
-	# deleter numbered at least x0 + n
-	R_horizon="$(pgc_pg "pg_waldump -r Btree -s '$lsn0' -e '$lsn1' -p '$PGC_PGDATA/pg_wal'" 2>/dev/null \
-		| grep 'desc: DELETE ' | grep -E "/${node}[ ;,]" \
-		| sed -nE 's/.*(latestRemovedXid|snapshotConflictHorizon:?) ([0-9]+).*ndeleted:? ([0-9]+).*/\2 \3/p' \
-		| awk -v x="$x0" '{ n += $2; if ($1 + 0 < x + n) bad = bad " " $1 "<" x + n } END { print NR == 0 ? "no removal" : bad == "" ? "yes" : "too old:" bad }')"
+	R_horizon="$(pgc_pg "pg_waldump -s '$lsn0' -e '$lsn1' -p '$PGC_PGDATA/pg_wal'" 2>/dev/null \
+		| grep -E "desc: PRUNE.*/${heap}[ ;,]|rmgr: Btree.*desc: DELETE .*/${node}[ ;,]" \
+		| sed -nE -e 's/.*desc: PRUNE.*(latestRemovedXid|snapshotConflictHorizon:?) ([0-9]+).*/P \2 0/p' \
+			-e 's/.*desc: DELETE .*(latestRemovedXid|snapshotConflictHorizon:?) ([0-9]+).*ndeleted:? ([0-9]+).*/D \2 \3/p' \
+		| awk -v x="$x0" -v heap="$heap" '{ if (heap == "none" || $2 + 0 > top) top = $2 + 0 }
+			$1 == "D" { seen++; n += $3; if (top < x + n) bad = bad " " top "<" x + n }
+			END { print !seen ? "no removal" : bad == "" ? "yes" : "too old:" bad }')"
+}
+
+# arms NAME AM: every reading for one access method, in the R_* variables
+arms() {
+	local t="$1" i seen every again
+	fresh "$t" "$2"
+
+	# the removal's WAL record, and what lookups cost afterwards. Another session's snapshot
+	# can delay the removal past the last update: do them again
+	for i in $(seq 1 20); do
+		removal "$t" "$2"
+		[ "$R_horizon" = "no removal" ] || break
+		fresh "$t" "$2"
+	done
 	# another session's snapshot, such as autovacuum's, delays the marks: ask again
 	for i in $(seq 1 100); do
 		R_touched="$(bufs "$t" 7)"
