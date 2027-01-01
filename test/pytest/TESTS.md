@@ -8141,6 +8141,10 @@ The last row survives because an update or insert always adds a new row group. B
 | the check after a row group is written names its first row alone | a read by key of the second new row of a running `INSERT` |
 | a later fetch of a statement answers from the kept marks and reports nobody | one statement that fetches two rows, or three, with a write of the last row between |
 | the kept marks are always taken as unchanged | the same with three rows and marks before |
+| the lookup of one row group does not report every writer after a rewrite (#2742) | a read by key that stops at the old place of a moved row |
+| the read of the group list does not (#2742) | a sequential scan after the move |
+| who deleted an unseen row group is not reported (#2742) | `pgcolumnar.expire` of the moved row's new group |
+| the newest version of the kept marks stays when the fetch goes to another row group | one statement that fetches from two row groups with marks |
 | a fetch by address trusts a missing `row_forward` table to say that no row moved | a read at the old place, with the map table hidden as on an older installed SQL |
 | a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
 | a catalog scan that stops at the visible version of a row | the same |
