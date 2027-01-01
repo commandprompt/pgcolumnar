@@ -694,6 +694,17 @@ read_chunks=$(( $(sed -n 's/^now=//p' "$W/to1") - $(sed -n 's/^was=//p' "$W/to1"
 check "fetches by key that go from one row group to another and back, after 40 transactions that the snapshot does not see marked other rows, do not read every version of the marks (#2724)" \
 	"$(sed -n 's/^got=//p' "$W/to1") rows, $read_chunks chunks" "40 rows, few chunks"
 
+# Each writer adds its bounds to column_extent at commit, and reads the others' to keep them
+# few. A row that another writer has merged away since is reported to SSI by its writer. So A
+# depended on D, and B on A, and B had to fail. D writes often, for a merge before each of them.
+psql_run "CREATE TABLE sx (id int PRIMARY KEY, v int) USING pgcolumnar; INSERT INTO sx SELECT g, 0 FROM generate_series(1, 6000) g; ANALYZE sx;" >/dev/null
+SXD="DO \$\$ BEGIN FOR i IN 1..40 LOOP COMMIT; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; UPDATE sx SET v = v + 1 WHERE id = 5900; END LOOP; END \$\$"
+sx="$(trio "a $KEY" "b $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT v FROM sx WHERE id = 10;" \
+	"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT v FROM sx WHERE id = 3000;" \
+	"d $SXD" "a UPDATE sx SET v = v + 1 WHERE id = 10;" "a COMMIT;" "d $SXD" "b UPDATE sx SET v = v + 1 WHERE id = 3000;" "b COMMIT;")"
+check "three SERIALIZABLE transactions that each read and update a row of their own by key, far apart, all commit: the upkeep of the column bounds at commit is no read of theirs (#2724)" \
+	"$sx, $(q "SELECT sum(v) FROM sx") updates" "all commit, 82 updates"
+
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so
 # both transactions commit and the invariant breaks. A 40001 above that came from

@@ -983,6 +983,26 @@ def test_serializable_fetch_reports_the_writer_of_its_row(pgc_cluster, pgc_conn,
                 "the same after two transactions deleted other rows of the row group, one after the other (#2724)")
 
 
+def test_serializable_writers_of_separate_rows_all_commit(pgc_cluster, pgc_conn, expect):
+    """Each writer adds its bounds to column_extent at commit, and reads the others' to keep
+    them few. A row that another writer has merged away since is reported to SSI. So A depended
+    on D, and B on A, and B had to fail. D writes often, for a merge before each of them (#2724)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    pgc_conn.execute("CREATE TABLE sx (id int PRIMARY KEY, v int) USING pgcolumnar")
+    pgc_conn.execute("INSERT INTO sx SELECT g, 0 FROM generate_series(1, 6000) g")
+    pgc_conn.execute("ANALYZE sx")
+    many = ("DO $$ BEGIN FOR i IN 1..40 LOOP COMMIT; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; "
+            "UPDATE sx SET v = v + 1 WHERE id = 5900; END LOOP; END $$")
+    got = _two(pgc_cluster, schema, NOT_BY_KEY, (
+        ("a", begin), ("a", "SELECT v FROM sx WHERE id = 10"), ("b", begin), ("b", "SELECT v FROM sx WHERE id = 3000"),
+        ("d", many), ("a", "UPDATE sx SET v = v + 1 WHERE id = 10"), ("a", "COMMIT"), ("d", many),
+        ("b", "UPDATE sx SET v = v + 1 WHERE id = 3000"), ("b", "COMMIT")))
+    expect.text(f"{got}, {_one(pgc_conn, 'SELECT sum(v) FROM sx')} updates", "all commit, 82 updates",
+                "three SERIALIZABLE transactions that each read and update a row of their own by key, far apart, "
+                "all commit: the upkeep of the column bounds at commit is no read of theirs (#2724)")
+
+
 def test_serializable_fetch_with_marks_out_of_order(pgc_cluster, pgc_conn, expect):
     """Six writers mark a row each. Their versions of the marks fill a page, and the later
     ones go to an earlier page that VACUUM freed, so the catalog gives them in another order
