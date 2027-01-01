@@ -341,10 +341,10 @@ check "the same when a scan reads after the delete committed, under an older sna
 
 # during STEM WRITE: the write has taken its row and waits in its RETURNING list for an
 # advisory lock, so nothing of it is in the catalog yet when A reads. A's snapshot is
-# older than D's. With an IDX, A reads row 2 alone, by its key.
-during() {	# during STEM WRITE [IDX]
+# older than D's. With SETTINGS, A reads the row ID alone, by its key.
+during() {	# during STEM WRITE [SETTINGS ID]
 	local am t o out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;" qual="v > 0"
-	[ -n "${3:-}" ] && qual="id = 2"
+	[ -n "${3:-}" ] && qual="id = $4"
 	for am in pgcolumnar heap; do
 		t="$1_$am"; o="$1o_$am"
 		psql_run "CREATE TABLE $t (id int, v int) USING $am;
@@ -365,10 +365,17 @@ check "the same when the scan reads while an INSERT still runs, before its row i
 # A read by key locks the row alone, so the check after the marks are written has to
 # name each row.
 KEY="SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;"
-wk="$(during wk "DELETE FROM %t WHERE id = 2" "$KEY")"
+wk="$(during wk "DELETE FROM %t WHERE id = 2" "$KEY" 2)"
 wkp="$(for t in wk_pgcolumnar wk_heap; do q "$KEY EXPLAIN (COSTS OFF) SELECT sum(v) FROM $t WHERE id = 2" | grep -c "Index Scan using ${t}_id"; done | paste -sd'|')"
 [ "$wkp" = "1|1" ] || wk="A does not read by an index scan: $wkp"
 check "the same when a read of the row by its key comes while the DELETE of the row still runs (#2724)" "$wk" "$REFUSED"
+# The index entry of a new row is there before the row is in the catalog. A finds the
+# entry, locks the row's address and sees no row. So the check after the row group is
+# written has to name each row too.
+check "the same when a read by key finds the index entry of a row whose INSERT still runs (#2724)" \
+	"$(during wn "INSERT INTO %t VALUES (2001, 1)" "$KEY" 2001)" "$REFUSED"
+check "the same when a read by key finds the index entry of the new key that an UPDATE still writes (#2724)" \
+	"$(during wu "UPDATE %t SET id = 2001 WHERE id = 2" "$KEY" 2001)" "$REFUSED"
 BMS="SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_custom_scan = off;"
 bm="$(between bm "SELECT v FROM %t WHERE id = 2;" 0 1 "$BMS")"
 bmp="$(for t in bm_pgcolumnar bm_heap; do q "$BMS EXPLAIN (COSTS OFF) SELECT v FROM $t WHERE id = 2" | grep -c 'Bitmap Heap Scan'; done | paste -sd'|')"

@@ -8136,6 +8136,7 @@ The last row survives because an update or insert always adds a new row group. B
 | the checks of a `DELETE` name no page | a fetch-free index-only read of a row, and a delete of it |
 | a fetch by address locks the table and not the row | the arm for the locks, and the arm for transactions on two rows |
 | the check after the marks are written names the page and not the row | a read by key while the `DELETE` still runs |
+| the check after a row group is written names no row | a read by key while an `INSERT` of the row, or an `UPDATE` to its key, still runs |
 | a fetch by address does not look for a rewrite's map | a read by key at the row's old place |
 | a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
 | a catalog scan that stops at the visible version of a row | the same |

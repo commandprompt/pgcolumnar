@@ -385,12 +385,12 @@ def _between(pgc_cluster, conn, schema, stem, read, late, marks, bitmap=False):
 NOT_BY_KEY = ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan")
 
 
-def _during(pgc_cluster, conn, schema, stem, write, key=False):
+def _during(pgc_cluster, conn, schema, stem, write, key=None):
     """As `_between`, but A reads while B's `write` still runs (#2733, #2724).
 
     The write has taken its row and waits in its RETURNING list for an advisory lock,
     so nothing of it is in the catalog yet. D commits before the write starts, and
-    A's snapshot is older than D's. With `key`, A reads row 2 alone, by an index scan.
+    A's snapshot is older than D's. With `key`, A reads that id alone, by an index scan.
     """
     import threading
     import time
@@ -432,7 +432,7 @@ def _during(pgc_cluster, conn, schema, stem, write, key=False):
                 time.sleep(0.1)
             if not waits:
                 errs.append("the write did not wait")
-            read = f"SELECT sum(v) FROM {t} WHERE " + ("id = 2" if key else "v > 0")
+            read = f"SELECT sum(v) FROM {t} WHERE " + (f"id = {key}" if key else "v > 0")
             if key:
                 for name in NOT_BY_KEY:
                     a.execute(f"SET LOCAL {name} = off")
@@ -669,9 +669,16 @@ def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_
     expect.text(", ".join(out), "both commit, both commit, both commit",
                 "two overlapping serializable transactions that each read and write a row of their own in one row group "
                 "both commit, for an UPDATE, a DELETE and an INSERT (#2724)")
-    expect.text(_during(pgc_cluster, pgc_conn, schema, "wk", "DELETE FROM %t WHERE id = 2", key=True),
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "wk", "DELETE FROM %t WHERE id = 2", key=2),
                 "a:40001:ssi  a:40001:ssi",
                 "the same when a read of the row by its key comes while the DELETE of the row still runs (#2724)")
+    # The index entry of a new row is there before the row is in the catalog.
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "wn", "INSERT INTO %t VALUES (2001, 1)", key=2001),
+                "a:40001:ssi  a:40001:ssi",
+                "the same when a read by key finds the index entry of a row whose INSERT still runs (#2724)")
+    expect.text(_during(pgc_cluster, pgc_conn, schema, "wu", "UPDATE %t SET id = 2001 WHERE id = 2", key=2001),
+                "a:40001:ssi  a:40001:ssi",
+                "the same when a read by key finds the index entry of the new key that an UPDATE still writes (#2724)")
     expect.text(_read_at_old_place(pgc_cluster, pgc_conn, schema, "ol"), "1 1 a:40001:ssi",
                 "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at "
                 "its new place: SSI refuses one with 40001 (#2724)")

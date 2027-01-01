@@ -929,10 +929,11 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   It holds for a bitmap scan and for an aggregate answered from the
   metadata, such as `count(*)`, since #2733. Since #2724 a read through an index
   or by `ctid` locks only the rows it reads, as on heap. So two transactions that
-  each read and write their own rows by key both commit. Check with `EXPLAIN` that
-  the plan is an index scan. A transaction that scans the table and writes to
-  it can still fail with 40001 where heap would not, for example with a bitmap
-  scan. So can a read by key of a row that an online rewrite has just moved.
+  each read and write their own rows by key fail less often. They can still fail
+  with 40001 where heap would not, when they run at the same moment in one row
+  group. A transaction that scans the table and writes to it can fail too, also
+  with a bitmap scan. So can a read by key of a row that an online rewrite has just
+  moved.
   Transactions on different tables no longer conflict since #2724. Retry resolves
   it, as with any serialization failure.
   `test/serializable.sh` covers three shapes. In one, each transaction updates a
