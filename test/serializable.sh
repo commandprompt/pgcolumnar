@@ -485,6 +485,17 @@ check "the same when pgcolumnar.expire dropped the row's new row group (#2742)" 
 	"$(movedthen mc "$IOS" "SELECT v FROM mc_pgcolumnar WHERE id = 1500" "SELECT pgcolumnar.expire('%t')")" "1 a:40001:ssi"
 check "the same when pgcolumnar.expire ran in a savepoint (#2742)" \
 	"$(movedthen mg "$IOS" "SELECT v FROM mg_pgcolumnar WHERE id = 1500" "SAVEPOINT s; SELECT pgcolumnar.expire('%t'); RELEASE s")" "1 a:40001:ssi"
+# One report of every writer serves the whole transaction. So A has to lock the table at the
+# first one: its second read does not look again, and B has to find the lock.
+psql_run "CREATE TABLE mh (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar;
+          INSERT INTO mh SELECT g, -g, now() - interval '30 days' FROM generate_series(1, 3000) g;
+          INSERT INTO mh SELECT g, -g, now() FROM generate_series(3001, 6000) g; CREATE TABLE mho (x int);
+          SELECT pgcolumnar.set_options('mh', ttl_column => 'ts', ttl_interval => '1 day'); ANALYZE mh;" >/dev/null
+check "a read by key of a row that pgcolumnar.expire dropped, and a later one of a row that an online recluster moved, when a DELETE of the second row commits in between: SSI refuses one with 40001 (#2724)" \
+	"$(trio "a $IOS SET plan_cache_mode = force_generic_plan; PREPARE q(int) AS SELECT v FROM mh WHERE id = \$1 LIMIT 1;" "a EXECUTE q(1);" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" "d CREATE TABLE mhe AS SELECT pgcolumnar.expire('mh') AS n;" \
+		"d SELECT pgcolumnar.recluster('mh', 'v');" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM mho;" \
+		"a EXECUTE q(1500);" "b DELETE FROM mh WHERE id = 4500;" "b COMMIT;" "a EXECUTE q(4500);" "a INSERT INTO mho VALUES (1);" "a COMMIT;") $(q "SELECT n FROM mhe")" "a:40001:ssi 1"
 check "the same for a count(*) after compact_rewrite, in a row group that had marks before (#2742)" \
 	"$(movedthen me "" "SELECT count(*) FROM me_pgcolumnar" "$DEL" compact)" "1 a:40001:ssi"
 check "the same for an UPDATE of the row after compact_rewrite, and a read that stops at its old place (#2742)" \

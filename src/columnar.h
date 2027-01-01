@@ -953,6 +953,14 @@ typedef struct PgColumnarMarksVersion
 extern bool PgColumnarMarksNewest(uint64 storageId, uint64 groupNumber,
 								  PgColumnarMarksVersion *newest, bool *any);
 extern bool PgColumnarMarksUnchanged(const PgColumnarMarksVersion *newest);
+
+/* this backend's local transaction id */
+#if PG_VERSION_NUM >= 170000
+#define PGC_MY_LXID (MyProc->vxid.lxid)
+#else
+#define PGC_MY_LXID (MyProc->lxid)
+#endif
+
 /* the rows of a group that transactions a snapshot does not see marked (#2724) */
 typedef struct PgColumnarUnseenMark
 {

@@ -983,6 +983,29 @@ def test_serializable_fetch_reports_the_writer_of_its_row(pgc_cluster, pgc_conn,
                 "the same after two transactions deleted other rows of the row group, one after the other (#2724)")
 
 
+def test_serializable_one_report_serves_later_reads(pgc_cluster, pgc_conn, expect):
+    """One report of every writer serves the whole transaction. So A locks the table at the
+    first one: its second read does not look again, and B finds the lock (#2724)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    pgc_conn.execute("CREATE TABLE mh (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar")
+    pgc_conn.execute("INSERT INTO mh SELECT g, -g, now() - interval '30 days' FROM generate_series(1, 3000) g")
+    pgc_conn.execute("INSERT INTO mh SELECT g, -g, now() FROM generate_series(3001, 6000) g")
+    pgc_conn.execute("CREATE TABLE mho (x int)")
+    pgc_conn.execute("SELECT pgcolumnar.set_options('mh', ttl_column => 'ts', ttl_interval => '1 day')")
+    pgc_conn.execute("ANALYZE mh")
+    got = _two(pgc_cluster, schema, NOT_BY_KEY, (
+        ("a", "PREPARE q(int) AS SELECT v FROM mh WHERE id = $1 LIMIT 1"), ("a", "EXECUTE q(1)"), ("a", begin),
+        ("a", "SELECT count(*) FROM pg_am"), ("d", "CREATE TABLE mhe AS SELECT pgcolumnar.expire('mh') AS n"),
+        ("d", "SELECT pgcolumnar.recluster('mh', 'v')"), ("b", begin), ("b", "SELECT count(*) FROM mho"),
+        ("a", "EXECUTE q(1500)"), ("b", "DELETE FROM mh WHERE id = 4500"), ("b", "COMMIT"), ("a", "EXECUTE q(4500)"),
+        ("a", "INSERT INTO mho VALUES (1)"), ("a", "COMMIT")))
+    expect.text(f"{got} {_one(pgc_conn, 'SELECT n FROM mhe')}", "a:40001:ssi 1",
+                "a read by key of a row that pgcolumnar.expire dropped, and a later one of a row that an "
+                "online recluster moved, when a DELETE of the second row commits in between: SSI refuses one "
+                "with 40001 (#2724)")
+
+
 def test_serializable_fetch_with_marks_out_of_order(pgc_cluster, pgc_conn, expect):
     """Six writers mark a row each. Their versions of the marks fill a page, and the later
     ones go to an earlier page that VACUUM freed, so the catalog gives them in another order

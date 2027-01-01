@@ -8155,6 +8155,7 @@ The last row survives because an update or insert always adds a new row group. B
 | the versions of the marks are taken in the order the catalog gives them | six writers whose later marks are on an earlier page |
 | the report of who deleted an unseen row group names a savepoint and not its transaction (#2742) | `pgcolumnar.expire` in a savepoint |
 | the report of the writer of a row names a savepoint and not its transaction | a read of a row that another transaction deleted in a savepoint |
+| the one report of every writer for a table is made without a lock on the table | a read of a row that `expire` dropped, and a later one of a row that `recluster` moved |
 | a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
 | a catalog scan that stops at the visible version of a row | the same |
 
@@ -8166,6 +8167,7 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | --- | --- |
 | `test_serializable_sees_a_delete_behind_another` | the six arms of #2733, and a scan while an `INSERT` still runs (#2724): SSI refuses one of the two transactions with 40001, as on heap |
 | `test_serializable_fetch_reports_the_writer_of_its_row` | a read by key conflicts with the writer of that row, and with nobody who wrote another row of the group (#2724) |
+| `test_serializable_one_report_serves_later_reads` | the first read after a rewrite reports every writer and locks the table, so a later read need not look again (#2724) |
 | `test_serializable_fetch_with_marks_out_of_order` | the same when the catalog gives the versions of the marks in another order than they were written, with its premise (#2724) |
 | `test_serializable_transactions_on_two_rows_do_not_conflict` | two overlapping transactions that each read and write a row of their own by key both commit; a read by key during a `DELETE` of the row, or at its place before a rewrite, is still caught (#2724) |
 | `test_serializable_transactions_on_two_tables_do_not_conflict` | two overlapping transactions that each read and write a table of their own both commit (#2724) |
