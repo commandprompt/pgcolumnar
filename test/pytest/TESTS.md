@@ -8159,6 +8159,9 @@ The last row survives because an update or insert always adds a new row group. B
 | the marks of every unseen version are read when a fetch changes the row group | the count of 40 fetches that go from one row group to another and back: 5,160 chunks |
 | the report of who deleted an unseen row group names a savepoint and not its transaction (#2742) | `pgcolumnar.expire` in a savepoint |
 | the report of the writer of a row names a savepoint and not its transaction | a read of a row that another transaction deleted in a savepoint |
+| the one report of every writer for a table is made without a lock on the table | a read of a row that `expire` dropped, and a later one of a row that `recluster` moved |
+| the report of one table serves another one | a read of a second table that a rewrite moved |
+| the report of one transaction serves the next one: its id and the snapshot are both not compared, for each alone is enough | the same read, when the session's transaction before met a rewrite |
 | a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
 | a catalog scan that stops at the visible version of a row | the same |
 
@@ -8172,6 +8175,8 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | --- | --- |
 | `test_serializable_sees_a_delete_behind_another` | the six arms of #2733, and a scan while an `INSERT` still runs (#2724): SSI refuses one of the two transactions with 40001, as on heap |
 | `test_serializable_fetch_reports_the_writer_of_its_row` | a read by key conflicts with the writer of that row, and with nobody who wrote another row of the group (#2724) |
+| `test_serializable_one_report_serves_later_reads` | the first read after a rewrite reports every writer and locks the table, so a later read need not look again (#2724) |
+| `test_serializable_one_report_is_for_one_table_and_transaction` | the report of one table says nothing of another one, and nothing in the next transaction (#2724) |
 | `test_serializable_later_fetch_with_unchanged_marks` | the second fetch of a statement reports its own writer when the marks did not change since the first (#2724) |
 | `test_serializable_fetch_of_a_row_the_later_writer_deleted` | a fetch names the second of two writers when that one deleted its row (#2724) |
 | `test_serializable_fetches_that_change_the_row_group` | fetches that go from one row group to another and back do not read every version of the marks (#2724) |
