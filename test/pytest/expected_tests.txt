@@ -3429,7 +3429,9 @@ guard_tests 982
 # 12082 -> 12083: arm 28 of unique_conc, from the review of #2738.
 # #2724, OffgridwithJD: 12083 + 1 (test_serializable.py: transactions on two tables do not conflict) = 12084.
 # #2724, OffgridwithJD: 12084 + 1 (test_serializable.py: transactions on two rows do not conflict) = 12085.
-# #2724, OffgridwithJD: 12085 + 2 (test_serializable.py: a fetch reports the writer of its row; marks out of order) = 12087.
-# #2724, OffgridwithJD: 12087 + 2 (test_serializable.py: a later fetch with unchanged marks; fetches that change the row group) = 12089.
-# #2724, OffgridwithJD: 12089 + 1 (test_serializable.py: one report serves later reads) = 12090.
-cluster_tests 12090
+# #2749, jdatcmd: 12085 + 1 (test_fetch_cache_keep.py: a kept column takes its own size) = 12086.
+# #2724, OffgridwithJD: 12086 + 2 (test_serializable.py: a fetch reports the writer of its row; marks out of order) = 12088.
+# #2724, OffgridwithJD: 12088 + 2 (test_serializable.py: a later fetch with unchanged marks; fetches that change the row group) = 12090.
+# #2724, OffgridwithJD: 12090 + 1 (test_serializable.py: a row that the later writer deleted) = 12091.
+# #2724, OffgridwithJD: 12091 + 1 (test_serializable.py: one report serves later reads) = 12092.
+cluster_tests 12092

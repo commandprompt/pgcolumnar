@@ -2729,24 +2729,34 @@ PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot snapshot,
 }
 
 /*
- * Does version v hold the mark of row bit? Keeps the marks it read while all that are
- * kept fit in work_mem. No vacuum removes a version that a snapshot in use does not
- * see, unless its writer rolled back: that one marked nothing, and no later version
- * holds its marks.
+ * Does version i hold the mark of row bit? Keeps the marks it read while all that are
+ * kept fit in work_mem. Sets *gone when the version's writer rolled back since the
+ * list was made. A vacuum may have removed it then. No vacuum removes another one,
+ * for a snapshot in use does not see it.
  */
 static bool
-unseen_version_has(PgColumnarUnseenMarks *unseen, PgColumnarUnseenVersion *v, uint64 bit)
+unseen_version_has(PgColumnarUnseenMarks *unseen, int i, uint64 bit, bool *gone)
 {
+	PgColumnarUnseenVersion *v = &unseen->versions[i];
 	DeleteVectorMetadata *rm = v->marks;
 	bool		has;
 
+	*gone = false;
 	if (rm == NULL)
 	{
-		Relation	rel = open_columnar_table("delete_vector", AccessShareLock);
-		MemoryContext oldcx = MemoryContextSwitchTo(unseen->cx);
+		Relation	rel;
+		MemoryContext oldcx;
 		HeapTupleData tup;
 		Buffer		buf;
 
+		/* look at the writer first: the TOAST of its version may be gone alone */
+		if (TransactionIdDidAbort(v->at.xmin))
+		{
+			*gone = true;
+			return false;
+		}
+		rel = open_columnar_table("delete_vector", AccessShareLock);
+		oldcx = MemoryContextSwitchTo(unseen->cx);
 		tup.t_self = v->at.tid;
 		if (heap_fetch(rel, SnapshotAny, &tup, &buf, false))
 		{
@@ -2757,7 +2767,10 @@ unseen_version_has(PgColumnarUnseenMarks *unseen, PgColumnarUnseenVersion *v, ui
 		MemoryContextSwitchTo(oldcx);
 		table_close(rel, AccessShareLock);
 		if (rm == NULL)
+		{
+			*gone = true;
 			return false;
+		}
 		if (unseen->kept + rm->bitmapLen <= (Size) work_mem * 1024)
 		{
 			v->marks = rm;
@@ -2775,6 +2788,41 @@ unseen_version_has(PgColumnarUnseenMarks *unseen, PgColumnarUnseenVersion *v, ui
 }
 
 /*
+ * The first version that holds the mark of row bit, or -1. A version whose writer
+ * rolled back says nothing: it also held the marks of the writers before it, so it
+ * goes from the list, and the search starts again. One transaction can have left
+ * several (jdatcmd, review of #2748).
+ */
+static int
+unseen_version_find(PgColumnarUnseenMarks *unseen, uint64 bit)
+{
+	while (unseen->nversions > 0)
+	{
+		int			lo = 0;
+		int			hi = unseen->nversions - 1;
+		int			at = hi;
+		bool		gone;
+
+		if (!unseen_version_has(unseen, hi, bit, &gone) && !gone)
+			return -1;
+		while (!gone && lo < hi)
+		{
+			at = lo + (hi - lo) / 2;
+			if (unseen_version_has(unseen, at, bit, &gone))
+				hi = at;
+			else
+				lo = at + 1;
+		}
+		if (!gone)
+			return lo;
+		unseen->nversions--;
+		memmove(&unseen->versions[at], &unseen->versions[at + 1],
+				(unseen->nversions - at) * sizeof(PgColumnarUnseenVersion));
+	}
+	return -1;
+}
+
+/*
  * PgColumnarReportUnseenMark
  *		Report to SSI who marked row bit of the group, if anyone did, or who marked
  *		any row with PGCOLUMNAR_EVERY_ROW.
@@ -2784,30 +2832,21 @@ PgColumnarReportUnseenMark(Relation rel, PgColumnarUnseenMarks *unseen,
 						   uint64 bit, Snapshot snapshot)
 {
 	ListCell   *lc;
-	int			lo = 0;
-	int			hi = unseen->nversions - 1;
+	int			i;
 
 	foreach(lc, unseen->everyRow)
 		CheckForSerializableConflictOut(rel, (TransactionId) lfirst_oid(lc), snapshot);
 	if (bit == PGCOLUMNAR_EVERY_ROW)
 	{
-		for (; lo <= hi; lo++)
-			CheckForSerializableConflictOut(rel, unseen->versions[lo].xid, snapshot);
+		for (i = 0; i < unseen->nversions; i++)
+			CheckForSerializableConflictOut(rel, unseen->versions[i].xid, snapshot);
 		return;
 	}
-	if (hi < 0 || (unseen->seen != NULL && dv_has_bit(unseen->seen, bit)) ||
-		!unseen_version_has(unseen, &unseen->versions[hi], bit))
+	if (unseen->seen != NULL && dv_has_bit(unseen->seen, bit))
 		return;
-	while (lo < hi)
-	{
-		int			mid = lo + (hi - lo) / 2;
-
-		if (unseen_version_has(unseen, &unseen->versions[mid], bit))
-			hi = mid;
-		else
-			lo = mid + 1;
-	}
-	CheckForSerializableConflictOut(rel, unseen->versions[lo].xid, snapshot);
+	i = unseen_version_find(unseen, bit);
+	if (i >= 0)
+		CheckForSerializableConflictOut(rel, unseen->versions[i].xid, snapshot);
 }
 
 /*

@@ -1069,6 +1069,26 @@ def test_serializable_later_fetch_with_unchanged_marks(pgc_cluster, pgc_conn, ex
                 "snapshot: SSI refuses one with 40001, as on heap (#2724)")
 
 
+def test_serializable_fetch_of_a_row_the_later_writer_deleted(pgc_cluster, pgc_conn, expect):
+    """Two transactions mark a row each, and the second one's row is fetched. The report has to
+    name the second, and not the first whose version it finds (jdatcmd, review of #2748)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    begin, out = "BEGIN ISOLATION LEVEL SERIALIZABLE", []
+    for am in AMS:
+        t, o = f"lw_{am}", f"lwo_{am}"
+        pgc_conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        pgc_conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 2000) g")
+        pgc_conn.execute(f"CREATE TABLE {o} (x int)")
+        pgc_conn.execute(f"ANALYZE {t}")
+        out.append(_two(pgc_cluster, schema, NOT_BY_KEY, (
+            ("a", begin), ("b", begin), ("a", "SELECT count(*) FROM pg_am"), ("b", f"SELECT count(*) FROM {o}"),
+            ("d", f"DELETE FROM {t} WHERE id = 5"), ("b", f"DELETE FROM {t} WHERE id = 1"), ("b", "COMMIT"),
+            ("a", f"SELECT v FROM {t} WHERE id = 1"), ("a", f"INSERT INTO {o} VALUES (1)"), ("a", "COMMIT"))))
+    expect.text("  ".join(out), "a:40001:ssi  a:40001:ssi",
+                "a row by key that the second of two transactions deleted after the reader's snapshot, when the "
+                "first deleted another row of the row group: SSI refuses one with 40001, as on heap (#2724)")
+
+
 def test_serializable_fetches_that_change_the_row_group(pgc_cluster, pgc_conn, expect):
     """40 fetches by key go from one row group to another and back, and 40 transactions marked
     other rows after the snapshot. Each version of the marks is in TOAST here, in three chunks.
