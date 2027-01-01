@@ -297,7 +297,7 @@ committed_mask_load(uint64 storageId, Snapshot meta, CommittedGroup *g)
 	ListCell   *mc;
 
 	g->loaded = true;
-	foreach(mc, PgColumnarReadDeleteVectorList(storageId, g->groupNumber, meta))
+	foreach(mc, PgColumnarReadDeleteVectorListQuiet(storageId, g->groupNumber, meta))
 	{
 		DeleteVectorMetadata *rm = (DeleteVectorMetadata *) lfirst(mc);
 		uint32		b;

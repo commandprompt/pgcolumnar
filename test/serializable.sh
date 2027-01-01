@@ -555,6 +555,98 @@ check "two overlapping serializable transactions that each read and write a row 
 	"$(rows "UPDATE tta SET v = v + 1 WHERE id = %i;" "DELETE FROM tta WHERE id = %i;" "INSERT INTO tta VALUES (%i + 20000, 1);")" \
 	"both commit, both commit, both commit"
 
+# A and B each write a row of their own, in two row groups. Then each reads a row of the
+# other's group that nobody wrote. Nothing conflicts, so the report has to name the row.
+cross() {	# cross STEM WRITE [PLAN] -> "<columnar>  <heap>"
+	local am t out="" ra="EXECUTE r(2600);" rb="EXECUTE r(100);" prep
+	for am in pgcolumnar heap; do
+		t="$1_$am"
+		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;
+		          INSERT INTO $t SELECT g, g FROM generate_series(1, 2000) g;
+		          INSERT INTO $t SELECT g, g FROM generate_series(2001, 4000) g;
+		          DELETE FROM $t WHERE id IN (3, 2003); ANALYZE $t;" >/dev/null
+		prep="$KEY SET plan_cache_mode = force_generic_plan; PREPARE r(int) AS SELECT v FROM $t WHERE id = \$1; EXECUTE r(1);"
+		[ -n "${3:-}" ] && ra="SELECT v FROM $t WHERE id = 2600;" && rb="SELECT v FROM $t WHERE id = 100;"
+		out="$out$(trio "a $prep" "b $prep" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" \
+			"a SELECT count(*) FROM pg_am;" "b SELECT count(*) FROM pg_am;" "a ${2//%t/$t} WHERE id = 1000;" "b ${2//%t/$t} WHERE id = 3500;" \
+			"a $ra" "b $rb" "a COMMIT;" "b COMMIT;")  "
+	done
+	echo "${out%  }"
+}
+check "two overlapping serializable transactions that each delete a row by key and then read another row of the other one's row group both commit, as on heap (#2724)" \
+	"$(cross ca "DELETE FROM %t")" "all commit  all commit"
+check "the same when each plans its read after the deletes (#2724)" \
+	"$(cross cb "DELETE FROM %t" plan)" "all commit  all commit"
+check "the same when each updates its row (#2724)" \
+	"$(cross cc "UPDATE %t SET v = v + 1")" "all commit  all commit"
+
+# The other side: the writer of the row itself must be reported. B deletes row 1508 and
+# commits. A deletes row 20 of the group, so A's own version of the marks holds B's too.
+# Then A reads row 1508.
+ownrow() {	# ownrow STEM READ [SETTINGS] -> "<columnar>  <heap>"
+	local am t o out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;"
+	for am in pgcolumnar heap; do
+		t="$1_$am"; o="$1o_$am"
+		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;
+		          INSERT INTO $t SELECT g, g FROM generate_series(1, 2000) g;
+		          CREATE TABLE $o (x int); DELETE FROM $t WHERE id = 3; ANALYZE $t;" >/dev/null
+		out="$out$(trio "a ${3:-$KEY} SET plan_cache_mode = force_generic_plan; PREPARE q AS ${2//%t/$t};" "a EXECUTE q;" \
+			"a $begin" "b $begin" "a SELECT count(*) FROM pg_am;" "b SELECT count(*) FROM $o;" \
+			"b DELETE FROM $t WHERE id = 1508;" "b COMMIT;" "a DELETE FROM $t WHERE id = 20;" "a EXECUTE q;" \
+			"a INSERT INTO $o VALUES (1);" "a COMMIT;")  "
+	done
+	echo "${out%  }"
+}
+check "a row by key that another transaction deleted and committed, read after this transaction deleted another row of the row group: SSI refuses one with 40001, as on heap (#2724)" \
+	"$(ownrow oa "SELECT v FROM %t WHERE id = 1508")" "$REFUSED"
+check "the same when a bitmap scan reads the row after many others (#2724)" \
+	"$(ownrow oc "SELECT sum(v) FROM %t WHERE id BETWEEN 1400 AND 1600" "SET enable_seqscan = off; SET enable_indexscan = off; SET pgcolumnar.enable_custom_scan = off;")" "$REFUSED"
+
+# A DELETE looks whether its row is still live. That is no read of the transaction, as on
+# heap. Here b waits for a, which wrote another row of the group. Heap has no such wait.
+psql_run "CREATE TABLE wl (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO wl SELECT g, g FROM generate_series(1, 6000) g; DELETE FROM wl WHERE id = 3; ANALYZE wl;" >/dev/null
+check "a DELETE that waited for another writer of its row group, and a later read of its row: all commit, for the DELETE read nothing that the other writer changed (#2724)" \
+	"$(trio "a $KEY" "b $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a DELETE FROM wl WHERE id = 5500;" \
+		"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM pg_am;" "B DELETE FROM wl WHERE id = 1500;" "a COMMIT;" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT v FROM wl WHERE id = 1500;" "b COMMIT;" "a COMMIT;")" "all commit"
+
+# b's DELETE also looks, as it writes its mark, whether another transaction deleted the
+# row. Here a and then d marked other rows of the group, so a's version of the marks is
+# replaced already. That must report nobody either.
+psql_run "CREATE TABLE wf (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO wf SELECT g, g FROM generate_series(1, 6000) g; DELETE FROM wf WHERE id = 3; ANALYZE wf;" >/dev/null
+check "the same after two transactions deleted other rows of the row group, one after the other (#2724)" \
+	"$(trio "a $KEY" "b $KEY" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM pg_am;" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a DELETE FROM wf WHERE id = 2500;" "a COMMIT;" "d DELETE FROM wf WHERE id = 2600;" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" "b DELETE FROM wf WHERE id = 1500;" \
+		"a SELECT v FROM wf WHERE id = 1500;" "b COMMIT;" "a DELETE FROM wf WHERE id = 4000;" "a COMMIT;")" "all commit"
+
+# Six writers mark a row each. Their versions of the marks fill a page, and the later ones
+# go to an earlier page that VACUUM freed, so the catalog gives them in another order than
+# they were written. The report has to name the one that deleted the row, the first.
+VO="$(for am in pgcolumnar heap; do
+	t="vo_$am"; o="voo_$am"
+	psql_run "CREATE TABLE vop_$am (id int) USING $am" >/dev/null
+	for i in $(seq 1 12); do psql_run "INSERT INTO vop_$am SELECT g FROM generate_series(1, 14000) g" >/dev/null; done
+	psql_run "DELETE FROM vop_$am WHERE hashint4(id) % 2 = 0;
+	          CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am; CREATE TABLE $o (x int);
+	          INSERT INTO $t SELECT g, g FROM generate_series(1, 14000) g; ANALYZE $t;
+	          DELETE FROM $t WHERE id > 4000 AND hashint4(id) % 2 = 0; DROP TABLE vop_$am;" >/dev/null
+	psql_run "VACUUM pgcolumnar.delete_vector" >/dev/null
+	[ "$am" = pgcolumnar ] && q "SELECT (ctid::text::point)[0] FROM pgcolumnar.delete_vector ORDER BY storage_id DESC LIMIT 1" >"$W/vo1"
+	trio "a $KEY SET plan_cache_mode = force_generic_plan; PREPARE q AS SELECT v FROM $t WHERE id = 1000;" "a EXECUTE q;" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" "b SELECT count(*) FROM $o;" \
+		"b DELETE FROM $t WHERE id = 1000;" "b COMMIT;" "d DELETE FROM $t WHERE id = 1001;" "d DELETE FROM $t WHERE id = 1002;" \
+		"d DELETE FROM $t WHERE id = 1003;" "d DELETE FROM $t WHERE id = 1004;" "d DELETE FROM $t WHERE id = 1005;" \
+		"a EXECUTE q;" "a INSERT INTO $o VALUES (1);" "a COMMIT;"
+	[ "$am" = pgcolumnar ] && q "SELECT (ctid::text::point)[0] FROM pgcolumnar.delete_vector ORDER BY storage_id DESC LIMIT 1" >"$W/vo2"
+done | paste -sd'~' | sed 's/~/  /g')"
+check "premise: later marks of the row group are on an earlier page of the catalog than its first marks (#2724)" \
+	"$([ "$(cat "$W/vo2")" -lt "$(cat "$W/vo1")" ] && echo earlier || echo "$(cat "$W/vo1") then $(cat "$W/vo2")")" "earlier"
+check "a row by key that the first of six transactions deleted after the reader's snapshot, when later marks are on an earlier page: SSI refuses one with 40001, as on heap (#2724)" \
+	"$VO" "$REFUSED"
+
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so
 # both transactions commit and the invariant breaks. A 40001 above that came from

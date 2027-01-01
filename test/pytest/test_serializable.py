@@ -836,3 +836,179 @@ def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_
         pgc_conn.execute("ALTER TABLE pgcolumnar.row_forward_hidden RENAME TO row_forward")
     expect.text(on, "1 1 a:40001:ssi",
                 "the same with an older installed SQL, where the recluster leaves no map of the move (#2724)")
+
+
+def _two(pgc_cluster, schema, settings, steps):
+    """Run steps (who, sql) in two SERIALIZABLE sessions, a and b. -> the errors.
+
+    "d" is a connection of its own. "B" is b, in a statement that has to wait for a lock."""
+    import threading
+    import time
+
+    c = {k: psycopg.connect(pgc_cluster.dsn(), autocommit=True) for k in "ab"}
+    errs = []
+    waiting = None
+
+    def run(who, sql):
+        st = _error(c[who], sql, who)
+        if st:
+            errs.append(st)
+
+    try:
+        for x in c.values():
+            x.execute(f'SET search_path TO "{schema}", public')
+            x.execute("SET plan_cache_mode = force_generic_plan")
+        for name in settings:
+            for x in c.values():
+                x.execute(f"SET {name} = off")
+        for who, sql in steps:
+            if who == "d":
+                with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as d:
+                    d.execute(f'SET search_path TO "{schema}", public')
+                    d.execute(sql)
+            elif who == "B":
+                pid = c["b"].info.backend_pid
+                waiting = threading.Thread(target=run, args=("b", sql))
+                waiting.start()
+                with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as d:
+                    until = time.monotonic() + 30
+                    while not d.execute("SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = %s",
+                                        (pid,)).fetchone()[0]:
+                        if time.monotonic() > until or not waiting.is_alive():
+                            errs.append("b did not wait")
+                            break
+                        time.sleep(0.02)
+            else:
+                if who == "b" and waiting is not None:
+                    waiting.join()
+                if not any(e.startswith(who) for e in errs):
+                    run(who, sql)
+        return " ".join(errs) or "all commit"
+    finally:
+        for x in c.values():
+            x.close()
+
+
+def _cross(pgc_cluster, conn, schema, stem, write, plan=False):
+    """A and B each write a row of their own, in two row groups. Then each reads a row of
+    the other's group that nobody wrote (#2724). -> '<columnar>  <heap>'"""
+    out = []
+    for am in AMS:
+        t = f"{stem}_{am}"
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        for lo in (1, 2001):
+            conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series({lo}, {lo + 1999}) g")
+        conn.execute(f"DELETE FROM {t} WHERE id IN (3, 2003)")
+        conn.execute(f"ANALYZE {t}")
+        steps = []
+        for who in "ab":
+            steps += [(who, f"PREPARE r(int) AS SELECT v FROM {t} WHERE id = $1"), (who, "EXECUTE r(1)")]
+        steps += [(who, sql) for sql in ("BEGIN ISOLATION LEVEL SERIALIZABLE", "SELECT count(*) FROM pg_am") for who in "ab"]
+        steps += [(who, write.replace("%t", t) + f" WHERE id = {i}") for who, i in (("a", 1000), ("b", 3500))]
+        steps += [(who, f"SELECT v FROM {t} WHERE id = {i}" if plan else f"EXECUTE r({i})")
+                  for who, i in (("a", 2600), ("b", 100))]
+        out.append(_two(pgc_cluster, schema, NOT_BY_KEY, steps + [("a", "COMMIT"), ("b", "COMMIT")]))
+    return "  ".join(out)
+
+
+def _own_row(pgc_cluster, conn, schema, stem, read, settings):
+    """B deletes row 1508 and commits. A deletes row 20 of the group, so A's own version
+    of the marks holds B's too, and then reads row 1508 (#2724). -> '<columnar>  <heap>'"""
+    out = []
+    for am in AMS:
+        t, o = f"{stem}_{am}", f"{stem}o_{am}"
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 2000) g")
+        conn.execute(f"CREATE TABLE {o} (x int)")
+        conn.execute(f"DELETE FROM {t} WHERE id = 3")
+        conn.execute(f"ANALYZE {t}")
+        begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        out.append(_two(pgc_cluster, schema, settings, (
+            ("a", f"PREPARE q AS {read.replace('%t', t)}"), ("a", "EXECUTE q"), ("a", begin), ("b", begin),
+            ("a", "SELECT count(*) FROM pg_am"), ("b", f"SELECT count(*) FROM {o}"),
+            ("b", f"DELETE FROM {t} WHERE id = 1508"), ("b", "COMMIT"), ("a", f"DELETE FROM {t} WHERE id = 20"),
+            ("a", "EXECUTE q"), ("a", f"INSERT INTO {o} VALUES (1)"), ("a", "COMMIT"))))
+    return "  ".join(out)
+
+
+def test_serializable_fetch_reports_the_writer_of_its_row(pgc_cluster, pgc_conn, expect):
+    """A fetch by key reports who wrote that row, and nobody who wrote another row of the
+    row group (#2724)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    expect.text(_cross(pgc_cluster, pgc_conn, schema, "ca", "DELETE FROM %t"), "all commit  all commit",
+                "two overlapping serializable transactions that each delete a row by key and then read "
+                "another row of the other one's row group both commit, as on heap (#2724)")
+    expect.text(_cross(pgc_cluster, pgc_conn, schema, "cb", "DELETE FROM %t", plan=True), "all commit  all commit",
+                "the same when each plans its read after the deletes (#2724)")
+    expect.text(_cross(pgc_cluster, pgc_conn, schema, "cc", "UPDATE %t SET v = v + 1"), "all commit  all commit",
+                "the same when each updates its row (#2724)")
+    expect.text(_own_row(pgc_cluster, pgc_conn, schema, "oa", "SELECT v FROM %t WHERE id = 1508", NOT_BY_KEY),
+                "a:40001:ssi  a:40001:ssi",
+                "a row by key that another transaction deleted and committed, read after this transaction "
+                "deleted another row of the row group: SSI refuses one with 40001, as on heap (#2724)")
+    expect.text(_own_row(pgc_cluster, pgc_conn, schema, "oc", "SELECT sum(v) FROM %t WHERE id BETWEEN 1400 AND 1600",
+                         ("enable_seqscan", "enable_indexscan", "pgcolumnar.enable_custom_scan")),
+                "a:40001:ssi  a:40001:ssi",
+                "the same when a bitmap scan reads the row after many others (#2724)")
+    begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    pgc_conn.execute("CREATE TABLE wl (id int PRIMARY KEY, v int) USING pgcolumnar")
+    pgc_conn.execute("INSERT INTO wl SELECT g, g FROM generate_series(1, 6000) g")
+    pgc_conn.execute("DELETE FROM wl WHERE id = 3")
+    pgc_conn.execute("ANALYZE wl")
+    expect.text(_two(pgc_cluster, schema, NOT_BY_KEY, (
+                    ("a", begin), ("a", "DELETE FROM wl WHERE id = 5500"), ("b", begin), ("b", "SELECT count(*) FROM pg_am"),
+                    ("B", "DELETE FROM wl WHERE id = 1500"), ("a", "COMMIT"), ("a", begin),
+                    ("a", "SELECT v FROM wl WHERE id = 1500"), ("b", "COMMIT"), ("a", "COMMIT"))), "all commit",
+                "a DELETE that waited for another writer of its row group, and a later read of its row: all "
+                "commit, for the DELETE read nothing that the other writer changed (#2724)")
+
+    pgc_conn.execute("CREATE TABLE wf (id int PRIMARY KEY, v int) USING pgcolumnar")
+    pgc_conn.execute("INSERT INTO wf SELECT g, g FROM generate_series(1, 6000) g")
+    pgc_conn.execute("DELETE FROM wf WHERE id = 3")
+    pgc_conn.execute("ANALYZE wf")
+    snap = "SELECT count(*) FROM pg_am"
+    expect.text(_two(pgc_cluster, schema, NOT_BY_KEY, (
+                    ("b", begin), ("b", snap), ("a", begin), ("a", "DELETE FROM wf WHERE id = 2500"), ("a", "COMMIT"),
+                    ("d", "DELETE FROM wf WHERE id = 2600"), ("a", begin), ("a", snap),
+                    ("b", "DELETE FROM wf WHERE id = 1500"), ("a", "SELECT v FROM wf WHERE id = 1500"), ("b", "COMMIT"),
+                    ("a", "DELETE FROM wf WHERE id = 4000"), ("a", "COMMIT"))), "all commit",
+                "the same after two transactions deleted other rows of the row group, one after the other (#2724)")
+
+
+def test_serializable_fetch_with_marks_out_of_order(pgc_cluster, pgc_conn, expect):
+    """Six writers mark a row each. Their versions of the marks fill a page, and the later
+    ones go to an earlier page that VACUUM freed, so the catalog gives them in another order
+    than they were written. The report names the one that deleted the row, the first (#2724)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    page = "SELECT (ctid::text::point)[0]::int FROM pgcolumnar.delete_vector ORDER BY storage_id DESC LIMIT 1"
+    begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    out, pages = [], []
+    for am in AMS:
+        t, o = f"vo_{am}", f"voo_{am}"
+        pgc_conn.execute(f"CREATE TABLE vop (id int) USING {am}")
+        for _ in range(12):
+            pgc_conn.execute("INSERT INTO vop SELECT g FROM generate_series(1, 14000) g")
+        pgc_conn.execute("DELETE FROM vop WHERE hashint4(id) % 2 = 0")
+        pgc_conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        pgc_conn.execute(f"CREATE TABLE {o} (x int)")
+        pgc_conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 14000) g")
+        pgc_conn.execute(f"ANALYZE {t}")
+        pgc_conn.execute(f"DELETE FROM {t} WHERE id > 4000 AND hashint4(id) % 2 = 0")
+        pgc_conn.execute("DROP TABLE vop")
+        pgc_conn.execute("VACUUM pgcolumnar.delete_vector")
+        if am == "pgcolumnar":
+            pages.append(_one(pgc_conn, page))
+        out.append(_two(pgc_cluster, schema, NOT_BY_KEY, [
+            ("a", f"PREPARE q AS SELECT v FROM {t} WHERE id = 1000"), ("a", "EXECUTE q"), ("a", begin), ("b", begin),
+            ("a", "SELECT count(*) FROM pg_am"), ("b", f"SELECT count(*) FROM {o}"),
+            ("b", f"DELETE FROM {t} WHERE id = 1000"), ("b", "COMMIT")]
+            + [("d", f"DELETE FROM {t} WHERE id = {i}") for i in range(1001, 1006)]
+            + [("a", "EXECUTE q"), ("a", f"INSERT INTO {o} VALUES (1)"), ("a", "COMMIT")]))
+        if am == "pgcolumnar":
+            pages.append(_one(pgc_conn, page))
+    expect.text("earlier" if pages[1] < pages[0] else f"{pages[0]} then {pages[1]}", "earlier",
+                "premise: later marks of the row group are on an earlier page of the catalog than its first "
+                "marks (#2724)")
+    expect.text("  ".join(out), "a:40001:ssi  a:40001:ssi",
+                "a row by key that the first of six transactions deleted after the reader's snapshot, when "
+                "later marks are on an earlier page: SSI refuses one with 40001, as on heap (#2724)")

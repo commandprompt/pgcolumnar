@@ -953,6 +953,26 @@ typedef struct PgColumnarMarksVersion
 extern bool PgColumnarMarksNewest(uint64 storageId, uint64 groupNumber,
 								  PgColumnarMarksVersion *newest, bool *any);
 extern bool PgColumnarMarksUnchanged(const PgColumnarMarksVersion *newest);
+/* the rows of a group that transactions a snapshot does not see marked (#2724) */
+typedef struct PgColumnarUnseenMark
+{
+	uint64		bit;			/* the row's place in the group */
+	TransactionId xid;			/* the top transaction that marked it */
+} PgColumnarUnseenMark;
+typedef struct PgColumnarUnseenMarks
+{
+	int			nrows;
+	PgColumnarUnseenMark *rows; /* by bit */
+	List	   *everyRow;		/* xids, as OIDs, that concern every row */
+} PgColumnarUnseenMarks;
+extern void PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot snapshot,
+								  PgColumnarUnseenMarks *out);
+#define PGCOLUMNAR_EVERY_ROW PG_UINT64_MAX
+extern void PgColumnarReportUnseenMark(Relation rel, const PgColumnarUnseenMarks *unseen,
+									   uint64 bit, Snapshot snapshot);
+extern List *PgColumnarReadDeleteVectorListQuiet(uint64 storageId, uint64 groupNumber,
+												 Snapshot snapshot);
+extern List *PgColumnarReadForEstimate(uint64 storageId, Snapshot snapshot, uint64 *deleted);
 extern List *PgColumnarReadDeleteVectorListEx(uint64 storageId, uint64 stripeId,
 											  Snapshot snapshot, bool *sawEntry);
 extern void PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm);

@@ -5247,7 +5247,9 @@ typedef struct PgColumnarGroupMemo
 	uint64		dvGeneration;	/* columnarSelfMemoGeneration when read */
 	List	   *dvList;			/* DeleteVectorMetadata nodes, in dvcx */
 	bool		dvNewestValid;	/* at SERIALIZABLE: dvNewest was found ... */
-	PgColumnarMarksVersion dvNewest;	/* ... before the last report (#2724) */
+	PgColumnarMarksVersion dvNewest;	/* ... before dvUnseen was read (#2724) */
+	PgColumnarUnseenMarks dvUnseen; /* in dvUnseenCx: whom to report for which row */
+	MemoryContext dvUnseenCx;	/* child of dvcx, or NULL */
 	uint64		lastUsed;
 } PgColumnarGroupMemo;
 
@@ -5366,6 +5368,8 @@ pgcolumnar_group_memo_fill(PgColumnarGroupMemo *m, uint64 storageId,
 	m->complete = readList;
 	m->lastGroup = NULL;
 	m->dvcx = NULL;				/* went with the reset of cx */
+	m->dvUnseenCx = NULL;
+	memset(&m->dvUnseen, 0, sizeof(m->dvUnseen));
 	m->dvValid = false;
 	m->dvNewestValid = false;
 	m->dvList = NIL;
@@ -5907,6 +5911,23 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 	return pgcolumnar_group_memo_walk(m, rowNumber);
 }
 
+/* read again who marked which row of the slot's group after metaSnapshot */
+static void
+pgcolumnar_group_memo_unseen(PgColumnarGroupMemo *m, Snapshot metaSnapshot)
+{
+	MemoryContext oldcx;
+
+	memset(&m->dvUnseen, 0, sizeof(m->dvUnseen));
+	if (m->dvUnseenCx == NULL)
+		m->dvUnseenCx = AllocSetContextCreate(m->dvcx, "columnar group memo writers",
+											  ALLOCSET_SMALL_SIZES);
+	else
+		MemoryContextReset(m->dvUnseenCx);
+	oldcx = MemoryContextSwitchTo(m->dvUnseenCx);
+	PgColumnarMarksUnseen(m->storageId, m->dvGroup, metaSnapshot, &m->dvUnseen);
+	MemoryContextSwitchTo(oldcx);
+}
+
 /*
  * pgcolumnar_group_memo_marks
  *		The delete_vector rows of group groupNumber under an MVCC metaSnapshot,
@@ -5925,10 +5946,14 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
  *		pgcolumnar_row_visible asks the buffer for it on every call.
  *
  *		Only the last group's marks are kept, as the SnapshotSelf memo does.
+ *
+ *		At SERIALIZABLE it reports to SSI who marked row rowInGrp after the
+ *		snapshot, and nobody who marked other rows alone (#2724). With
+ *		PGCOLUMNAR_EVERY_ROW it reports who marked any row.
  */
 static List *
 pgcolumnar_group_memo_marks(uint64 storageId, uint64 groupNumber,
-							Snapshot metaSnapshot)
+							Snapshot metaSnapshot, Relation rel, uint64 rowInGrp)
 {
 	CommandId	cid = GetCurrentCommandId(false);
 	PgColumnarGroupMemo *m = NULL;
@@ -5949,19 +5974,22 @@ pgcolumnar_group_memo_marks(uint64 storageId, uint64 groupNumber,
 		/*
 		 * At SERIALIZABLE the kept marks are still the answer, but they are older
 		 * than the lock on this row. A transaction that marked the row in between
-		 * found no lock. So read again, for the report of that writer alone, unless
-		 * nobody has written marks since the last report (#2724). Look for the
-		 * newest version first: a writer after that is seen by the next fetch.
+		 * found no lock. So look again who marked which row, unless nobody has
+		 * written marks since (#2724). Look for the newest version first: a writer
+		 * after that is seen by the next fetch.
 		 */
-		if (IsolationIsSerializable() &&
-			!(m->dvNewestValid && PgColumnarMarksUnchanged(&m->dvNewest)))
+		if (IsolationIsSerializable())
 		{
-			bool		any;
+			if (!(m->dvNewestValid && PgColumnarMarksUnchanged(&m->dvNewest)))
+			{
+				bool		any;
 
-			m->dvNewestValid = PgColumnarMarksNewest(storageId, groupNumber,
-													 &m->dvNewest, &any);
-			if (any)
-				(void) PgColumnarReadDeleteVectorList(storageId, groupNumber, metaSnapshot);
+				m->dvNewestValid = PgColumnarMarksNewest(storageId, groupNumber,
+														 &m->dvNewest, &any);
+				if (any)
+					pgcolumnar_group_memo_unseen(m, metaSnapshot);
+			}
+			PgColumnarReportUnseenMark(rel, &m->dvUnseen, rowInGrp, metaSnapshot);
 		}
 		return m->dvList;
 	}
@@ -5974,11 +6002,20 @@ pgcolumnar_group_memo_marks(uint64 storageId, uint64 groupNumber,
 										ALLOCSET_SMALL_SIZES);
 	else
 		MemoryContextReset(m->dvcx);
+	m->dvUnseenCx = NULL;		/* went with the reset of dvcx */
+	memset(&m->dvUnseen, 0, sizeof(m->dvUnseen));
 	m->dvGeneration = columnarSelfMemoGeneration;
 	oldcx = MemoryContextSwitchTo(m->dvcx);
-	m->dvList = PgColumnarReadDeleteVectorList(storageId, groupNumber, metaSnapshot);
+	m->dvList = IsolationIsSerializable() ?
+		PgColumnarReadDeleteVectorListQuiet(storageId, groupNumber, metaSnapshot) :
+		PgColumnarReadDeleteVectorList(storageId, groupNumber, metaSnapshot);
 	MemoryContextSwitchTo(oldcx);
 	m->dvGroup = groupNumber;
+	if (IsolationIsSerializable())
+	{
+		pgcolumnar_group_memo_unseen(m, metaSnapshot);
+		PgColumnarReportUnseenMark(rel, &m->dvUnseen, rowInGrp, metaSnapshot);
+	}
 	m->dvValid = true;
 	return m->dvList;
 }
@@ -6348,12 +6385,16 @@ static bool pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
  *		*masksRead is set, so a caller looping over one group reads them once.
  *		A caller with a dirty snapshot can pass sawEntry, which a read of the
  *		marks sets as PgColumnarReadDeleteVectorListEx says.
+ *
+ *		oneRow says that the caller asks for this row alone. At SERIALIZABLE only
+ *		its writer is reported to SSI then. A caller that keeps *maskList for more
+ *		rows passes false, and the writer of any row of the group is (#2724).
  */
 static bool
 pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
 					   Snapshot metaSnapshot, NativeRowGroupMetadata *rg,
 					   List **maskList, bool *masksRead, bool *sawEntry,
-					   uint64 rowNumber)
+					   uint64 rowNumber, bool oneRow)
 {
 	uint64		rowInGrp = rowNumber - rg->firstRowNumber;
 	ListCell   *mlc;
@@ -6400,7 +6441,8 @@ pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
 														 metaSnapshot, sawEntry);
 		else
 			*maskList = pgcolumnar_group_memo_marks(storageId, rg->groupNumber,
-													metaSnapshot);
+													metaSnapshot, rel,
+													oneRow ? rowInGrp : PGCOLUMNAR_EVERY_ROW);
 		*masksRead = true;
 	}
 
@@ -6663,7 +6705,7 @@ PgColumnarRowsLive(Relation rel, Snapshot snapshot, uint64 storageId,
 		}
 		live[i] = rg != NULL &&
 			pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot, rg,
-								   &maskList, &masksRead, NULL, r);
+								   &maskList, &masksRead, NULL, r, false);
 	}
 	if (rg != NULL && masksRead && memo != NULL &&
 		!(memo->valid && memo->groupNumber == rg->groupNumber))
@@ -6944,7 +6986,7 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 		bool		visible;
 
 		visible = pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot,
-										 rg, &maskList, &masksRead, &sawEntry, rowNumber);
+										 rg, &maskList, &masksRead, &sawEntry, rowNumber, true);
 
 		/*
 		 * #2721: under a dirty snapshot the group and its marks are two reads,

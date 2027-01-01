@@ -3429,4 +3429,5 @@ guard_tests 982
 # 12082 -> 12083: arm 28 of unique_conc, from the review of #2738.
 # #2724, OffgridwithJD: 12083 + 1 (test_serializable.py: transactions on two tables do not conflict) = 12084.
 # #2724, OffgridwithJD: 12084 + 1 (test_serializable.py: transactions on two rows do not conflict) = 12085.
-cluster_tests 12085
+# #2724, OffgridwithJD: 12085 + 2 (test_serializable.py: a fetch reports the writer of its row; marks out of order) = 12087.
+cluster_tests 12087

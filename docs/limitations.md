@@ -928,12 +928,13 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   sequential scan does. Every insert, update and delete checks that lock (#2498).
   It holds for a bitmap scan and for an aggregate answered from the
   metadata, such as `count(*)`, since #2733. Since #2724 a read through an index
-  or by `ctid` locks only the rows it reads, as on heap. So two transactions that
-  each read and write their own rows by key fail less often. They can still fail
-  with 40001 where heap would not, when they run at the same moment in one row
-  group. A transaction that scans the table and writes to it can fail too, also
-  with a bitmap scan. So can a read by key of a row that an online rewrite has just
-  moved.
+  or by `ctid` locks only the rows it reads, as on heap. It conflicts only with a
+  transaction that writes one of those rows. So transactions that each read and
+  delete their own rows by key do not fail. An `UPDATE` adds an index entry for each
+  row, as an update that is not HOT does on heap. Two of them at the same moment can
+  still fail with 40001 when their entries share an index page. A transaction that
+  scans the table and writes to it can fail too, also with a bitmap scan. So can a
+  read by key of a row that an online rewrite has just moved.
   Transactions on different tables no longer conflict since #2724. Retry resolves
   it, as with any serialization failure.
   `test/serializable.sh` covers three shapes. In one, each transaction updates a

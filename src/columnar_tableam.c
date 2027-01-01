@@ -2407,6 +2407,7 @@ pgcolumnar_relation_estimate_size(Relation rel, int32 *attr_widths,
 	List	   *rowGroupList;
 	ListCell   *lc;
 	double		liveRows = 0;
+	uint64		deleted;
 
 	/*
 	 * Estimate the row count from row-group metadata, not from the metapage
@@ -2416,7 +2417,7 @@ pgcolumnar_relation_estimate_size(Relation rel, int32 *attr_widths,
 	 */
 	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
 	snapshot = PgColumnarCatalogSnapshot(snapshot);
-	rowGroupList = PgColumnarReadRowGroupList(storageId, snapshot);
+	rowGroupList = PgColumnarReadForEstimate(storageId, snapshot, &deleted);
 
 	/*
 	 * row_group.row_count is the physical occupancy, including rows later
@@ -2426,7 +2427,6 @@ pgcolumnar_relation_estimate_size(Relation rel, int32 *attr_widths,
 	 */
 	{
 		uint64		physicalRows = 0;
-		uint64		deleted;
 
 		foreach(lc, rowGroupList)
 		{
@@ -2457,7 +2457,6 @@ pgcolumnar_relation_estimate_size(Relation rel, int32 *attr_widths,
 		 * above, deliberately, so the count cannot straddle two snapshots and
 		 * report more deletes than there are rows.
 		 */
-		deleted = PgColumnarStorageDeletedCount(storageId, snapshot);
 		if (deleted > physicalRows)
 			deleted = physicalRows;
 		liveRows = (double) (physicalRows - deleted);
@@ -4342,7 +4341,7 @@ pgcolumnar_write_live(Relation rel, uint64 storageId, uint64 row)
 	write_live_memo.mask = MemoryContextAllocZero(write_live_memo.cx, Max(len, 1));
 	write_live_memo.maskLen = len;
 	old = MemoryContextSwitchTo(write_live_memo.cx);
-	marks = PgColumnarReadDeleteVectorList(storageId, rg->groupNumber, catalog);
+	marks = PgColumnarReadDeleteVectorListQuiet(storageId, rg->groupNumber, catalog);
 	MemoryContextSwitchTo(old);
 	PopActiveSnapshot();
 	foreach(lc, marks)

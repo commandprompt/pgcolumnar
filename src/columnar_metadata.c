@@ -122,7 +122,11 @@ static bool catalogReplacedSeen = false;
 
 /* report_all_writers is at work: report who deleted an unseen version too */
 static bool catalogReportAll = false;
+
+/* a read that the query's answer does not depend on: report nothing (#2724) */
+static bool catalogQuiet = false;
 static void report_all_writers(uint64 storageId, Snapshot snapshot);
+static List *read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot);
 
 /* does the caller's snapshot see the version in the slot? Reports to SSI. */
 static bool
@@ -133,6 +137,11 @@ catalog_version_visible(SysScanDesc scan, HeapTuple tuple)
 
 	LockBuffer(buffer, BUFFER_LOCK_SHARE);
 	visible = HeapTupleSatisfiesVisibility(tuple, scan->snapshot, buffer);
+	if (catalogQuiet)
+	{
+		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+		return visible;
+	}
 	HeapCheckForSerializableConflictOut(visible, scan->heap_rel, tuple, buffer,
 										scan->snapshot);
 	if (!(tuple->t_data->t_infomask & HEAP_XMAX_INVALID) &&
@@ -2518,6 +2527,283 @@ reread:
 	table_close(rel, AccessShareLock);
 
 	return result;
+}
+
+/*
+ * PgColumnarReadDeleteVectorListQuiet
+ *		PgColumnarReadDeleteVectorList without a report to SSI (#2724). For a
+ *		writer that asks whether its row is still live, as heap's update does, and
+ *		for a caller that reports by row with PgColumnarMarksUnseen.
+ */
+List *
+PgColumnarReadDeleteVectorListQuiet(uint64 storageId, uint64 groupNumber, Snapshot snapshot)
+{
+	List	   *result;
+	bool		before = catalogQuiet;
+
+	catalogQuiet = true;
+	PG_TRY();
+	{
+		result = PgColumnarReadDeleteVectorList(storageId, groupNumber, snapshot);
+	}
+	PG_FINALLY();
+	{
+		catalogQuiet = before;
+	}
+	PG_END_TRY();
+	return result;
+}
+
+/*
+ * PgColumnarReadForEstimate
+ *		The storage's row groups and its count of deleted rows, for the planner.
+ *		An estimate is no read of the query, so nothing is reported to SSI.
+ */
+List *
+PgColumnarReadForEstimate(uint64 storageId, Snapshot snapshot, uint64 *deleted)
+{
+	List	   *result;
+	bool		before = catalogQuiet;
+
+	catalogQuiet = true;
+	PG_TRY();
+	{
+		result = read_row_groups(storageId, NULL, snapshot);
+		*deleted = PgColumnarStorageDeletedCount(storageId, snapshot);
+	}
+	PG_FINALLY();
+	{
+		catalogQuiet = before;
+	}
+	PG_END_TRY();
+	return result;
+}
+
+/*
+ * Who would HeapCheckForSerializableConflictOut report for this version? The
+ * caller holds the buffer lock.
+ */
+static TransactionId
+conflict_out_xid(HeapTuple tuple, bool visible, Buffer buffer)
+{
+	TransactionId xid = InvalidTransactionId;
+
+	switch (HeapTupleSatisfiesVacuum(tuple, TransactionXmin, buffer))
+	{
+		case HEAPTUPLE_LIVE:
+			if (!visible)
+				xid = HeapTupleHeaderGetXmin(tuple->t_data);
+			break;
+		case HEAPTUPLE_RECENTLY_DEAD:
+		case HEAPTUPLE_DELETE_IN_PROGRESS:
+			xid = visible ? HeapTupleHeaderGetUpdateXid(tuple->t_data) :
+				HeapTupleHeaderGetXmin(tuple->t_data);
+			break;
+		case HEAPTUPLE_INSERT_IN_PROGRESS:
+			xid = HeapTupleHeaderGetXmin(tuple->t_data);
+			break;
+		case HEAPTUPLE_DEAD:
+			break;
+	}
+	if (!TransactionIdIsNormal(xid) || TransactionIdPrecedes(xid, TransactionXmin) ||
+		TransactionIdIsCurrentTransactionId(xid))
+		return InvalidTransactionId;
+	xid = SubTransGetTopmostTransaction(xid);
+	return TransactionIdPrecedes(xid, TransactionXmin) ? InvalidTransactionId : xid;
+}
+
+typedef struct UnseenVersion
+{
+	TransactionId xid;
+	DeleteVectorMetadata *marks;
+} UnseenVersion;
+
+static int
+unseen_mark_cmp(const void *a, const void *b)
+{
+	uint64		x = ((const PgColumnarUnseenMark *) a)->bit;
+	uint64		y = ((const PgColumnarUnseenMark *) b)->bit;
+
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static int
+unseen_version_cmp(const ListCell *a, const ListCell *b)
+{
+	int32		x = ((UnseenVersion *) lfirst(a))->marks->deletedCount;
+	int32		y = ((UnseenVersion *) lfirst(b))->marks->deletedCount;
+
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/*
+ * PgColumnarMarksUnseen
+ *		Who marked which rows of a group after snapshot (#2724)? Gives each
+ *		such row with its writer, in the current memory context.
+ *
+ *		A flush writes the marks it found and its own, so each version holds the
+ *		bits of the one before. In order of their count, what a version adds are
+ *		its writer's marks. A writer that replaced a version and left none, as a
+ *		rewrite that retires the group does, concerns every row.
+ */
+void
+PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot snapshot,
+					  PgColumnarUnseenMarks *out)
+{
+	Relation	rel = open_columnar_table("delete_vector", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Oid			dvIdx = pgcolumnar_index_oid("delete_vector_pkey");
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	MemoryContext cx = AllocSetContextCreate(CurrentMemoryContext,
+											 "columnar unseen marks",
+											 ALLOCSET_SMALL_SIZES);
+	MemoryContext oldcx = MemoryContextSwitchTo(cx);
+	List	   *versions = NIL;
+	List	   *replacers = NIL;
+	ListCell   *lc;
+	uint8	   *seen = NULL;
+	uint32		seenLen = 0;
+	int			allocated = 0;
+
+	out->nrows = 0;
+	out->rows = NULL;
+	out->everyRow = NIL;
+
+	ScanKeyInit(&key[0], Anum_delete_vector_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) groupNumber));
+	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), SnapshotAny, 2, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Buffer		buffer = ((BufferHeapTupleTableSlot *) scan->slot)->buffer;
+		bool		visible;
+		bool		own;
+		TransactionId xid;
+
+		LockBuffer(buffer, BUFFER_LOCK_SHARE);
+		visible = HeapTupleSatisfiesVisibility(tuple, snapshot, buffer);
+		own = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data));
+		xid = conflict_out_xid(tuple, visible, buffer);
+		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+
+		/*
+		 * This transaction's own version also holds the marks of transactions that
+		 * its snapshot does not see. They have versions of their own here.
+		 */
+		if (own)
+			continue;
+		if (visible)
+		{
+			DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, groupNumber);
+			uint32		b;
+
+			if ((uint32) rm->bitmapLen > seenLen)
+			{
+				uint8	   *grown = palloc0(rm->bitmapLen);
+
+				if (seenLen > 0)
+					memcpy(grown, seen, seenLen);
+				seen = grown;
+				seenLen = rm->bitmapLen;
+			}
+			for (b = 0; b < (uint32) rm->bitmapLen; b++)
+				seen[b] |= (uint8) rm->bitmap[b];
+			if (TransactionIdIsValid(xid))
+				replacers = lappend_oid(replacers, xid);
+		}
+		else if (TransactionIdIsValid(xid))
+		{
+			UnseenVersion *v = palloc(sizeof(UnseenVersion));
+
+			v->xid = xid;
+			v->marks = dv_tuple_meta(tuple, tupdesc, groupNumber);
+			versions = lappend(versions, v);
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+
+	list_sort(versions, unseen_version_cmp);
+	foreach(lc, versions)
+	{
+		UnseenVersion *v = (UnseenVersion *) lfirst(lc);
+		uint32		len = (uint32) v->marks->bitmapLen;
+		uint32		b;
+
+		replacers = list_delete_oid(replacers, v->xid);
+		if (len > seenLen)
+		{
+			uint8	   *grown = palloc0(len);
+
+			if (seenLen > 0)
+				memcpy(grown, seen, seenLen);
+			seen = grown;
+			seenLen = len;
+		}
+		for (b = 0; b < len; b++)
+		{
+			uint8		added = (uint8) v->marks->bitmap[b] & ~seen[b];
+			int			i;
+
+			if (added == 0)
+				continue;
+			seen[b] |= added;
+			for (i = 0; i < 8; i++)
+				if (added & (1 << i))
+				{
+					if (out->nrows == allocated)
+					{
+						MemoryContextSwitchTo(oldcx);
+						allocated = Max(16, allocated * 2);
+						out->rows = out->rows == NULL ?
+							palloc(allocated * sizeof(PgColumnarUnseenMark)) :
+							repalloc_huge(out->rows, (Size) allocated * sizeof(PgColumnarUnseenMark));
+						MemoryContextSwitchTo(cx);
+					}
+					out->rows[out->nrows].bit = b * 8 + i;
+					out->rows[out->nrows++].xid = v->xid;
+				}
+		}
+	}
+	MemoryContextSwitchTo(oldcx);
+	out->everyRow = list_copy(replacers);
+	MemoryContextDelete(cx);
+	if (out->nrows > 1)
+		qsort(out->rows, out->nrows, sizeof(PgColumnarUnseenMark), unseen_mark_cmp);
+}
+
+/*
+ * PgColumnarReportUnseenMark
+ *		Report to SSI who marked row bit of the group, if anyone did, or who marked
+ *		any row with PGCOLUMNAR_EVERY_ROW.
+ */
+void
+PgColumnarReportUnseenMark(Relation rel, const PgColumnarUnseenMarks *unseen,
+						   uint64 bit, Snapshot snapshot)
+{
+	ListCell   *lc;
+	PgColumnarUnseenMark key;
+	PgColumnarUnseenMark *hit = NULL;
+
+	foreach(lc, unseen->everyRow)
+		CheckForSerializableConflictOut(rel, (TransactionId) lfirst_oid(lc), snapshot);
+	if (bit == PGCOLUMNAR_EVERY_ROW)
+	{
+		int			i;
+
+		for (i = 0; i < unseen->nrows; i++)
+			if (i == 0 || unseen->rows[i].xid != unseen->rows[i - 1].xid)
+				CheckForSerializableConflictOut(rel, unseen->rows[i].xid, snapshot);
+		return;
+	}
+	key.bit = bit;
+	if (unseen->nrows > 0)
+		hit = bsearch(&key, unseen->rows, unseen->nrows, sizeof(key), unseen_mark_cmp);
+	if (hit != NULL)
+		CheckForSerializableConflictOut(rel, hit->xid, snapshot);
 }
 
 /*

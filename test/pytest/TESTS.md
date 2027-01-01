@@ -8146,6 +8146,13 @@ The last row survives because an update or insert always adds a new row group. B
 | who deleted an unseen row group is not reported (#2742) | `pgcolumnar.expire` of the moved row's new group |
 | the newest version of the kept marks stays when the fetch goes to another row group | one statement that fetches from two row groups with marks |
 | a fetch by address trusts a missing `row_forward` table to say that no row moved | a read at the old place, with the map table hidden as on an older installed SQL |
+| the source before a fetch reported by row | the three arms for transactions that read another row of a group that the other one wrote |
+| the planner's estimate reports the writers it meets | the same when each plans its read after the deletes |
+| the check whether a row to write is still live reports the writers it meets | a `DELETE` that waited for another writer of its row group |
+| the check at the flush, whether another transaction deleted the row, reports the writers it meets | the same after two transactions deleted other rows of the group |
+| a fetch takes this transaction's own version of the marks as what its snapshot sees | a read of a row that another transaction deleted, after a `DELETE` of its own in the group |
+| a bitmap scan reports the writer of its first row alone | a bitmap scan that reads the row after many others |
+| the versions of the marks are taken in the order the catalog gives them | six writers whose later marks are on an earlier page |
 | a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
 | a catalog scan that stops at the visible version of a row | the same |
 
@@ -8156,6 +8163,8 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | test | what it holds |
 | --- | --- |
 | `test_serializable_sees_a_delete_behind_another` | the six arms of #2733, and a scan while an `INSERT` still runs (#2724): SSI refuses one of the two transactions with 40001, as on heap |
+| `test_serializable_fetch_reports_the_writer_of_its_row` | a read by key conflicts with the writer of that row, and with nobody who wrote another row of the group (#2724) |
+| `test_serializable_fetch_with_marks_out_of_order` | the same when the catalog gives the versions of the marks in another order than they were written, with its premise (#2724) |
 | `test_serializable_transactions_on_two_rows_do_not_conflict` | two overlapping transactions that each read and write a row of their own by key both commit; a read by key during a `DELETE` of the row, or at its place before a rewrite, is still caught (#2724) |
 | `test_serializable_transactions_on_two_tables_do_not_conflict` | two overlapping transactions that each read and write a table of their own both commit (#2724) |
 | `test_serializable_refuses_a_write_skew` | the SIRead lock on the table and none on the catalog, the update, insert and delete write skews refused by SSI with 40001 against heap, and the REPEATABLE READ controls |
