@@ -8165,7 +8165,7 @@ The last row survives because an update or insert always adds a new row group. B
 | a catalog scan that reports no writer | a scan after the delete committed, under an older snapshot |
 | a catalog scan that stops at the visible version of a row | the same |
 
-No arm covers a version of the marks whose writer rolls back, and which a vacuum removes, between the list of the versions and the search in it (jdatcmd, #2748). It needs a server that waits there. On such a build the code before the fix let both transactions commit in 6 of 6 cases with one fetch of the row's state, and the fix refuses one in each. Three of the 6 have a writer that left several versions.
+No arm covers a version of the marks whose writer rolls back, and which a vacuum removes, between the list of the versions and the search in it (jdatcmd, #2748). It needs a server that waits there. On such a build the code before the fix let both transactions commit in 6 of 6 cases with one fetch of the row's state, and the fix refuses one in each. Three of the 6 have a writer that left several versions. `dirty_fetch_xid` covers the near case, where only the TOAST of the version is gone (#2753).
 
 The last two arms of #2733 run a prepared plan, because planning reads the catalog and leaves locks there. The `DELETE` pauses in its `RETURNING` list: in its `WHERE` clause it would pause before it marked the row.
 
@@ -19174,6 +19174,19 @@ The twin of `test/dirty_fetch_xid.sh` (#2390). `_bt_check_unique` waits on the x
 
 Three more scenarios and one check came with #2634, where the dirty fetch finds the row's group through the row group hint. In them a has read the table's row-group list before. One check adds a second `row_group` row for the same rows, and the unique check must report it both times. On PG 18, in both harnesses: a hinted group that does not report its open inserter reddens the two scenarios with key 5000. One that does not report its open deleter reddens the scenario with key 8, and the two older ones that move a row. A hint that keeps overlapping ranges reddens the damage check.
 
+Six checks came with #2753. In four, b's marks are in TOAST and b rolls back, and that TOAST is gone before a reads it. `VACUUM FULL` of the TOAST table in c queues behind b, and a's read queues behind c, so this happens every time and on any server. a's wait must be `relation`: with marks small enough to stay out of TOAST, it is not, and nothing is tested. Main `ce9b3d36` fails these four with `XX001`. In the other two b stays open, and a reads its marks from TOAST, plain and compressed. They pass on main.
+
+| mutant | what fails |
+| --- | --- |
+| the writer's end is asked before the read of TOAST and not after it | the four checks with a rollback |
+| a version whose writer rolled back counts as one that marks nothing | the `SERIALIZABLE` check |
+| the kind of a mark is read as before | the `FOR KEY SHARE` check |
+| only the first chunk is read | the two checks where b stays open |
+| a compressed value is read as a plain one | the check with compressed marks |
+| a plain value is read as a compressed one | the check with plain marks |
+
+Two mutants survive, and neither changes a result. The list of versions is given up when one is gone: the caller then reads it again. The kind found so far is kept when the rest of it is gone: the caller then waits for a transaction that has ended.
+
 ### Every test
 
 Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `none` means a finished while b was still open, and an advisory lock prints as `advisory:<class>`. a gives up after 30 s with `statement_timeout`, so main can't hang the module. The tables live in a private database. Removal proof, in both harnesses on PG 18 cassert: main dc26b2c4 fails the same 12 checks in each.
@@ -19258,6 +19271,10 @@ Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `
 | `test_dirty_fetch_pgcolumnar[arm36]` | row group hint: an INSERT of key 5000 waits for an open INSERT of it whose row group it already knows, and fails with 23505 when it commits |
 | `test_dirty_fetch_premise_rewrite_moves` | premise: compact_rewrite in an open transaction rewrites row group 1 once key 7 is deleted, and moves key 8 to a new row |
 | `test_dirty_fetch_reports_two_groups_for_one_row` | a unique check of a row that two row groups cover reports the damage, after a read of the list and again |
+| `test_dirty_fetch_marks_gone_with_their_writer` | an `INSERT` of key 7 reads the marks of an open `DELETE`, which rolls back, and whose TOAST is gone: 23505 when key 7 is live, success when it was deleted before (#2753) |
+| `test_dirty_fetch_reads_open_marks_from_toast` | an `INSERT` reads the marks of a `DELETE` that stays open from TOAST, plain and compressed, and waits for it (#2753) |
+| `test_dirty_fetch_kind_gone_with_its_writer` | a `FOR KEY SHARE` reads how an open `UPDATE` marked the row, and the TOAST of that is gone (#2753) |
+| `test_serializable_fetch_marks_gone_with_their_writer` | `SERIALIZABLE`: a read by key still reports the earlier writer of its row when the TOAST of a later writer's three versions is gone (#2753) |
 | `test_dirty_fetch_no_backend_crashed` | no backend was terminated by a signal |
 
 ## 427. test_zlib_optional.py: zlib is optional, and a build without it refuses what needs inflating and still checks every CRC
