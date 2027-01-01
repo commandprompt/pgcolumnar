@@ -453,11 +453,12 @@ def _during(pgc_cluster, conn, schema, stem, write, key=None):
 
 
 
-def _fetches(pgc_cluster, conn, schema, stem, write, pre=False):
+def _fetches(pgc_cluster, conn, schema, stem, write, pre=False, groups=False):
     """One statement of A fetches rows by key, the last one row 1508. B writes row 1508
     and commits before the last fetch (#2724). Columnar keeps the group's marks from the
     first fetch, and A had no lock on row 1508 then. With `pre` the group has marks before,
-    and the second of three fetches keeps their newest version to compare. -> per table '<errors> <rows A read>'
+    and the second of three fetches keeps their newest version to compare. With `groups`
+    two rows of a second group come first, so that version is another group's. -> per table '<errors> <rows A read>'
     """
     out = []
     for am in AMS:
@@ -466,9 +467,11 @@ def _fetches(pgc_cluster, conn, schema, stem, write, pre=False):
         conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 2000) g")
         conn.execute(f"CREATE TABLE {o} (x int)")
         conn.execute(f"CREATE TABLE {k} (i int)")
-        conn.execute(f"INSERT INTO {k} VALUES " + ("(7), (8), (1508)" if pre else "(7), (1508)"))
+        conn.execute(f"INSERT INTO {k} VALUES " + ("(2007), (2008), " if groups else "")
+                     + ("(7), (8), (1508)" if pre else "(7), (1508)"))
+        conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(2001, 4000) g")
         if pre:
-            conn.execute(f"DELETE FROM {t} WHERE id = 3")
+            conn.execute(f"DELETE FROM {t} WHERE id IN (3, 2003)")
         conn.execute(f"ANALYZE {t}, {k}")
         a, b = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(2))
         errs, got = [], []
@@ -490,7 +493,7 @@ def _fetches(pgc_cluster, conn, schema, stem, write, pre=False):
                 c.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
             b.execute(f"SELECT count(*) FROM {o}")
             a.execute(f"DECLARE c CURSOR FOR SELECT m.v FROM {k} k JOIN {t} m ON m.id = k.i")
-            got += [str(r[0]) for r in a.execute(f"FETCH {2 if pre else 1} FROM c").fetchall()]
+            got += [str(r[0]) for r in a.execute(f"FETCH {4 if groups else 2 if pre else 1} FROM c").fetchall()]
             go(b, write.replace("%t", t), "b")
             go(b, "COMMIT", "b")
             try:
@@ -793,6 +796,10 @@ def test_serializable_transactions_on_two_rows_do_not_conflict(pgc_cluster, pgc_
                 "a:40001:ssi 7,8,1508  a:40001:ssi 7,8,1508",
                 "the same with three rows and a row group that had marks before, when an UPDATE of the last row commits "
                 "before its fetch (#2724)")
+    expect.text(_fetches(pgc_cluster, pgc_conn, schema, "fg", "DELETE FROM %t WHERE id = 1508", pre=True, groups=True),
+                "a:40001:ssi 2007,2008,7,8,1508  a:40001:ssi 2007,2008,7,8,1508",
+                "the same when the statement fetched two rows of another row group first, and both groups had marks "
+                "before (#2724)")
     expect.text(_read_at_old_place(pgc_cluster, pgc_conn, schema, "ol"), "1 1 a:40001:ssi",
                 "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at "
                 "its new place: SSI refuses one with 40001 (#2724)")

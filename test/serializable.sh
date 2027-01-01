@@ -387,15 +387,19 @@ check "the same when the read finds the second new row of an INSERT that waits a
 # before the last fetch. Columnar keeps the group's marks from the first fetch, and A had
 # no lock on row 1508 then. So a later fetch has to look at the marks again. With PRE, the
 # group has marks before: the second fetch then keeps their newest version to compare.
+# With PRE = groups, two rows of a second group come first, so that version is another group's.
 fetches() {	# fetches STEM WRITE [PRE] -> per table "<rows A read> <errors>"
 	local am t o n=1 keys="(7), (1508)" out="" begin="BEGIN ISOLATION LEVEL SERIALIZABLE;"
 	[ -n "${3:-}" ] && n=2 && keys="(7), (8), (1508)"
+	[ "${3:-}" = groups ] && n=4 && keys="(2007), (2008), $keys"
 	for am in pgcolumnar heap; do
 		t="$1_$am"; o="$1o_$am"
 		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;
 		          INSERT INTO $t SELECT g, g FROM generate_series(1, 2000) g;
 		          CREATE TABLE $o (x int); CREATE TABLE $1k_$am (i int);
-		          INSERT INTO $1k_$am VALUES $keys; ${3:+DELETE FROM $t WHERE id = 3;} ANALYZE $t; ANALYZE $1k_$am;" >/dev/null
+		          INSERT INTO $1k_$am VALUES $keys;
+		          INSERT INTO $t SELECT g, g FROM generate_series(2001, 4000) g;
+		          ${3:+DELETE FROM $t WHERE id IN (3, 2003);} ANALYZE $t; ANALYZE $1k_$am;" >/dev/null
 		out="$out$(trio "a $KEY SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off; RESET enable_seqscan;" \
 			"a $begin" "b $begin" "b SELECT count(*) FROM $o;" \
 			"a DECLARE c CURSOR FOR SELECT 'got=' || m.v FROM $1k_$am k JOIN $t m ON m.id = k.i;" "a FETCH $n FROM c;" \
@@ -409,6 +413,8 @@ check "one statement fetches two rows by key, and a DELETE of the second commits
 	"$(fetches fd "DELETE FROM %t WHERE id = 1508;")" "a:40001:ssi 7,1508  a:40001:ssi 7,1508"
 check "the same with three rows and a row group that had marks before, when an UPDATE of the last row commits before its fetch (#2724)" \
 	"$(fetches fu "UPDATE %t SET v = -1 WHERE id = 1508;" pre)" "a:40001:ssi 7,8,1508  a:40001:ssi 7,8,1508"
+check "the same when the statement fetched two rows of another row group first, and both groups had marks before (#2724)" \
+	"$(fetches fg "DELETE FROM %t WHERE id = 1508;" groups)" "a:40001:ssi 2007,2008,7,8,1508  a:40001:ssi 2007,2008,7,8,1508"
 BMS="SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_custom_scan = off;"
 bm="$(between bm "SELECT v FROM %t WHERE id = 2;" 0 1 "$BMS")"
 bmp="$(for t in bm_pgcolumnar bm_heap; do q "$BMS EXPLAIN (COSTS OFF) SELECT v FROM $t WHERE id = 2" | grep -c 'Bitmap Heap Scan'; done | paste -sd'|')"
