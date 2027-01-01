@@ -2011,6 +2011,8 @@ dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
 			(uint32) (VARSIZE(bitmapb) - VARHDRSZ) : 0;
 		rm->bitmap = palloc(rm->bitmapLen + 1);
 		memcpy(rm->bitmap, VARDATA(bitmapb), rm->bitmapLen);
+		if ((Pointer) bitmapb != DatumGetPointer(bitmapDatum))
+			pfree(bitmapb);
 	}
 	else
 	{
@@ -2018,6 +2020,12 @@ dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
 		rm->bitmapLen = 0;
 	}
 	return rm;
+}
+
+static bool
+dv_has_bit(const DeleteVectorMetadata *rm, uint64 bit)
+{
+	return bit / 8 < rm->bitmapLen && (((uint8) rm->bitmap[bit / 8]) & (1 << (bit % 8))) != 0;
 }
 
 /* dst |= src, dst growing to src's length */
@@ -2612,39 +2620,29 @@ conflict_out_xid(HeapTuple tuple, bool visible, Buffer buffer)
 	return TransactionIdPrecedes(xid, TransactionXmin) ? InvalidTransactionId : xid;
 }
 
-typedef struct UnseenVersion
-{
-	TransactionId xid;
-	DeleteVectorMetadata *marks;
-} UnseenVersion;
-
 static int
-unseen_mark_cmp(const void *a, const void *b)
+unseen_version_cmp(const void *a, const void *b)
 {
-	uint64		x = ((const PgColumnarUnseenMark *) a)->bit;
-	uint64		y = ((const PgColumnarUnseenMark *) b)->bit;
-
-	return x < y ? -1 : x > y ? 1 : 0;
-}
-
-static int
-unseen_version_cmp(const ListCell *a, const ListCell *b)
-{
-	int32		x = ((UnseenVersion *) lfirst(a))->marks->deletedCount;
-	int32		y = ((UnseenVersion *) lfirst(b))->marks->deletedCount;
+	int32		x = ((const PgColumnarUnseenVersion *) a)->count;
+	int32		y = ((const PgColumnarUnseenVersion *) b)->count;
 
 	return x < y ? -1 : x > y ? 1 : 0;
 }
 
 /*
  * PgColumnarMarksUnseen
- *		Who marked which rows of a group after snapshot (#2724)? Gives each
- *		such row with its writer, in the current memory context.
+ *		Which versions of a group's marks does snapshot not see, and who wrote
+ *		each (#2724)? Fills *out for PgColumnarReportUnseenMark, in the current
+ *		memory context.
  *
  *		A flush writes the marks it found and its own, so each version holds the
- *		bits of the one before. In order of their count, what a version adds are
- *		its writer's marks. A writer that replaced a version and left none, as a
- *		rewrite that retires the group does, concerns every row.
+ *		bits of the one before. In order of their count, the first version that
+ *		holds a row's bit is the one of the row's writer. A writer that replaced a
+ *		version and left none, as a rewrite that retires the group does, concerns
+ *		every row.
+ *
+ *		This does not read the marks of the unseen versions. A group of 150,000
+ *		rows has 19 kB in each, and a join can come back to the group for each row.
  */
 void
 PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot snapshot,
@@ -2656,20 +2654,11 @@ PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot snapshot,
 	ScanKeyData key[2];
 	SysScanDesc scan;
 	HeapTuple	tuple;
-	MemoryContext cx = AllocSetContextCreate(CurrentMemoryContext,
-											 "columnar unseen marks",
-											 ALLOCSET_SMALL_SIZES);
-	MemoryContext oldcx = MemoryContextSwitchTo(cx);
-	List	   *versions = NIL;
-	List	   *replacers = NIL;
-	ListCell   *lc;
-	uint8	   *seen = NULL;
-	uint32		seenLen = 0;
 	int			allocated = 0;
+	int			i;
 
-	out->nrows = 0;
-	out->rows = NULL;
-	out->everyRow = NIL;
+	memset(out, 0, sizeof(*out));
+	out->cx = CurrentMemoryContext;
 
 	ScanKeyInit(&key[0], Anum_delete_vector_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
@@ -2680,12 +2669,12 @@ PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot snapshot,
 	{
 		Buffer		buffer = ((BufferHeapTupleTableSlot *) scan->slot)->buffer;
 		bool		visible;
-		bool		own;
+		TransactionId xmin;
 		TransactionId xid;
 
 		LockBuffer(buffer, BUFFER_LOCK_SHARE);
 		visible = HeapTupleSatisfiesVisibility(tuple, snapshot, buffer);
-		own = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data));
+		xmin = HeapTupleHeaderGetXmin(tuple->t_data);
 		xid = conflict_out_xid(tuple, visible, buffer);
 		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
 
@@ -2693,86 +2682,94 @@ PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot snapshot,
 		 * This transaction's own version also holds the marks of transactions that
 		 * its snapshot does not see. They have versions of their own here.
 		 */
-		if (own)
+		if (TransactionIdIsCurrentTransactionId(xmin))
 			continue;
 		if (visible)
 		{
 			DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, groupNumber);
-			uint32		b;
 
-			if ((uint32) rm->bitmapLen > seenLen)
-			{
-				uint8	   *grown = palloc0(rm->bitmapLen);
-
-				if (seenLen > 0)
-					memcpy(grown, seen, seenLen);
-				seen = grown;
-				seenLen = rm->bitmapLen;
-			}
-			for (b = 0; b < (uint32) rm->bitmapLen; b++)
-				seen[b] |= (uint8) rm->bitmap[b];
+			if (out->seen == NULL)
+				out->seen = rm;
+			else
+				dv_bits_or(out->seen, rm);
 			if (TransactionIdIsValid(xid))
-				replacers = lappend_oid(replacers, xid);
+				out->everyRow = lappend_oid(out->everyRow, xid);
 		}
 		else if (TransactionIdIsValid(xid))
 		{
-			UnseenVersion *v = palloc(sizeof(UnseenVersion));
+			PgColumnarUnseenVersion *v;
+			bool		isnull;
 
+			if (out->nversions == allocated)
+			{
+				allocated = Max(8, allocated * 2);
+				out->versions = out->versions == NULL ?
+					palloc(allocated * sizeof(PgColumnarUnseenVersion)) :
+					repalloc_huge(out->versions, (Size) allocated * sizeof(PgColumnarUnseenVersion));
+			}
+			v = &out->versions[out->nversions++];
+			v->at.tid = tuple->t_self;
+			v->at.xmin = xmin;
 			v->xid = xid;
-			v->marks = dv_tuple_meta(tuple, tupdesc, groupNumber);
-			versions = lappend(versions, v);
+			v->count = DatumGetInt32(heap_getattr(tuple, Anum_delete_vector_deleted_count,
+												  tupdesc, &isnull));
+			v->marks = NULL;
 		}
 	}
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
 
-	list_sort(versions, unseen_version_cmp);
-	foreach(lc, versions)
+	if (out->nversions > 1)
+		qsort(out->versions, out->nversions, sizeof(PgColumnarUnseenVersion), unseen_version_cmp);
+	if (out->everyRow != NIL)
+		for (i = 0; i < out->nversions; i++)
+			out->everyRow = list_delete_oid(out->everyRow, out->versions[i].xid);
+}
+
+/*
+ * Does version v hold the mark of row bit? Keeps the marks it read while all that are
+ * kept fit in work_mem. No vacuum removes a version that a snapshot in use does not
+ * see, unless its writer rolled back: that one marked nothing, and no later version
+ * holds its marks.
+ */
+static bool
+unseen_version_has(PgColumnarUnseenMarks *unseen, PgColumnarUnseenVersion *v, uint64 bit)
+{
+	DeleteVectorMetadata *rm = v->marks;
+	bool		has;
+
+	if (rm == NULL)
 	{
-		UnseenVersion *v = (UnseenVersion *) lfirst(lc);
-		uint32		len = (uint32) v->marks->bitmapLen;
-		uint32		b;
+		Relation	rel = open_columnar_table("delete_vector", AccessShareLock);
+		MemoryContext oldcx = MemoryContextSwitchTo(unseen->cx);
+		HeapTupleData tup;
+		Buffer		buf;
 
-		replacers = list_delete_oid(replacers, v->xid);
-		if (len > seenLen)
+		tup.t_self = v->at.tid;
+		if (heap_fetch(rel, SnapshotAny, &tup, &buf, false))
 		{
-			uint8	   *grown = palloc0(len);
-
-			if (seenLen > 0)
-				memcpy(grown, seen, seenLen);
-			seen = grown;
-			seenLen = len;
+			if (HeapTupleHeaderGetXmin(tup.t_data) == v->at.xmin)
+				rm = dv_tuple_meta(&tup, RelationGetDescr(rel), 0);
+			ReleaseBuffer(buf);
 		}
-		for (b = 0; b < len; b++)
+		MemoryContextSwitchTo(oldcx);
+		table_close(rel, AccessShareLock);
+		if (rm == NULL)
+			return false;
+		if (unseen->kept + rm->bitmapLen <= (Size) work_mem * 1024)
 		{
-			uint8		added = (uint8) v->marks->bitmap[b] & ~seen[b];
-			int			i;
-
-			if (added == 0)
-				continue;
-			seen[b] |= added;
-			for (i = 0; i < 8; i++)
-				if (added & (1 << i))
-				{
-					if (out->nrows == allocated)
-					{
-						MemoryContextSwitchTo(oldcx);
-						allocated = Max(16, allocated * 2);
-						out->rows = out->rows == NULL ?
-							palloc(allocated * sizeof(PgColumnarUnseenMark)) :
-							repalloc_huge(out->rows, (Size) allocated * sizeof(PgColumnarUnseenMark));
-						MemoryContextSwitchTo(cx);
-					}
-					out->rows[out->nrows].bit = b * 8 + i;
-					out->rows[out->nrows++].xid = v->xid;
-				}
+			v->marks = rm;
+			unseen->kept += rm->bitmapLen;
 		}
 	}
-	MemoryContextSwitchTo(oldcx);
-	out->everyRow = list_copy(replacers);
-	MemoryContextDelete(cx);
-	if (out->nrows > 1)
-		qsort(out->rows, out->nrows, sizeof(PgColumnarUnseenMark), unseen_mark_cmp);
+	has = dv_has_bit(rm, bit);
+	if (v->marks == NULL)
+	{
+		if (rm->bitmap != NULL)
+			pfree(rm->bitmap);
+		pfree(rm);
+	}
+	return has;
 }
 
 /*
@@ -2781,29 +2778,34 @@ PgColumnarMarksUnseen(uint64 storageId, uint64 groupNumber, Snapshot snapshot,
  *		any row with PGCOLUMNAR_EVERY_ROW.
  */
 void
-PgColumnarReportUnseenMark(Relation rel, const PgColumnarUnseenMarks *unseen,
+PgColumnarReportUnseenMark(Relation rel, PgColumnarUnseenMarks *unseen,
 						   uint64 bit, Snapshot snapshot)
 {
 	ListCell   *lc;
-	PgColumnarUnseenMark key;
-	PgColumnarUnseenMark *hit = NULL;
+	int			lo = 0;
+	int			hi = unseen->nversions - 1;
 
 	foreach(lc, unseen->everyRow)
 		CheckForSerializableConflictOut(rel, (TransactionId) lfirst_oid(lc), snapshot);
 	if (bit == PGCOLUMNAR_EVERY_ROW)
 	{
-		int			i;
-
-		for (i = 0; i < unseen->nrows; i++)
-			if (i == 0 || unseen->rows[i].xid != unseen->rows[i - 1].xid)
-				CheckForSerializableConflictOut(rel, unseen->rows[i].xid, snapshot);
+		for (; lo <= hi; lo++)
+			CheckForSerializableConflictOut(rel, unseen->versions[lo].xid, snapshot);
 		return;
 	}
-	key.bit = bit;
-	if (unseen->nrows > 0)
-		hit = bsearch(&key, unseen->rows, unseen->nrows, sizeof(key), unseen_mark_cmp);
-	if (hit != NULL)
-		CheckForSerializableConflictOut(rel, hit->xid, snapshot);
+	if (hi < 0 || (unseen->seen != NULL && dv_has_bit(unseen->seen, bit)) ||
+		!unseen_version_has(unseen, &unseen->versions[hi], bit))
+		return;
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (unseen_version_has(unseen, &unseen->versions[mid], bit))
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	CheckForSerializableConflictOut(rel, unseen->versions[lo].xid, snapshot);
 }
 
 /*

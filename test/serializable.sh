@@ -651,6 +651,38 @@ check "premise: later marks of the row group are on an earlier page of the catal
 check "a row by key that the first of six transactions deleted after the reader's snapshot, when later marks are on an earlier page: SSI refuses one with 40001, as on heap (#2724)" \
 	"$VO" "$REFUSED"
 
+# The marks do not change while one statement fetches two rows. The second fetch has to
+# report its own writer, and not only the first (jdatcmd, review of #2748).
+check "one statement fetches two rows of a row group by key, and the second was deleted after its snapshot: SSI refuses one with 40001, as on heap (#2724)" \
+	"$(for am in pgcolumnar heap; do
+		psql_run "CREATE TABLE lf_$am (id int PRIMARY KEY, v int) USING $am; CREATE TABLE lfo_$am (x int);
+		          INSERT INTO lf_$am SELECT g, g FROM generate_series(1, 2000) g; ANALYZE lf_$am;" >/dev/null
+		trio "a $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "b BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" \
+			"b SELECT count(*) FROM lfo_$am;" "b DELETE FROM lf_$am WHERE id = 2;" "b COMMIT;" \
+			"a SELECT s.v FROM (VALUES (9), (2)) k(id) CROSS JOIN LATERAL (SELECT v FROM lf_$am t WHERE t.id = k.id OFFSET 0) s;" \
+			"a INSERT INTO lfo_$am VALUES (1);" "a COMMIT;"
+	done | paste -sd'~' | sed 's/~/  /g')" "$REFUSED"
+
+# 40 fetches by key go from one row group to another and back, and 40 transactions marked
+# other rows after the snapshot. Each version of the marks is in TOAST here, in three
+# chunks. A fetch that reads every version reads 5,160 (jdatcmd, review of #2748).
+psql_run "CREATE TABLE sw (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO sw SELECT g, g FROM generate_series(1, 40000) g;
+          INSERT INTO sw SELECT g, g FROM generate_series(40001, 80000) g;
+          DELETE FROM sw WHERE id % 40000 > 4000 AND hashint4(id) % 2 = 0;
+          CREATE TABLE swk AS SELECT n, (n % 2) * 40000 + n AS id FROM generate_series(1, 40) n; ANALYZE sw, swk;" >/dev/null
+CHUNKS="pg_stat_get_xact_tuples_returned(i.indexrelid) FROM pg_class c JOIN pg_index i ON i.indrelid = c.reltoastrelid WHERE c.oid = 'pgcolumnar.delete_vector'::regclass;"
+sw="$(trio "a $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" \
+	"d DO \$\$ BEGIN FOR i IN 1..40 LOOP DELETE FROM sw WHERE id = (i % 2) * 40000 + 1000 + i; COMMIT; END LOOP; END \$\$" \
+	"a SELECT 'was=' || $CHUNKS" \
+	"a SELECT 'got=' || count(s.v) FROM (SELECT * FROM swk ORDER BY n) k CROSS JOIN LATERAL (SELECT v FROM sw t WHERE t.id = k.id OFFSET 0) s;" \
+	"a SELECT 'now=' || $CHUNKS" "a ROLLBACK;")"
+read_chunks=$(( $(sed -n 's/^now=//p' "$W/to1") - $(sed -n 's/^was=//p' "$W/to1") ))
+[ "$read_chunks" -gt 0 ] && [ "$read_chunks" -lt 1600 ] && read_chunks=few
+[ "$sw" = "all commit" ] || read_chunks="$sw, $read_chunks"
+check "fetches by key that go from one row group to another and back, after 40 transactions that the snapshot does not see marked other rows, do not read every version of the marks (#2724)" \
+	"$(sed -n 's/^got=//p' "$W/to1") rows, $read_chunks chunks" "40 rows, few chunks"
+
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so
 # both transactions commit and the invariant breaks. A 40001 above that came from

@@ -15145,7 +15145,9 @@ serializable	serializable	a serializable read of a columnar table holds a SIRead
 serializable	serializable	at REPEATABLE READ both deleting transactions commit and no one stays on call, as on heap	15;16;17;18;19	never	-
 serializable	serializable	at REPEATABLE READ both doctors' transactions commit and no one stays on call, in one row group and in two, as on heap	15;16;17;18;19	never	-
 serializable	serializable	at REPEATABLE READ both ward transactions commit and two are on call, by a scan and by an index, as on heap	15;16;17;18;19	never	-
+serializable	serializable	fetches by key that go from one row group to another and back, after 40 transactions that the snapshot does not see marked other rows, do not read every version of the marks (#2724)	15;16;17;18;19	2027-01-01	PgColumnarMarksUnseen reads the marks of every unseen version (columnar_metadata.c)
 serializable	serializable	one statement fetches two rows by key, and a DELETE of the second commits between the fetches: SSI refuses one with 40001, as on heap (#2724)	15;16;17;18;19	2026-12-31	pgcolumnar_group_memo_marks answers from the kept marks without a report at SERIALIZABLE (columnar_reader.c)
+serializable	serializable	one statement fetches two rows of a row group by key, and the second was deleted after its snapshot: SSI refuses one with 40001, as on heap (#2724)	15;16;17;18;19	2027-01-01	pgcolumnar_group_memo_marks reports only when it reads the marks again (columnar_reader.c)
 serializable	serializable	premise: a read by ctid of the doctors table is a TID scan that finds one row	15;16;17;18;19	never	-
 serializable	serializable	premise: a read of a few ids is an index-only scan with no heap fetch	15;16;17;18;19	never	-
 serializable	serializable	premise: later marks of the row group are on an earlier page of the catalog than its first marks (#2724)	15;16;17;18;19	never	-
