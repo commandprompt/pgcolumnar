@@ -2053,6 +2053,10 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- A query by key no longer fails now and then with `missing chunk number 0 for toast value ...`
+  (`XX001`) while it is planned (#2759). No data was damaged, and the query worked when it ran
+  again. It happened when a vacuum removed an old version of the delete marks that the planner
+  was about to read. `1.0-alpha6` is affected.
 - A statement no longer fails with `missing chunk number 0 for toast value ...` (`XX001`)
   when another transaction rolls back (#2753). No data was damaged. It could happen to an
   `INSERT`, `UPDATE`, `DELETE` or row lock that looked at the open transaction's deletes in a

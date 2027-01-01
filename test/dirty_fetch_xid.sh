@@ -385,6 +385,36 @@ N=$((N + 1))
 check "the same when the marks are compressed in TOAST (#2753)" \
 	"$(vanish "DELETE FROM %s WHERE id = 23999 OR (id > 6000 AND hashint4(id) % 2 = 0);" "INSERT INTO %s VALUES (23999, 9);" "" "" "" stays)" "transactionid|ok|1:0"
 
+# The planner looks up the end of an index for a range that reaches past the histogram. It
+# reads every version of the marks that a vacuum could not remove yet, so also one that a
+# later DELETE replaced. b's old snapshot keeps that version, and a looks at it. Then b ends,
+# and c's queued VACUUM FULL removes its TOAST before a reads it.
+N=$((N + 1))
+psql_run "CREATE TABLE v$N (id int PRIMARY KEY, v int) USING pgcolumnar; CREATE TABLE v${N}b (LIKE v$N INCLUDING ALL) USING pgcolumnar;
+          INSERT INTO v$N SELECT g, 0 FROM generate_series(1, 24000) g; INSERT INTO v${N}b SELECT * FROM v$N; ANALYZE v$N;
+          DELETE FROM v$N WHERE id > 23990 OR (id > 10 AND hashint4(id) % 4 = 0);" >/dev/null
+send b "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 FROM v$N WHERE id = 1;"
+sess_sync b "bo$N" >/dev/null
+psql_run "DELETE FROM v$N WHERE id > 10 AND hashint4(id) % 4 = 1;" >/dev/null
+send b "DELETE FROM v${N}b WHERE id > 10 AND hashint4(id) % 2 = 0;"
+sess_sync b "bd$N" >/dev/null
+send c "\\echo <<cv$N>>"
+send c "VACUUM FULL $TOAST;"
+for i in $(seq 1 200); do
+	[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'dfx_c' AND NOT l.granted")" = 1 ] && break
+	sleep 0.05
+done
+send a "\\echo <<a$N>>"
+send a "SELECT count(*) FROM v$N WHERE id > 23980 AND id < 24100;"
+send a "\\echo <<ad$N>>"
+w="$(observe "ad$N")"
+send b "COMMIT;"
+sess_sync b "be$N" >/dev/null
+sess_sync c "ce$N" >/dev/null
+sess_sync a "ae$N" >/dev/null
+check "a SELECT whose planning looks up the end of the index succeeds when the marks of a replaced version lose their TOAST before it reads them (#2759)" \
+	"$w|$(since a "a$N")|$(since c "cv$N")" "relation|ok|ok"
+
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
 sess_close b
