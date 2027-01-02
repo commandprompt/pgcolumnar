@@ -131,10 +131,6 @@ def _paused(dsn, st, iso, sql, between, ret=GATE, pre=()):
 def _across(dsn, am):
     """The writer updates row 7 (group 1's pin and delete lock to commit), waits at a gate
     between statements, then updates row 1500 and commits; the rewrite starts while it waits.
-    A commit gives its locks back one lock partition after the other, so the rewrite can get
-    the delete lock before the writer's pin is free, and then it skips the group, as it may
-    (#2777). Another rewrite, after the writer has ended, must take every group there is by
-    then, and that counts as the 3: a pin that outlived its transaction would stop it too.
     -> (writer, rewrite, waited)."""
     t = f"pa_{am}"
     _fresh(dsn, t, am)
@@ -180,12 +176,6 @@ def _across(dsn, am):
         gate.close()
         tw.join(90)
         tr.join(90)
-        if am == "pgcolumnar" and out.get("r") in ("0", "1", "2"):
-            skipped = out["r"]
-            there = _one(dsn, "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = "
-                              f"pgcolumnar.get_storage_id('{t}')")
-            run_rewrite()
-            out["r"] = "3" if out["r"] == str(there) else f"{skipped}, then {out['r']} of {there}"
         return out.get("w", "writer did not finish"), out.get("r", "rewrite did not finish"), waited
     finally:
         gate.close()
@@ -331,6 +321,14 @@ def wgp(pgc_cluster):
 
         for am in ("heap", "pgcolumnar"):
             w, rw, waited = _across(dsn, am)
+            # A commit gives its locks back one lock partition after the other, so the recluster
+            # can get the delete lock before the writer's pin is free, and then it skips the
+            # group, as it may (#2777). Try that again on a new table. A recluster that always
+            # skips a group after a wait fails all the tries.
+            for _ in range(7):
+                if am != "pgcolumnar" or w != "ok" or not waited or rw not in ("0", "1", "2"):
+                    break
+                w, rw, waited = _across(dsn, am)
             r[("across", am)] = (w, rw, waited, f"{_rowk(dsn, f'pa_{am}', 7)}|{_rowk(dsn, f'pa_{am}', 1500)}")
         for am in ("heap", "pgcolumnar"):
             w, rw, paused = _premark(dsn, am)
