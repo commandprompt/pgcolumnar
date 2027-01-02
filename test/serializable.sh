@@ -779,6 +779,17 @@ check "a SERIALIZABLE transaction that met an index entry of an old version stil
 			"a SELECT count(*) FROM hq_$am WHERE v = 3;" "a INSERT INTO hq_$am VALUES (3001, 2);" "a COMMIT;"
 	done | paste -sd'~' | sed 's/~/  /g')" "$REFUSED"
 
+# ANALYZE reads without a snapshot, and its read took the predicate lock with that. The server
+# crashed. Heap's ANALYZE takes no such lock, so this must not either.
+analyzed() {	# analyzed TABLE -> "<its predicate locks> locks, <rows it counted> rows"
+	psql_run "CREATE TABLE $1 (id int PRIMARY KEY, v int) USING ${1#an_}; INSERT INTO $1 SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+	q "BEGIN ISOLATION LEVEL SERIALIZABLE; ANALYZE $1; SELECT 'locks', count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND relation = '$1'::regclass; COMMIT;" | awk -F'|' '$1 == "locks" { printf "%s locks, ", $2 }'
+	for i in $(seq 1 60); do [ "$(q "SELECT 1" 2>/dev/null)" = 1 ] && break; sleep 0.5; done
+	echo "$(q "SELECT reltuples FROM pg_class WHERE relname = '$1'") rows"
+}
+check "ANALYZE in a SERIALIZABLE transaction counts the rows and takes no predicate lock on the table, as on heap (#2769)" \
+	"$(analyzed an_pgcolumnar)  $(analyzed an_heap)" "0 locks, 3000 rows  0 locks, 3000 rows"
+
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so
 # both transactions commit and the invariant breaks. A 40001 above that came from

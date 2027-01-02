@@ -8180,6 +8180,7 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | `test_serializable_later_fetch_with_unchanged_marks` | the second fetch of a statement reports its own writer when the marks did not change since the first (#2724) |
 | `test_serializable_fetch_of_a_row_the_later_writer_deleted` | a fetch names the second of two writers when that one deleted its row (#2724) |
 | `test_serializable_fetches_that_change_the_row_group` | fetches that go from one row group to another and back do not read every version of the marks (#2724) |
+| `test_serializable_analyze` | ANALYZE in a SERIALIZABLE transaction counts the rows and takes no predicate lock, as on heap. It crashed the server (#2769) |
 | `test_serializable_writers_of_separate_rows_all_commit` | three transactions that each read and update a row of their own all commit, also when other writers merge the column bounds in between (#2724) |
 | `test_serializable_reports_after_a_commit_that_failed` | a commit that fails in the upkeep of the column bounds leaves the session's reports on: a write skew is refused after it (#2724) |
 | `test_serializable_read_of_a_row_with_many_old_versions` | two transactions that each read and update a row of their own both commit, also after 40 `SERIALIZABLE` updates of each row; red when such a read marks no index entry as dead (#2724) |
