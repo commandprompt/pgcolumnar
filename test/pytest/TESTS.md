@@ -5319,7 +5319,7 @@ fixture, own observations. Assertion names match the shell suite.
 | test | what it asserts |
 | --- | --- |
 | `test_index_fetch_penalty_crossover` | a 50,000-row correlated range uses the custom scan; a point lookup still uses the index; both paths agree on the aggregate; a clustered ORDER BY stays on the index |
-| `test_a_table_smaller_than_a_row_group` | #2599: in a table of 20,000 rows, a point lookup uses the index and a 2,000-row range uses the custom scan. After 400 one-row updates the lookup still uses the index. The penalty charged a fetch for a full group of 150,000 rows, and for every page of the table |
+| `test_a_table_smaller_than_a_row_group` | #2599: in a table of 20,000 rows, a point lookup uses the index and a 2,000-row range uses the custom scan. After 400 one-row updates the lookup still uses the index. The penalty charged a fetch for a full group of 150,000 rows, and for every page of the table. #2764: after 200 `INSERT`s that fail with 23505, which take group numbers and write no page, the lookup still uses the index and the range the custom scan. The source before #2764 reddens the lookup in both harnesses: the count of groups passed the count of pages, and a fetch was charged for every page |
 
 ## 48. test_parallel_scan_cost.py: a parallel custom scan must not divide I/O
 
@@ -8180,6 +8180,7 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | `test_serializable_later_fetch_with_unchanged_marks` | the second fetch of a statement reports its own writer when the marks did not change since the first (#2724) |
 | `test_serializable_fetch_of_a_row_the_later_writer_deleted` | a fetch names the second of two writers when that one deleted its row (#2724) |
 | `test_serializable_fetches_that_change_the_row_group` | fetches that go from one row group to another and back do not read every version of the marks (#2724) |
+| `test_serializable_analyze` | ANALYZE in a SERIALIZABLE transaction counts the rows and takes no predicate lock, as on heap. It crashed the server (#2769) |
 | `test_serializable_writers_of_separate_rows_all_commit` | three transactions that each read and update a row of their own all commit, also when other writers merge the column bounds in between (#2724) |
 | `test_serializable_reports_after_a_commit_that_failed` | a commit that fails in the upkeep of the column bounds leaves the session's reports on: a write skew is refused after it (#2724) |
 | `test_serializable_read_of_a_row_with_many_old_versions` | two transactions that each read and update a row of their own both commit, also after 40 `SERIALIZABLE` updates of each row; red when such a read marks no index entry as dead (#2724) |

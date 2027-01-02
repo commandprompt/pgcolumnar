@@ -759,9 +759,12 @@ PgColumnarBeginReadWithStorage(Relation rel, Snapshot snapshot,
 	/*
 	 * A serializable read locks the whole relation for SSI, as heap's sequential
 	 * scan does, and each write checks it (#2498). PredicateLockRelation is a
-	 * no-op for a non-MVCC snapshot or outside SERIALIZABLE.
+	 * no-op for a non-MVCC snapshot or outside SERIALIZABLE, but it cannot take a
+	 * missing one. ANALYZE reads without a snapshot, and heap's takes no lock
+	 * either (#2769).
 	 */
-	PredicateLockRelation(rel, snapshot);
+	if (snapshot != NULL)
+		PredicateLockRelation(rel, snapshot);
 
 	/*
 	 * Resolve each column's missing value once, for stripes that predate an

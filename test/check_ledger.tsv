@@ -6437,10 +6437,13 @@ index_fetch_needed_columns	index_fetch_needed_columns	with pgcolumnar.enable_col
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	a 2000-row range of that table uses the custom scan	15;16;17;18;19	2026-12-29	mutant C3CAPONLY: the group capped at the table's rows, the per-row fetch charge left at one tuple a column
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	a 50000-row correlated range uses the custom scan, not a fetching index	15;16;17;18;19	never	-
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	a point lookup in a table smaller than a row group uses the index	15;16;17;18;19	2026-12-29	before #2599: a fetch is charged for decoding stripe_row_limit rows whatever the table holds
+index_fetch_penalty_crossover	index_fetch_penalty_crossover	a point lookup still uses the index after 200 failed INSERTs (#2764)	15;16;17;18;19	2027-01-02	main ba04de1a, before #2764: a count of row groups above the count of pages is not used, and a fetch is charged for every page of the table
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	a point lookup still uses the index after 400 one-row updates	15;16;17;18;19	2026-12-29	mutant C3NOPAGES: a fetch charged for every page of a table that is many small groups
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	a selective point lookup still uses the index	15;16;17;18;19	never	-
+index_fetch_penalty_crossover	index_fetch_penalty_crossover	and a 2000-row range of that table still uses the custom scan	15;16;17;18;19	never	-
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	and the index-forced path really fetches by index	15;16;17;18;19	never	-
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	both paths return the same aggregate at 50000	15;16;17;18;19	never	-
+index_fetch_penalty_crossover	index_fetch_penalty_crossover	premise: 200 INSERTs of a key the table has fail with 23505 and add no row group	15;16;17;18;19	never	-
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	premise: 400 one-row updates leave 401 row groups	15;16;17;18;19	never	-
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	premise: the btree on id exists	15;16;17;18;19	never	-
 index_fetch_penalty_crossover	index_fetch_penalty_crossover	premise: the small table is one row group	15;16;17;18;19	never	-
@@ -15147,6 +15150,7 @@ scan_self_visibility	scan_self_visibility	premise: the cursor's range query plan
 scan_self_visibility	scan_self_visibility	premise: the function's range query plans the projection p	15;16;17;18;19	never	-
 scan_self_visibility	scan_self_visibility	premise: with the custom scan off, the cursor's row query plans Seq Scan on ssv_pgcolumnar	15;16;17;18;19	never	-
 scan_self_visibility	scan_self_visibility	premise: with the custom scan on, the cursor's row query plans Custom Scan (PgColumnarScan)	15;16;17;18;19	never	-
+serializable	serializable	ANALYZE in a SERIALIZABLE transaction counts the rows and takes no predicate lock on the table, as on heap (#2769)	15;16;17;18;19	2027-01-02	main b148b98e, before #2769: PgColumnarBeginReadWithStorage passes the missing snapshot of ANALYZE to PredicateLockRelation, and the backend crashes
 serializable	serializable	a DELETE against an INSERT: the first deletes a doctor the second read, the second inserts a row the first's read would have seen; SSI refuses one, as on heap	15;16;17;18;19	never	-
 serializable	serializable	a DELETE that waited for another writer of its row group, and a later read of its row: all commit, for the DELETE read nothing that the other writer changed (#2724)	15;16;17;18;19	2026-12-31	pgcolumnar_write_live reports the writers it meets (columnar_tableam.c)
 serializable	serializable	a SERIALIZABLE transaction that met an index entry of an old version still reports its later reads: SSI refuses one of two with 40001, as on heap (#2724)	15;16;17;18;19	2027-01-01	PgColumnarRowDeadToAll leaves the reports to SSI off (columnar_reader.c)

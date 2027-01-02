@@ -1265,3 +1265,31 @@ def test_serializable_fetches_that_change_the_row_group(pgc_cluster, pgc_conn, e
     expect.text(f"{rows} rows, {'few' if 0 < read < 1600 else read} chunks", "40 rows, few chunks",
                 "fetches by key that go from one row group to another and back, after 40 transactions that the "
                 "snapshot does not see marked other rows, do not read every version of the marks (#2724)")
+
+
+def test_serializable_analyze(pgc_cluster, pgc_conn, expect):
+    """ANALYZE reads without a snapshot, and its read took the predicate lock with that. The
+    server crashed. Heap's ANALYZE takes no such lock, so this must not either (#2769)."""
+    import time
+
+    schema, out = _one(pgc_conn, "SELECT current_schema()"), []
+    for am in AMS:
+        pgc_conn.execute(f"CREATE TABLE an_{am} (id int PRIMARY KEY, v int) USING {am}")
+        pgc_conn.execute(f"INSERT INTO an_{am} SELECT g, 0 FROM generate_series(1, 3000) g")
+    for am in AMS:
+        try:
+            with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+                a.execute(f'SET search_path TO "{schema}", public')
+                a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                a.execute(f"ANALYZE an_{am}")
+                locks = _one(a, "SELECT count(*) FROM pg_locks WHERE mode = 'SIReadLock' "
+                                f"AND relation = 'an_{am}'::regclass")
+                a.execute("COMMIT")
+                rows = _one(a, f"SELECT reltuples::int FROM pg_class WHERE oid = 'an_{am}'::regclass")
+            out.append(f"{locks} locks, {rows} rows")
+        except psycopg.Error as exc:
+            out.append(str(exc).splitlines()[0])
+            time.sleep(5)  # the server restarts after a crash
+    expect.text("  ".join(out), "0 locks, 3000 rows  0 locks, 3000 rows",
+                "ANALYZE in a SERIALIZABLE transaction counts the rows and takes no predicate lock on the "
+                "table, as on heap (#2769)")
