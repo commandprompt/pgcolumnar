@@ -2072,6 +2072,9 @@ true until the next version shipped.
 - Single `INSERT ... ON CONFLICT DO UPDATE` statements for the same rows no longer deadlock
   with each other, or with an `UPDATE` of those rows (#2736). Now and then one of them failed
   with `40P01`. No update was lost.
+- `ANALYZE` and `VACUUM ANALYZE` of a columnar table no longer crash the server at
+  `SERIALIZABLE` (#2769). This also happened when `default_transaction_isolation` was
+  `serializable`. `1.0-alpha6` is affected: run them at `READ COMMITTED` there.
 - `SERIALIZABLE` transactions on different columnar tables no longer fail with `40001`
   because they overlap (#2724). They shared the extension's catalog, and a read left locks
   there. Transactions that read and delete separate rows of one table no longer fail either,
