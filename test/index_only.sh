@@ -1062,6 +1062,35 @@ rl_suset2="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U rl
 check "#2268 a role without superuser cannot set pgcolumnar.delete_flush_hold_ms" "$rl_suset2" \
 	'ERROR:  42501: permission denied to set parameter "pgcolumnar.delete_flush_hold_ms"'
 
+# ---------------------------------------------------------------------------
+# Phase 12 (#2760): a DELETE in a transaction block keeps its marks in memory for the next
+# UPDATE or DELETE. Another session's VACUUM does not see them and sets the block's bit
+# again. The next statement then reads the table through an index-only scan. It must not
+# count the deleted row, so a table that a statement only reads has its marks written first.
+# ---------------------------------------------------------------------------
+echo "-- phase 12: an UPDATE reads a table with kept marks through an index-only scan after a vacuum (#2760)"
+KEPT_Q="(SELECT count(*) FROM %t WHERE id BETWEEN 2001 AND 2010)"
+kept() {	# kept AM -> "<bit of the block after the vacuum> <index-only scans in the plan> <rows counted>"
+	local t="km_$1" sub up
+	sub="${KEPT_Q//%t/$t}"; up="UPDATE ${t}r SET n = $sub"
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $1; CREATE TABLE ${t}r (n int) USING $1;
+	          INSERT INTO ${t}r VALUES (-1); INSERT INTO $t SELECT g, 0 FROM generate_series(1, 5000) g;" >/dev/null
+	psql_run "ANALYZE $t;" >/dev/null
+	pgc_vacuum_settled "$t"
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At -q <<-SQL >/dev/null 2>&1
+		SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;
+		BEGIN;
+		DELETE FROM $t WHERE id = 2006;
+		\! psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -At -q -c "VACUUM $t"
+		\! psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -At -q -c "CREATE TABLE ${t}b AS SELECT $([ "$1" = heap ] && echo "'-'::text" || echo "pgcolumnar.vm_is_visible('$t', 6)::text") AS b"
+		$up;
+		COMMIT;
+	SQL
+	echo "$(q "SELECT b FROM ${t}b") $(q "SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off; EXPLAIN (COSTS OFF) $up" | grep -c "Index Only Scan") $(q "SELECT n FROM ${t}r")"
+}
+check "an UPDATE that counts rows through an index-only scan does not count one that its own transaction deleted, after another session's VACUUM set the block all-visible, as on heap (#2760)" \
+	"$(kept pgcolumnar)  $(kept heap)" "true 1 9  - 1 9"
+
 exec 9>&-
 wait "$H_PID" 2>/dev/null || true
 

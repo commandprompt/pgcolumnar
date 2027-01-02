@@ -899,8 +899,18 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   that lock until its transaction ended. Unrelated rows share a bucket, so
   transactions that each updated several rows of their own often deadlocked (40P01).
 - A writer keeps its delete marks in memory until it writes them to the catalog.
-  It writes them at the end of each statement. It also writes them when a nested
-  statement that names the table starts, such as a trigger that reads it (#2169).
+  In a transaction block, a top-level `UPDATE` or `DELETE` leaves them in memory for
+  the next one, or for the commit (#2760). Every other statement writes them first,
+  also a `SAVEPOINT` or a `SELECT`. So does a statement that reads the table and
+  changes another one. An `UPDATE` or `DELETE` that calls a function which is not built
+  in, or whose table has a trigger, also writes them first. Triggers of foreign keys do
+  not count. So does a nested statement that names the table, such as a
+  trigger that reads it (#2169). Outside a transaction block, and inside a function,
+  they are written at the end of each statement. They are also written there when the
+  transaction has marked more rows than it may keep. That limit is
+  `pgcolumnar.row_lock_marks` divided by twice the number of server processes, about
+  240 rows with the default settings. Without it, one open transaction could fill the
+  shared table of marks and make the changes of other sessions slow.
   From then on, a second writer of the same rows waits for the first, as on a
   heap. At `READ COMMITTED` it then acts on the new version of the row. At
   `REPEATABLE READ` and `SERIALIZABLE` it gets the `serialization_failure` described
@@ -1016,13 +1026,22 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   exclusion constraint. The same is true of a deferrable constraint, and of an index that is
   still being built concurrently. So transactions that update several rows each can still deadlock on a
   table with one of these.
-- A writer holds the delete lock of each row group it deletes from until
-  commit. Two transactions can touch the same two row groups in opposite order,
-  in separate statements. They can then deadlock on those locks, and one gets
-  `deadlock_detected` (40P01). This happens even when no row is shared, because
-  the lock covers a whole row group. A heap locks rows, so it deadlocks only when
-  rows are shared. Within one statement a writer takes its row groups' locks in
-  group order, so a single statement does not close such a cycle. Retry on 40P01.
+- A writer takes the delete lock of a row group when it writes its delete marks to
+  the catalog, and holds it until commit. The lock covers the whole row group, and a
+  heap locks only rows. So two transactions can deadlock with no row in common, and
+  one gets `deadlock_detected` (40P01). Each of them must write its marks more than
+  once, for the same row groups and in opposite order.
+  A transaction block of only `UPDATE` and `DELETE` statements by key writes them
+  once, at commit, in one order of tables and row groups. So it does not close such a
+  cycle (#2760). It can still happen when another statement runs between two changes:
+  a `SELECT`, an `INSERT`, a `SAVEPOINT`, or a change through SQL `EXECUTE`. It can
+  also happen when the transaction changes more rows than it may keep in memory. The same is
+  true when an `UPDATE` or `DELETE` scans the whole table or runs in a function. It is
+  true too when it calls a function, or when its table has a trigger. To avoid it, run the changes one after the other at the end of the
+  transaction, or change the rows in the same order everywhere. Retry on 40P01.
+- An online rewrite (`compact_rewrite`, `recluster` or `merge_small_groups`) does not
+  wait for a transaction that has only deleted rows and still has the marks in
+  memory. It skips the row groups of those rows.
 - Writers no longer deadlock on the storage-row lock (#2184) or on the
   row-identity locks of rows they do not share (#2251). A writer also holds the
   table's storage-row lock, which every flush of new rows takes. Writers share

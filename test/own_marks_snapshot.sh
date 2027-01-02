@@ -341,6 +341,59 @@ check "heap control: after a transaction undoes DROP and CREATE EXTENSION, the t
 check "after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes" \
 	"$(undropped pgcolumnar)" "rows=2984 changed=1"
 
+# A top-level UPDATE or DELETE in a transaction block keeps its marks in memory (#2760). A
+# command that is not one of these writes them first, or it would work on the old rows.
+ORPHANS="SELECT count(*) FROM pgcolumnar.delete_vector d WHERE NOT EXISTS
+	(SELECT 1 FROM pgcolumnar.row_group r WHERE r.storage_id = d.storage_id AND r.group_number = d.group_number)"
+kept() {	# kept SQL -> what it returns, after a DELETE and an UPDATE in its transaction
+	q "DROP TABLE IF EXISTS omk; CREATE TABLE omk (id int PRIMARY KEY, v int) USING pgcolumnar;
+	   INSERT INTO omk SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+	q "BEGIN; DELETE FROM omk WHERE id = 3000; UPDATE omk SET v = 1 WHERE id = 2999; $1" 2>&1 | grep -E '^got |ERROR' | sed 's/^got //' | paste -sd' '
+}
+check "a CLUSTER after a DELETE and an UPDATE in its transaction keeps each row once" \
+	"$(kept "CLUSTER omk USING omk_pkey; COMMIT; SELECT 'got ' || count(*) || ' ' || sum(v) FROM omk;")" "2999 1"
+# Kept marks take places in the shared table of marks. One transaction that kept it full made
+# a DELETE of another session 250 times slower. So a transaction keeps a few. Once the marks
+# are in the catalog, it holds the delete lock of their row group.
+dlocks() { q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'oms_a' AND l.locktype = 'advisory' AND l.objsubid = 101"; }
+kept "COMMIT;" >/dev/null	# a new omk, in one row group
+send "BEGIN; DELETE FROM omk WHERE id = 1; UPDATE omk SET v = 2 WHERE id = 2;"
+sync; few="$(dlocks)"
+send "DELETE FROM omk WHERE id BETWEEN 11 AND 2510;"
+sync; many="$(dlocks)"
+send "COMMIT;"; sync
+check "a transaction keeps the delete marks of 2 rows in memory, and has written them when it has deleted 2500 more" \
+	"$few $many $(q "SELECT count(*) || ' ' || sum(v) FROM omk")" "0 1 498 3"
+# An UPDATE that calls a function, or whose table has a trigger, can run any code. So it
+# writes the marks of the statements before it, and that code finds them in the catalog.
+q "CREATE TABLE omu (id int, n text); CREATE FUNCTION omu_t() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN
+	NEW.n := (SELECT sum(deletedrows) FROM pgcolumnar.stats('omk')) || ' ' || pgcolumnar.compact_rewrite('omk', 0.0, 0); RETURN NEW; END \$\$;" >/dev/null
+calls() {	# calls SET -> what an UPDATE ... SET, after kept marks, put in omu
+	kept "UPDATE omu SET $1; COMMIT; SELECT 'got ' || n || ' ' || (SELECT count(*) FROM omk) FROM omu;"
+}
+q "INSERT INTO omu VALUES (1, '');" >/dev/null
+check "an UPDATE that calls stats and compact_rewrite after a DELETE and an UPDATE in its transaction counts their rows and rewrites their group" \
+	"$(calls "n = (SELECT sum(deletedrows) FROM pgcolumnar.stats('omk')) || ' ' || pgcolumnar.compact_rewrite('omk', 0.0, 0)")" "2 1 2999"
+q "CREATE TRIGGER omu_b BEFORE UPDATE ON omu FOR EACH ROW EXECUTE FUNCTION omu_t();" >/dev/null
+check "an UPDATE whose trigger calls them does the same" "$(calls "id = 1")" "2 1 2999"
+# The UPDATE cannot know of this trigger, so it keeps the marks, and the CLUSTER writes them.
+q "CREATE TABLE omp (p int) PARTITION BY LIST (p); CREATE TABLE omp1 PARTITION OF omp FOR VALUES IN (1); CREATE TABLE omp2 PARTITION OF omp FOR VALUES IN (2);
+	INSERT INTO omp VALUES (1); CREATE FUNCTION omp_t() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN CLUSTER omk USING omk_pkey; RETURN NEW; END \$\$;
+	CREATE TRIGGER omp_b BEFORE INSERT ON omp2 FOR EACH ROW EXECUTE FUNCTION omp_t();" >/dev/null
+check "a CLUSTER in a trigger that only the partition has to which an UPDATE moves a row keeps each row once" \
+	"$(kept "UPDATE omp SET p = 2; COMMIT; SELECT 'got ' || count(*) || ' ' || sum(v) || ' ' || (SELECT p FROM omp) FROM omk;")" "2999 1 2"
+# The statement that writes the kept marks has to see them in the catalog itself.
+STATS="SELECT 'got ' || sum(deletedrows) FROM pgcolumnar.stats('omk')"
+check "pgcolumnar.stats counts the rows that a DELETE and an UPDATE just before it in the transaction marked, in a SELECT and in an EXECUTE" \
+	"$(kept "$STATS; COMMIT;") $(kept "PREPARE oms_st AS $STATS; DELETE FROM omk WHERE id = 1; EXECUTE oms_st; COMMIT;")" "2 3"
+orphans="$(q "$ORPHANS")"
+check "a TRUNCATE after a DELETE and an UPDATE in its transaction leaves no delete mark of the old rows" \
+	"$(kept "TRUNCATE omk; COMMIT; SELECT 'got ' || (($ORPHANS) - $orphans);")" "0"
+check "in a DO block after a DELETE in its transaction, a compact_rewrite takes the group that the block deleted from" \
+	"$(kept "CREATE TEMP TABLE omn (n int); DO \$\$ BEGIN DELETE FROM omk WHERE id <= 2000;
+		INSERT INTO omn SELECT pgcolumnar.compact_rewrite('omk', 0.5, 0); END \$\$; COMMIT;
+		SELECT 'got ' || n || ' ' || (SELECT count(*) FROM omk) FROM omn;")" "1 999"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null

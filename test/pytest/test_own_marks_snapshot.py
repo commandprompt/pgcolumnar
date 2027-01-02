@@ -308,6 +308,99 @@ def _undropped(a, am):
         a.execute("ROLLBACK")
 
 
+ORPHANS = ("SELECT count(*) FROM pgcolumnar.delete_vector d WHERE NOT EXISTS (SELECT 1 FROM pgcolumnar.row_group r "
+           "WHERE r.storage_id = d.storage_id AND r.group_number = d.group_number)")
+
+
+def _kept(a, *sqls):
+    """Run sqls after a DELETE and an UPDATE in their transaction, which keep their marks in
+    memory (#2760); -> None, or the error."""
+    a.execute("DROP TABLE IF EXISTS omk")
+    a.execute("CREATE TABLE omk (id int PRIMARY KEY, v int) USING pgcolumnar")
+    a.execute("INSERT INTO omk SELECT g, 0 FROM generate_series(1, 3000) g")
+    a.execute("BEGIN")
+    try:
+        for sql in ("DELETE FROM omk WHERE id = 3000", "UPDATE omk SET v = 1 WHERE id = 2999") + sqls:
+            a.execute(sql)
+        a.execute("COMMIT")
+    except psycopg.Error as e:
+        a.execute("ROLLBACK")
+        return f"ERROR {e.sqlstate}"
+    return None
+
+
+def _kept_few(a, b):
+    """-> the delete locks that a holds after 2 rows, and after 2500 more; the rows left"""
+    _kept(a)
+    locks = ("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 101 "
+             f"AND pid = {a.info.backend_pid}")
+    a.execute("BEGIN")
+    a.execute("DELETE FROM omk WHERE id = 1")
+    a.execute("UPDATE omk SET v = 2 WHERE id = 2")
+    few = _one(b, locks)
+    a.execute("DELETE FROM omk WHERE id BETWEEN 11 AND 2510")
+    many = _one(b, locks)
+    a.execute("COMMIT")
+    return f"{few} {many} " + _one(b, "SELECT count(*) || ' ' || sum(v) FROM omk")
+
+
+def _kept_stats(a):
+    """-> what stats counts just after kept marks, in a SELECT and in an EXECUTE"""
+    stats = "SELECT sum(deletedrows) FROM pgcolumnar.stats('omk')"
+    got = []
+    for prepared in (False, True):
+        _kept(a)
+        a.execute("BEGIN")
+        if prepared:
+            a.execute(f"PREPARE oms_st AS {stats}")
+        a.execute("DELETE FROM omk WHERE id = 1")
+        a.execute("UPDATE omk SET v = 2 WHERE id = 2")
+        got.append(str(_one(a, "EXECUTE oms_st" if prepared else stats)))
+        a.execute("COMMIT")
+    return " ".join(got)
+
+
+def _kept_calls(a):
+    """-> what stats and compact_rewrite say in an UPDATE's SET list, and in its trigger"""
+    both = ("(SELECT sum(deletedrows) FROM pgcolumnar.stats('omk')) || ' ' || "
+            "pgcolumnar.compact_rewrite('omk', 0.0, 0)")
+    a.execute("CREATE TABLE omu (id int, n text)")
+    a.execute("INSERT INTO omu VALUES (1, '')")
+    a.execute("CREATE FUNCTION omu_t() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+              f"NEW.n := {both}; RETURN NEW; END $$")
+    left = "SELECT n || ' ' || (SELECT count(*) FROM omk) FROM omu"
+    in_set = _kept(a, f"UPDATE omu SET n = {both}") or _one(a, left)
+    a.execute("CREATE TRIGGER omu_b BEFORE UPDATE ON omu FOR EACH ROW EXECUTE FUNCTION omu_t()")
+    return in_set, _kept(a, "UPDATE omu SET id = 1") or _one(a, left)
+
+
+def _kept_partition(a):
+    """-> the rows left by a CLUSTER in a trigger that the UPDATE cannot know of"""
+    a.execute("CREATE TABLE omp (p int) PARTITION BY LIST (p)")
+    for p in (1, 2):
+        a.execute(f"CREATE TABLE omp{p} PARTITION OF omp FOR VALUES IN ({p})")
+    a.execute("INSERT INTO omp VALUES (1)")
+    a.execute("CREATE FUNCTION omp_t() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+              "CLUSTER omk USING omk_pkey; RETURN NEW; END $$")
+    a.execute("CREATE TRIGGER omp_b BEFORE INSERT ON omp2 FOR EACH ROW EXECUTE FUNCTION omp_t()")
+    return (_kept(a, "UPDATE omp SET p = 2")
+            or _one(a, "SELECT count(*) || ' ' || sum(v) || ' ' || (SELECT p FROM omp) FROM omk"))
+
+
+def _kept_marks(a, b):
+    r = {"few": _kept_few(a, b), "stats": _kept_stats(a), "calls": _kept_calls(a),
+         "partition": _kept_partition(a)}
+    r["cluster"] = (_kept(a, "CLUSTER omk USING omk_pkey")
+                    or _one(a, "SELECT count(*) || ' ' || sum(v) FROM omk"))
+    before = _one(a, ORPHANS)
+    r["truncate"] = _kept(a, "TRUNCATE omk") or str(_one(a, ORPHANS) - before)
+    r["do"] = (_kept(a, "CREATE TEMP TABLE omn (n int)",
+                     "DO $$ BEGIN DELETE FROM omk WHERE id <= 2000; "
+                     "INSERT INTO omn SELECT pgcolumnar.compact_rewrite('omk', 0.5, 0); END $$")
+               or _one(a, "SELECT n || ' ' || (SELECT count(*) FROM omk) FROM omn"))
+    return r
+
+
 @pytest.fixture(scope="module")
 def oms(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -354,6 +447,7 @@ def oms(pgc_cluster):
             r["rewritten"] = tuple(_one(a, f"SELECT pgcolumnar.compact_rewrite('oms', {f})")
                                    for f in (0.20, 0.12))
             a.execute("COMMIT")
+            r["kept"] = _kept_marks(a, b)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
     finally:
@@ -455,6 +549,47 @@ def test_many_own_deletes_search(oms, expect):
 def test_own_marks_compact_rewrite_count(oms, expect):
     expect.text("at 20%: {}|at 12%: {}|".format(*oms["rewritten"]), "at 20%: 0|at 12%: 1|",
                 "compact_rewrite counts the committed deletes and the transaction's own once each")
+
+
+def test_own_marks_before_a_cluster(oms, expect):
+    expect.text(oms["kept"]["cluster"], "2999 1",
+                "a CLUSTER after a DELETE and an UPDATE in its transaction keeps each row once")
+
+
+def test_own_marks_kept_are_few(oms, expect):
+    """One transaction that kept the shared table full made a DELETE of another session 250 times slower."""
+    expect.text(oms["kept"]["few"], "0 1 498 3",
+                "a transaction keeps the delete marks of 2 rows in memory, and has written them when it has deleted 2500 more")
+
+
+def test_own_marks_kept_and_stats(oms, expect):
+    """The two rows committed before are marked too, so a count of 2 more makes 4."""
+    expect.text(oms["kept"]["stats"], "4 4",
+                "pgcolumnar.stats counts the rows that a DELETE and an UPDATE just before it in the transaction marked, in a SELECT and in an EXECUTE")
+
+
+def test_own_marks_and_a_function_in_an_update(oms, expect):
+    expect.text(oms["kept"]["calls"][0], "2 1 2999",
+                "an UPDATE that calls stats and compact_rewrite after a DELETE and an UPDATE in its transaction counts their rows and rewrites their group")
+
+
+def test_own_marks_and_a_trigger_of_an_update(oms, expect):
+    expect.text(oms["kept"]["calls"][1], "2 1 2999", "an UPDATE whose trigger calls them does the same")
+
+
+def test_own_marks_and_a_trigger_of_one_partition(oms, expect):
+    expect.text(oms["kept"]["partition"], "2999 1 2",
+                "a CLUSTER in a trigger that only the partition has to which an UPDATE moves a row keeps each row once")
+
+
+def test_own_marks_before_a_truncate(oms, expect):
+    expect.text(oms["kept"]["truncate"], "0",
+                "a TRUNCATE after a DELETE and an UPDATE in its transaction leaves no delete mark of the old rows")
+
+
+def test_own_marks_and_a_rewrite_in_a_do_block(oms, expect):
+    expect.text(oms["kept"]["do"], "1 999",
+                "in a DO block after a DELETE in its transaction, a compact_rewrite takes the group that the block deleted from")
 
 
 def test_own_marks_no_crash(oms, expect):

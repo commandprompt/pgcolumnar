@@ -552,6 +552,7 @@ def _rl_open(dsn, r):
         with psycopg.connect(dsn, autocommit=True) as h:
             h.execute("BEGIN")
             h.execute("DELETE FROM vr_open WHERE id BETWEEN 300 AND 400")
+            h.execute("SAVEPOINT f")    # writes the marks, and takes the group's lock (#2760)
             r["op still"] = _rl_wait_event(dsn, "vr_open")
             t.join(30)
             r["op done"] = "no" if t.is_alive() else "yes"
@@ -1694,3 +1695,41 @@ def test_2268_delete_flush_hold_is_superuser_only(io, expect):
     expect.text(f"{io['rl suset2']}: {io.get('rl suset2 msg', '')}",
                 'ERROR:  42501: permission denied to set parameter "pgcolumnar.delete_flush_hold_ms"',
                 "#2268 a role without superuser cannot set pgcolumnar.delete_flush_hold_ms")
+
+
+def _kept(dsn, am):
+    """A DELETE keeps its mark in memory, another session's VACUUM sets the block's bit again,
+    and the next UPDATE of the transaction counts the rows through an index-only scan."""
+    t = f"kmpy_{am}"
+    up = f"UPDATE {t}r SET n = (SELECT count(*) FROM {t} WHERE id BETWEEN 2001 AND 2010)"
+    with psycopg.connect(dsn, autocommit=True) as a, psycopg.connect(dsn, autocommit=True) as b:
+        b.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        b.execute(f"CREATE TABLE {t}r (n int) USING {am}")
+        b.execute(f"INSERT INTO {t}r VALUES (-1)")
+        b.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 5000) g")
+        b.execute(f"ANALYZE {t}")
+        vacuum_settled(b, t)
+        for knob in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            a.execute(f"SET {knob} = off")
+        try:
+            a.execute("BEGIN")
+            a.execute(f"DELETE FROM {t} WHERE id = 2006")
+            b.execute(f"VACUUM {t}")
+            bit = "-" if am == "heap" else b.execute(f"SELECT pgcolumnar.vm_is_visible('{t}', 6)::text").fetchone()[0]
+            a.execute(up)
+            a.execute("COMMIT")
+            plan = [r[0] for r in a.execute(f"EXPLAIN (COSTS OFF) {up}").fetchall()]
+            n = b.execute(f"SELECT n FROM {t}r").fetchone()[0]
+        finally:
+            if not a.closed and a.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                a.execute("ROLLBACK")
+            b.execute(f"DROP TABLE {t}, {t}r")
+    return f"{bit} {sum('Index Only Scan' in p for p in plan)} {n}"
+
+
+def test_2760_kept_marks_and_index_only_scan(io, pgc_cluster, expect):
+    """A table that a statement only reads has its kept marks written first."""
+    dsn = pgc_cluster.dsn(dbname=DB)
+    expect.text(f"{_kept(dsn, 'pgcolumnar')}  {_kept(dsn, 'heap')}", "true 1 9  - 1 9",
+                "an UPDATE that counts rows through an index-only scan does not count one that its own transaction "
+                "deleted, after another session's VACUUM set the block all-visible, as on heap (#2760)")

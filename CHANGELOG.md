@@ -2065,9 +2065,12 @@ true until the next version shipped.
   with each other (`40P01`) because unrelated rows share a lock (#2760). On a table with a
   primary key, each `UPDATE` kept two such locks until its transaction ended. With eight
   sessions and five rows per transaction, 49% failed and 4 per second committed. Now none
-  fail and about 70 per second commit. They can still deadlock when they update rows of the
-  same row groups in a different order. A bulk `UPDATE` or `DELETE` also no longer makes
-  other transactions wait for rows that it did not touch.
+  fail and about 70 per second commit. They also no longer deadlock when they update rows of
+  the same row groups, or of several tables, in a different order. For that, a transaction of
+  only `UPDATE` and `DELETE` statements by key now writes its delete marks once, at commit.
+  It can still happen with another statement between them, such as a `SELECT`, or when the
+  transaction changes more than about 240 rows. A bulk `UPDATE` or `DELETE` also no longer
+  makes other transactions wait for rows that it did not touch.
 - `INSERT ... ON CONFLICT DO NOTHING` no longer loses its row when another transaction is
   updating the row with the same key and then deletes it or changes its key (#2760). It
   skipped its row at once, while the `UPDATE` was still running. It now waits for that

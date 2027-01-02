@@ -663,8 +663,8 @@ check "the same when a bitmap scan reads the row after many others (#2724)" \
 psql_run "CREATE TABLE wl (id int PRIMARY KEY, v int) USING pgcolumnar;
           INSERT INTO wl SELECT g, g FROM generate_series(1, 6000) g; DELETE FROM wl WHERE id = 3; ANALYZE wl;" >/dev/null
 check "a DELETE that waited for another writer of its row group, and a later read of its row: all commit, for the DELETE read nothing that the other writer changed (#2724)" \
-	"$(trio "a $KEY" "b $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a DELETE FROM wl WHERE id = 5500;" \
-		"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM pg_am;" "B DELETE FROM wl WHERE id = 1500;" "a COMMIT;" \
+	"$(trio "a $KEY" "b $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a DELETE FROM wl WHERE id = 5500; SAVEPOINT f;" \
+		"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM pg_am;" "B DELETE FROM wl WHERE id = 1500; SAVEPOINT f;" "a COMMIT;" \
 		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT v FROM wl WHERE id = 1500;" "b COMMIT;" "a COMMIT;")" "all commit"
 
 # b's DELETE also looks, as it writes its mark, whether another transaction deleted the

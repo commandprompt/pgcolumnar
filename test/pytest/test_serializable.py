@@ -964,8 +964,8 @@ def test_serializable_fetch_reports_the_writer_of_its_row(pgc_cluster, pgc_conn,
     pgc_conn.execute("DELETE FROM wl WHERE id = 3")
     pgc_conn.execute("ANALYZE wl")
     expect.text(_two(pgc_cluster, schema, NOT_BY_KEY, (
-                    ("a", begin), ("a", "DELETE FROM wl WHERE id = 5500"), ("b", begin), ("b", "SELECT count(*) FROM pg_am"),
-                    ("B", "DELETE FROM wl WHERE id = 1500"), ("a", "COMMIT"), ("a", begin),
+                    ("a", begin), ("a", "DELETE FROM wl WHERE id = 5500; SAVEPOINT f"), ("b", begin), ("b", "SELECT count(*) FROM pg_am"),
+                    ("B", "DELETE FROM wl WHERE id = 1500; SAVEPOINT f"), ("a", "COMMIT"), ("a", begin),
                     ("a", "SELECT v FROM wl WHERE id = 1500"), ("b", "COMMIT"), ("a", "COMMIT"))), "all commit",
                 "a DELETE that waited for another writer of its row group, and a later read of its row: all "
                 "commit, for the DELETE read nothing that the other writer changed (#2724)")

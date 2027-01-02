@@ -431,7 +431,7 @@ def _writers(r, dsn):
         mark = len(s1.errors) + len(s2.errors)
         serial_before = sum(1 for e in s2.errors if e == SERIAL)
         _send_wait(r, s3, "BEGIN; DELETE FROM tl WHERE id = 6; SELECT count(*) FROM tl", "l_del")
-        s1.send("BEGIN; UPDATE tl SET id = id + 100 WHERE id IN (2, 7)", "l_upd1")
+        s1.send("BEGIN; UPDATE tl SET id = id + 100 WHERE id IN (2, 7); SAVEPOINT f", "l_upd1")
         _wait_blocked(r, dsn, "cc_s1")
         r["L s1 waits"] = _lks(dsn, "cc_s1", 101)
         s2.send("BEGIN; UPDATE tl SET id = -2 WHERE id = 2", "l_upd2")
@@ -459,7 +459,7 @@ def _writers(r, dsn):
         r["M plan"] = "|".join(" ".join(l.strip().removeprefix("->").strip().split(" ")[:2]) for l in plan)
         mark = len(s1.errors) + len(s2.errors)
         _send_wait(r, s2, "BEGIN; DELETE FROM tm WHERE id = 10; SELECT count(*) FROM tm", "m_del")
-        s1.send(f"BEGIN; {M_SET} {M_DEL}", "m_del1")
+        s1.send(f"BEGIN; {M_SET} {M_DEL}; SAVEPOINT f", "m_del1")
         _wait_blocked(r, dsn, "cc_s1")
         r["M s1 waits"] = _lks(dsn, "cc_s1", 101)
         _send_wait(r, s2, "DELETE FROM tm WHERE id = 2520; SELECT count(*) FROM tm", "m_del2")
@@ -468,6 +468,63 @@ def _writers(r, dsn):
         _send_wait(r, s1, "COMMIT", "m_c1")
         r["M both commit"] = (f"{len(s1.errors) + len(s2.errors) - mark}/"
                               f"{_ctl(dsn, 'SELECT count(*) FROM tm WHERE id IN (10, 20, 2510, 2520)')}")
+
+        # N
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute("CREATE TABLE tn (id int PRIMARY KEY, v int) USING pgcolumnar")
+        for scan in ("indexscan", "bitmapscan"):
+            knobs = ("SET enable_seqscan = off; SET pgcolumnar.enable_custom_scan = off; SET enable_indexscan = off; "
+                     f"SET enable_bitmapscan = off; SET enable_{scan} = on")
+            mark = len(s1.errors) + len(s2.errors)
+            with psycopg.connect(dsn, autocommit=True) as c:
+                # filled again for each scan: an UPDATE of all rows would put them in one row group
+                c.execute("TRUNCATE tn")
+                c.execute("INSERT INTO tn SELECT g, 0 FROM generate_series(1,4) g")
+                c.execute("INSERT INTO tn SELECT g, 0 FROM generate_series(5,8) g")
+            groups = _ctl(dsn, "SELECT count(*) FROM pgcolumnar.row_group "
+                               "WHERE storage_id = pgcolumnar.get_storage_id('tn')")
+            for s, key in ((s1, 1), (s2, 5)):
+                _send_wait(r, s, knobs, f"n_0{scan}")
+                _send_wait(r, s, "BEGIN", f"n_b{scan}")
+                _send_wait(r, s, f"UPDATE tn SET v = 1 WHERE id = {key}", f"n_1{scan}")
+            # both are open after their second UPDATE, before either commits
+            s1.send("UPDATE tn SET v = 1 WHERE id = 6", f"n_2{scan}")
+            _wait_settled(r, dsn, s1, "cc_s1", f"n_2{scan}")
+            s2.send("UPDATE tn SET v = 1 WHERE id = 2", f"n_2{scan}")
+            _wait_settled(r, dsn, s2, "cc_s2", f"n_2{scan}")
+            s1.send("COMMIT", f"n_3{scan}")
+            s2.send("COMMIT", f"n_3{scan}")
+            _wait_label(r, s1, f"n_3{scan}")
+            _wait_label(r, s2, f"n_3{scan}")
+            r[f"N {scan}"] = f"{groups}|{len(s1.errors) + len(s2.errors) - mark}/{_ctl(dsn, 'SELECT sum(v) FROM tn')}"
+
+        # O
+        with psycopg.connect(dsn, autocommit=True) as c:
+            for t in ("to1", "to2"):
+                c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
+                c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1,4) g")
+        mark = len(s1.errors) + len(s2.errors)
+        _send_wait(r, s3, "BEGIN; DELETE FROM to1 WHERE id = 4; SAVEPOINT f", "o_del")
+        _send_wait(r, s1, "SET enable_bitmapscan = on", "o_set")
+        for sql in ("BEGIN", "UPDATE to2 SET v = 1 WHERE id = 1", "UPDATE to1 SET v = 1 WHERE id = 1"):
+            s1.send(sql, "o_step")
+        s1.send("COMMIT", "o_upd1")
+        _wait_blocked(r, dsn, "cc_s1")
+        r["O s1 waits"] = _lks(dsn, "cc_s1", 101)
+        _send_wait(r, s3, "COMMIT", "o_c3")
+        _wait_label(r, s1, "o_upd1")
+        r["O commits"] = (f"{len(s1.errors) + len(s2.errors) - mark}/"
+                          f"{_ctl(dsn, 'SELECT (SELECT sum(v) FROM to1) || chr(32) || (SELECT sum(v) FROM to2)')}")
+        _send_wait(r, s3, "BEGIN; DELETE FROM to1 WHERE id = 3; SAVEPOINT f", "o_del2")
+        # row 2, because the UPDATE above moved row 1 to another row group
+        for sql in ("BEGIN", "UPDATE to2 SET v = 2 WHERE id = 2", "UPDATE to1 SET v = 2 WHERE id = 2"):
+            s1.send(sql, "o_step2")
+        s1.send("SAVEPOINT f", "o_upd2")
+        _wait_blocked(r, dsn, "cc_s1")
+        r["O savepoint"] = _lks(dsn, "cc_s1", 101)
+        _send_wait(r, s3, "COMMIT", "o_c4")
+        _wait_label(r, s1, "o_upd2")
+        _send_wait(r, s1, "COMMIT", "o_c5")
     finally:
         s1.close()
         s2.close()
@@ -497,8 +554,9 @@ def cc(pgc_cluster):
         r = {"timeouts": {}}
 
         for key, table in (("A", "t"), ("B", "t2")):
-            _step(r, s1, f"DELETE FROM {table} WHERE id = 1", f"s1/{key.lower()}_del")
-            run = _Run(s2, f"DELETE FROM {table} WHERE id = 2")
+            # the SAVEPOINT writes the marks that the DELETE kept in memory (#2760)
+            _step(r, s1, f"DELETE FROM {table} WHERE id = 1; SAVEPOINT f", f"s1/{key.lower()}_del")
+            run = _Run(s2, f"DELETE FROM {table} WHERE id = 2; SAVEPOINT f")
             if not _poll(dsn, WAITING, 1):
                 r["timeouts"].setdefault("block", "cc_s2")
             r[f"{key} blocks"] = _ctl(dsn, BLOCKED)
@@ -509,8 +567,8 @@ def cc(pgc_cluster):
             r[f"{key} ids"] = _ids(dsn, table)
         r["A count"] = _ctl(dsn, "SELECT count(*) FROM t")
 
-        _step(r, s1, "DELETE FROM t3 WHERE id = 1", "s1/c_del")
-        run = _Run(s2, "DELETE FROM t3 WHERE id = 5")
+        _step(r, s1, "DELETE FROM t3 WHERE id = 1; SAVEPOINT f", "s1/c_del")
+        run = _Run(s2, "DELETE FROM t3 WHERE id = 5; SAVEPOINT f")
         if not _poll(dsn, "SELECT state FROM pg_stat_activity WHERE application_name='cc_s2'", "idle in transaction"):
             r["timeouts"].setdefault("idle", "cc_s2")
         r["C state"] = _ctl(dsn, "SELECT coalesce(state, '<none>') || '/' || "
@@ -767,6 +825,24 @@ def test_m_waits_holding_no_group_lock(cc, expect):
 
 def test_m_both_commit(cc, expect):
     expect.text(str(cc["M both commit"]), "0/0", "M both DELETE transactions commit, and the four rows are gone")
+
+
+def test_n_opposite_order_in_two_row_groups(cc, expect):
+    """Each statement took its row group's lock to commit, so one of the two deadlocked."""
+    expect.text(str(cc["N indexscan"]), "2|0/4",
+                "N two transactions that update rows of their own in two row groups, in opposite order and "
+                "through an index scan, both commit (#2760)")
+    expect.text(str(cc["N bitmapscan"]), "2|0/4", "N the same through a bitmap scan (#2760)")
+
+
+def test_o_commit_writes_tables_in_one_order(cc, expect):
+    """Else a transaction that changed the tables in the other order closes a cycle."""
+    expect.text(str(cc["O s1 waits"]), "ExclusiveLock(waiting)",
+                "O a commit of changes to two tables waits for the group lock of the first one holding no other, "
+                "though it changed the second one first (#2760)")
+    expect.text(str(cc["O commits"]), "0/1 1", "O and then it commits both changes (#2760)")
+    expect.text(str(cc["O savepoint"]), "ExclusiveLock(waiting)",
+                "O a SAVEPOINT writes the changes to two tables in the same order as a commit (#2760)")
 
 
 def test_every_bounded_wait_completed(cc, expect):

@@ -1228,7 +1228,9 @@ pgcolumnar_scan_begin(Relation rel, Snapshot snapshot, int nkeys,
 	 * (spec 9).
 	 */
 	PgColumnarFlushWriteStateForRelation(RelationGetRelid(rel));
-	PgColumnarFlushDeleteVectorForRelation(rel);
+	/* a bitmap scan fetches row by row, and that reads the buffered marks (#2760) */
+	if (!(flags & SO_TYPE_BITMAPSCAN))
+		PgColumnarFlushDeleteVectorForRelation(rel);
 
 	scan = (PgColumnarScanDesc) palloc0(sizeof(PgColumnarScanDescData));
 	scan->rs_base.rs_rd = rel;
@@ -6428,6 +6430,16 @@ pgcolumnar_relation_copy_for_cluster(COLUMNAR_COPY_FOR_CLUSTER_ARGS)
 				 errmsg("columnar: REPACK (CONCURRENTLY) is not supported")));
 #endif
 
+	/*
+	 * Marks still in memory name rows of the old storage, and the copy would keep
+	 * those rows. A trigger that only one partition has can get here with some (#2760).
+	 */
+	if (PgColumnarHaveDeleteVectors())
+	{
+		PgColumnarFlushDeleteVectorForRelation(OldTable);
+		CommandCounterIncrement();
+	}
+
 	PgColumnarCopyForCluster(OldTable, NewTable, OldIndex, num_tuples,
 							 tups_vacuumed);
 	*tups_recently_dead = 0;
@@ -8010,6 +8022,93 @@ pgcolumnar_prepare_bitmap_scans(PlanState *ps, void *context)
 	return planstate_tree_walker(ps, pgcolumnar_prepare_bitmap_scans, context);
 }
 
+/*
+ * Write the marks that earlier UPDATEs and DELETEs of the transaction kept, before
+ * a top-level statement that does not keep them (#2760). Its snapshot is older than
+ * that write. So it gets the new command id, or what it reads of the catalog, such
+ * as pgcolumnar.stats, would miss the marks. The snapshot is the statement's own
+ * copy, and nothing has run under it yet.
+ */
+static void
+pgcolumnar_write_kept_marks(void)
+{
+	Snapshot	snapshot;
+
+	PgColumnarFlushDeleteVectorsOfSubXact(GetCurrentSubTransactionId());
+	/* a rewrite that the statement calls writes the same catalog rows */
+	CommandCounterIncrement();
+	if (!ActiveSnapshotSet())
+		return;
+	snapshot = GetActiveSnapshot();
+	if (snapshot->snapshot_type == SNAPSHOT_MVCC && snapshot->copied)
+		snapshot->curcid = GetCurrentCommandId(false);
+}
+
+/* is this range table entry a table that the statement changes? */
+static bool
+pgcolumnar_is_result_relation(PlannedStmt *stmt, int rti)
+{
+#if PG_VERSION_NUM >= 190000
+	return bms_is_member(rti, stmt->resultRelationRelids);
+#else
+	return list_member_int(stmt->resultRelations, rti);
+#endif
+}
+
+/*
+ * Can the statement run code that is not its own? That code may read the catalog,
+ * as pgcolumnar.stats does, or rewrite a table. The planner lists each function that
+ * is not built in, and each domain, in invalItems. A foreign key's trigger is
+ * internal and only reads rows.
+ */
+static bool
+pgcolumnar_runs_other_code(PlannedStmt *stmt)
+{
+	ListCell   *lc;
+	int			rti = 0;
+
+	if (stmt->invalItems != NIL)
+		return true;
+	foreach(lc, stmt->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+		Relation	rel;
+		bool		found = false;
+
+		rti++;
+		/* the root of a partitioned target too: it has the triggers all share */
+		if (rte->rtekind != RTE_RELATION ||
+			!(pgcolumnar_is_result_relation(stmt, rti) ||
+			  rte->relkind == RELKIND_PARTITIONED_TABLE))
+			continue;
+		rel = RelationIdGetRelation(rte->relid);	/* the statement has locked it */
+		if (!RelationIsValid(rel))
+			return true;
+		for (int i = 0; rel->trigdesc != NULL && i < rel->trigdesc->numtriggers; i++)
+			found |= !rel->trigdesc->triggers[i].tgisinternal;
+		RelationClose(rel);
+		if (found)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * May delete marks wait in memory across this statement's start and end? (#2760)
+ * Not in a function or a DO block: a rewrite that it calls next would skip the
+ * row groups it has just deleted from. Nor when the statement itself can run such
+ * code. A statement with a modifying WITH query has more than one writer, and is
+ * left as it was.
+ */
+static bool
+pgcolumnar_keeps_marks(QueryDesc *queryDesc)
+{
+	return pgcolumnar_exec_depth == 0 &&
+		(queryDesc->operation == CMD_UPDATE || queryDesc->operation == CMD_DELETE) &&
+		!queryDesc->plannedstmt->hasModifyingCTE &&
+		!pgcolumnar_runs_other_code(queryDesc->plannedstmt);
+}
+
 /* -------------------------------------------------------------------------
  * executor start hook: flush delete marks before a statement reads (#2169)
  *
@@ -8024,7 +8123,8 @@ pgcolumnar_prepare_bitmap_scans(PlanState *ps, void *context)
  * ExecutorEnd flush, or a function the writer calls.
  *
  * So, before a statement starts, flush this backend's marks for every relation
- * it names, as a sequential scan's scan_begin does for its relation. From then
+ * it names, as a sequential scan's scan_begin does for its relation. The target
+ * of an UPDATE or DELETE that keeps its marks is the exception (#2760). From then
  * on a VACUUM sees them under its dirty snapshot and leaves the blocks clear,
  * and the flush's own clear removes any bit it set meanwhile. Every other read
  * asks the table AM row by row, and the AM consults the unflushed buffer, so
@@ -8039,14 +8139,32 @@ static void
 pgcolumnar_executor_start(QueryDesc *queryDesc, int eflags)
 {
 	ListCell   *lc;
+	bool		keeps;
+	int			rti = 0;
 
 	/* a top-level statement: its UPDATEs start a new memo set (#2446) */
 	if (pgcolumnar_exec_depth == 0)
 		PgColumnarUpdateMemoStatementStart();
 
-	/* an entry that is not a table has no marks, whatever its relid */
+	/*
+	 * Marks that an earlier UPDATE or DELETE kept (pgcolumnar_executor_end) stay
+	 * only for another one. Anything else starts with every mark in the catalog.
+	 */
+	keeps = pgcolumnar_keeps_marks(queryDesc);
+	if (!keeps && pgcolumnar_exec_depth == 0 && PgColumnarHaveDeleteVectors())
+		pgcolumnar_write_kept_marks();
+
+	/*
+	 * An entry that is not a table has no marks, whatever its relid. A statement
+	 * that keeps its marks reads its target row by row, never by an index-only
+	 * scan. So the flush is for the other entries, also one of the same table.
+	 */
 	foreach(lc, queryDesc->plannedstmt->rtable)
-		PgColumnarFlushDeleteVectorForRelid(((RangeTblEntry *) lfirst(lc))->relid);
+	{
+		rti++;
+		if (!(keeps && pgcolumnar_is_result_relation(queryDesc->plannedstmt, rti)))
+			PgColumnarFlushDeleteVectorForRelid(((RangeTblEntry *) lfirst(lc))->relid);
+	}
 
 	/*
 	 * A plan that may run in parallel workers (#2247, review of #2269):
@@ -8173,7 +8291,17 @@ pgcolumnar_executor_end(QueryDesc *queryDesc)
 	 * their own statement ends, back in their own subtransaction.
 	 */
 	PgColumnarFlushPendingWritesOfSubXact(GetCurrentSubTransactionId());
-	PgColumnarFlushDeleteVectorsOfSubXact(GetCurrentSubTransactionId());
+
+	/*
+	 * A flush takes the lock of each row group it writes, and keeps it to commit.
+	 * Transactions that update rows of the same groups in a different order then
+	 * deadlock (#2760). So a top-level UPDATE or DELETE in a transaction block
+	 * leaves its marks here for the next statement, or for the commit. Outside a
+	 * block the commit follows at once, so there is nothing to gain.
+	 */
+	if (!(pgcolumnar_keeps_marks(queryDesc) && IsTransactionBlock() &&
+		  PgColumnarDeleteVectorsAreFew()))
+		PgColumnarFlushDeleteVectorsOfSubXact(GetCurrentSubTransactionId());
 
 	/*
 	 * The end of a top-level statement keeps what fits under
@@ -9221,6 +9349,19 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 	}
 }
 
+/* COMMIT, ROLLBACK or PREPARE TRANSACTION, and not a savepoint command */
+static bool
+pgcolumnar_ends_transaction(Node *stmt)
+{
+	TransactionStmtKind kind;
+
+	if (!IsA(stmt, TransactionStmt))
+		return false;
+	kind = castNode(TransactionStmt, stmt)->kind;
+	return kind == TRANS_STMT_COMMIT || kind == TRANS_STMT_ROLLBACK ||
+		kind == TRANS_STMT_PREPARE;
+}
+
 /*
  * The installed ProcessUtility hook: pgcolumnar_process_utility, counted in
  * pgcolumnar_exec_depth (#1907 second review). A utility statement runs its
@@ -9234,6 +9375,16 @@ pgcolumnar_process_utility_counted(PlannedStmt *pstmt, const char *queryString,
 								   ParamListInfo params, QueryEnvironment *queryEnv,
 								   DestReceiver *dest, QueryCompletion *qc)
 {
+	/*
+	 * A utility command finds every mark that an UPDATE or DELETE kept in the
+	 * catalog (#2760). A commit and a prepare write them in the pre-commit
+	 * callback, and a rollback has no use for them.
+	 */
+	if (pgcolumnar_exec_depth == 0 && PgColumnarHaveDeleteVectors() &&
+		!IsAbortedTransactionBlockState() &&
+		!pgcolumnar_ends_transaction(pstmt->utilityStmt))
+		pgcolumnar_write_kept_marks();
+
 	pgcolumnar_exec_depth++;
 	PG_TRY();
 	{
