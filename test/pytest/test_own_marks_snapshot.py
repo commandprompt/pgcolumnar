@@ -312,11 +312,11 @@ ORPHANS = ("SELECT count(*) FROM pgcolumnar.delete_vector d WHERE NOT EXISTS (SE
            "WHERE r.storage_id = d.storage_id AND r.group_number = d.group_number)")
 
 
-def _kept(a, *sqls, am="pgcolumnar", first=()):
+def _kept(a, *sqls, am="pgcolumnar", first=(), check=""):
     """Run sqls after a DELETE and an UPDATE in their transaction, which keep their marks in
     memory (#2760); -> None, or the error."""
     a.execute("DROP TABLE IF EXISTS omk")
-    a.execute(f"CREATE TABLE omk (id int PRIMARY KEY, v int) USING {am}")
+    a.execute(f"CREATE TABLE omk (id int PRIMARY KEY, v int{check}) USING {am}")
     a.execute("INSERT INTO omk SELECT g, 0 FROM generate_series(1, 3000) g")
     a.execute("BEGIN")
     try:
@@ -443,6 +443,28 @@ def _kept_routes(a, act, am="pgcolumnar"):
     return out
 
 
+def _kept_export(a):
+    """-> for each row of an UPDATE and of a DELETE: the exported rows and the count there"""
+    a.execute("""
+CREATE FUNCTION omr_e(i int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE n bigint; m bigint; t text; BEGIN
+	IF i = 2 THEN
+		BEGIN n := pgcolumnar.export_parquet('omk', current_setting('data_directory') || '/omk.parquet');
+			m := (SELECT count(*) FROM omk); RAISE division_by_zero;
+		EXCEPTION WHEN division_by_zero THEN
+			t := set_config('oms.log', current_setting('oms.log', true) || n || '=' || m || ' ', false);
+		END;
+	END IF;
+	RETURN i;
+END $$;""")
+    out = []
+    for sql in ("UPDATE omk SET v = 2 WHERE id IN (7, 8, 9)",
+                "DELETE FROM omk WHERE id IN (7, 8, 9) AND omr_e(2) = 2"):
+        a.execute("SET oms.log = ''")       # an INSERT for the result would write the marks
+        out.append(_kept(a, sql, check=", CHECK (omr_e(v) >= 0)")
+                   or _one(a, "SELECT current_setting('oms.log')"))
+    return "/ ".join(out)
+
+
 def _kept_marks(a, b):
     r = {"few": _kept_few(a, b), "stats": _kept_stats(a), "calls": _kept_calls(a),
          "partition": _kept_partition(a)}
@@ -450,6 +472,7 @@ def _kept_marks(a, b):
     r["routes"] = {act: _kept_routes(a, act)
                    for act in ("truncate", "caught", "stats", "rewrite", "parquet", "arrow")}
     r["routes"]["heap"] = _kept_routes(a, "truncate", "heap") + _kept_routes(a, "caught", "heap")
+    r["export"] = _kept_export(a)
     # a query of an IMMUTABLE function shares the snapshot of the UPDATE around it
     a.execute("CREATE FUNCTION omr_q(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN "
               "RETURN i + (SELECT count(*) FROM omr_log WHERE n < 0); END $$")
@@ -682,6 +705,12 @@ def test_own_marks_routes_parquet(oms, expect):
 def test_own_marks_routes_arrow(oms, expect):
     expect.text(", ".join(oms["kept"]["routes"]["arrow"]), ", ".join(["2999 2999 1"] * 7),
                 "the same code exports the table with export_arrow, without the deleted rows and the old versions")
+
+
+def test_own_marks_and_an_export_for_each_row(oms, expect):
+    expect.text(oms["kept"]["export"],
+                "2999=2999 2999=2999 2999=2999 / 2999=2999 2998=2998 2997=2997 ",
+                "an export that an UPDATE or DELETE of the same table runs for each row, in a block that fails, sees what a count there sees")
 
 
 def test_own_marks_and_a_query_under_one_snapshot(oms, expect):

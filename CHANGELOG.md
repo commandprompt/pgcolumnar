@@ -2071,6 +2071,8 @@ true until the next version shipped.
   It can still happen with another statement between them, such as a `SELECT`, or when the
   transaction changes more than about 240 rows. A bulk `UPDATE` or `DELETE` also no longer
   makes other transactions wait for rows that it did not touch.
+- `pgcolumnar.export_parquet` and `pgcolumnar.export_arrow` now leave out the rows that the
+  `DELETE` or `UPDATE` which calls them has already removed (#2760). `count(*)` did so before.
 - `INSERT ... ON CONFLICT DO NOTHING` no longer loses its row when another transaction is
   updating the row with the same key and then deletes it or changes its key (#2760). It
   skipped its row at once, while the `UPDATE` was still running. It now waits for that

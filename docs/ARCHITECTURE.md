@@ -237,7 +237,7 @@ holds it to commit. So a top-level `UPDATE` or `DELETE` in a transaction block l
 a small number of marks in the buffer for the next one, or for the commit, which
 writes the tables and groups in one order (#2760). Any other statement, and every
 utility command, flushes them before it starts. So do the functions of pgColumnar that
-work on a table, and each reader for its table. This also holds inside another statement: what acts on a table writes
+work on a table. An export writes what is pending for its table, as a scan does. This also holds inside another statement: what acts on a table writes
 the marks, so no list of the places that can run code is needed.
 
 ### columnar_cid_registry.c

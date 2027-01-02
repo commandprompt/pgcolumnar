@@ -1028,6 +1028,7 @@ extern void PgColumnarFlushDeleteVectorForRelation(Relation rel);
 extern void PgColumnarFlushDeleteVectorForRelid(Oid relid);
 extern void PgColumnarFlushDeleteVectorsForRoom(void);
 extern void PgColumnarWriteKeptMarks(void);
+extern void PgColumnarFlushForRead(Relation rel);
 
 /* -------------------------------------------------------------------------
  * reader (pgcolumnar_reader.c)

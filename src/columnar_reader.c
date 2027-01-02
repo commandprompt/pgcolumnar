@@ -728,11 +728,10 @@ PgColumnarBeginReadWithStorage(Relation rel, Snapshot snapshot,
 	MemoryContext oldContext;
 
 	/*
-	 * A reader that no scan and no statement started, such as an export that PL/pgSQL
-	 * calls in an assignment, can find marks of earlier statements still in memory. It
-	 * returned the deleted rows (#2760). The metadata snapshot below sees this write.
+	 * Whoever starts a read has written this table's pending rows and marks
+	 * (PgColumnarFlushForRead). An export that did not returned deleted rows (#2760).
 	 */
-	PgColumnarFlushKeptDeleteVectors(RelationGetRelid(rel));
+	Assert(!PgColumnarHasKeptDeleteVectors(RelationGetRelid(rel)));
 
 	readContext = AllocSetContextCreate(CurrentMemoryContext,
 										"columnar read",

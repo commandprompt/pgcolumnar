@@ -346,7 +346,7 @@ check "after a transaction undoes DROP and CREATE EXTENSION, the table it change
 ORPHANS="SELECT count(*) FROM pgcolumnar.delete_vector d WHERE NOT EXISTS
 	(SELECT 1 FROM pgcolumnar.row_group r WHERE r.storage_id = d.storage_id AND r.group_number = d.group_number)"
 kept() {	# kept SQL -> what it returns, after a DELETE and an UPDATE in its transaction
-	q "DROP TABLE IF EXISTS omk; CREATE TABLE omk (id int PRIMARY KEY, v int) USING ${KEPT_AM:-pgcolumnar};
+	q "DROP TABLE IF EXISTS omk; CREATE TABLE omk (id int PRIMARY KEY, v int${KEPT_CHECK:-}) USING ${KEPT_AM:-pgcolumnar};
 	   INSERT INTO omk SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
 	q "BEGIN; ${KEPT_FIRST:-} DELETE FROM omk WHERE id = 3000; UPDATE omk SET v = 1 WHERE id = 2999; $1" 2>&1 | grep -E '^got |ERROR' | sed 's/^got //' | paste -sd' '
 }
@@ -449,6 +449,25 @@ check "the same code exports the table with export_parquet, without the deleted 
 	"$(routes parquet)" "$(seven "2999 2999 1")"
 check "the same code exports the table with export_arrow, without the deleted rows and the old versions" \
 	"$(routes arrow)" "$(seven "2999 2999 1")"
+# The export is before the count, which writes all that it needs. The result goes to a setting,
+# because an INSERT would write the marks too. An export that saw the delete marks of the
+# UPDATE and not its new versions had 2998 rows for the second row.
+q "CREATE FUNCTION omr_e(i int) RETURNS int LANGUAGE plpgsql AS \$\$ DECLARE n bigint; m bigint; t text; BEGIN
+	IF i = 2 THEN
+		BEGIN n := pgcolumnar.export_parquet('omk', current_setting('data_directory') || '/omk.parquet');
+			m := (SELECT count(*) FROM omk); RAISE division_by_zero;
+		EXCEPTION WHEN division_by_zero THEN
+			t := set_config('oms.log', current_setting('oms.log', true) || n || '=' || m || ' ', false);
+		END;
+	END IF;
+	RETURN i;
+END \$\$;" >/dev/null
+each() {	# each SQL -> the exported rows and the count, for each row that SQL changes
+	PGOPTIONS="-c oms.log=" KEPT_CHECK=", CHECK (omr_e(v) >= 0)" kept "$1; COMMIT; SELECT 'got ' || current_setting('oms.log');"
+}
+check "an export that an UPDATE or DELETE of the same table runs for each row, in a block that fails, sees what a count there sees" \
+	"$(each "UPDATE omk SET v = 2 WHERE id IN (7, 8, 9)")/ $(each "DELETE FROM omk WHERE id IN (7, 8, 9) AND omr_e(2) = 2")" \
+	"2999=2999 2999=2999 2999=2999 / 2999=2999 2998=2998 2997=2997 "
 # A query of an IMMUTABLE function shares the snapshot of the UPDATE around it. It writes the
 # marks too, but must not move that snapshot on, or the UPDATE would find its own new rows.
 q "CREATE FUNCTION omr_q(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS \$\$ BEGIN RETURN i + (SELECT count(*) FROM omr_log WHERE n < 0); END \$\$;

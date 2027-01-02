@@ -1119,10 +1119,41 @@ PgColumnarKeepDeleteVectors(void)
 	}
 }
 
+/* does an earlier statement's mark for this table wait in memory? */
+bool
+PgColumnarHasKeptDeleteVectors(Oid relid)
+{
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		if (buf->relid == relid && buf->kept &&
+			buf->flushedUnder == InvalidSubTransactionId)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * PgColumnarFlushForRead
+ *		Write what this backend holds for one table, before a read of its row groups
+ *		that no scan starts, such as an export. First the new rows and then the
+ *		marks, as a scan does: with the marks alone, the read misses a row whose old
+ *		version is marked and whose new one is still in memory (#2760).
+ */
+void
+PgColumnarFlushForRead(Relation rel)
+{
+	PgColumnarFlushWriteStateForRelation(RelationGetRelid(rel));
+	PgColumnarFlushDeleteVectorForRelation(rel);
+}
+
 /*
  * PgColumnarFlushKeptDeleteVectors
- *		Write the marks that statements before this one left in memory (#2760), of
- *		one table, or of all with InvalidOid. -> whether there were any.
+ *		Write the marks that statements before this one left in memory (#2760).
+ *		-> whether there were any.
  *
  *		The marks of a statement that still runs stay, unless they share a buffer
  *		with kept ones: a trigger for each row would write them row by row. Below
@@ -1130,7 +1161,7 @@ PgColumnarKeepDeleteVectors(void)
  *		that the block here aborts (delete_vector_flush_under).
  */
 bool
-PgColumnarFlushKeptDeleteVectors(Oid relid)
+PgColumnarFlushKeptDeleteVectors(void)
 {
 	SubTransactionId current = GetCurrentSubTransactionId();
 	ListCell   *lc;
@@ -1140,8 +1171,7 @@ PgColumnarFlushKeptDeleteVectors(Oid relid)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
 
-		any |= buf->kept && buf->flushedUnder == InvalidSubTransactionId &&
-			(!OidIsValid(relid) || buf->relid == relid);
+		any |= buf->kept && buf->flushedUnder == InvalidSubTransactionId;
 	}
 	if (!any)
 		return false;
@@ -1151,7 +1181,7 @@ PgColumnarFlushKeptDeleteVectors(Oid relid)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
 
-		if (buf->kept && (!OidIsValid(relid) || buf->relid == relid))
+		if (buf->kept)
 			delete_vector_flush_under(buf, current);
 	}
 	return true;
