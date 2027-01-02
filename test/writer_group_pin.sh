@@ -267,9 +267,13 @@ check "each rewrite beside a paused writer returned while the writer was still a
 # commit, then waits at a gate between statements. The rewrite waits for that delete
 # lock holding none of its own. The gate opens: the writer updates row 1500, in group
 # 2, which the rewrite has not pinned, and commits; the rewrite then takes every lock.
+# A commit gives its locks back one lock partition after the other. So the rewrite can
+# get the delete lock before the writer's pin is free, and then it skips the group, as it
+# may (#2777). Another rewrite, after the writer has ended, must take every group there is
+# by then, and that counts as the 3: a pin that outlived its transaction would stop it too.
 across() {	# across AM -> "WRITER|REWRITE|WAITED"
 	local am="$1" t="wa_$1" out="$PGC_WORKDIR/wga_writer.out" rout="$PGC_WORKDIR/wga_rewrite.out"
-	local gate gate_pid writer wpid rewrite rpid i rc rrc waited=0
+	local gate gate_pid writer wpid rewrite rpid i rc rrc waited=0 took
 	fresh "$t" "$am"
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
 		-c "SELECT pg_advisory_lock(2544); SET application_name = 'wga_gate'; SELECT pg_sleep(600);" >/dev/null 2>&1 &
@@ -298,6 +302,12 @@ across() {	# across AM -> "WRITER|REWRITE|WAITED"
 	wait "$writer"; rc=$?
 	wait "$rewrite" 2>/dev/null; rrc=$?
 	[ "$am" = heap ] && rrc=0
+	if [ "$am" = pgcolumnar ] && [ "$rrc" = 0 ] && grep -qx '[012]' "$rout"; then
+		i="$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$t')")"
+		took="$(q "$(rewrite_of "$am" "$t")")"
+		echo "-- the recluster skipped a group whose pin was not free yet; another one took $took of $i" >&2
+		[ "$took" = "$i" ] && echo 3 > "$rout"
+	fi
 	echo "$(sqlstate_or "$out" "$rc")|$(sqlstate_or "$rout" "$rrc")|$waited"
 }
 got="$(across heap)"
