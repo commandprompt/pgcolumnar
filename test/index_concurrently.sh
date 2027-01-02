@@ -532,6 +532,72 @@ check "heap control: validate inserting a key that a mid-statement inserter hold
 check "validate inserting a key that a mid-statement inserter holds waits for it, then fails (23505), as heap does" \
 	"$UV_pgcolumnar" "waiting|23505|uv_pgcolumnar_u:false|2|waiting|waiting|waiting|waiting|ok"
 
+# An UPDATE that keeps the key, racing validate (#2760). Such an UPDATE takes no key lock
+# in a valid index, because the row's old version is there and guards the key. It must
+# take one in an index that is ready and not yet valid. w1 commits two rows of key 9001
+# after the build's snapshot, so the index has neither. t1 updates the second, its new
+# version goes into the index, and cic_hold stops t1 before its statement ends. Validate
+# then inserts the first row: on columnar the new version is still in t1's memory, so
+# only t1's key lock says that it is there. h, an open insert of key 9500, stops validate
+# between the two rows. Each row t1 updates is in a row group of its own, because a
+# columnar scan computes the new values of a group before it writes one. Without the lock, validate passed the first row, t1 committed,
+# and the second row was dead by then: a valid unique index over two live rows of a key.
+# On heap the new version is in the old one's HOT chain, so validate stops at h and
+# finds the chain live afterwards.
+blocker() {	# blocker -> t1 or h, the session that CIC waits for, else "nobody"
+	local i got=""
+	for i in $(seq 1 300); do
+		got="$(q "SELECT substr(b.application_name, 5) FROM pg_stat_activity a
+		          JOIN pg_stat_activity b ON b.pid = ANY (pg_blocking_pids(a.pid))
+		          WHERE a.application_name = 'cic_cic' AND b.application_name IN ('cic_t1', 'cic_h')")"
+		[ -n "$got" ] && { echo "$got"; return; }
+		sleep 0.1
+	done
+	echo nobody
+}
+is_ready() {	# is_ready INDEX -> "ready" once the index takes inserts
+	local i
+	for i in $(seq 1 300); do
+		[ "$(q "SELECT count(*) FROM pg_index WHERE indexrelid = to_regclass('$1') AND indisready")" = 1 ] && { echo ready; return; }
+		sleep 0.1
+	done
+	echo "not ready"
+}
+keptkey() {	# keptkey TABLE -> whom CIC waited for|CIC outcome|validity|rows with k 9001|holds|t1
+	local t="$1" tok m1 h1 h2 h3 by
+	sess_open o; sess_open cic; sess_open w1; sess_open w2; sess_open hd; sess_open t1; sess_open h
+	sess_run o "BEGIN; INSERT INTO $t VALUES (8001, 0);"
+	sess_send cic "CREATE UNIQUE INDEX CONCURRENTLY ${t}_u ON $t (k);"
+	tok="$(sess_mark cic)"
+	h1="$(waiting vxid cic)"
+	sess_run w1 "BEGIN; INSERT INTO $t VALUES (9001, -10), (9500, -11); INSERT INTO $t VALUES (9001, -12); INSERT INTO $t VALUES (9600, -14);"
+	sess_run w2 "BEGIN; INSERT INTO $t VALUES (8002, 0);"
+	sess_run o "COMMIT;"
+	h2="$(is_ready "${t}_u")"
+	sess_run w1 "COMMIT;"
+	sess_run hd "SELECT pg_advisory_lock(2100);"
+	sess_send t1 "UPDATE $t SET v = CASE WHEN k = 9001 THEN -13 ELSE cic_hold(-15) END WHERE v = -12 OR k = 9600;"
+	m1="$(sess_mark t1)"
+	h3="$(waiting hold t1)"
+	sess_run h "BEGIN; INSERT INTO $t VALUES (9500, -50);"
+	sess_run w2 "COMMIT;"
+	by="$(blocker)"
+	sess_run hd "SELECT pg_advisory_unlock(2100);"
+	sess_wait t1 "$m1" || echo "-- the UPDATE did not finish on $t" >&2
+	sess_run h "ROLLBACK;"
+	sess_wait cic "$tok" 1200 || echo "-- CIC UNIQUE did not finish on $t" >&2
+	echo "$by|$(sess_err cic)|$(indexes_of "$t")|$(q "SELECT count(*) FROM $t WHERE k + 0 = 9001")|$h1|$h2|$h3|$(sess_err t1)"
+	sess_close o; sess_close cic; sess_close w1; sess_close w2; sess_close hd; sess_close t1; sess_close h
+}
+for am in heap pgcolumnar; do
+	fresh "kk_$am" "$am" 100
+	printf -v "KK_$am" '%s' "$(keptkey "kk_$am")"
+done
+check "heap control: CIC UNIQUE over two rows of one key, one of which an UPDATE that keeps the key replaces while validate runs, fails (23505)" \
+	"$KK_heap" "h|23505|kk_heap_u:false|2|waiting|ready|waiting|ok"
+check "CIC UNIQUE over two rows of one key, one of which an UPDATE that keeps the key replaces while validate runs, waits for the UPDATE and fails (23505), and never leaves a valid index over both" \
+	"$KK_pgcolumnar" "t1|23505|kk_pgcolumnar_u:false|2|waiting|ready|waiting|ok"
+
 # Lock order across unique indexes. The table has a valid unique index on k, and CIC
 # UNIQUE builds a second one on v while three sessions insert the same (k, v): h holds
 # its row open; s1 starts while the new index is ready but not valid, and waits; the

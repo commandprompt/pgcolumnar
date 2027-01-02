@@ -1141,7 +1141,8 @@ check "$PW_CLASS" "${pwu#*|},${pwd_#*|}" "116,116"
 #   paused: as section 15's, for row 950's group;
 #   same:   a's two statements ran in one transaction (pg_stat_activity.xact_start),
 #           and on pgcolumnar rows 1 and 950 share a group;
-#   class:  on pgcolumnar, the lock a's second statement waits for: 116 is the pin.
+#   class:  on pgcolumnar, the lock a's second statement waits for (116 is the pin), and
+#           the identity buckets it holds then: none, or b could wait for one (#2760).
 # pinwarm AM ASQL1 ASQL2 -> "<first>#<a's wait>|<a's outcome>|<ROW 950>#<paused>|<class>|<same>"
 PWWPRE="DELETE FROM %s WHERE id BETWEEN 2 AND 900; CREATE TABLE %s_ct AS SELECT ctid AS c FROM %s WHERE id = 950; CREATE INDEX %s_h ON %s (rf_hold(v));"
 pinwarm() {
@@ -1210,7 +1211,8 @@ pinwarm() {
 		for i in $(seq 1 100); do
 			cls="$(q "SELECT coalesce(string_agg(CASE WHEN l.locktype = 'advisory' THEN l.objsubid::text ELSE l.locktype END, ','), 'none')
 			          FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rf_a' AND NOT l.granted")"
-			[ "$cls" = 116 ] && break
+			[ "$cls" = 116 ] && { cls="116/$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+			                                   WHERE s.application_name = 'rf_a' AND l.objsubid = 104 AND l.granted")"; break; }
 			sleep 0.05
 		done
 	fi
@@ -1232,7 +1234,7 @@ pinwarm() {
 PWW_U="READ COMMITTED UPDATE, in a transaction whose earlier statement read the row's group, of a row whose group an open compact_rewrite has pinned but not yet retired updates the moved row once it commits"
 PWW_D="READ COMMITTED DELETE, in a transaction whose earlier statement read the row's group, of a row whose group an open compact_rewrite has pinned but not yet retired deletes the moved row once it commits"
 PWW_PREMISE="premise (warm pin window): the transaction's first statement waited for a committed DELETE of row 1 of the group and changed nothing, both statements ran in one transaction on one group, and compact_rewrite, stopped in its index entry, holds the group's pin"
-PWW_CLASS="a READ COMMITTED UPDATE and a DELETE, in a transaction whose earlier statement read the row's group, of a row whose group an open compact_rewrite has pinned wait for the group's pin"
+PWW_CLASS="a READ COMMITTED UPDATE and a DELETE, in a transaction whose earlier statement read the row's group, of a row whose group an open compact_rewrite has pinned wait for the group's pin and hold no identity bucket meanwhile"
 N=$((N + 1))
 pw="$(pinwarm heap "UPDATE %s SET v = v + 10 WHERE id = 1;" "UPDATE %s SET v = v + 10 WHERE id = 950;")"
 check "heap control: $PWW_U" "${pw%#*}" "waits|ok:UPDATE 0#waits|ok:UPDATE 1|1:10:moved"
@@ -1248,7 +1250,7 @@ check "$PWW_D" "$(cut -d'#' -f2 <<<"$pwwd")" "waits|ok:DELETE 1|0:-1:moved"
 check "$PWW_PREMISE" \
 	"$(cut -d'#' -f1 <<<"$pwwu"),$(cut -d'|' -f1,3 <<<"${pwwu##*#}")/$(cut -d'#' -f1 <<<"$pwwd"),$(cut -d'|' -f1,3 <<<"${pwwd##*#}")" \
 	"waits|ok:UPDATE 0,yes|yes/waits|ok:DELETE 0,yes|yes"
-check "$PWW_CLASS" "$(cut -d'|' -f2 <<<"${pwwu##*#}"),$(cut -d'|' -f2 <<<"${pwwd##*#}")" "116,116"
+check "$PWW_CLASS" "$(cut -d'|' -f2 <<<"${pwwu##*#}"),$(cut -d'|' -f2 <<<"${pwwd##*#}")" "116/0,116/0"
 
 # ---- 17. a writer inside its unique serialization (#2471 review B1) -------------------
 # With a unique index, an UPDATE, and a DELETE that moves a row to another partition,
@@ -1257,12 +1259,14 @@ check "$PWW_CLASS" "$(cut -d'|' -f2 <<<"${pwwu##*#}"),$(cut -d'|' -f2 <<<"${pwwd
 # pauses a writer there, holding the bucket. In serwin b pauses there; a's statement
 # then passes its precheck (b has published nothing) and waits on b's bucket. Once b
 # commits, a must follow to b's version as heap does, not raise 40001. In serrw a
-# pauses there itself while b's compact_rewrite moves the row and commits: a must
-# follow the rewrite's map. Heap's controls: a waits for b's open UPDATE; a's
+# pauses before it pins the group (the 'premark' hold) while b's compact_rewrite moves
+# the row and commits: a finds the group gone once it has the bucket, and must follow
+# the rewrite's map. Heap's controls: a waits for b's open UPDATE; a's
 # rf_pause() waits for g while b's non-key UPDATE of the same rows commits.
 #   class: on pgcolumnar, the lock a waits for while b pauses (104, the bucket);
-#   held:  a's identity buckets once its statement ends, its transaction open: the new
-#          version's only, so the dead version's bucket went back when a followed.
+#   held:  a's identity buckets once its statement ends, its transaction open: none. The
+#          dead version's went back when a followed, and the new one's once a had
+#          published its mark (#2760).
 # serwin AM KIND ASQL ROW -> "<a's wait>|<a's outcome>|<ROW>#<class>|<held>"
 serwin() {
 	local am="$1" kind="$2" asql="$3" row="$4" t w out cls="-" held="-" i extra=""
@@ -1306,7 +1310,7 @@ serwin() {
 SW_U="READ COMMITTED UPDATE waiting in its unique serialization for an UPDATE that commits updates the new version"
 SW_M="READ COMMITTED UPDATE that moves the row to another partition, waiting in its unique serialization for an UPDATE that commits, moves the new version"
 SW_PREMISE="premise (unique window): a waits for b's identity bucket (class 104) while b pauses in its unique serialization, before its publish"
-SW_HELD="a READ COMMITTED UPDATE and a partition move that followed out of their unique serialization hold one identity bucket, not the dead version's too"
+SW_HELD="a READ COMMITTED UPDATE and a partition move that followed out of their unique serialization hold no identity bucket, neither the dead version's nor the new one's (#2760)"
 MROW="SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || coalesce(min(id), -1) FROM %s WHERE id IN (1, 4001)"
 N=$((N + 1))
 sw="$(serwin heap "" "$AU" "$ROW1")"
@@ -1323,7 +1327,7 @@ check "$SW_M" "${swm%%#*}" "waits|ok:UPDATE 1|1:1:4001"
 swu="${swu#*#}"
 swm="${swm#*#}"
 check "$SW_PREMISE" "${swu%|*},${swm%|*}" "104,104"
-check "$SW_HELD" "${swu#*|},${swm#*|}" "1,1"
+check "$SW_HELD" "${swu#*|},${swm#*|}" "0,0"
 
 # serrw AM -> "a:<paused>,<b finished inside a's pause>|<a's outcome>|<RWROW>"
 serrw() {
@@ -1338,7 +1342,7 @@ serrw() {
 		send a "\\echo <<a$N>>"
 		send a "${AUP//%s/$t}"
 	else
-		send a "SET pgcolumnar.row_lock_hold_ms = 3000;"
+		send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'premark';"
 		send a "\\echo <<a$N>>"
 		send a "${AU//%s/$t}"
 	fi
@@ -1351,11 +1355,11 @@ serrw() {
 	[ "$(sess_sync a "ae$N")" = yes ] || pa="$pa,a never finished"
 	out="$(span a "a$N" "ad$N")"
 	case "$out" in ok*) ;; *) echo "note: $am arm $N: a's error: $out" >&2; out="${out%% *}" ;; esac
-	send a "RESET pgcolumnar.row_lock_hold_ms;"
+	send a "RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
 	sess_sync a "au$N" >/dev/null
 	echo "a:$pa,$inside|$out|$(q "$(sed "s/%s/$t/g" <<<"${RWROW//KEY/1}")")"
 }
-SR_U="READ COMMITTED UPDATE paused in its unique serialization while a compact_rewrite moves the row and commits updates the moved row"
+SR_U="READ COMMITTED UPDATE of a table with a primary key, paused after its check of the row and before it pins the row's group while a compact_rewrite moves the row and commits, updates the moved row"
 N=$((N + 1))
 check "heap control: $SR_U" "$(serrw heap)" "a:yes,yes|ok:UPDATE 1|1:10:moved"
 N=$((N + 1))

@@ -1261,8 +1261,8 @@ pgcolumnar.unique_lock_buckets = 512
 
 **Tuning.** `pgcolumnar.enable_row_update_lock` and
 `pgcolumnar.enable_unique_insert_lock` are on by default and should stay on for
-correctness. Raise `row_lock_buckets` or `unique_lock_buckets` for a workload with
-many concurrent single-row writes, so fewer unrelated rows share a bucket. Retry a
+correctness. Raise `unique_lock_buckets` for a workload with many concurrent inserts
+into a table with a unique index, so fewer unrelated keys share a bucket. Retry a
 `serialization_failure` (SQLSTATE 40001) in the application. See Concurrency in the
 limitations guide.
 

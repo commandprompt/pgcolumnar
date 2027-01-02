@@ -288,6 +288,50 @@ def _fulldead(dsn, t, am, op):
     return f"a:{ao} b:{bo}|{row}"
 
 
+def _fullwait(dsn, t):
+    """#2760, as the shell's fullwait: the table is full. W's UPDATE of row 1, on a table
+    with a primary key, holds the row's bucket and pauses at the 'publish' hold. D's DELETE
+    of row 1 takes no bucket, flushes its mark and stays open. W meets the flushed mark and
+    waits for D, and must hold no bucket then.
+    -> "held=<W paused>|<W's wait>, <its buckets then>|<W's outcome>|<row 1 left>" """
+    rl1._fresh(dsn, f"{t}x", "pgcolumnar")
+    rl1._fresh(dsn, f"{t}y", "pgcolumnar")
+    errs = {}
+    y = _bg(dsn, f"{t}y", [SLEEPUP.format(t=f"{t}y", lo=1, hi=16, s=30), "ROLLBACK"], errs)
+    if not _asleep(dsn, f"{t}y"):
+        y.join(60)
+        return f"writer Y never slept: {errs.get(f'{t}y', '')}"
+    w = _bg(dsn, f"{t}w", ["SET pgcolumnar.row_lock_hold_ms = 2000",
+                           "SET pgcolumnar.row_lock_count_hold = 'publish'",
+                           f"UPDATE {t}x SET v = v + 1 WHERE id = 1", "COMMIT"], errs)
+    held, wait = "no", "never waited for D"
+    for _ in range(200):
+        if rl1._read(dsn, "SELECT count(*) FROM pg_stat_activity s JOIN pg_locks l USING (pid) "
+                          f"WHERE s.application_name = 'rl_{t}w' AND s.wait_event_type = 'Extension' "
+                          "AND l.objsubid = 104 AND l.granted") == "1":
+            held = "yes"
+            break
+        time.sleep(0.05)
+    with psycopg.connect(dsn, autocommit=True) as d:
+        d.execute("SET statement_timeout = '60s'")
+        d.execute("BEGIN")
+        d.execute(f"DELETE FROM {t}x WHERE id = 1")
+        for _ in range(200):
+            got = d.execute("SELECT l.locktype || ', ' || (SELECT count(*) FROM pg_locks x WHERE x.pid = l.pid "
+                            "AND x.objsubid = 104 AND x.granted) FROM pg_locks l JOIN pg_stat_activity s USING (pid) "
+                            f"WHERE s.application_name = 'rl_{t}w' AND NOT l.granted").fetchone()
+            if got:
+                wait = got[0]
+                break
+            time.sleep(0.05)
+        d.execute("COMMIT")
+    w.join(60)
+    rl1._read(dsn, f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_{t}y'")
+    y.join(60)
+    left = rl1._read(dsn, f"SELECT count(*) FROM {t}x WHERE id = 1")
+    return f"held={held}|{wait}|{errs.get(f'{t}w', 'ok')}|{left}"
+
+
 def _fullcarry(dsn, t, am, op):
     """#2557, as the shell's fullcarry. A's FOR KEY SHARE on row 1 is carried to the row's new
     version by a committed non-key UPDATE. Y's 16 marks then fill the table, so the mark of
@@ -1226,6 +1270,7 @@ def rlc(pgc_cluster):
         for op in ("update", "delete"):
             for am in ("heap", "pgcolumnar"):
                 r[("fulldead_" + op, am)] = _fulldead(dsn, f"fd{op[0]}_{am[0]}", am, op)
+        r["fullwait"] = _fullwait(dsn, "fq")
         r["fd_usage"] = " ".join(f"{op}:{USAGE.get('fd_' + op, 'not measured')}" for op in ("update", "delete"))
         for op in ("delete", "key"):
             for am in ("heap", "pgcolumnar"):
@@ -1448,6 +1493,11 @@ def test_full_dead_delete(rlc, expect):
 def test_full_dead_usage(rlc, expect):
     expect.text(rlc["fd_usage"], "update:held=yes overflows=2 delete:held=yes overflows=2",
                 "the full table's UPDATE and DELETE each paused at the publish, and only A's flush and B's write of the new version overflowed it")
+
+
+def test_full_wait_holds_no_bucket(rlc, expect):
+    expect.text(rlc["fullwait"], "held=yes|transactionid, 0|ok|0",
+                "with the table full, an UPDATE that holds its row's bucket while an open DELETE of the row flushes its mark gives the bucket back before it waits for that transaction (#2760)")
 
 
 def test_full_carry_delete_heap_control(rlc, expect):

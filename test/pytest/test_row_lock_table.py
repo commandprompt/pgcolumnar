@@ -3,26 +3,25 @@ table with row-identity locks (#2371): the pytest twin of `test/row_lock_table.s
 with the same check names.
 
 Each flush took one row-identity bucket (advisory class 104) per flushed row and held
-it to commit, up to pgcolumnar.row_lock_buckets (1024) per storage, so a statement over
-P partitions held up to 1024 x P of them: with default settings 14 partitions ran the
-server out of shared memory, and a heap table with the same rows held none. A
-transaction now takes at most row_lock_buckets buckets in all, and past that one
-storage lock (class 112) in each storage it writes, which a concurrent UPDATE of that
-storage with a unique index waits on as it would have waited on the row's bucket.
+it to commit, up to pgcolumnar.row_lock_buckets (1024) per storage: with default
+settings 14 partitions ran the server out of shared memory. #2371 bounded that, with
+one lock per storage past the bound (class 112). Since #2760 a transaction holds
+neither: unrelated rows share a bucket, so transactions that held some and then waited
+deadlocked. A writer of a table with a unique index takes the row's bucket between its
+check of the row and its mark of it, and the mark is what a second writer waits for.
 
-A PRIVATE CLUSTER at max_locks_per_transaction = 24, so ten partitions of 3000 rows
-fill its lock table (3265 locks on PG 19, 6241 on PG 18). Not lower: a PK UPDATE over
-ten partitions also takes 128 unique-key buckets per partition, the documented insert
-multiplier, which PG 19's table cannot hold at 10. The table's capacity is measured
-(advisory locks one idle session can take), not assumed.
+A PRIVATE CLUSTER at max_locks_per_transaction = 24, so one lock a row over ten
+partitions of 3000 rows is far more than its lock table holds (3265 locks on PG 19,
+6241 on PG 18). The capacity is measured (advisory locks one idle session can take),
+not assumed.
 
-The second half covers a second UPDATE of a row that a transaction past the bound
-wrote, on a table with a primary key. Since #2425 it first waits for that transaction,
-as heap does, and at READ COMMITTED then updates the new version, never a 23505 for a
-duplicate the user never wrote; before, it waited on the storage lock (112) or the
-row's bucket (104) and failed with 40001. I7 and I8 still read the storage lock. Each
-arm reads, from pg_locks, the class of the lock the second session waited on. The
-fixture runs once, in the shell's order; each test asserts one reading.
+The second half covers a second UPDATE of a row that a transaction wrote after it had
+updated more than row_lock_buckets rows ("past the bound"). Since #2425 the second
+writer waits for that transaction, as heap does, and at READ COMMITTED then updates
+the new version, never a 23505. Each arm reads, from pg_locks, what the second session
+waited on. I7 reads the bucket in the moment it is held; I8 and I9 update unrelated
+rows, and there nobody may wait (#2760). The fixture runs once, in the shell's order;
+each test asserts one reading.
 """
 import pathlib
 import shutil
@@ -143,8 +142,8 @@ def _join(t, out):
 
 
 def _arm_i6(a, b, admin, dsn):
-    """I6: the probe's own storage lock covers a row between the probe and the flush.
-    a, past the bound, has probed and updated 27006 and is parked in rlt_wait() on
+    """I6: the published mark covers a row between its update and the flush. a, past
+    the bound, has updated 27006 and is parked in rlt_wait() on
     27007, on an advisory lock a third session holds, before its statement flushes."""
     admin.execute("CREATE FUNCTION rlt_wait() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ "
                   "BEGIN PERFORM pg_advisory_lock(424242); RETURN -1; END$$")
@@ -168,53 +167,91 @@ def _arm_i6(a, b, admin, dsn):
 
 
 def _arm_i7(a, b, admin):
-    """I7: the order of the probe's first two steps. row_lock_hold_ms pauses b's probe
-    of 27008 between them; a, past the bound, updates the row in the pause."""
-    a.execute("BEGIN")
-    a.execute("SET LOCAL deadlock_timeout = '10min'")
-    a.execute(PAST)
+    """I7: the moment between the check and the mark. row_lock_hold_ms pauses b there,
+    holding the bucket of 27008 with nothing published, so a waits on the bucket. b then
+    marks the row, gives the bucket back and commits, and a goes on to b's version."""
     bout, aout = [], []
     tb = _bg(b, ["SET pgcolumnar.row_lock_hold_ms = 5000", "UPDATE pk SET v = -2 WHERE id = 27008"], bout)
     h = _held(admin, b.info.backend_pid)
-    ta = _bg(a, ["UPDATE pk SET v = -1 WHERE id = 27008"], aout)
+    ta = _bg(a, ["UPDATE pk SET v = v - 1 WHERE id = 27008"], aout)
     wa = _waited(admin, a.info.backend_pid)
-    wb = _waited(admin, b.info.backend_pid)
     ra = _join(ta, aout)
-    try:
-        a.execute("COMMIT")
-    except psycopg.Error as e:
-        ra = ra if ra != "ok" else e.sqlstate
     rb = _join(tb, bout)
     _first_error(b, ["RESET pgcolumnar.row_lock_hold_ms"])
     v = admin.execute("SELECT v FROM pk WHERE id = 27008").fetchone()[0]
-    return f"{h}|a:{wa}|b:{wb}|{ra}|{rb}|{v}"
+    return f"{h}|{wa}|{ra}|{rb}|{v}"
+
+
+def _take_turns(a, b, steps):
+    """Run (session, statement) steps in order, each session in one transaction with a
+    5 s lock_timeout, and commit both. -> "<a's outcome>|<b's outcome>"."""
+    got = {a: "ok", b: "ok"}
+    for c in (a, b):
+        c.execute("BEGIN")
+        c.execute("SET LOCAL lock_timeout = '5s'")
+    for c, stmt in [*steps, (a, "COMMIT"), (b, "COMMIT")]:
+        r = _first_error(c, [stmt])
+        if got[c] == "ok":
+            got[c] = r
+    return f"{got[a]}|{got[b]}"
 
 
 def _arm_i8(a, b, admin):
-    """I8: the price of the storage lock, pinned. b updates 27008 and stays open; a,
-    past the bound, updates 27007 in the same partition, taking its storage lock. a
-    does not wait for b: the unique check's dirty fetch reports only 27007's own
-    writers (#2390); before, a waited and b's next UPDATE closed a deadlock (#2376).
-    b's UPDATE of 27012, a row a never touched, waits on a's storage lock until a
-    commits."""
-    b.execute("BEGIN")
-    b.execute("UPDATE pk SET v = -3 WHERE id = 27008")
+    """I8: b updates 27008, a goes past the bound and updates 27007, and b updates
+    27012, which a never touched. Past the bound a held a lock on the whole storage,
+    and b waited on it until a ended (#2376)."""
+    r = _take_turns(a, b, [(b, "UPDATE pk SET v = -3 WHERE id = 27008"), (a, PAST),
+                           (a, "UPDATE pk SET v = -4 WHERE id = 27007"),
+                           (b, "UPDATE pk SET v = -5 WHERE id = 27012")])
+    v = admin.execute("SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM pk "
+                      "WHERE id IN (27007, 27008, 27012)").fetchone()[0]
+    return f"{r}|{v}"
+
+
+def _arm_i9(a, b, admin):
+    """I9: the same inside the bound, in a table of two row groups, one for each
+    transaction (two writers of one group still wait for the group's lock). 300 rows of
+    each share buckets with the other's for certain, of 1024 for the rows and of 128 for
+    the keys; held to commit, they made b wait at once, and a's second UPDATE could then
+    wait for b: a deadlock between unrelated rows."""
+    admin.execute("CREATE TABLE two (id int PRIMARY KEY, v int) USING pgcolumnar")
+    admin.execute("INSERT INTO two SELECT g, 0 FROM generate_series(1, 1000) g")
+    admin.execute("INSERT INTO two SELECT g, 0 FROM generate_series(1001, 2000) g")
+    r = _take_turns(a, b, [(a, "UPDATE two SET v = -6 WHERE id BETWEEN 1 AND 300"),
+                           (b, "UPDATE two SET v = -7 WHERE id BETWEEN 1001 AND 1300"),
+                           (a, "UPDATE two SET v = -6 WHERE id BETWEEN 301 AND 600"),
+                           (b, "UPDATE two SET v = -7 WHERE id BETWEEN 1301 AND 1600")])
+    v = admin.execute("SELECT count(*) FILTER (WHERE v = -6) || ':' || count(*) FILTER (WHERE v = -7) "
+                      "FROM two").fetchone()[0]
+    return f"{r}|{v}"
+
+
+def _arm_i10(a, b, admin):
+    """I10: a pauses while it holds 27009's bucket, and b, which has checked the row too,
+    waits on it. a then marks the row, gives the bucket back and stays open; b gets the
+    bucket, finds a's mark and waits for a. Had b kept the bucket in that wait, a could
+    not have updated another row that shares it: a deadlock."""
+    a.execute("BEGIN")
+    a.execute("SET LOCAL pgcolumnar.row_lock_hold_ms = 3000")
     aout, bout = [], []
-    ta = _bg(a, ["BEGIN", "SET LOCAL deadlock_timeout = '10min'", PAST,
-                 "UPDATE pk SET v = -4 WHERE id = 27007"], aout)
-    wa = _waited(admin, a.info.backend_pid)
+    ta = _bg(a, ["UPDATE pk SET v = -8 WHERE id = 27009"], aout)
+    h = _held(admin, a.info.backend_pid)
+    tb = _bg(b, ["UPDATE pk SET v = v - 1 WHERE id = 27009"], bout)
+    w = _waited(admin, b.info.backend_pid)
     ra = _join(ta, aout)
-    tb = _bg(b, ["UPDATE pk SET v = -5 WHERE id = 27012"], bout)
-    wb = _waited(admin, b.info.backend_pid)
-    try:
-        a.execute("COMMIT")
-    except psycopg.Error as e:
-        ra = ra if ra != "ok" else e.sqlstate
+    then = "never waited for a"
+    for _ in range(200):
+        row = admin.execute("SELECT (SELECT count(*) FROM pg_locks x WHERE x.pid = l.pid AND x.objsubid = 104 "
+                            "AND x.granted) FROM pg_locks l WHERE l.pid = %s AND NOT l.granted "
+                            "AND l.locktype = 'transactionid'", (b.info.backend_pid,)).fetchone()
+        if row:
+            then = f"then transactionid, holding {row[0]}"
+            break
+        time.sleep(0.1)
+    a.execute("COMMIT")
     rb = _join(tb, bout)
-    b.execute("ROLLBACK")
-    v = admin.execute("SELECT string_agg(id || ':' || CASE WHEN v < 0 THEN v::text ELSE 'unchanged' END, ',' "
-                      "ORDER BY id) FROM pk WHERE id IN (27007, 27008, 27012)").fetchone()[0]
-    return f"a:{wa}|b:{wb}|{ra}|{rb}|{v}"
+    v = admin.execute("SELECT v FROM pk WHERE id = 27009").fetchone()[0]
+    return f"{h}|{w}|{then}|{ra}|{rb}|{v}"
 
 
 @pytest.fixture(scope="module")
@@ -251,11 +288,10 @@ def rlt(pgc_cluster):
             c.execute(CAP_SQL)
             caps = [int(n.split()[1]) for n in notes if n.startswith("cap ")]
             cap = caps[0] if caps else None
-            one = _run(dsn, ["BEGIN", f"DELETE FROM p WHERE id < {ROWS}", HELD, "ROLLBACK"]).split("|")[0]
-            if cap is None or not one.isdigit():
-                r["room"] = f"unmeasured: cap=[{cap}] one=[{one}]"
-            elif int(one) * PARTS <= cap:
-                r["room"] = f"fits: {one} x {PARTS} <= {cap}"
+            if cap is None:
+                r["room"] = f"unmeasured: cap=[{cap}]"
+            elif TOTAL <= cap:
+                r["room"] = f"fits: {ROWS} x {PARTS} <= {cap}"
             elif cap <= 1536:
                 r["room"] = f"no room: cap {cap}"
             else:
@@ -275,8 +311,6 @@ def rlt(pgc_cluster):
                                         "SELECT count(*) FROM u", "ROLLBACK"])
             r["held delete"] = _run(dsn, ["BEGIN", "DELETE FROM p", HELD, "ROLLBACK"])
             r["held pk update"] = _run(dsn, ["BEGIN", "UPDATE pk SET v = v + 1", HELD, "ROLLBACK"])
-            r["next xact"] = _run(dsn, ["BEGIN", "DELETE FROM p", "ROLLBACK", "BEGIN",
-                                        f"DELETE FROM p WHERE id < {2 * ROWS}", HELD, "ROLLBACK"])
             _run(dsn, ["UPDATE p SET v = v + 1", "UPDATE pk SET v = v + 1"])
             r["committed"] = c.execute(
                 "SELECT (SELECT count(*) || ':' || sum(v - id) FROM p) || '|' || "
@@ -293,7 +327,7 @@ def rlt(pgc_cluster):
                                                   f"pg_advisory_xact_lock(i); END LOOP; END $$", "SELECT 'ok'"])
                 a.execute("ROLLBACK")
 
-                # the storage lock does the bucket's job
+                # a second writer of the row
                 r["i1"] = _contest(a, b, c, ["BEGIN", PAST, "UPDATE pk SET v = -1 WHERE id = 27001"],
                                    ["UPDATE pk SET v = -2 WHERE id = 27001"])
                 r["i2"] = _contest(a, b, c, ["BEGIN", PAST, "DELETE FROM pk WHERE id = 27002",
@@ -311,6 +345,8 @@ def rlt(pgc_cluster):
                 r["i6"] = _arm_i6(a, b, c, dsn)
                 r["i7"] = _arm_i7(a, b, c)
                 r["i8"] = _arm_i8(a, b, c)
+                r["i9"] = _arm_i9(a, b, c)
+                r["i10"] = _arm_i10(a, b, c)
             finally:
                 a.close()
                 b.close()
@@ -336,8 +372,8 @@ def test_settings(rlt, expect):
 
 def test_room(rlt, expect):
     expect.text(rlt["room"], "exceeds, with room",
-                "premise: ten partitions of one DELETE's row buckets exceed the lock table, which has room for "
-                "row_lock_buckets plus 512")
+                "premise: one lock a row over ten partitions exceeds the lock table, which has "
+                "room for more than 1536 locks")
 
 
 def test_heap_delete(rlt, expect):
@@ -365,19 +401,15 @@ def test_columnar_pk_update(rlt, expect):
     expect.text(rlt["pk update"], str(TOTAL), "an UPDATE over ten columnar partitions with a primary key succeeds")
 
 
-def test_bound_delete(rlt, expect):
-    expect.text(rlt["held delete"], "1024|9",
-                "the bulk DELETE holds row_lock_buckets row buckets and one storage lock in each of the nine "
-                "partitions past them")
+def test_bulk_delete_holds_nothing(rlt, expect):
+    expect.text(rlt["held delete"], "0|0",
+                "the bulk DELETE over ten partitions holds no row bucket and no storage lock")
 
 
-def test_bound_pk_update(rlt, expect):
-    expect.text(rlt["held pk update"], "1024|9",
-                "the bulk UPDATE with a primary key, which takes its buckets row by row, holds the same")
-
-
-def test_bound_next_transaction(rlt, expect):
-    expect.text(rlt["next xact"], "1024|1", "the next transaction in the same session gets the whole bound again")
+def test_bulk_pk_update_holds_nothing(rlt, expect):
+    expect.text(rlt["held pk update"], "0|0",
+                "the bulk UPDATE with a primary key, which takes a bucket for each row it checks,"
+                " gives each one back")
 
 
 def test_committed(rlt, expect):
@@ -395,53 +427,64 @@ def test_room_while_open(rlt, expect):
                 "of the lock table")
 
 
-def test_storage_lock_update(rlt, expect):
+def test_past_bound_update(rlt, expect):
     expect.text(rlt["i1"], "waited:transactionid|ok|ok",
                 "an UPDATE of a row that a transaction past the bound updated waits for that transaction, then "
                 "updates the new version")
 
 
-def test_storage_lock_delete(rlt, expect):
+def test_past_bound_delete(rlt, expect):
     expect.text(rlt["i2"], "waited:transactionid|ok|ok",
                 "an UPDATE of a row that a transaction past the bound deleted and re-inserted waits for that "
                 "transaction, then updates nothing and never fails with 23505")
 
 
-def test_bucket_past_bound(rlt, expect):
+def test_past_bound_second_writer(rlt, expect):
     expect.text(rlt["i3"], "waited:transactionid|ok|ok",
                 "a transaction past the bound waits for another transaction that updated the row, then updates "
                 "the new version")
 
 
-def test_storage_lock_savepoint(rlt, expect):
+def test_past_bound_savepoint(rlt, expect):
     expect.text(rlt["i4"], "waited:transactionid|ok|ok",
                 "after a rolled-back savepoint, an UPDATE of a row updated past the bound waits for that "
                 "transaction, then updates the new version")
 
 
-def test_storage_lock_prepared(rlt, expect):
+def test_past_bound_prepared(rlt, expect):
     expect.text(rlt["i5"], "waited:transactionid|ok|ok",
                 "an UPDATE of a row a prepared transaction past the bound updated waits until COMMIT PREPARED, "
                 "then updates the new version")
 
 
-def test_storage_lock_mid_statement(rlt, expect):
+def test_past_bound_mid_statement(rlt, expect):
     expect.text(rlt["i6"], "parked|waited:transactionid|ok|ok|-2",
                 "an UPDATE of a row that a transaction past the bound updated, while that statement is still "
                 "running, waits for that transaction, then updates the new version")
 
 
-def test_probe_step_order(rlt, expect):
-    expect.text(rlt["i7"], "held|a:waited:104|b:waited:112|ok|40P01|-1",
-                "a probe takes the row's bucket before the storage lock: a transaction past the bound that updates "
-                "the row between them waits on the bucket, and the probe then deadlocks with it and fails with 40P01")
+def test_bucket_between_check_and_mark(rlt, expect):
+    expect.text(rlt["i7"], "held|waited:104|ok|ok|-3",
+                "a writer that has checked a row and not yet marked it holds the row's bucket: a "
+                "second UPDATE of the row waits on the bucket, then updates the new version")
 
 
-def test_storage_lock_deadlock_pinned(rlt, expect):
-    expect.text(rlt["i8"], "a:waited:nothing|b:waited:112|ok|ok|27007:-4,27008:-1,27012:unchanged",
-                "pinned: a transaction past the bound does not wait at the unique index for another open writer of "
-                "the partition (#2390), so that writer's next UPDATE there, even of a row it never touched, waits on "
-                "its storage lock until it commits, and neither fails")
+def test_unrelated_rows_past_the_bound(rlt, expect):
+    expect.text(rlt["i8"], "ok|ok|27007:-4,27008:-3,27012:-5",
+                "an UPDATE does not wait for an open transaction that updated thousands of other "
+                "rows of the table, and neither fails (#2760)")
+
+
+def test_unrelated_rows_inside_the_bound(rlt, expect):
+    expect.text(rlt["i9"], "ok|ok|600:600",
+                "two open transactions that each update hundreds of rows of their own, twice, in separate row "
+                "groups of one table, do not wait for each other (#2760)")
+
+
+def test_no_bucket_while_waiting(rlt, expect):
+    expect.text(rlt["i10"], "held|waited:104|then transactionid, holding 0|ok|ok|-9",
+                "a second writer that lost the race to mark a row waits for the first one's transaction and holds no "
+                "row bucket meanwhile, then updates the new version (#2760)")
 
 
 def test_versions(rlt, expect):
