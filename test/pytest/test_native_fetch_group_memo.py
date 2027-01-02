@@ -486,5 +486,36 @@ def test_fgm_record_cache_answers_beside_an_overflowed_snapshot(fm, expect):
                 "a DELETE of 500 rows beside it looks for lock records, and at most 20 times")
 
 
+def test_fgm_two_cursors_each_read_their_own_snapshot(pgc_cluster, fm, expect):
+    """Two cursors of one transaction have the same command id and different snapshots, and
+    take turns. Another session adds a row group between them. The list that the first
+    cursor read lacks that group, so the second one must not use it, nor the first one the
+    second's list."""
+    dsn = pgc_cluster.dsn(DB)
+    query = ("SELECT g, x.v FROM generate_series(1, 21) g, LATERAL (SELECT v FROM tc WHERE tc.id = "
+             "CASE g WHEN 21 THEN 90001 ELSE g * 1000 - 500 END OFFSET 0) x")
+    try:
+        with psycopg.connect(dsn, autocommit=True) as a, psycopg.connect(dsn, autocommit=True) as b:
+            b.execute("SET pgcolumnar.stripe_row_limit = 1000")
+            b.execute("CREATE TABLE tc (id int, v int) USING pgcolumnar")
+            b.execute("INSERT INTO tc SELECT g, 1 FROM generate_series(1, 20000) g")
+            b.execute("CREATE INDEX tc_id ON tc (id)")
+            for setting in FORCE:
+                a.execute(setting)
+            a.execute("BEGIN")
+            a.execute(f"DECLARE older CURSOR FOR {query}")
+            a.execute("MOVE 15 IN older")
+            b.execute("INSERT INTO tc VALUES (90001, 2)")
+            a.execute(f"DECLARE newer CURSOR FOR {query}")
+            a.execute("MOVE 19 IN newer")
+            rows = a.execute("FETCH ALL FROM newer").fetchall() + a.execute("FETCH ALL FROM older").fetchall()
+            got = " ".join(f"{g}|{v}" for g, v in rows)
+    except psycopg.Error as exc:
+        got = _failed(exc)
+    expect.text(got, "20|1 21|2 16|1 17|1 18|1 19|1 20|1",
+                "two cursors of one transaction that take turns each read the row groups of their own snapshot, "
+                "and only the newer one finds a row added in between")
+
+
 def test_fgm_backend_alive(fm, expect):
     expect.text(fm["alive"], "1", "backend alive")
