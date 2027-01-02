@@ -2382,9 +2382,18 @@ pgcolumnar_index_fetch_penalty(RelOptInfo *rel, Oid relid, double rows, double r
 	 * 800 of them on a table of one group, each fetch was charged all 847 pages.
 	 * The count can be too high, because a rolled-back or rewritten group stays in
 	 * it. A count that leaves no page is wrong, and is not used.
+	 *
+	 * That happens to a healthy table too (#2764). A failed INSERT takes a number
+	 * and writes no page, and a group that another session wrote after rel->pages
+	 * was read is only in the count. All the pages must not stand for one group
+	 * then: the fetch would cost more than a full scan. So take the size that the
+	 * group's rows have in the columns read, not compressed.
 	 */
 	groups_written = (double) PgColumnarGroupsWritten(relid);
-	if (groups_written > 1 && groups_written <= (double) rel->pages)
+	if (groups_written > (double) rel->pages)
+		pages_per_stripe = Min(pages_per_stripe,
+							   ceil(groupRows * decodedWidth / BLCKSZ));
+	else if (groups_written > 1)
 		pages_per_stripe = Min(pages_per_stripe,
 							   (double) rel->pages - (groups_written - 1));
 	if (pages_per_stripe < 1)

@@ -191,4 +191,20 @@ check "premise: 400 one-row updates leave 401 row groups" \
 check "a point lookup still uses the index after 400 one-row updates" \
 	"$(top_node "$(plan_of "EXPLAIN (COSTS OFF) SELECT sum(a) FROM ifc_s WHERE id = 7")")" "Index Scan"
 
+# AND AFTER FAILED INSERTS (#2764). An INSERT that fails takes a row group number and
+# writes no page, so the count of numbers can pass the count of pages. The count of
+# pages then stood for the size of one group, and the lookup went back to the scan. A
+# writer in another session does the same for a moment: the planner reads the pages
+# before the count.
+psql_run "CREATE UNIQUE INDEX ifc_s_u ON ifc_s(id);"
+for i in $(seq 1 200); do echo "INSERT INTO ifc_s VALUES ($i, 0, 0, 'x');"; done > "$PGC_WORKDIR/dup.sql"
+DUPS="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Xq -v VERBOSITY=sqlstate -f "$PGC_WORKDIR/dup.sql" 2>&1 | grep -c 'ERROR: *23505')"
+psql_run "ANALYZE ifc_s;"
+check "premise: 200 INSERTs of a key the table has fail with 23505 and add no row group" \
+	"$DUPS|$(q1 "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('ifc_s'::regclass)")" "200|401"
+check "a point lookup still uses the index after 200 failed INSERTs (#2764)" \
+	"$(top_node "$(plan_of "EXPLAIN (COSTS OFF) SELECT sum(a) FROM ifc_s WHERE id = 7")")" "Index Scan"
+check "and a 2000-row range of that table still uses the custom scan" \
+	"$(top_node "$(plan_of "EXPLAIN (COSTS OFF) SELECT sum(a) FROM ifc_s WHERE id <= 2000")")" "Custom Scan"
+
 pgc_summary

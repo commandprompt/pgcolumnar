@@ -10,6 +10,8 @@ fixture, own observations. Assertion names match the shell suite so the two
 can be compared by name, not by importing each other.
 """
 
+import psycopg
+
 
 def _scan_node(plan):
     """First scan node in the tree, matching the shell suite's grep."""
@@ -193,3 +195,23 @@ def test_a_table_smaller_than_a_row_group(pgc_conn, expect):
         expect.num(cur.fetchone()[0], 401, "premise: 400 one-row updates leave 401 row groups")
     expect.text(_scan_node(_plan(pgc_conn, "SELECT sum(a) FROM ifc_s WHERE id = 7")), "Index Scan",
                 "a point lookup still uses the index after 400 one-row updates")
+
+    # #2764: an INSERT that fails takes a row group number and writes no page. The count of
+    # numbers then passes the count of pages, which stood for the size of one group.
+    dups = 0
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE UNIQUE INDEX ifc_s_u ON ifc_s(id)")
+        for i in range(1, 201):
+            try:
+                cur.execute(f"INSERT INTO ifc_s VALUES ({i}, 0, 0, 'x')")
+            except psycopg.errors.UniqueViolation:
+                dups += 1
+        cur.execute("ANALYZE ifc_s")
+        cur.execute("SELECT count(*) FROM pgcolumnar.row_group "
+                    "WHERE storage_id = pgcolumnar.get_storage_id('ifc_s'::regclass)")
+        expect.text(f"{dups}|{cur.fetchone()[0]}", "200|401",
+                    "premise: 200 INSERTs of a key the table has fail with 23505 and add no row group")
+    expect.text(_scan_node(_plan(pgc_conn, "SELECT sum(a) FROM ifc_s WHERE id = 7")), "Index Scan",
+                "a point lookup still uses the index after 200 failed INSERTs (#2764)")
+    expect.text(_scan_node(_plan(pgc_conn, "SELECT sum(a) FROM ifc_s WHERE id <= 2000")), "Custom Scan",
+                "and a 2000-row range of that table still uses the custom scan")
