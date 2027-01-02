@@ -809,3 +809,53 @@ def test_a_delete_under_a_savepoint_can_roll_back_alone(race, expect):
     expect.text(f"{waits}|{_refused(err, '23505', 's_sp_u')}|{left}", "1|yes|1",
                 "28 an INSERT waits for a transaction that deleted its own row under a savepoint, and is refused when "
                 "only the delete rolls back")
+
+
+def _kept(race, t, am, end, conflict="", opts=""):
+    """T1's UPDATE, which keeps every key, has changed row 1 and pauses at row 2 when T2 inserts
+    key 1. Then T1 runs `end` and commits.
+    -> "<sessions waiting>|<whether T2 got 23505>|<rows left>", as text."""
+    race.watch.execute(f"CREATE TABLE {t} (k int, n int, CONSTRAINT {t}_u UNIQUE (k) {opts}) USING {am}")
+    race.watch.execute(f"INSERT INTO {t} VALUES (1, 0), (2, 0)")
+    race.pause_s1(2900, f"UPDATE {t} SET n = CASE k WHEN 2 THEN cq_block(2900, 1) ELSE 1 END")
+    race.s2.start(f"INSERT INTO {t} VALUES (1, 9) {conflict}")
+    race.wait_blocked("cc_s2", asserted=True)
+    waits = race.waiting("cc_s2")
+    race.release_s1(2900)
+    for sql in end:
+        race.run(race.s1, sql)
+    race.run(race.s1, "COMMIT")
+    err = race.finish(race.s2)
+    left = race.one(f"SELECT string_agg(k || ':' || n, ',' ORDER BY k, n) FROM {t}")
+    return f"{waits}|{_violated(err, t + '_u').split(' ')[0]}|{left}"
+
+
+def test_an_insert_waits_for_an_update_that_kept_the_key(race, expect):
+    """#2760, review of #2771: an UPDATE that keeps a row's key takes no lock of the key, and while
+    its statement runs, its mark of the old version is in the shared table only. An INSERT of the
+    key must wait for it, for the transaction may still delete the row. It failed at once."""
+    seen = [_kept(race, f"s_kk_1_{am}", am, [f"DELETE FROM s_kk_1_{am} WHERE k = 1"])
+            for am in ("pgcolumnar", "heap")]
+    expect.text("  ".join(seen), "1|no|1:9,2:1  1|no|1:9,2:1",
+                "29 an INSERT waits for an UPDATE statement that kept the key, and succeeds when that transaction "
+                "then deletes the row, as on heap (#2760)")
+    seen = [_kept(race, f"s_kk_2_{am}", am, []) for am in ("pgcolumnar", "heap")]
+    expect.text("  ".join(seen), "1|yes|1:1,2:1  1|yes|1:1,2:1",
+                "29 and it fails with 23505 only when that transaction commits with the key, as on heap (#2760)")
+    # ON CONFLICT DO NOTHING skipped its row at once, and with T1's row deleted the key was lost
+    seen = [_kept(race, f"s_kk_3_{am}", am, [f"DELETE FROM s_kk_3_{am} WHERE k = 1"], "ON CONFLICT DO NOTHING")
+            for am in ("pgcolumnar", "heap")]
+    expect.text("  ".join(seen), "1|no|1:9,2:1  1|no|1:9,2:1",
+                "29 ON CONFLICT DO NOTHING waits for an UPDATE statement that kept the key, and inserts its row when "
+                "that transaction then deletes the other, as on heap (#2760)")
+
+
+def test_a_deferrable_constraint_keeps_the_lock_of_a_kept_key(race, expect):
+    """#2760, review of #2771: an INSERT under a deferrable constraint enters its key before it
+    waits. So an UPDATE that keeps the key still takes the key's lock there: without it, T1's next
+    UPDATE of the row met T2's entry and waited for T2 at commit, while T2 waited for T1 (40P01)."""
+    seen = [_kept(race, f"s_kk_4_{am}", am, [f"UPDATE s_kk_4_{am} SET n = n + 1 WHERE k = 1"], "",
+                  "DEFERRABLE INITIALLY DEFERRED") for am in ("pgcolumnar", "heap")]
+    expect.text("  ".join(seen), "1|yes|1:2,2:1  1|yes|1:2,2:1",
+                "30 under a deferrable constraint, a transaction that updates a row twice and keeps its key does not "
+                "deadlock with an INSERT of the key, which fails with 23505, as on heap (#2760)")

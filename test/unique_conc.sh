@@ -1026,6 +1026,60 @@ send_wait s2 "sp_reset" "RESET pgcolumnar.enable_unique_insert_lock;"
 check "28 an INSERT waits for a transaction that deleted its own row under a savepoint, and is refused when only the delete rolls back" \
 	"$SP_WAITS|$(violated s2 s_sp_u)|$(ctl_q "SELECT string_agg(n::text, ',' ORDER BY n) FROM s_sp;")" "1|yes|1"
 
+# 29 (#2760, review of #2771): an UPDATE that keeps a row's key takes no lock of the key, and
+# while its statement runs, its mark of the old version is in the shared table only. T2's
+# INSERT of the key must wait for T1, as on heap, for T1 may still delete the row. Without the
+# wait it failed with 23505 although T1 then left no row with the key.
+# kept N AM END [ON_CONFLICT] [CONSTRAINT_OPTIONS] -> "<sessions waiting>|<T2 refused>|<rows left>": T1's UPDATE has changed row 1
+# and pauses at row 2 when T2 inserts key 1; then T1 runs END and commits
+kept() {
+	local t="s_kk_$1_$2" am="$2" end="$3" conflict="${4:-}" opts="${5:-}" waits
+	ctl_q "CREATE TABLE $t (k int, n int, CONSTRAINT ${t}_u UNIQUE (k) $opts) USING $am;" >/dev/null
+	ctl_q "INSERT INTO $t VALUES (1, 0), (2, 0);" >/dev/null
+	send_wait sh "kk_l_$t" "SELECT pg_advisory_lock(2900);"
+	send s1 "BEGIN; UPDATE $t SET n = CASE k WHEN 2 THEN cq_block(2900, 1) ELSE 1 END;"
+	send s1 "\\echo <<kk1_$t>>"
+	wait_blocked cc_s1
+	send s2 "INSERT INTO $t VALUES (1, 9) $conflict;"
+	send s2 "\\echo <<kk2_$t>>"
+	wait_blocked cc_s2 asserted
+	waits="$(ctl_q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'cc_s2' AND wait_event_type = 'Lock';")"
+	send_wait sh "kk_u_$t" "SELECT pg_advisory_unlock(2900);"
+	wait_sentinel s1 "kk1_$t"
+	send_wait s1 "kk3_$t" "$end COMMIT;"
+	wait_sentinel s2 "kk2_$t"
+	KK_SEEN="$waits|$(violated s2 "${t}_u")|$(ctl_q "SELECT string_agg(k || ':' || n, ',' ORDER BY k, n) FROM $t;")"
+}
+KK_ALL=""
+for am in pgcolumnar heap; do
+	kept 1 "$am" "DELETE FROM s_kk_1_$am WHERE k = 1;"; KK_ALL="$KK_ALL$KK_SEEN  "
+done
+check "29 an INSERT waits for an UPDATE statement that kept the key, and succeeds when that transaction then deletes the row, as on heap (#2760)" \
+	"$KK_ALL" "1|no|1:9,2:1  1|no|1:9,2:1  "
+KK_ALL=""
+for am in pgcolumnar heap; do
+	kept 2 "$am" ""; KK_ALL="$KK_ALL$KK_SEEN  "
+done
+check "29 and it fails with 23505 only when that transaction commits with the key, as on heap (#2760)" \
+	"$KK_ALL" "1|yes|1:1,2:1  1|yes|1:1,2:1  "
+# ON CONFLICT DO NOTHING skipped its row at once, and with T1's row deleted the key was lost.
+KK_ALL=""
+for am in pgcolumnar heap; do
+	kept 3 "$am" "DELETE FROM s_kk_3_$am WHERE k = 1;" "ON CONFLICT DO NOTHING"; KK_ALL="$KK_ALL$KK_SEEN  "
+done
+check "29 ON CONFLICT DO NOTHING waits for an UPDATE statement that kept the key, and inserts its row when that transaction then deletes the other, as on heap (#2760)" \
+	"$KK_ALL" "1|no|1:9,2:1  1|no|1:9,2:1  "
+
+# 30 (#2760, review of #2771): an INSERT under a deferrable constraint enters its key before it
+# waits. So an UPDATE that keeps the key still takes the key's lock there: without it, T1's next
+# UPDATE of the row met T2's entry and waited for T2 at commit, while T2 waited for T1 (40P01).
+KK_ALL=""
+for am in pgcolumnar heap; do
+	kept 4 "$am" "UPDATE s_kk_4_$am SET n = n + 1 WHERE k = 1;" "" "DEFERRABLE INITIALLY DEFERRED"; KK_ALL="$KK_ALL$KK_SEEN  "
+done
+check "30 under a deferrable constraint, a transaction that updates a row twice and keeps its key does not deadlock with an INSERT of the key, which fails with 23505, as on heap (#2760)" \
+	"$KK_ALL" "1|yes|1:2,2:1  1|yes|1:2,2:1  "
+
 send s1 "\\q"
 send s2 "\\q"
 send sh "\\q"

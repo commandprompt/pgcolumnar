@@ -3052,6 +3052,8 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	uint64		entryRow = PgColumnarItemPointerToRowNumber(tid);
 	uint64		rowNumber = entryRow;
 	bool		noGroup = false;
+	TransactionId marker;
+	uint8		markKind;
 
 	/* columnar rows are 1:1 with item pointers: no chain */
 	*call_again = false;
@@ -3063,6 +3065,7 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	ExecClearTuple(slot);
 
 follow:
+	marker = InvalidTransactionId;
 
 	/*
 	 * A serializable read by address locks the row, as heap's does (#2724), and
@@ -3128,6 +3131,21 @@ follow:
 		 */
 		if (PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, snapshot))
 			return false;
+
+		/*
+		 * Another transaction's mark of the row that is not in the catalog yet
+		 * (#2760, review of #2771). An UPDATE that keeps the key holds no lock of
+		 * the key, so until its statement ends this mark is all that says the row
+		 * is being written. It is read BEFORE the row's liveness: a flush writes
+		 * the catalog first and takes the mark out of the table after, so one of
+		 * the two reads finds it. A writer that ends in between costs the caller
+		 * one wait that returns at once, and it asks again.
+		 */
+		if (!PgColumnarRowMarkLookup(PgColumnarStorageId(rel), rowNumber,
+									 &marker, &markKind, NULL) ||
+			TransactionIdIsCurrentTransactionId(marker) ||
+			!TransactionIdIsInProgress(marker))
+			marker = InvalidTransactionId;
 	}
 
 	/*
@@ -3156,6 +3174,9 @@ follow:
 									rowNumber);
 		if (dirty)
 			((PgColumnarSlot *) slot)->openWriter = snapshot->xmin;
+		/* live, and being written: the caller waits for that one, as on heap */
+		if (dirty && !TransactionIdIsValid(snapshot->xmax))
+			snapshot->xmax = marker;
 	}
 	else if (PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
 										 slot->tts_values, slot->tts_isnull))

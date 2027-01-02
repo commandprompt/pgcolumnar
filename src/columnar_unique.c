@@ -321,9 +321,13 @@ pgcolumnar_unique_build(Relation rel)
 		 * writer's memory through that writer's key lock (PgColumnarWaitUniqueKey).
 		 * The build may not have the row's old version in the index yet, so the
 		 * old version does not guard the key there.
+		 *
+		 * And immediate: under a deferrable constraint an insert enters its key
+		 * first and waits at its recheck. This transaction's next UPDATE of the row
+		 * would meet that entry and wait for the insert in turn (review of #2771).
 		 */
 		uidx->plain = idxForm->indisunique && idxForm->indisvalid &&
-			!idxForm->indisexclusion && uidx->predicate == NULL &&
+			idxForm->indimmediate && !idxForm->indisexclusion && uidx->predicate == NULL &&
 			uidx->indexInfo->ii_Expressions == NIL;
 		uidx->cols = (UniqueKeyCol *)
 			palloc0(uidx->nKeyCols * sizeof(UniqueKeyCol));
@@ -864,9 +868,9 @@ pgcolumnar_unique_bucket(RelUniqueCacheEntry *entry, UniqueIndexEntry *uidx,
  *		(#2760). A valid unique index on columns alone then takes no lock. The old
  *		version has the same key and is in the index, and this transaction has
  *		published its mark of it. Another inserter of the key meets the old version
- *		first: live while the mark is not flushed, which is a violation, and after
- *		that marked by a transaction in progress, which it waits for. The lock
- *		covered only a few unrelated keys: its bucket is one of
+ *		first and waits for this transaction, as on heap: the dirty fetch reads the
+ *		published mark, and once it is flushed the catalog's
+ *		(pgcolumnar_index_fetch_tuple). The lock was not free: its bucket is one of
  *		unique_lock_buckets, held to commit, so transactions that each updated
  *		several rows of their own deadlocked.
  */

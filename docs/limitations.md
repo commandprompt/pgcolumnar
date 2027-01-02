@@ -1012,8 +1012,10 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   An `UPDATE` that changes no key column takes none of these locks for a valid
   unique index on plain columns (#2760). The row's old version is in the index and
   has the same key, so it guards the key. An `UPDATE` still takes them when it changes
-  a key column. It also takes them for a partial index, an expression index, an
-  exclusion constraint, and an index that is still being built concurrently.
+  a key column. It also takes them for a partial index, an expression index and an
+  exclusion constraint. The same is true of a deferrable constraint, and of an index that is
+  still being built concurrently. So transactions that update several rows each can still deadlock on a
+  table with one of these.
 - A writer holds the delete lock of each row group it deletes from until
   commit. Two transactions can touch the same two row groups in opposite order,
   in separate statements. They can then deadlock on those locks, and one gets
@@ -1172,8 +1174,10 @@ The extension must be in `shared_preload_libraries`, as for every other feature.
   (`pgcolumnar.row_lock_marks`) is full, the writer writes its mark to the
   catalog instead. A mark there cannot be taken back, so the writer waits with
   it. A holder that then locks or writes the same row waits for that writer,
-  and one of them gets `deadlock_detected` (40P01). Retry on 40P01, or raise
-  `pgcolumnar.row_lock_marks`.
+  and one of them gets `deadlock_detected` (40P01). The writer also waits for the
+  delete lock of the row group at that moment. On a table with a unique index it
+  still holds the lock on the row's bucket. Transactions that update unrelated rows
+  can then deadlock too (#2760). Retry on 40P01, or raise `pgcolumnar.row_lock_marks`.
 - **Lock waits show as advisory locks.** A wait for a row lock shows as an
   `advisory` lock wait in `pg_locks` and `pg_stat_activity`. On heap it shows as
   a `tuple` or `transactionid` wait.

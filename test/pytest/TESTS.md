@@ -8387,6 +8387,8 @@ The shapes: one key, with the lock off in T2 as the control that shows the bug; 
 | `test_a_withdrawn_insert_leaves_no_lock_and_no_wait` | the same with `DO NOTHING` in an open transaction: T2 holds no lock of class 103 or 104, and another session inserts the key without waiting (#2736) |
 | `test_a_withdrawn_insert_keeps_the_locks_of_nested_rows` | an index expression inserts rows into another table during the attempt: the locks of their keys stay after the withdrawal (#2736) |
 | `test_a_delete_under_a_savepoint_can_roll_back_alone` | with the key lock off, T1 inserts a row and deletes it under a savepoint: T2's `INSERT` of the key waits, and gets 23505 when only the delete rolls back (#2736) |
+| `test_an_insert_waits_for_an_update_that_kept_the_key` | T1's `UPDATE` keeps every key and is paused at its second row: T2's `INSERT` of the first row's key waits, and succeeds when T1 then deletes the row, or gets 23505 when T1 commits with the key. `ON CONFLICT DO NOTHING` waits too, and inserts its row when T1 deletes the other. Each with heap beside it (#2760). Without the look at T1's published mark in `pgcolumnar_index_fetch_tuple`, the two checks of the plain `INSERT` are red. The source before #2760 reddens the check of `DO NOTHING` |
+| `test_a_deferrable_constraint_keeps_the_lock_of_a_kept_key` | under a deferrable constraint T1 updates a row twice and keeps its key, with T2's `INSERT` of the key between: T2 gets 23505 and nobody gets 40P01, as on heap (#2760). Red when the `UPDATE` takes no key lock there either |
 
 ## 135. test_update_conc.py: two writers of one row serialize
 

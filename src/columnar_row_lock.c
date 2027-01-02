@@ -446,7 +446,9 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
  *		(PgColumnarSerializeRowGiveBack): a later writer of the row finds the mark
  *		and waits for this transaction itself. When the shared table of marks is
  *		full, the mark goes to the catalog instead, and the bucket is what keeps a
- *		second writer from passing its own check before it is there.
+ *		second writer from passing its own check before it is there. That flush
+ *		waits for the group's delete lock (class 101) with the bucket held, so two
+ *		transactions on unrelated rows can deadlock while the table is full.
  *
  *		ONE GROUP, NOT THE LIST. The batch reads every group's committed mask; per
  *		row that would be O(groups). PgColumnarWriteRowLive reads one group's, and
