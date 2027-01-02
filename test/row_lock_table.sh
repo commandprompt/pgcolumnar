@@ -4,31 +4,27 @@
 # table with row-identity locks (#2371).
 #
 # Each flush took one row-identity bucket (advisory class 104) per flushed row and
-# held it to commit, up to pgcolumnar.row_lock_buckets (1024) per storage. The bound
-# was per storage, so a statement over P partitions held up to 1024 x P of them: with
-# default settings 14 partitions ran the server out of shared memory, and a heap table
-# with the same rows held none. A transaction now takes at most row_lock_buckets
-# buckets in all. Past that, it takes one storage lock (class 112) in each storage it
-# writes instead: a concurrent UPDATE of that storage with a unique index waits on it,
-# as it would have waited on the row's bucket.
+# held it to commit, up to pgcolumnar.row_lock_buckets (1024) per storage: with default
+# settings 14 partitions ran the server out of shared memory, and a heap table with the
+# same rows held none. #2371 bounded that to row_lock_buckets in all, and one lock per
+# storage past it (class 112). Since #2760 a transaction holds neither: unrelated rows
+# share a bucket, so transactions that held some and then waited deadlocked. A writer
+# of a table with a unique index takes the row's bucket for the moment between its
+# check of the row and its mark of it, and the mark is what a second writer waits for.
 #
-# THE CLUSTER RUNS max_locks_per_transaction = 24, so a fixture of ten partitions of
-# 3000 rows is enough to fill the lock table: about 9600 buckets per-storage against
-# 3265 (PG 19) to 6241 (PG 18) locks. Not lower: a PK UPDATE over ten partitions also
-# takes 128 unique-key buckets per partition (the documented insert multiplier), which
-# PG 19's table, sized without spare shared memory, cannot hold at 10. The table's
-# capacity is MEASURED here (advisory locks one idle session can take) rather than
-# assumed, because it depends on the major's background slots and on spare shared
-# memory, and each premise is stated against that measurement.
+# THE CLUSTER RUNS max_locks_per_transaction = 24, so one lock a row over ten
+# partitions of 3000 rows is far more than the lock table holds: 3265 (PG 19) to 6241
+# (PG 18). The table's capacity is MEASURED here (advisory locks one idle session can
+# take) rather than assumed, because it depends on the major's background slots and on
+# spare shared memory, and the premise is stated against that measurement.
 #
-# The second half covers a second UPDATE of a row that a transaction past the bound
-# wrote (on a table with a primary key, the only kind that waits during the
-# statement, #1421). Since #2425 the second writer first waits for that transaction,
-# as heap does, and at READ COMMITTED then updates the new version, never a 23505
-# for a duplicate the user never wrote. Before, it waited on the storage lock (class
-# 112) or the row's bucket (class 104) and failed with 40001. The storage lock still
-# covers a writer whose mark the check before the write cannot see yet; I7 and I8
-# read it. Each arm reads which lock the second session waited on from pg_locks.
+# The second half covers a second UPDATE of a row that a transaction wrote after it
+# had updated more than row_lock_buckets rows ("past the bound", where #2371 changed to
+# the storage lock). Since #2425 the second writer waits for that transaction, as heap
+# does, and at READ COMMITTED then updates the new version, never a 23505 for a
+# duplicate the user never wrote. Each arm reads which lock the second session waited
+# on from pg_locks. I7 reads the bucket in the moment it is held. I8 and I9 update
+# unrelated rows, and there nobody may wait (#2760).
 #
 # Usage:  test/row_lock_table.sh [PG_CONFIG]
 # Written fresh for pgColumnar. The pytest twin is test/pytest/test_row_lock_table.py,
@@ -85,12 +81,9 @@ CAP="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres
 	      LOOP i := i + 1; PERFORM pg_advisory_xact_lock(i); END LOOP;
 	    EXCEPTION WHEN out_of_memory THEN RAISE NOTICE 'cap %', i - 1; END \$\$;" 2>&1 |
 	sed -n 's/^NOTICE:  cap \([0-9]*\)$/\1/p')"
-# ONE partition's DELETE, well inside the bound: the buckets it takes per partition.
-ONE="$(sql "BEGIN; DELETE FROM p WHERE id < $ROWS; $HELD; ROLLBACK;")"
-ONE="${ONE%%|*}"
-check "premise: ten partitions of one DELETE's row buckets exceed the lock table, which has room for row_lock_buckets plus 512" \
-	"$(if ! pgc_is_number "${CAP:-x}" || ! pgc_is_number "${ONE:-x}"; then echo "unmeasured: cap=[$CAP] one=[$ONE]"
-	   elif [ $((ONE * PARTS)) -le "$CAP" ]; then echo "fits: $ONE x $PARTS <= $CAP"
+check "premise: one lock a row over ten partitions exceeds the lock table, which has room for more than 1536 locks" \
+	"$(if ! pgc_is_number "${CAP:-x}"; then echo "unmeasured: cap=[$CAP]"
+	   elif [ $((ROWS * PARTS)) -le "$CAP" ]; then echo "fits: $ROWS x $PARTS <= $CAP"
 	   elif [ "$CAP" -le 1536 ]; then echo "no room: cap $CAP"
 	   else echo "exceeds, with room"; fi)" "exceeds, with room"
 
@@ -111,15 +104,12 @@ check "a DELETE over ten columnar partitions with a primary key succeeds" \
 check "an UPDATE over ten columnar partitions with a primary key succeeds" \
 	"$(sql "BEGIN; WITH u AS (UPDATE pk SET v = v + 1 RETURNING 1) SELECT count(*) FROM u; ROLLBACK;")" "$TOTAL"
 
-# The bound itself. The first partition takes fewer buckets than the bound (premise
-# above), the second crosses it, and from there each partition costs one storage
-# lock: nine of them. Exactly row_lock_buckets buckets, not one more.
-check "the bulk DELETE holds row_lock_buckets row buckets and one storage lock in each of the nine partitions past them" \
-	"$(sql "BEGIN; DELETE FROM p; $HELD; ROLLBACK;")" "1024|9"
-check "the bulk UPDATE with a primary key, which takes its buckets row by row, holds the same" \
-	"$(sql "BEGIN; UPDATE pk SET v = v + 1; $HELD; ROLLBACK;")" "1024|9"
-check "the next transaction in the same session gets the whole bound again" \
-	"$(sql "BEGIN; DELETE FROM p; ROLLBACK; BEGIN; DELETE FROM p WHERE id < $((2 * ROWS)); $HELD; ROLLBACK;")" "1024|1"
+# What they hold once the statement is over: nothing that grows with the rows or the
+# partitions.
+check "the bulk DELETE over ten partitions holds no row bucket and no storage lock" \
+	"$(sql "BEGIN; DELETE FROM p; $HELD; ROLLBACK;")" "0|0"
+check "the bulk UPDATE with a primary key, which takes a bucket for each row it checks, gives each one back" \
+	"$(sql "BEGIN; UPDATE pk SET v = v + 1; $HELD; ROLLBACK;")" "0|0"
 psql_run "UPDATE p SET v = v + 1; UPDATE pk SET v = v + 1;" >/dev/null 2>&1
 check "and committed, the bulk UPDATEs changed every row once" \
 	"$(q "SELECT (SELECT count(*) || ':' || sum(v - id) FROM p) || '|' || (SELECT count(*) || ':' || sum(v - id) FROM pk)")" \
@@ -184,8 +174,8 @@ sess_open c
 
 # ---- the rest of the server, while a bulk transaction is open -------------------------
 # a's DELETE over two partitions fits either way. A second session then asks for all
-# of the measured table but 1536 locks. With buckets per storage, a holds two
-# partitions' worth and that does not fit.
+# of the measured table but 1536 locks. With a held bucket per row and per storage, a
+# held two partitions' worth and that did not fit.
 send a "\\echo <<c1>>"
 send a "BEGIN; DELETE FROM p WHERE id < $((2 * ROWS));"
 _a="$(sess_sync a c1d)"
@@ -198,13 +188,12 @@ check "while a DELETE over two columnar partitions is open, another session can 
 send a "ROLLBACK;"
 sess_sync a c1e >/dev/null
 
-# ---- the storage lock does the bucket's job ---------------------------------------------
-# PAST: the statement that spends the bound, in partitions 0 to 2. Rows of partition 9
-# (27000 and up) are untouched by it, so partition 9 is locked whole by the first
-# write there that comes after it.
+# ---- a second writer of the row ---------------------------------------------------------
+# PAST: the statement that updates more than row_lock_buckets rows, in partitions 0 to
+# 2. Rows of partition 9 (27000 and up) are untouched by it.
 PAST="UPDATE pk SET v = v + 1 WHERE id < $((3 * ROWS));"
 
-# I1: a, past the bound, updates row 27001. b's UPDATE of it waits on a's storage lock.
+# I1: a, past the bound, updates row 27001. b's UPDATE of it waits for a.
 send a "\\echo <<i1>>"
 send a "BEGIN; $PAST UPDATE pk SET v = -1 WHERE id = 27001;"
 sess_sync a i1d >/dev/null
@@ -217,7 +206,7 @@ sess_sync b i1e >/dev/null
 check "an UPDATE of a row that a transaction past the bound updated waits for that transaction, then updates the new version" \
 	"$_w|$(since a i1)|$(since b i1)" "waited:transactionid|ok|ok"
 
-# I2: the same for a DELETE, whose rows are serialized at the flush: a deletes row
+# I2: the same for a DELETE: a deletes row
 # 27002 and inserts its key again, so b, without the wait, reaches a's key first.
 send a "\\echo <<i2>>"
 send a "BEGIN; $PAST DELETE FROM pk WHERE id = 27002; INSERT INTO pk VALUES (27002, -3);"
@@ -231,8 +220,8 @@ sess_sync b i2e >/dev/null
 check "an UPDATE of a row that a transaction past the bound deleted and re-inserted waits for that transaction, then updates nothing and never fails with 23505" \
 	"$_w|$(since a i2)|$(since b i2)" "waited:transactionid|ok|ok"
 
-# I3: a, inside the bound, updates row 27003 and holds its bucket. b spends the bound
-# and then updates the row: it still waits on the bucket.
+# I3: a, inside the bound, updates row 27003. b goes past the bound and then updates
+# the row: it waits for a.
 send a "\\echo <<i3>>"
 send a "BEGIN; UPDATE pk SET v = -5 WHERE id = 27003;"
 sess_sync a i3d >/dev/null
@@ -247,8 +236,8 @@ check "a transaction past the bound waits for another transaction that updated t
 send b "ROLLBACK;"
 sess_sync b i3r >/dev/null
 
-# I4: a rolled-back savepoint releases the storage locks taken under it. a's later
-# UPDATE of row 27004 must take partition 9's again.
+# I4: a rolled-back savepoint withdraws the marks made under it. a's later UPDATE of
+# row 27004 must be marked again.
 send a "\\echo <<i4>>"
 send a "BEGIN; SAVEPOINT s; $PAST UPDATE pk SET v = v + 1 WHERE id >= 27000; ROLLBACK TO SAVEPOINT s; UPDATE pk SET v = -7 WHERE id = 27004;"
 sess_sync a i4d >/dev/null
@@ -261,8 +250,8 @@ sess_sync b i4e >/dev/null
 check "after a rolled-back savepoint, an UPDATE of a row updated past the bound waits for that transaction, then updates the new version" \
 	"$_w|$(since a i4)|$(since b i4)" "waited:transactionid|ok|ok"
 
-# I5: PREPARE TRANSACTION carries the storage lock into the prepared transaction, as
-# it carries the buckets. b waits until COMMIT PREPARED.
+# I5: PREPARE TRANSACTION keeps the row's mark with the prepared transaction. b waits
+# until COMMIT PREPARED.
 send a "\\echo <<i5>>"
 send a "BEGIN; $PAST UPDATE pk SET v = -9 WHERE id = 27005; PREPARE TRANSACTION 'rlt_i5';"
 sess_sync a i5d >/dev/null
@@ -275,13 +264,11 @@ sess_sync b i5e >/dev/null
 check "an UPDATE of a row a prepared transaction past the bound updated waits until COMMIT PREPARED, then updates the new version" \
 	"$_w|$(since a i5)|$(since b i5)" "waited:transactionid|ok|ok"
 
-# I6: the probe's own storage lock is what covers a row between the probe and the
-# flush, because past the bound step 3 gives the row's bucket back. a spends the
-# bound and updates rows 27006 and 27007 in one statement. The CASE calls rlt_wait()
-# for 27007, which waits on an advisory lock c holds, so a has probed and updated
-# 27006 and is parked before its statement flushes. b's UPDATE of 27006 must wait on
-# the storage lock a's probe took. Without it, b reaches a's unique key first and
-# fails with 23505.
+# I6: what covers a row between its update and the flush is the published mark. a goes
+# past the bound and updates rows 27006 and 27007 in one statement. The CASE calls
+# rlt_wait() for 27007, which waits on an advisory lock c holds, so a has updated 27006
+# and is parked before its statement flushes. b's UPDATE of 27006 must wait for a.
+# Otherwise b reaches a's unique key first and fails with 23505.
 psql_run "CREATE FUNCTION rlt_wait() RETURNS int LANGUAGE plpgsql VOLATILE AS \$\$
 BEGIN PERFORM pg_advisory_lock(424242); RETURN -1; END\$\$;" >/dev/null
 # parked NAME -> parked once NAME waits on advisory lock 424242, else not parked
@@ -312,17 +299,10 @@ sess_sync b i6e >/dev/null
 check "an UPDATE of a row that a transaction past the bound updated, while that statement is still running, waits for that transaction, then updates the new version" \
 	"$_p|$_w|$(since a i6)|$(since b i6)|$(q "SELECT v FROM pk WHERE id = 27006")" "parked|waited:transactionid|ok|ok|-2"
 
-# I7: the order of the probe's first two steps. pgcolumnar.row_lock_hold_ms pauses b's
-# probe of row 27008 between them, and a, past the bound, updates the row in the pause.
-# Bucket first: b holds the row's bucket in the pause, so a waits on it, and when b
-# goes on to the storage lock a now holds, the two deadlock. a waits with a long
-# deadlock_timeout, so b is the one that detects it and fails with 40P01; a then wins.
-# Storage lock first: b passes the storage lock before a takes it, a takes the bucket
-# and gives it back, and b takes it after: neither waits for the other, and b reaches
-# a's unique key and fails with 23505.
-send a "\\echo <<i7>>"
-send a "BEGIN; SET LOCAL deadlock_timeout = '10min'; $PAST"
-sess_sync a i7p >/dev/null
+# I7: the moment between the check and the mark. pgcolumnar.row_lock_hold_ms pauses b
+# there, holding the bucket of row 27008, with nothing published. a's UPDATE of the row
+# finds no mark, so the bucket is what it waits on. b then marks the row, gives the
+# bucket back and commits, and a goes on to b's version.
 send b "\\echo <<i7>>"
 send b "SET pgcolumnar.row_lock_hold_ms = 5000;"
 send b "UPDATE pk SET v = -2 WHERE id = 27008;"
@@ -330,38 +310,85 @@ send b "RESET pgcolumnar.row_lock_hold_ms;"
 _h="$(for i in $(seq 1 200); do
 	[ "$(q "SELECT wait_event_type FROM pg_stat_activity WHERE application_name = 'rlt_b' AND state = 'active'")" = Extension ] && { echo held; break; }
 	sleep 0.1; done)"
-send a "UPDATE pk SET v = -1 WHERE id = 27008;"
+send a "\\echo <<i7>>"
+send a "UPDATE pk SET v = v - 1 WHERE id = 27008;"
 _wa="$(waited a)"
-_wb="$(waited b)"
-send a "COMMIT;"
 sess_sync a i7c >/dev/null
 sess_sync b i7c >/dev/null
-check "a probe takes the row's bucket before the storage lock: a transaction past the bound that updates the row between them waits on the bucket, and the probe then deadlocks with it and fails with 40P01" \
-	"${_h:-not held}|a:$_wa|b:$_wb|$(since a i7)|$(since b i7)|$(q "SELECT v FROM pk WHERE id = 27008")" \
-	"held|a:waited:104|b:waited:112|ok|40P01|-1"
+check "a writer that has checked a row and not yet marked it holds the row's bucket: a second UPDATE of the row waits on the bucket, then updates the new version" \
+	"${_h:-not held}|$_wa|$(since a i7)|$(since b i7)|$(q "SELECT v FROM pk WHERE id = 27008")" \
+	"held|waited:104|ok|ok|-3"
 
-# I8: the price of the storage lock, pinned. b updates row 27008 and stays open. a
-# spends the bound and updates row 27007 in the same partition, which takes that
-# partition's storage lock. a does not wait for b: the unique check's dirty fetch of
-# key 27007 reports only that row's own writers (#2390). Before that it reported b,
-# a waited, and b's next UPDATE closed a deadlock (40P01, #2376). b updates row 27012,
-# which a never touched: it waits on a's storage lock, which is the price that remains,
-# and goes on once a commits.
+# I8: b updates row 27008 and stays open. a goes past the bound and updates row 27007 in
+# the same partition, then b updates row 27012, which a never touched. Past the bound a
+# held a lock on the whole storage, and b waited on it until a ended (#2376).
 send b "\\echo <<i8>>"
-send b "BEGIN; UPDATE pk SET v = -3 WHERE id = 27008;"
+send b "BEGIN; SET LOCAL lock_timeout = '5s'; UPDATE pk SET v = -3 WHERE id = 27008;"
 sess_sync b i8p >/dev/null
 send a "\\echo <<i8>>"
-send a "BEGIN; SET LOCAL deadlock_timeout = '10min'; $PAST UPDATE pk SET v = -4 WHERE id = 27007;"
-_wa="$(waited a)"
+send a "BEGIN; SET LOCAL lock_timeout = '5s'; $PAST UPDATE pk SET v = -4 WHERE id = 27007;"
+sess_sync a i8a >/dev/null
 send b "UPDATE pk SET v = -5 WHERE id = 27012;"
-_wb="$(waited b)"
+sess_sync b i8b >/dev/null
 send a "COMMIT;"
 sess_sync a i8c >/dev/null
-send b "ROLLBACK;"
+send b "COMMIT;"
 sess_sync b i8r >/dev/null
-check "pinned: a transaction past the bound does not wait at the unique index for another open writer of the partition (#2390), so that writer's next UPDATE there, even of a row it never touched, waits on its storage lock until it commits, and neither fails" \
-	"a:$_wa|b:$_wb|$(since a i8)|$(since b i8)|$(q "SELECT string_agg(id || ':' || CASE WHEN v < 0 THEN v::text ELSE 'unchanged' END, ',' ORDER BY id) FROM pk WHERE id IN (27007, 27008, 27012)")" \
-	"a:waited:nothing|b:waited:112|ok|ok|27007:-4,27008:-1,27012:unchanged"
+check "an UPDATE does not wait for an open transaction that updated thousands of other rows of the table, and neither fails (#2760)" \
+	"$(since a i8)|$(since b i8)|$(q "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM pk WHERE id IN (27007, 27008, 27012)")" \
+	"ok|ok|27007:-4,27008:-3,27012:-5"
+
+# I9: the same inside the bound, in a table of two row groups, one for each transaction
+# (two writers of one group still wait for the group's lock). 300 rows of each share
+# buckets with the other's for certain, of 1024 for the rows and of 128 for the keys. a
+# held its buckets to commit, so b waited at once, and a's second UPDATE could then wait
+# for b: a deadlock between unrelated rows.
+psql_run "CREATE TABLE two (id int PRIMARY KEY, v int) USING pgcolumnar;" >/dev/null
+psql_run "INSERT INTO two SELECT g, 0 FROM generate_series(1, 1000) g;" >/dev/null
+psql_run "INSERT INTO two SELECT g, 0 FROM generate_series(1001, 2000) g;" >/dev/null
+send a "\\echo <<i9>>"
+send b "\\echo <<i9>>"
+send a "BEGIN; SET LOCAL lock_timeout = '5s'; UPDATE two SET v = -6 WHERE id BETWEEN 1 AND 300;"
+sess_sync a i9a >/dev/null
+send b "BEGIN; SET LOCAL lock_timeout = '5s'; UPDATE two SET v = -7 WHERE id BETWEEN 1001 AND 1300;"
+sess_sync b i9b >/dev/null
+send a "UPDATE two SET v = -6 WHERE id BETWEEN 301 AND 600;"
+sess_sync a i9c >/dev/null
+send b "UPDATE two SET v = -7 WHERE id BETWEEN 1301 AND 1600;"
+sess_sync b i9d >/dev/null
+send a "COMMIT;"
+send b "COMMIT;"
+sess_sync a i9e >/dev/null
+sess_sync b i9f >/dev/null
+check "two open transactions that each update hundreds of rows of their own, twice, in separate row groups of one table, do not wait for each other (#2760)" \
+	"$(since a i9)|$(since b i9)|$(q "SELECT count(*) FILTER (WHERE v = -6) || ':' || count(*) FILTER (WHERE v = -7) FROM two")" \
+	"ok|ok|600:600"
+
+# I10: a pauses while it holds row 27009's bucket, and b, which has checked the row too,
+# waits on the bucket. a then marks the row, gives the bucket back and stays open. b gets
+# the bucket, finds a's mark and waits for a. Had b kept the bucket in that wait, a could
+# not have updated another row that shares it: a deadlock.
+send a "\\echo <<i10>>"
+send a "BEGIN; SET LOCAL pgcolumnar.row_lock_hold_ms = 3000; UPDATE pk SET v = -8 WHERE id = 27009;"
+_h="$(for i in $(seq 1 200); do
+	[ "$(q "SELECT wait_event_type FROM pg_stat_activity WHERE application_name = 'rlt_a' AND state = 'active'")" = Extension ] && { echo held; break; }
+	sleep 0.1; done)"
+send b "\\echo <<i10>>"
+send b "UPDATE pk SET v = v - 1 WHERE id = 27009;"
+_w="$(waited b)"
+sess_sync a i10a >/dev/null
+_w2="$(for i in $(seq 1 200); do
+	_g="$(q "SELECT (SELECT count(*) FROM pg_locks x WHERE x.pid = a.pid AND x.objsubid = 104 AND x.granted)
+	           FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+	          WHERE a.application_name = 'rlt_b' AND NOT l.granted AND l.locktype = 'transactionid'")"
+	[ -n "$_g" ] && { echo "then transactionid, holding $_g"; break; }
+	sleep 0.1; done)"
+send a "COMMIT;"
+sess_sync a i10c >/dev/null
+sess_sync b i10e >/dev/null
+check "a second writer that lost the race to mark a row waits for the first one's transaction and holds no row bucket meanwhile, then updates the new version (#2760)" \
+	"${_h:-not held}|$_w|${_w2:-never waited for a}|$(since a i10)|$(since b i10)|$(q "SELECT v FROM pk WHERE id = 27009")" \
+	"held|waited:104|then transactionid, holding 0|ok|ok|-9"
 
 sess_close a
 sess_close b

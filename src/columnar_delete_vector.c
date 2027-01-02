@@ -249,7 +249,7 @@ delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 			if (attempt == 1)
 				PushActiveSnapshot(GetLatestSnapshot());
 			snap = PgColumnarCatalogSnapshot(GetActiveSnapshot());
-			if (attempt == 0 && buf->foundGroups < PGCOLUMNAR_FIND_GROUPS_MAX)
+			if (attempt == 0 && PgColumnarFindOneMoreGroup(buf->foundGroups))
 			{
 				NativeRowGroupMetadata *g =
 					PgColumnarFindRowGroup(buf->storageId, rowNumber, snap);

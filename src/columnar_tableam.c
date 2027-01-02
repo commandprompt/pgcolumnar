@@ -1858,7 +1858,7 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	 * the executor runs its btree uniqueness check on this row, so the check
 	 * runs only after any conflicting transaction has committed and flushed.
 	 */
-	PgColumnarLockUniqueKeys(rel, slot);
+	PgColumnarLockUniqueKeys(rel, slot, false);
 
 	/*
 	 * Assign this (sub)transaction's id before the row is buffered, as
@@ -1910,7 +1910,7 @@ pgcolumnar_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 		uint64		rowNumber;
 
 		slot_getallattrs(slots[i]);
-		PgColumnarLockUniqueKeys(rel, slots[i]);	/* issue #5 */
+		PgColumnarLockUniqueKeys(rel, slots[i], false);	/* issue #5 */
 		rowNumber = PgColumnarWriteRowCid(writeState, rel, slots[i]->tts_values,
 										slots[i]->tts_isnull, cid);
 		PgColumnarProjectionFanoutRow(rel, writeState, rowNumber,
@@ -3006,13 +3006,13 @@ pgcolumnar_moved_to(Relation rel, uint64 rowNumber)
  * pgcolumnar_serializable_lock_row
  *		Take the predicate lock of a serializable read of one row (#2724).
  *
- * An online rewrite can have moved the row since this snapshot. A writer then
- * marks the row at its new place, and does not check the lock on the old one. So
- * lock the table when a rewrite moved the row. The order closes the race: a
- * rewrite writes its map first, and moves the predicate locks to the table after
- * (rewrite_map_end). So it finds the lock taken here, or this finds its map, which
- * a dirty snapshot shows before the rewrite commits. An older installed SQL has no
- * map, so nothing says whether the row moved: lock the table there.
+ * The lock names the row's own number, as heap's names its ctid. An online rewrite
+ * gives the row a new number, and a later write names that one. The rewrite retires
+ * the row's group, and then turns the locks on the rows into one on the table
+ * (rewrite_map_end). So the caller, which reads the group's catalog row after this,
+ * either finds the group retired, and that read locks the table (report_all_writers,
+ * #2742), or it took this lock before, and the rewrite finds it. Nothing asks here
+ * whether the row moved: that read every update pointer of the group (#2768).
  */
 static inline void
 pgcolumnar_serializable_lock_row(Relation rel, uint64 rowNumber, Snapshot snapshot)
@@ -3024,8 +3024,6 @@ pgcolumnar_serializable_lock_row(Relation rel, uint64 rowNumber, Snapshot snapsh
 		return;
 	PgColumnarRowNumberToItemPointer(rowNumber, &tid);
 	PredicateLockTID(rel, &tid, snapshot, InvalidTransactionId);
-	if (!PgColumnarRowForwardPresent() || pgcolumnar_moved_to(rel, rowNumber) != 0)
-		PredicateLockRelation(rel, snapshot);
 }
 
 /*
@@ -3052,6 +3050,8 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	uint64		entryRow = PgColumnarItemPointerToRowNumber(tid);
 	uint64		rowNumber = entryRow;
 	bool		noGroup = false;
+	TransactionId marker;
+	uint8		markKind;
 
 	/* columnar rows are 1:1 with item pointers: no chain */
 	*call_again = false;
@@ -3063,6 +3063,7 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	ExecClearTuple(slot);
 
 follow:
+	marker = InvalidTransactionId;
 
 	/*
 	 * A serializable read by address locks the row, as heap's does (#2724), and
@@ -3128,6 +3129,21 @@ follow:
 		 */
 		if (PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, snapshot))
 			return false;
+
+		/*
+		 * Another transaction's mark of the row that is not in the catalog yet
+		 * (#2760, review of #2771). An UPDATE that keeps the key holds no lock of
+		 * the key, so until its statement ends this mark is all that says the row
+		 * is being written. It is read BEFORE the row's liveness: a flush writes
+		 * the catalog first and takes the mark out of the table after, so one of
+		 * the two reads finds it. A writer that ends in between costs the caller
+		 * one wait that returns at once, and it asks again.
+		 */
+		if (!PgColumnarRowMarkLookup(PgColumnarStorageId(rel), rowNumber,
+									 &marker, &markKind, NULL) ||
+			TransactionIdIsCurrentTransactionId(marker) ||
+			!TransactionIdIsInProgress(marker))
+			marker = InvalidTransactionId;
 	}
 
 	/*
@@ -3156,6 +3172,9 @@ follow:
 									rowNumber);
 		if (dirty)
 			((PgColumnarSlot *) slot)->openWriter = snapshot->xmin;
+		/* live, and being written: the caller waits for that one, as on heap */
+		if (dirty && !TransactionIdIsValid(snapshot->xmax))
+			snapshot->xmax = marker;
 	}
 	else if (PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
 										 slot->tts_values, slot->tts_isnull))
@@ -4572,6 +4591,15 @@ pgcolumnar_flushed_mark_writer(Relation rel, uint64 storageId, uint64 rowNumber)
 	return xwait;
 }
 
+/* give back the bucket that PgColumnarSerializeRowNow took, once (#2760) */
+static void
+pgcolumnar_give_bucket_back(Relation rel, uint64 rowNumber, bool *bucket)
+{
+	if (*bucket)
+		PgColumnarSerializeRowGiveBack(rel, rowNumber);
+	*bucket = false;
+}
+
 /*
  * The wait itself, and the row's liveness after it. True when the row is no
  * longer live (E4: the caller takes its mark back and reports the row's fate),
@@ -4586,13 +4614,15 @@ pgcolumnar_flushed_mark_writer(Relation rel, uint64 storageId, uint64 rowNumber)
  */
 static bool
 pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
-							 ItemPointer tid, XLTW_Oper oper, TransactionId *gone)
+							 ItemPointer tid, XLTW_Oper oper, TransactionId *gone,
+							 bool *bucket)
 {
 	TransactionId xwait = pgcolumnar_flushed_mark_writer(rel, storageId, rowNumber);
 
 	*gone = InvalidTransactionId;
 	if (TransactionIdIsValid(xwait))
 	{
+		pgcolumnar_give_bucket_back(rel, rowNumber, bucket);
 		XactLockTableWait(xwait, rel, tid, oper);
 		if (TransactionIdDidCommit(xwait))
 			*gone = xwait;
@@ -4609,11 +4639,16 @@ pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
  *		*dead: the row is no longer live, and the caller takes its mark back and
  *		reports the row's fate (#2425, E4), with *gone the writer that committed
  *		it, when this one waited for it.
+ *
+ *		*bucket: the caller holds the row's bucket (PgColumnarSerializeRowNow). It is
+ *		given back before any wait for another transaction (#2760): that one may go
+ *		on to write a row that shares the bucket, and the two would deadlock. The
+ *		row's state is read again after each wait, so the bucket is not needed then.
  */
 static bool
 pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 						ItemPointer tid, XLTW_Oper oper, bool *holders,
-						bool *dead, TransactionId *gone)
+						bool *dead, TransactionId *gone, bool *bucket)
 {
 	TransactionId owner;
 	TransactionId takeover = InvalidTransactionId;
@@ -4632,7 +4667,7 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 									 takeover))
 		{
 			*dead = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid,
-												 oper, gone);
+												 oper, gone, bucket);
 			return true;
 		}
 		if (!TransactionIdIsValid(owner))
@@ -4671,6 +4706,7 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 		 * fate (#2425, E4). If it aborted, or took its own mark back, the row
 		 * is live: publish again.
 		 */
+		pgcolumnar_give_bucket_back(rel, rowNumber, bucket);
 		XactLockTableWait(owner, rel, tid, oper);
 		if (TransactionIdDidCommit(owner) &&
 			!pgcolumnar_write_live(rel, storageId, rowNumber))
@@ -4680,7 +4716,8 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 			return false;
 		}
 	}
-	*dead = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper, gone);
+	*dead = pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper, gone,
+										 bucket);
 	if (*dead)
 		return false;			/* not flushed: the caller takes it back */
 	/* a mark in the catalog: the holders are not known, so test as before */
@@ -4795,6 +4832,13 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 			return conflict;
 
 		/*
+		 * #2543: the group's pin, held to commit, before the mark, and before the
+		 * row's bucket, because the pin can wait for a rewrite (#2760)
+		 */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
+		pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), rowNumber);
+
+		/*
 		 * A row moving to another partition is deleted here and inserted
 		 * there, and the insert reaches the destination's unique check before
 		 * this delete is flushed. Serialize it now, as the update path does,
@@ -4814,23 +4858,20 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		/* after the waits, before the write, as heap_delete does (#2498) */
 		pgcolumnar_serializable_conflict_in(rel, tid);
 
-		/* #2543: the group's pin, held to commit, before the mark */
-		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
-		pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), rowNumber);
-
 		PgColumnarMarkRowDeleted(rel, rowNumber, cid, kind);
 
 		/* #2095: mark and publish first, then wait for the row's lockers (section 4) */
 		published = pgcolumnar_publish_mark(rel, rowNumber, kind, tid, XLTW_Delete,
-											&holders, &dead, &gone);
+											&holders, &dead, &gone,
+											&bucket);
+		/* the mark stands for the row from here on: hold no bucket (#2760) */
+		pgcolumnar_give_bucket_back(rel, rowNumber, &bucket);
 		if (dead)
 		{
 			/* #2425 E4: a writer that committed after the precheck */
 			PgColumnarUnmarkRowDeleted(rel, rowNumber);
 			if (published)
 				PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), rowNumber);
-			if (bucket)
-				PgColumnarSerializeRowGiveBack(rel, rowNumber);
 			return pgcolumnar_gone_write(PgColumnarStorageId(rel), rowNumber, tid,
 										 gone, tmfd);
 		}
@@ -4865,8 +4906,8 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		/*
 		 * #2471 review, B3: a row lock is held, or its holder wrote the row
 		 * and took this mark's entry over while this writer waited to test.
-		 * Take the mark and the bucket back, wait for the lock holding
-		 * neither, and decide again: the holder may have written the row.
+		 * Take the mark back, wait for the lock without it, and decide
+		 * again: the holder may have written the row.
 		 *
 		 * #2557: a KeyShare holder carried to this version is waited for the
 		 * same way. Heap waits before it sets xmax. A mark left up while this
@@ -4875,8 +4916,6 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		 */
 		PgColumnarUnmarkRowDeleted(rel, rowNumber);
 		PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), rowNumber);
-		if (bucket)
-			PgColumnarSerializeRowGiveBack(rel, rowNumber);
 		if (!passed)
 			PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 		else if (TransactionIdIsValid(carried))
@@ -4951,6 +4990,13 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 		pgcolumnar_serializable_conflict_in(rel, otid);
 
 		/*
+		 * #2543: the group's pin, held to commit, before the mark, and before the
+		 * row's bucket, because the pin can wait for a rewrite (#2760)
+		 */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
+		pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), oldRowNumber);
+
+		/*
 		 * #1421: with a unique index, the new version's unique-key lock and
 		 * check come before the flush that serializes the old row, so a loser
 		 * waited on the winner's key and failed with 23505. Serialize the old
@@ -4981,23 +5027,20 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 		*lockmode = keyUpdate ? LockTupleExclusive : LockTupleNoKeyExclusive;
 		markKind = keyUpdate ? PGCOLUMNAR_ROW_MARK_UPDATE : PGCOLUMNAR_ROW_MARK_NOKEY;
 
-		/* #2543: the group's pin, held to commit, before the mark */
-		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PREMARK);	/* a test pauses here */
-		pgcolumnar_pin_mark_group(rel, PgColumnarStorageId(rel), oldRowNumber);
-
 		PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, markKind);
 
 		/* mark and publish first, then wait for the row's lockers (section 4) */
 		published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind, otid,
-											XLTW_Update, &holders4d, &dead, &gone);
+											XLTW_Update, &holders4d, &dead, &gone,
+											&bucket);
+		/* the mark stands for the row from here on: hold no bucket (#2760) */
+		pgcolumnar_give_bucket_back(rel, oldRowNumber, &bucket);
 		if (dead)
 		{
 			/* #2425 E4: a writer that committed after the precheck */
 			PgColumnarUnmarkRowDeleted(rel, oldRowNumber);
 			if (published)
 				PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), oldRowNumber);
-			if (bucket)
-				PgColumnarSerializeRowGiveBack(rel, oldRowNumber);
 			*lockmode = LockTupleExclusive;
 			return pgcolumnar_gone_write(PgColumnarStorageId(rel), oldRowNumber, otid,
 										 gone, tmfd);
@@ -5034,8 +5077,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 		/*
 		 * #2471 review, B3: a row lock is held, or its holder wrote the row
 		 * and took this mark's entry over while this writer waited to test.
-		 * Take the mark and the bucket back, wait for the lock holding
-		 * neither, and decide again: the holder may have written the row.
+		 * Take the mark back, wait for the lock without it, and decide
+		 * again: the holder may have written the row.
 		 *
 		 * #2557: a KeyShare holder carried to this version is waited for the
 		 * same way. Heap waits before it sets xmax. A mark left up while this
@@ -5044,8 +5087,6 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 		 */
 		PgColumnarUnmarkRowDeleted(rel, oldRowNumber);
 		PgColumnarRowMarkWithdraw(PgColumnarStorageId(rel), oldRowNumber);
-		if (bucket)
-			PgColumnarSerializeRowGiveBack(rel, oldRowNumber);
 		if (!passed)
 			PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
 		else if (TransactionIdIsValid(carried))
@@ -5055,8 +5096,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	writeState = PgColumnarGetWriteState(rel);
 	slot_getallattrs(slot);
 
-	/* the new row version is a fresh insert: serialize its unique keys too */
-	PgColumnarLockUniqueKeys(rel, slot);		/* issue #5 */
+	/* the new row version is a fresh insert: serialize the unique keys it changes too */
+	PgColumnarLockUniqueKeys(rel, slot, !keyUpdate);	/* issue #5, #2760 */
 
 	(void) GetCurrentTransactionId();	/* as heap_update does: see tuple_insert */
 	rowNumber = PgColumnarWriteRowCid(writeState, rel, slot->tts_values,
@@ -10449,11 +10490,10 @@ _PG_init(void)
 	DefineCustomIntVariable("pgcolumnar.row_lock_buckets",
 							"Advisory-lock buckets per storage for same-row "
 							"UPDATE/DELETE serialization.",
-							"Also bounds the buckets one transaction holds over "
-							"all the storages it writes; past that it takes one "
-							"lock per further storage instead (#2371), so a bulk "
-							"UPDATE over many partitions cannot exhaust the lock "
-							"table. The same row always hashes to "
+							"A writer holds a bucket only until its mark of the "
+							"row is published (#2760). Also bounds the row locks "
+							"and row-group pins one transaction holds. The same "
+							"row always hashes to "
 							"the same bucket; unrelated rows may share one, which "
 							"only over-serializes. Fixed at server start because "
 							"the bucket is part of the advisory lock tag: two "

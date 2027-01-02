@@ -2061,6 +2061,17 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- Transactions that each update several rows of their own, one by one, no longer deadlock
+  with each other (`40P01`) because unrelated rows share a lock (#2760). On a table with a
+  primary key, each `UPDATE` kept two such locks until its transaction ended. With eight
+  sessions and five rows per transaction, 49% failed and 4 per second committed. Now none
+  fail and about 70 per second commit. They can still deadlock when they update rows of the
+  same row groups in a different order. A bulk `UPDATE` or `DELETE` also no longer makes
+  other transactions wait for rows that it did not touch.
+- `INSERT ... ON CONFLICT DO NOTHING` no longer loses its row when another transaction is
+  updating the row with the same key and then deletes it or changes its key (#2760). It
+  skipped its row at once, while the `UPDATE` was still running. It now waits for that
+  transaction, as on heap.
 - A query by key no longer fails now and then with `missing chunk number 0 for toast value ...`
   (`XX001`) while it is planned (#2759). No data was damaged, and the query worked when it ran
   again. It happened when a vacuum removed an old version of the delete marks that the planner
@@ -2072,6 +2083,9 @@ true until the next version shipped.
 - Single `INSERT ... ON CONFLICT DO UPDATE` statements for the same rows no longer deadlock
   with each other, or with an `UPDATE` of those rows (#2736). Now and then one of them failed
   with `40P01`. No update was lost.
+- At `SERIALIZABLE`, reads and updates by key are much faster after many updates of rows in
+  one row group (#2768). For each row they read every update pointer of its row group. With
+  5,000 updates, an index read of those 5,000 rows took 11 s and now takes 0.15 s.
 - `ANALYZE` and `VACUUM ANALYZE` of a columnar table no longer crash the server at
   `SERIALIZABLE` (#2769). This also happened when `default_transaction_isolation` was
   `serializable`. `1.0-alpha6` is affected: run them at `READ COMMITTED` there.
@@ -2088,7 +2102,11 @@ true until the next version shipped.
   by key and changed one failed most of the time, because a writer looked for readers of every
   deleted row of the row group. It now looks only for readers of the rows it deletes itself.
   A one-row `DELETE` or `UPDATE` in a row group with many deleted rows is also faster, at any
-  isolation level.
+  isolation level. A read or an update by key of rows in more than 8 row groups depended on
+  every writer of the table. It now depends only on the writers of its own rows (#2766).
+  Reads and updates by key that go round more than 4 partitions are also faster at this level,
+  and so are those that meet rows which rolled back: each row read the table's list of row
+  groups again, up to three times (#2775).
   A scan, also a bitmap scan, still locks the table. A `SERIALIZABLE`
   read of a columnar table no longer conflicts with a transaction that only changes its
   options.

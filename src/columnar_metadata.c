@@ -10,6 +10,7 @@
  *-------------------------------------------------------------------------
  */
 #include "columnar.h"
+#include "columnar_write_state.h"
 
 #include "columnar_cid_registry.h"
 #include "columnar_metadata.h"
@@ -6623,9 +6624,14 @@ PgColumnarRowGroupStillThere(const NativeRowGroupMetadata *rg)
  * and its range holds N. A stale or wrong hint, or a storage id that was given
  * out again, finds nothing, and the caller reads the list as before. So nothing
  * here is ever invalidated.
+ *
+ * The limit is on the memory and not on the number of storages. With 4 of them, a
+ * statement that went round more partitions than that read a list for each row. Over
+ * the limit, the storage used least recently goes.
  * ------------------------------------------------------------------------- */
-#define ROW_GROUP_HINT_STORAGES	4
 #define ROW_GROUP_HINT_MAX		65536	/* groups; a longer list is not kept */
+#define ROW_GROUP_HINT_MIN		64		/* room made for a storage's first list */
+#define ROW_GROUP_HINT_TOTAL	(4 * ROW_GROUP_HINT_MAX)	/* groups, all storages: 6 MB */
 
 typedef struct RowGroupHint
 {
@@ -6636,14 +6642,21 @@ typedef struct RowGroupHint
 
 typedef struct RowGroupHints
 {
-	uint64		storageId;		/* 0: free slot */
+	uint64		storageId;		/* hash key */
 	int			n;
 	int			allocated;
 	RowGroupHint *h;			/* by firstRowNumber, in CacheMemoryContext */
 	uint64		lastUsed;
+	LocalTransactionId lxid;	/* the transaction that read a list, or invalid, */
+	TransactionId xmin;			/* and its last MVCC snapshot */
+	TransactionId xmax;
+	uint32		xcnt;
+	CommandId	curcid;
 } RowGroupHints;
 
-static RowGroupHints rowGroupHints[ROW_GROUP_HINT_STORAGES];
+static HTAB *rowGroupHints = NULL;
+static RowGroupHints *rowGroupHintLast = NULL;	/* the one used last, or NULL */
+static int	rowGroupHintRoom = 0;	/* sum of allocated */
 static uint64 rowGroupHintClock = 0;
 
 static int
@@ -6655,31 +6668,64 @@ row_group_hint_cmp(const void *a, const void *b)
 	return fa < fb ? -1 : fa > fb ? 1 : 0;
 }
 
-/* the storage's slot, or, with create, a free or the least recently used one */
+/* what is kept of the storage; NULL without create when that is nothing */
 static RowGroupHints *
 row_group_hint_slot(uint64 storageId, bool create)
 {
-	RowGroupHints *victim = &rowGroupHints[0];
-	int			i;
+	RowGroupHints *s = rowGroupHintLast;
 
-	for (i = 0; i < ROW_GROUP_HINT_STORAGES; i++)
+	if (s == NULL || s->storageId != storageId)
 	{
-		RowGroupHints *s = &rowGroupHints[i];
+		bool		found;
 
-		if (s->storageId == storageId)
+		if (rowGroupHints == NULL)
 		{
-			s->lastUsed = ++rowGroupHintClock;
-			return s;
+			HASHCTL		ctl = {0};
+
+			if (!create)
+				return NULL;
+			ctl.keysize = sizeof(uint64);
+			ctl.entrysize = sizeof(RowGroupHints);
+			ctl.hcxt = CacheMemoryContext;
+			rowGroupHints = hash_create("columnar row group hints", 64, &ctl,
+										HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 		}
-		if (s->lastUsed < victim->lastUsed)
-			victim = s;
+		s = hash_search(rowGroupHints, &storageId, create ? HASH_ENTER : HASH_FIND, &found);
+		if (s == NULL)
+			return NULL;
+		if (!found)
+		{
+			s->n = s->allocated = 0;
+			s->h = NULL;
+			s->lxid = InvalidLocalTransactionId;
+		}
+		rowGroupHintLast = s;
 	}
-	if (!create)
-		return NULL;
-	victim->storageId = storageId;
-	victim->n = 0;
-	victim->lastUsed = ++rowGroupHintClock;
-	return victim;
+	s->lastUsed = ++rowGroupHintClock;
+	return s;
+}
+
+/* drop the storages used least recently, but not keep, until more entries fit */
+static void
+row_group_hint_evict(RowGroupHints *keep, int more)
+{
+	while (rowGroupHintRoom + more > ROW_GROUP_HINT_TOTAL)
+	{
+		HASH_SEQ_STATUS seq;
+		RowGroupHints *s;
+		RowGroupHints *victim = NULL;
+
+		hash_seq_init(&seq, rowGroupHints);
+		while ((s = hash_seq_search(&seq)) != NULL)
+			if (s != keep && (victim == NULL || s->lastUsed < victim->lastUsed))
+				victim = s;
+		if (victim == NULL)
+			return;
+		rowGroupHintRoom -= victim->allocated;
+		if (victim->h != NULL)
+			pfree(victim->h);
+		hash_search(rowGroupHints, &victim->storageId, HASH_REMOVE, NULL);
+	}
 }
 
 /* room for n entries; false when that is more than is kept */
@@ -6690,37 +6736,121 @@ row_group_hint_room(RowGroupHints *s, int n)
 		return false;
 	if (n > s->allocated)
 	{
-		int			want = Min(ROW_GROUP_HINT_MAX, Max(64, n * 2));
+		int			want = Min(ROW_GROUP_HINT_MAX, Max(ROW_GROUP_HINT_MIN, n * 2));
 
+		row_group_hint_evict(s, want - s->allocated);
 		if (s->h == NULL)
 			s->h = MemoryContextAlloc(CacheMemoryContext, want * sizeof(RowGroupHint));
 		else
 			s->h = repalloc(s->h, want * sizeof(RowGroupHint));
+		rowGroupHintRoom += want - s->allocated;
 		s->allocated = want;
 	}
 	return true;
 }
 
-/* keep the ranges of a list just read */
+/* the one of n hints whose range holds rowNumber, or NULL */
+static const RowGroupHint *
+row_group_hint_among(const RowGroupHint *h, int n, uint64 rowNumber)
+{
+	int			lo = 0;
+	int			hi = n;
+
+	while (lo < hi)				/* the first entry that starts after rowNumber */
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (h[mid].firstRowNumber <= rowNumber)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == 0 || rowNumber - h[lo - 1].firstRowNumber >= h[lo - 1].rowCount)
+		return NULL;
+	return &h[lo - 1];
+}
+
+/* does what is kept hold a list read under this snapshot, in this transaction? */
+static bool
+row_group_hint_is_from(const RowGroupHints *s, Snapshot snapshot)
+{
+	return s->lxid == PGC_MY_LXID && s->xmin == snapshot->xmin &&
+		s->xmax == snapshot->xmax && s->xcnt == snapshot->xcnt &&
+		s->curcid == snapshot->curcid;
+}
+
+/*
+ * Is this group, by its number, among the n hints? *at is where to look first: a list and
+ * the hints are in the same order, so that is right for nearly all.
+ */
+static bool
+row_group_hint_has(const RowGroupHint *h, int n, const NativeRowGroupMetadata *rg, int *at)
+{
+	const RowGroupHint *old;
+
+	if (*at >= n || h[*at].groupNumber != rg->groupNumber)
+	{
+		old = row_group_hint_among(h, n, rg->firstRowNumber);
+		if (old == NULL || old->groupNumber != rg->groupNumber)
+			return false;
+		*at = old - h;
+	}
+	(*at)++;
+	return true;
+}
+
+/*
+ * Keep the ranges of a list just read under snapshot. In one transaction they are added to
+ * what is there. A unique check reads the list under a dirty snapshot between two lookups
+ * of the statement, and each would otherwise undo what the other kept (#2775).
+ */
 static void
-row_group_hint_learn(uint64 storageId, List *groups)
+row_group_hint_learn(uint64 storageId, List *groups, Snapshot snapshot)
 {
 	RowGroupHints *s;
 	ListCell   *lc;
 	bool		sorted = true;
+	int			known;
+	int			more = 0;
+	int			at = 0;
 	int			i;
 
 	if (groups == NIL)
 		return;
 	s = row_group_hint_slot(storageId, true);
-	s->n = 0;
-	if (!row_group_hint_room(s, list_length(groups)))
+	if (s->lxid != PGC_MY_LXID)
+	{
+		s->n = 0;
+		s->lxid = InvalidLocalTransactionId;
+	}
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_MVCC)
+	{
+		s->lxid = PGC_MY_LXID;
+		s->xmin = snapshot->xmin;
+		s->xmax = snapshot->xmax;
+		s->xcnt = snapshot->xcnt;
+		s->curcid = snapshot->curcid;
+	}
+	known = s->n;
+	foreach(lc, groups)
+		if (!row_group_hint_has(s->h, known, (NativeRowGroupMetadata *) lfirst(lc), &at))
+			more++;
+	if (more == 0)
 		return;
+	if (!row_group_hint_room(s, known + more))
+	{
+		s->n = 0;
+		return;
+	}
+	at = 0;
 	foreach(lc, groups)
 	{
 		NativeRowGroupMetadata *rg = (NativeRowGroupMetadata *) lfirst(lc);
-		RowGroupHint *h = &s->h[s->n];
+		RowGroupHint *h;
 
+		if (row_group_hint_has(s->h, known, rg, &at))
+			continue;
+		h = &s->h[s->n];
 		h->firstRowNumber = rg->firstRowNumber;
 		h->rowCount = rg->rowCount;
 		h->groupNumber = rg->groupNumber;
@@ -6757,6 +6887,49 @@ row_group_hint_add(uint64 storageId, uint64 groupNumber, uint64 firstRowNumber,
 	s->n++;
 }
 
+/* the storage's hint whose range holds rowNumber, or NULL */
+static const RowGroupHint *
+row_group_hint_find(uint64 storageId, uint64 rowNumber)
+{
+	RowGroupHints *s = row_group_hint_slot(storageId, false);
+
+	return s == NULL ? NULL : row_group_hint_among(s->h, s->n, rowNumber);
+}
+
+/*
+ * Learn the storage's groups, and report nothing of that read to SSI. Not when what is
+ * kept already holds a list of this snapshot: each index entry of a rolled back row asks for a
+ * group that is not there. To skip the read is always safe, because the caller then reads
+ * the list itself. But that read reports every writer, so what another snapshot saw is
+ * not enough (#2775).
+ */
+static void
+row_group_hint_refresh(uint64 storageId, Snapshot snapshot)
+{
+	RowGroupHints *s = row_group_hint_slot(storageId, false);
+	MemoryContext cx;
+	MemoryContext oldcx;
+	bool		before;
+
+	if (s != NULL && row_group_hint_is_from(s, snapshot))
+		return;
+	cx = AllocSetContextCreate(CurrentMemoryContext, "columnar row group list",
+							   ALLOCSET_DEFAULT_SIZES);
+	oldcx = MemoryContextSwitchTo(cx);
+	before = PgColumnarCatalogQuiet(true);
+	PG_TRY();
+	{
+		(void) read_row_groups(storageId, NULL, snapshot);
+	}
+	PG_FINALLY();
+	{
+		PgColumnarCatalogQuiet(before);
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcx);
+	MemoryContextDelete(cx);
+}
+
 /*
  * PgColumnarFindRowGroup
  *		The group holding rowNumber, visible to snapshot, found through a hint and
@@ -6771,35 +6944,35 @@ row_group_hint_add(uint64 storageId, uint64 groupNumber, uint64 firstRowNumber,
 NativeRowGroupMetadata *
 PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 {
-	RowGroupHints *s = row_group_hint_slot(storageId, false);
+	const RowGroupHint *h = row_group_hint_find(storageId, rowNumber);
 	NativeRowGroupMetadata *rg = NULL;
 	Relation	rel;
 	ScanKeyData key[2];
 	SysScanDesc scan;
 	HeapTuple	tuple;
 	Oid			rgIdx;
-	int			lo = 0;
-	int			hi;
 
-	if (s == NULL || s->n == 0)
-		return NULL;
-	hi = s->n;
-	while (lo < hi)				/* the first entry that starts after rowNumber */
+	/*
+	 * The caller's read of the list would report every writer that the snapshot
+	 * does not see. So learn the groups with a read that reports nothing. The one
+	 * row read below reports for the group. A row in no group that the snapshot
+	 * sees still gets the caller's read (#2766). A caller that reports nothing anyway,
+	 * such as the look at a dead index entry under the horizon, needs none of this.
+	 */
+	if (h == NULL && !catalogQuiet && IsolationIsSerializable() && snapshot != NULL &&
+		snapshot->snapshot_type == SNAPSHOT_MVCC &&
+		!PgColumnarStorageRowIsBuffered(storageId, rowNumber))
 	{
-		int			mid = lo + (hi - lo) / 2;
-
-		if (s->h[mid].firstRowNumber <= rowNumber)
-			lo = mid + 1;
-		else
-			hi = mid;
+		row_group_hint_refresh(storageId, snapshot);
+		h = row_group_hint_find(storageId, rowNumber);
 	}
-	if (lo == 0 || rowNumber - s->h[lo - 1].firstRowNumber >= s->h[lo - 1].rowCount)
+	if (h == NULL)
 		return NULL;
 
 	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	ScanKeyInit(&key[1], Anum_row_group_group_number, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum((int64) s->h[lo - 1].groupNumber));
+				F_INT8EQ, Int64GetDatum((int64) h->groupNumber));
 	rel = open_columnar_table("row_group", AccessShareLock);
 	rgIdx = pgcolumnar_index_oid("row_group_pkey");
 	catalogReplacedSeen = false;
@@ -6956,7 +7129,7 @@ read_row_groups(uint64 storageId, const uint64 *groupNumber, Snapshot snapshot)
 
 	list_sort(result, row_group_cmp);
 	if (groupNumber == NULL)
-		row_group_hint_learn(storageId, result);
+		row_group_hint_learn(storageId, result, snapshot);
 	return result;
 }
 

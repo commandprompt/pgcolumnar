@@ -1293,3 +1293,132 @@ def test_serializable_analyze(pgc_cluster, pgc_conn, expect):
     expect.text("  ".join(out), "0 locks, 3000 rows  0 locks, 3000 rows",
                 "ANALYZE in a SERIALIZABLE transaction counts the rows and takes no predicate lock on the "
                 "table, as on heap (#2769)")
+
+
+def _ranges(pgc_cluster, conn, stem, when, first, last, row, write=False):
+    """A reads first..last by key, or with `write` updates them, and B updates `row`,
+    or inserts it when that is 7000. -> the errors and the sum, columnar and heap.
+
+    Rows 11 to 30 were updated one by one, so each is in a row group of its own. B read the row
+    that A writes. `when` says whether A knows the row groups: with "cold" it never read the
+    table, and with "before" or "after" it read it before or after those updates. A prepares
+    its read, because planning a query reads the list too (#2766)."""
+    schema = _one(conn, "SELECT current_schema()")
+    begin, out = "BEGIN ISOLATION LEVEL SERIALIZABLE", []
+    for am in AMS:
+        t = f"{stem}_{am}"
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 6000) g")
+        conn.execute(f"ANALYZE {t}")
+        know = [("a", "EXECUTE r(5000, 5000)")]
+        verb = f"UPDATE {t} SET v = v + 1" if write else f"SELECT sum(v) FROM {t}"
+        prepare = [("a", f"PREPARE r AS {verb} WHERE id BETWEEN $1 AND $2")]
+        steps = [("d", f"UPDATE {t} SET v = v + 1 WHERE id = {i}") for i in range(11, 31)]
+        steps = {"before": know + steps, "after": steps + know, "cold": steps}[when]
+        errs = _two(pgc_cluster, schema, NOT_BY_KEY, prepare + steps + [
+            ("a", begin), ("a", "SELECT count(*) FROM pg_am"), ("b", begin), ("b", f"SELECT v FROM {t} WHERE id = 3000"),
+            ("b", f"INSERT INTO {t} VALUES (7000, 1)" if row == 7000 else f"UPDATE {t} SET v = v + 1 WHERE id = {row}"),
+            ("b", "COMMIT"),
+            ("a", f"EXECUTE r({first}, {last})"),
+            ("a", f"UPDATE {t} SET v = v + 1 WHERE id = 3000"), ("a", "COMMIT")])
+        out.append(f"{errs or 'all commit'} {_one(conn, f'SELECT sum(v) FROM {t}')}")
+    return "  ".join(out)
+
+
+def test_serializable_range_over_many_row_groups(pgc_cluster, pgc_conn, expect):
+    expect.text(_ranges(pgc_cluster, pgc_conn, "ra", "after", 11, 30, 4000), "all commit 22  all commit 22",
+                "a SERIALIZABLE read by key of 20 rows in 20 row groups does not conflict with a writer of "
+                "another row, as on heap (#2766)")
+
+
+def test_serializable_range_over_many_row_groups_cold(pgc_cluster, pgc_conn, expect):
+    expect.text(_ranges(pgc_cluster, pgc_conn, "rb", "cold", 11, 30, 4000), "all commit 22  all commit 22",
+                "the same in a session that never read the table (#2766)")
+
+
+def test_serializable_row_group_of_another_session(pgc_cluster, pgc_conn, expect):
+    expect.text(_ranges(pgc_cluster, pgc_conn, "rc", "before", 15, 15, 4000), "all commit 22  all commit 22",
+                "the same for one row, in a row group that another session wrote after this one read the "
+                "table (#2766)")
+
+
+def test_serializable_update_over_many_row_groups(pgc_cluster, pgc_conn, expect):
+    expect.text(_ranges(pgc_cluster, pgc_conn, "re", "cold", 11, 30, 4000, write=True), "all commit 42  all commit 42",
+                "the same when it updates the 20 rows by key (#2766)")
+
+
+def test_serializable_range_over_many_row_groups_real_conflict(pgc_cluster, pgc_conn, expect):
+    got = [_ranges(pgc_cluster, pgc_conn, f"rd{when}", when, 11, 30, 30) for when in ("after", "cold", "before")]
+    expect.text("/".join(got), "/".join(["a:40001:ssi 21  a:40001:ssi 21"] * 3),
+                "and when the writer updated the last of the 20 rows, SSI refuses the reader with 40001, as on "
+                "heap (#2766)")
+
+
+def test_serializable_lookup_of_a_row_the_snapshot_does_not_see(pgc_cluster, pgc_conn, expect):
+    got = [_ranges(pgc_cluster, pgc_conn, f"rf{when}", when, 7000, 7000, 7000) for when in ("after", "cold", "before")]
+    expect.text("/".join(got), "/".join(["a:40001:ssi 21  a:40001:ssi 21"] * 3),
+                "and when the writer inserted the row that the reader looks up by key and does not see, SSI "
+                "refuses the reader with 40001, as on heap (#2766)")
+
+
+def test_serializable_read_does_not_walk_the_update_pointers(pgc_cluster, pgc_conn, expect):
+    """A SERIALIZABLE read by key asks for each row whether a rewrite moved it. The answer is in
+    row_forward, where each UPDATE leaves a pointer too, and it read all those of the row
+    group (#2768)."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    pgc_conn.execute("CREATE TABLE mv (id int PRIMARY KEY, v int) USING pgcolumnar")
+    pgc_conn.execute("INSERT INTO mv SELECT g, 0 FROM generate_series(1, 2000) g")
+    pgc_conn.execute("ANALYZE mv")
+    for i in range(1, 201):
+        pgc_conn.execute(f"UPDATE mv SET v = 1 WHERE id = {i}")
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f'SET search_path TO "{schema}", public')
+        for name in NOT_BY_KEY:
+            a.execute(f"SET {name} = off")
+        a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        total, rows = a.execute("SELECT sum(v), count(*) FROM mv WHERE id BETWEEN 101 AND 600").fetchone()
+        read = _one(a, "SELECT pg_stat_get_xact_tuples_returned('pgcolumnar.row_forward_idx'::regclass)")
+        a.execute("COMMIT")
+    there = _one(pgc_conn, "SELECT count(*) FROM pgcolumnar.row_forward "
+                           "WHERE storage_id = pgcolumnar.get_storage_id('mv'::regclass)")
+    expect.text(f"sum {total} of {rows} rows, {'few' if read <= 1000 else read} pointers read, {there} there",
+                "sum 100 of 500 rows, few pointers read, 200 there",
+                "a SERIALIZABLE read by key of 500 rows does not read the 200 update pointers of their row "
+                "group for each row (#2768)")
+
+
+def test_serializable_read_by_ctid_during_an_open_rewrite(pgc_cluster, pgc_conn, expect):
+    """An open online rewrite has turned the row locks into one on the table before this read
+    takes its own. The read finds the row group retired, and locks the table (#2768). It reads
+    by ctid, as an index has the row's new entry by then."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    pgc_conn.execute("CREATE TABLE om (id int PRIMARY KEY, v int) USING pgcolumnar")
+    pgc_conn.execute("INSERT INTO om SELECT g, -g FROM generate_series(1, 3000) g")
+    pgc_conn.execute("CREATE TABLE omo (x int)")
+    pgc_conn.execute("ANALYZE om")
+    pgc_conn.execute("DELETE FROM om WHERE id = 3")
+    at = _one(pgc_conn, "SELECT ctid::text FROM om WHERE id = 1500")
+    a, b, d = (psycopg.connect(pgc_cluster.dsn(), autocommit=True) for _ in range(3))
+    try:
+        for c in (a, b, d):
+            c.execute(f'SET search_path TO "{schema}", public')
+        d.execute("BEGIN")
+        d.execute("SELECT pgcolumnar.compact_rewrite('om', 0.0, 0)")
+        a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        read = a.execute(f"SELECT v FROM om WHERE ctid = '{at}'").fetchall()
+        d.execute("COMMIT")
+        moved = _one(pgc_conn, "SELECT ctid::text FROM om WHERE id = 1500") != at
+        b.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        errs = []
+        for c, sql, tag in ((b, "SELECT count(*) FROM omo", "b"), (b, "DELETE FROM om WHERE id = 1500", "b"),
+                            (b, "COMMIT", "b"), (a, "INSERT INTO omo VALUES (1)", "a"), (a, "COMMIT", "a")):
+            if not any(e.startswith(tag) for e in errs):
+                st = _error(c, sql, tag)
+                if st:
+                    errs.append(st)
+    finally:
+        for c in (a, b, d):
+            c.close()
+    expect.text(f"{read} moved={moved} {' '.join(errs) or 'both commit'}", "[(-1500,)] moved=True a:40001:ssi",
+                "a read by ctid of a row that an open online rewrite has moved, and a delete of the row at its new place "
+                "after the rewrite commits: SSI refuses one with 40001 (#2768)")

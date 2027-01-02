@@ -1073,7 +1073,9 @@ rewrite_map_write(RewriteMap *m, uint64 storageId, uint64 groupNumber,
 /*
  * rewrite_map_end
  *		The rows of rel that the map names have moved, and the old groups' bits in
- *		the visibility map are clear.
+ *		the visibility map are clear. Call it after the old groups are retired: a
+ *		serializable read of a group that is not retired locks only its row, and that
+ *		lock must be there for this to find (#2768).
  *
  *		A serializable index-only scan that fetched no row locked only the page of
  *		the row's old number. A later write names the new one, and would miss that
@@ -1196,8 +1198,8 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	 * from the index for a TID whose group no longer exists. */
 	PgColumnarVMClearForRowRange(rel, firstRow, rowCount);
 	rewrite_map_write(&map, storageId, groupNumber, firstRow, rowCount, snap);
-	rewrite_map_end(rel, &map);
 	PgColumnarRetireGroup(storageId, groupNumber, freed);
+	rewrite_map_end(rel, &map);
 
 	PopActiveSnapshot();
 	UnregisterSnapshot(snap);

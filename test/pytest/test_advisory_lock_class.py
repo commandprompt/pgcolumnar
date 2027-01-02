@@ -28,6 +28,8 @@ whole test unrunnable, while the shell suite's `check_skip` skips one check and 
 on. Splitting it keeps the scope honest -- the same reason `test_iceberg_fdw` refuses per
 test rather than per check -- and lets the duplicate-key arm run regardless.
 """
+import threading
+
 import psycopg
 
 from pgc_vacuity import query_error
@@ -289,35 +291,64 @@ def test_a_duplicate_key_is_still_rejected(pgc_conn, expect):
 
 
 def test_the_row_identity_lock_and_its_settings(pgc_cluster, pgc_conn, expect):
-    """An UPDATE serialises on its row through an advisory lock in class 104; the
-    session setting enable_row_update_lock turns that off, and row_lock_buckets is
-    part of the lock tag, so it is fixed at server start. A bulk UPDATE holds one lock
-    per bucket, not one per row (#1341 item 16)."""
+    """An UPDATE of a table with a unique index serialises on its row through an advisory
+    lock in class 104, from the check of the row until its mark is published, and a bulk
+    UPDATE keeps none (#2760). The session setting enable_row_update_lock turns that off,
+    and row_lock_buckets is part of the lock tag, so it is fixed at server start."""
     with pgc_conn.cursor() as cur:
-        cur.execute("CREATE TABLE rl (id int, v int) USING pgcolumnar")
+        cur.execute("CREATE TABLE rl (id int PRIMARY KEY, v int) USING pgcolumnar")
         cur.execute("INSERT INTO rl SELECT g, g FROM generate_series(1, 100) g")
         cur.execute("SELECT current_schema()")
         schema = cur.fetchone()[0]
 
+    pins = {}
+
     def row_locks_while_updating(setting):
+        """(class-104 locks while the UPDATE runs, after it with its transaction open).
+        row_lock_hold_ms pauses the UPDATE while it holds the lock."""
         holder = psycopg.connect(pgc_cluster.dsn(), autocommit=False)
+        errors = []
+
+        def update():
+            try:
+                with holder.cursor() as hc:
+                    hc.execute("UPDATE rl SET v = v + 1 WHERE id = 7")
+            except psycopg.Error as e:
+                errors.append(e.sqlstate)
+
+        def locks(cls=104):
+            with pgc_conn.cursor() as cur:
+                cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted"
+                            " AND objsubid = %s AND pid = %s", (cls, holder.info.backend_pid))
+                return cur.fetchone()[0]
+
         try:
             with holder.cursor() as hc:
                 hc.execute(f'SET search_path TO "{schema}"')
                 hc.execute(f"SET LOCAL pgcolumnar.enable_row_update_lock = {setting}")
-                hc.execute("UPDATE rl SET v = v + 1 WHERE id = 7")
-            with pgc_conn.cursor() as cur:
-                cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
-                            " AND objsubid = 104 AND pid <> pg_backend_pid()")
-                return cur.fetchone()[0]
+                hc.execute("SET LOCAL pgcolumnar.row_lock_hold_ms = 2000")
+            t = threading.Thread(target=update)
+            t.start()
+            during = 0
+            while t.is_alive():
+                during = max(during, locks())
+                if during and "pin" not in pins:
+                    pins["pin"] = locks(116)
+                t.join(0.1)
+            return (errors[0] if errors else during, locks())
         finally:
             holder.rollback()
             holder.close()
 
-    on = row_locks_while_updating("on")
-    expect.text("held" if on >= 1 else "none", "held",
-                "an UPDATE holds a row-identity lock (class 104) while enable_row_update_lock is on")
-    expect.num(row_locks_while_updating("off"), 0, "and holds none with enable_row_update_lock off")
+    during, after = row_locks_while_updating("on")
+    expect.text(str(during), "1",
+                "an UPDATE of a table with a primary key holds the row's lock (class 104) between its check of the "
+                "row and its mark, while enable_row_update_lock is on")
+    expect.text(str(pins.get("pin", "not measured")), "1",
+                "and it has pinned the row's group (class 116) by then, so it never waits for a pin while it holds the row's lock (#2760)")
+    expect.text(str(after), "0", "and keeps none once the UPDATE has returned, its transaction still open (#2760)")
+    during, after = row_locks_while_updating("off")
+    expect.text(f"{during}|{after}", "0|0", "and holds none with enable_row_update_lock off")
     with pgc_conn.cursor() as cur:
         try:
             cur.execute("SET pgcolumnar.row_lock_buckets = 7")
@@ -329,10 +360,9 @@ def test_the_row_identity_lock_and_its_settings(pgc_cluster, pgc_conn, expect):
     expect.text(f"{refused}|{ctx}", "55P02|postmaster|1024",
                 "row_lock_buckets is fixed at server start, so a session cannot change it (55P02)")
 
-    # The documented bound: row_lock_buckets bounds the row locks a transaction holds.
-    # One transaction updates 200000 rows, then counts its own class-104 locks.
+    # Each row took the lock of its bucket and gave it back. One transaction updates 200000 rows, then counts its own class-104 locks.
     with pgc_conn.cursor() as cur:
-        cur.execute("CREATE TABLE rlb (id int, v int) USING pgcolumnar")
+        cur.execute("CREATE TABLE rlb (id int PRIMARY KEY, v int) USING pgcolumnar")
         cur.execute("INSERT INTO rlb SELECT g, g FROM generate_series(1, 200000) g")
     bulk = psycopg.connect(pgc_cluster.dsn(), autocommit=False)
     try:
@@ -349,8 +379,8 @@ def test_the_row_identity_lock_and_its_settings(pgc_cluster, pgc_conn, expect):
                 bulk.rollback()
     finally:
         bulk.close()
-    expect.text(held, "1024|1024",
-                "a bulk UPDATE of 200000 rows holds one row-identity lock per bucket, row_lock_buckets of them")
+    expect.text(held, "0|1024",
+                "a bulk UPDATE of 200000 rows of a table with a primary key keeps no row-identity lock (#2760)")
     with pgc_conn.cursor() as cur:
         cur.execute("SELECT count(*) || '|' || sum(v - id) FROM rlb")
         expect.text(cur.fetchone()[0], "200000|200000", "and the UPDATE committed every row")

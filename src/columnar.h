@@ -776,6 +776,14 @@ extern List *PgColumnarReadOneRowGroup(uint64 storageId, uint64 groupNumber,
  * before it reads the storage's whole list instead (#2599).
  */
 #define PGCOLUMNAR_FIND_GROUPS_MAX 8
+
+/*
+ * May a caller that took n groups one at a time take one more that way? At
+ * SERIALIZABLE always: the list reports to SSI every writer of the table that the
+ * snapshot does not see, and one group only its own (#2766).
+ */
+#define PgColumnarFindOneMoreGroup(n) \
+	((n) < PGCOLUMNAR_FIND_GROUPS_MAX || IsolationIsSerializable())
 extern bool PgColumnarRowGroupStillThere(const NativeRowGroupMetadata *rg);
 extern NativeRowGroupMetadata *PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber,
 													  Snapshot snapshot);
@@ -1497,14 +1505,7 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  */
 #define PGCOLUMNAR_LOCKCLASS_UNLOGGED_RESET	111
 
-/*
- * The row-identity lock of a whole storage (#2371), for a transaction that has
- * already taken pgcolumnar.row_lock_buckets class-104 buckets. It holds this in
- * ShareLock to transaction end in place of further buckets; a same-row probe
- * takes it in RowExclusiveLock and releases it at once, so it waits for every
- * such transaction and for no other probe. See columnar_row_lock.c.
- */
-#define PGCOLUMNAR_LOCKCLASS_ROW_STORAGE	112
+/* 112 was the row-identity lock of a whole storage (#2371), gone since #2760 */
 
 /*
  * The unique-key lock of a whole index (#2377). Past its transaction's budget of
@@ -1538,7 +1539,7 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  * (and has therefore flushed its row), at which point the ordinary btree
  * uniqueness check catches the duplicate. See pgcolumnar_unique.c.
  * ------------------------------------------------------------------------- */
-extern void PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot);
+extern void PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot, bool keyKept);
 extern void PgColumnarUniqueAttemptStart(void);
 extern void PgColumnarUniqueAttemptRow(uint64 rowNumber);
 extern void PgColumnarUniqueAttemptWithdraw(uint64 rowNumber);

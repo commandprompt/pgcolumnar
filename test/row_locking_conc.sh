@@ -372,6 +372,41 @@ check "the full table's UPDATE and DELETE each paused at the publish, and only A
 	"update:$(cat "$W/fd_usage_update" 2>/dev/null || echo 'not measured') delete:$(cat "$W/fd_usage_delete" 2>/dev/null || echo 'not measured')" \
 	"update:held=yes overflows=2 delete:held=yes overflows=2"
 
+# fullwait (#2760): the same full table. W's UPDATE of row 1, on a table with a primary
+# key, holds the row's bucket and pauses at the 'publish' hold. D's DELETE of row 1 takes
+# no bucket, flushes its mark to the catalog and stays open. W finds no place, meets D's
+# flushed mark and waits for D. It must hold no bucket then, for D could need it.
+# -> "held=<W paused>|<W's wait>, <its buckets then>|<W's outcome>|<row 1 left>"
+fullwait() {
+	local t i held=no w="never waited for D" got wo
+	t="fq${N}"
+	fresh "${t}x" pgcolumnar; fresh "${t}y" pgcolumnar
+	bgw "y$N" "BEGIN; $(printf "$SLEEPUP" "${t}y" 1 16 30) ROLLBACK;"
+	[ "$(asleep "y$N")" = yes ] || { wait "${BGW[y$N]}"; echo "writer Y never slept: $(head -1 "$W/bg_y$N.out")"; return; }
+	bgw "w$N" "SET pgcolumnar.row_lock_hold_ms = 2000; SET pgcolumnar.row_lock_count_hold = 'publish'; UPDATE ${t}x SET v = v + 1 WHERE id = 1;"
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_stat_activity s JOIN pg_locks l USING (pid) WHERE s.application_name = 'rl_w$N' AND s.wait_event_type = 'Extension' AND l.objsubid = 104 AND l.granted")" = 1 ] && { held=yes; break; }
+		sleep 0.05
+	done
+	send b "BEGIN; DELETE FROM ${t}x WHERE id = 1;"
+	sess_sync b "fqb$N" >/dev/null
+	for i in $(seq 1 200); do
+		got="$(q "SELECT l.locktype || ', ' || (SELECT count(*) FROM pg_locks x WHERE x.pid = l.pid AND x.objsubid = 104 AND x.granted)
+		            FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rl_w$N' AND NOT l.granted")"
+		[ -n "$got" ] && { w="$got"; break; }
+		sleep 0.05
+	done
+	send b "COMMIT;"
+	sess_sync b "fqc$N" >/dev/null
+	wait "${BGW[w$N]}"
+	wo="$(grep -v '^SET$' "$W/bg_w$N.out" | tail -1)"
+	q "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_y$N'" >/dev/null
+	wait "${BGW[y$N]}"
+	echo "held=$held|$w|${wo:-ok}|$(q "SELECT count(*) FROM ${t}x WHERE id = 1")"
+}
+N=$((N + 1)); check "with the table full, an UPDATE that holds its row's bucket while an open DELETE of the row flushes its mark gives the bucket back before it waits for that transaction (#2760)" \
+	"$(fullwait)" "held=yes|transactionid, 0|ok|0"
+
 # fullcarry AM OP (#2557): A holds FOR KEY SHARE on row 1, and a committed non-key UPDATE
 # carries it to the row's new version. Writer Y's 16 marks then fill the table, so the
 # mark of D's DELETE (OP delete) or key UPDATE (OP key) goes to the catalog. It cannot

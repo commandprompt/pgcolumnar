@@ -241,58 +241,60 @@ check "a duplicate key is still rejected" \
 
 # ---- the row-identity lock (class 104) and its two settings (#1341) ----------------
 #
-# An UPDATE or DELETE serialises on the row it changes through an advisory lock in
-# class 104 (PGCOLUMNAR_LOCKCLASS_ROW_IDENTITY). pgcolumnar.enable_row_update_lock
-# turns that off for a session; pgcolumnar.row_lock_buckets is part of the lock tag,
-# so it is fixed at server start. Neither was set or read by any test.
-psql_run "CREATE TABLE rl (id int, v int) USING pgcolumnar;"
+# An UPDATE of a table with a unique index, and a DELETE that moves a row to another
+# partition, serialise on the row through an advisory lock in class 104
+# (PGCOLUMNAR_LOCKCLASS_ROW_IDENTITY), from the check of the row until its mark is
+# published. Until #2760 every writer held it to commit. pgcolumnar.enable_row_update_lock
+# turns it off for a session; pgcolumnar.row_lock_buckets is part of the lock tag, so it
+# is fixed at server start.
+psql_run "CREATE TABLE rl (id int PRIMARY KEY, v int) USING pgcolumnar;"
 psql_run "INSERT INTO rl SELECT g, g FROM generate_series(1, 100) g;"
-# row_locks_while_updating SETTING -> "<class-104 locks>|<holder past its UPDATE>", read
-# in one query once the holder's UPDATE has FINISHED. WAITED FOR, NOT SLEPT ON (#1368
-# review), and waited for on the right event: the holder names itself in
-# application_name after its UPDATE returns, and the poll waits for that name. Waiting
-# for its RowExclusiveLock on rl was not enough, because the UPDATE takes that at
-# executor start, before it reaches row 7 and takes the class-104 lock; a poll landing
-# between the two read "none|1" on CI (main f601281, PG 17 and PG 18). The CTE sleep
-# ahead of the row keeps that window open on every run, so waiting on the early event
-# fails every time rather than now and then.
+# row_locks_while_updating SETTING -> "<class-104 locks while the UPDATE runs>|<after it>",
+# and in $PGC_WORKDIR/rl_pin the group pins (class 116) that the holder of one has then.
+# pgcolumnar.row_lock_hold_ms pauses the UPDATE while it holds the lock; the poll for the
+# lock stops when it has seen one or when the UPDATE is over. The holder names itself in
+# application_name after its UPDATE returns, its transaction still open.
 row_locks_while_updating() {
 	local tag="rl_updated_$1"
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
-		-c "BEGIN; SET LOCAL pgcolumnar.enable_row_update_lock = $1; WITH d AS MATERIALIZED (SELECT pg_sleep(1)) UPDATE rl SET v = v + 1 FROM d WHERE id = 7; SET application_name = '$tag'; SELECT pg_sleep(3); COMMIT;" \
+		-c "BEGIN; SET LOCAL pgcolumnar.enable_row_update_lock = $1; SET LOCAL pgcolumnar.row_lock_hold_ms = 2000; UPDATE rl SET v = v + 1 WHERE id = 7; SET application_name = '$tag'; SELECT pg_sleep(3); COMMIT;" \
 		>/dev/null 2>&1 &
-	local holder=$! got="" i
-	for i in $(seq 1 100); do
+	local holder=$! during=0 got="" i
+	echo "not measured" > "$PGC_WORKDIR/rl_pin"
+	for i in $(seq 1 300); do
 		got="$(q "SELECT (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 104
 		                    AND pid <> pg_backend_pid()) || '|' ||
 		                 (SELECT count(*) FROM pg_stat_activity WHERE application_name = '$tag')")"
 		[ "${got#*|}" = 1 ] && break
+		[ "${got%|*}" != 0 ] && during="${got%|*}"
+		# once, at the first sight of the lock: a later look can come after it went back
+		[ "$during" != 0 ] && [ "$(cat "$PGC_WORKDIR/rl_pin")" = "not measured" ] && q "SELECT count(*) FROM pg_locks p JOIN pg_locks l USING (pid) WHERE l.locktype = 'advisory' AND l.objsubid = 104 AND l.granted AND p.locktype = 'advisory' AND p.objsubid = 116 AND p.granted" > "$PGC_WORKDIR/rl_pin"
 		sleep 0.1
 	done
-	echo "$got"
+	echo "$during|${got%|*}"
 	wait "$holder"
 }
 _rl_on="$(row_locks_while_updating on)"
-check "an UPDATE holds a row-identity lock (class 104) while enable_row_update_lock is on" \
-	"$([ "${_rl_on%|*}" -ge 1 ] 2>/dev/null && echo "held|${_rl_on#*|}" || echo "none|${_rl_on#*|}")" "held|1"
-check "and holds none with enable_row_update_lock off" "$(row_locks_while_updating off)" "0|1"
+_rl_pin="$(cat "$PGC_WORKDIR/rl_pin")"
+check "an UPDATE of a table with a primary key holds the row's lock (class 104) between its check of the row and its mark, while enable_row_update_lock is on" "${_rl_on%|*}" "1"
+check "and it has pinned the row's group (class 116) by then, so it never waits for a pin while it holds the row's lock (#2760)" "$_rl_pin" "1"
+check "and keeps none once the UPDATE has returned, its transaction still open (#2760)" "${_rl_on#*|}" "0"
+check "and holds none with enable_row_update_lock off" "$(row_locks_while_updating off)" "0|0"
 check "row_lock_buckets is fixed at server start, so a session cannot change it (55P02)" \
 	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At -v VERBOSITY=sqlstate -c "SET pgcolumnar.row_lock_buckets = 7;" 2>&1 | sed -n 's/^.*ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p')|$(q "SELECT context || '|' || setting FROM pg_settings WHERE name = 'pgcolumnar.row_lock_buckets'")" \
 	"55P02|postmaster|1024"
 
-# The documented bound (docs/configuration.md): row_lock_buckets "bounds the row locks
-# a transaction holds, so a bulk update cannot exhaust the lock table". One transaction
-# updates 200000 rows and then counts its own class-104 locks (one -c string is one
-# transaction): one per bucket, not one per row. A row lock per row would not fit the
-# default lock table at all.
-psql_run "CREATE TABLE rlb (id int, v int) USING pgcolumnar;
+# One transaction updates 200000 rows and then counts its own class-104 locks (one -c
+# string is one transaction). Each row took the lock of its bucket and gave it back. A
+# row lock per row would not fit the default lock table at all.
+psql_run "CREATE TABLE rlb (id int PRIMARY KEY, v int) USING pgcolumnar;
           INSERT INTO rlb SELECT g, g FROM generate_series(1, 200000) g;" >/dev/null
-check "a bulk UPDATE of 200000 rows holds one row-identity lock per bucket, row_lock_buckets of them" \
+check "a bulk UPDATE of 200000 rows of a table with a primary key keeps no row-identity lock (#2760)" \
 	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At \
 		-c "UPDATE rlb SET v = v + 1;
 		    SELECT count(*) || '|' || current_setting('pgcolumnar.row_lock_buckets') FROM pg_locks
 		     WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 104;" 2>&1 |
-		grep -E '^[0-9]+[|]|ERROR' | tail -1)" "1024|1024"
+		grep -E '^[0-9]+[|]|ERROR' | tail -1)" "0|1024"
 check "and the UPDATE committed every row" "$(q "SELECT count(*) || '|' || sum(v - id) FROM rlb")" "200000|200000"
 
 # ---- the row-identity lock cannot be reached from SQL (#1341 item 56) ------------

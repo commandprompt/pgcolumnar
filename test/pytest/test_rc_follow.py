@@ -1110,7 +1110,8 @@ PWW_PREMISE = ("premise (warm pin window): the transaction's first statement wai
                "of the group and changed nothing, both statements ran in one transaction on one group, and "
                "compact_rewrite, stopped in its index entry, holds the group's pin")
 PWW_CLASS = ("a READ COMMITTED UPDATE and a DELETE, in a transaction whose earlier statement read the row's group, "
-             "of a row whose group an open compact_rewrite has pinned wait for the group's pin")
+             "of a row whose group an open compact_rewrite has pinned wait for the group's pin and hold no "
+             "identity bucket meanwhile")
 PWW_ARMS = [(PWW_U, "UPDATE {t} SET v = v + 10 WHERE id = 1", "UPDATE {t} SET v = v + 10 WHERE id = 950",
              "waits|ok:UPDATE 0", "waits|ok:UPDATE 1|1:10:moved"),
             (PWW_D, "DELETE FROM {t} WHERE id = 1", "DELETE FROM {t} WHERE id = 950",
@@ -1180,6 +1181,7 @@ def _pinwarm(dsn, t, am, s1, s2):
             while time.monotonic() < deadline:
                 cls = watch.execute(A_CLASS, (a.info.backend_pid,)).fetchone()[0]
                 if cls == "116":
+                    cls += f"/{watch.execute(HELD, (a.info.backend_pid,)).fetchone()[0]}"
                     break
                 time.sleep(0.05)
         g.execute("COMMIT")
@@ -1213,22 +1215,22 @@ def _pinwarm(dsn, t, am, s1, s2):
 # partition, take the old row's identity bucket (class 104, PgColumnarSerializeRowNow)
 # after the precheck and before the publish; pgcolumnar.row_lock_hold_ms pauses the
 # writer there. serwin: b pauses there, a passes its precheck and waits on b's bucket,
-# b commits, and a must follow to b's version. serrw: a pauses there while b's
-# compact_rewrite moves the row and commits, and a must follow the map. held: a's
+# b commits, and a must follow to b's version. serrw: a pauses before its pin of the
+# group while b's compact_rewrite moves the row and commits, and a must follow the map. held: a's
 # identity buckets once its statement ends, its transaction open.
 SW_U = "READ COMMITTED UPDATE waiting in its unique serialization for an UPDATE that commits updates the new version"
 SW_M = ("READ COMMITTED UPDATE that moves the row to another partition, waiting in its unique serialization for an "
         "UPDATE that commits, moves the new version")
 SW_PREMISE = ("premise (unique window): a waits for b's identity bucket (class 104) while b pauses in its unique "
               "serialization, before its publish")
-SW_HELD = ("a READ COMMITTED UPDATE and a partition move that followed out of their unique serialization hold one "
-           "identity bucket, not the dead version's too")
+SW_HELD = ("a READ COMMITTED UPDATE and a partition move that followed out of their unique serialization hold no "
+           "identity bucket, neither the dead version's nor the new one's (#2760)")
 SWROW = "SELECT count(*) || ':' || coalesce(min(v), -1) || ':' || coalesce(min(id), -1) FROM {t} WHERE id IN (1, 4001)"
 SW_ARMS = [(SW_U, "", AU, ROW1, "waits|ok:UPDATE 1|1:11"),
            (SW_M, "part", "UPDATE {t} SET id = id + 4000 WHERE id = 1", SWROW, "waits|ok:UPDATE 1|1:1:4001")]
 HELD = ("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' AND objsubid = 104 AND granted")
-SR_U = ("READ COMMITTED UPDATE paused in its unique serialization while a compact_rewrite moves the row and commits "
-        "updates the moved row")
+SR_U = ("READ COMMITTED UPDATE of a table with a primary key, paused after its check of the row and before it pins "
+        "the row's group while a compact_rewrite moves the row and commits, updates the moved row")
 
 
 def _serwin(dsn, t, am, kind, asql, row):
@@ -1303,6 +1305,7 @@ def _serrw(dsn, t, am):
             ta = _start(a, [AUP.format(t=t)], got, "a", f"{am} a")
         else:
             a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+            a.execute("SET pgcolumnar.row_lock_count_hold = 'premark'")
             ta = _start(a, [AU.format(t=t)], got, "a", f"{am} a")
         pa = _poll(watch, PAUSED, a.info.backend_pid, 10)
         b.execute(f"SELECT rf_rewrite('{t}') >= 0")
@@ -1315,6 +1318,7 @@ def _serrw(dsn, t, am):
             watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
             return f"a:{pa},{inside},a never finished|no outcome|not read"
         a.execute("RESET pgcolumnar.row_lock_hold_ms")
+        a.execute("RESET pgcolumnar.row_lock_count_hold")
         return (f"a:{pa},{inside}|{got.get('a', 'no outcome')}|"
                 f"{_read(dsn, RWROW.replace('KEY', '1').format(t=t))}")
     finally:
@@ -2095,7 +2099,7 @@ def test_rc_follow_pin_window_warm_premise(rf, expect):
 
 
 def test_rc_follow_pin_window_warm_class(rf, expect):
-    expect.text(",".join(rf[(name, "pgcolumnar")][3] for name, *_x in PWW_ARMS), "116,116", PWW_CLASS)
+    expect.text(",".join(rf[(name, "pgcolumnar")][3] for name, *_x in PWW_ARMS), "116/0,116/0", PWW_CLASS)
 
 
 @pytest.mark.parametrize("arm", SW_ARMS, ids=["update", "move"])
@@ -2113,7 +2117,7 @@ def test_rc_follow_unique_window_premise(rf, expect):
 
 
 def test_rc_follow_unique_window_held(rf, expect):
-    expect.text(",".join(rf[(a[0], "pgcolumnar")][2] for a in SW_ARMS), "1,1", SW_HELD)
+    expect.text(",".join(rf[(a[0], "pgcolumnar")][2] for a in SW_ARMS), "0,0", SW_HELD)
 
 
 def test_rc_follow_unique_window_rewrite_heap_control(rf, expect):

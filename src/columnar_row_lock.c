@@ -11,12 +11,9 @@
  * own new version: the old row is deleted once and both new rows survive, so the
  * row is duplicated and one update is lost. A heap serializes this transparently.
  *
- * The serialization happens at delete-vector FLUSH time, not per row in the
- * table-AM callbacks, so the row-identity locks can be acquired in one batch,
- * each bucket once (#2587). A transaction flushes more than once, so no order
- * within one flush would prevent a deadlock, and a flush takes no bucket it
- * would have to wait for (#2184); the chunk-group locks, taken first, do the
- * waiting.
+ * Two writers of one row meet at the row's MARK: each publishes it in a shared
+ * table (columnar_row_mark.c) before it goes on, and waits for a writer whose mark
+ * is there already, or in the catalog. What is here covers what is left.
  *
  * The flow, gated by pgcolumnar.enable_row_update_lock:
  *   1. PgColumnarRowWriteConflict, called by pgcolumnar_tuple_update and
@@ -27,33 +24,22 @@
  *      fix independent of concurrency.
  *   2. PgColumnarSerializeFlushRows, called from delete_vector_flush_buffer before
  *      the delete-vector upsert and after the flush has taken the chunk-group lock
- *      of every group it marks, takes the transaction-scoped advisory lock of each
- *      flushed row's bucket if it is free (held to commit), then
- *      re-reads the LATEST committed state (GetLatestSnapshot, not the caller
- *      snapshot, which PgColumnarCatalogSnapshot only copies) and raises a
- *      retryable serialization_failure if any of these rows was committed-deleted
- *      by a concurrent transaction. The chunk-group locks wait out the competitor;
- *      the committed re-read decides whether a conflict actually happened. The
- *      flush never waits on a row-identity lock: a transaction flushes more than
- *      once, and two that share buckets deadlocked on them (#2184).
+ *      of every group it marks, reads the LATEST committed state
+ *      (GetLatestSnapshot, not the caller snapshot, which
+ *      PgColumnarCatalogSnapshot only copies) and raises a retryable
+ *      serialization_failure if any of these rows was committed-deleted by a
+ *      concurrent transaction. The chunk-group locks wait out the competitor; the
+ *      committed re-read decides whether a conflict actually happened.
+ *   3. PgColumnarSerializeRowNow, for an UPDATE of a table with a unique index and
+ *      for a DELETE that moves the row to another partition, holds the row's
+ *      bucket from just before the mark until the mark is published.
  *
- * THE BOUND (#2371). The buckets are keyed by storage, so a bound per storage let
- * one statement over many partitions hold row_lock_buckets locks in each, and
- * fill the shared lock table: 14 partitions at default settings. A transaction
- * now takes at most row_lock_buckets buckets in all. Past that, its first write
- * in any further storage takes that storage's lock (class 112) in ShareLock, held
- * to commit, and it takes no new bucket there. A bucket matters only as what a
- * same-row probe (PgColumnarSerializeRowNow) waits on, and every probe also waits
- * on the storage lock, so the storage lock covers each row the transaction writes
- * there. See row_lock_past_bound and PgColumnarSerializeRowNow.
- *
- * The price (#2376): a probe waits on that storage lock even for rows the holder
- * never wrote, until the holder commits. If the holder also waits for the probe's
- * transaction, on a bucket it holds, the two deadlock, and one gets 40P01, which
- * is retryable. The holder no longer waits for every open writer of the storage
- * at a unique index, as it did until #2390, so that deadlock is gone. With the
- * bound per storage the probe did not wait.
- * row_lock_table.sh pins this (I8).
+ * NO BUCKET IS HELD TO COMMIT (#2760). A bucket is shared by unrelated rows, so a
+ * transaction that held one and then waited, for a chunk-group lock or for another
+ * bucket, deadlocked with a transaction that wrote none of its rows. Until #2760 a
+ * flush took the buckets of its rows too, where they were free, and a transaction
+ * past row_lock_buckets of them took a lock on the whole storage in their place
+ * (#2371). The published mark does that work for one row, exactly.
  *
  * A conflict is a row whose COMMITTED group still EXISTS and whose bit is set. In
  * the batch, a row whose group is gone (retired by a concurrent rewrite) is left to
@@ -103,22 +89,20 @@ int			pgcolumnar_row_lock_hold_ms = 0;	/* dev/test: #2376 pause inside a probe *
 int			pgcolumnar_row_lock_count_hold = PGCOLUMNAR_COUNT_HOLD_NONE;
 
 /*
- * The class-104 buckets this backend's current top transaction was granted
- * (LOCKACQUIRE_OK, so a bucket already held is not counted again), and the
+ * The row tags and pins this backend's current top transaction was granted
+ * (LOCKACQUIRE_OK, so one already held is not counted again), and the
  * transaction they belong to. A new local transaction id starts the count at
  * zero, whichever way the last transaction ended, PREPARE included.
  *
- * A rolled-back subtransaction releases the buckets it took and leaves them
- * counted. That only moves the bound earlier, which is safe: past the bound
- * every write takes the storage lock again (LockAcquire, not a remembered flag),
- * so a storage lock the subtransaction took and released is taken back.
+ * A rolled-back subtransaction releases the tags it took and leaves them
+ * counted. That only moves the bound earlier, which is safe.
  */
 static uint64 rowLockGranted = 0;
 static LocalTransactionId rowLockLxid = InvalidLocalTransactionId;
 
 /*
  * row_lock_granted
- *		This transaction's count of granted buckets, reset at a new transaction.
+ *		This transaction's count of granted row tags and pins, reset at a new transaction.
  */
 static uint64 *
 row_lock_granted(void)
@@ -129,42 +113,6 @@ row_lock_granted(void)
 		rowLockGranted = 0;
 	}
 	return &rowLockGranted;
-}
-
-/*
- * row_lock_past_bound
- *		Must the row whose bucket is *bucketTag be covered by the storage lock
- *		instead (#2371)? Yes when this transaction has taken all the buckets it
- *		may and does not hold that one already; then it takes storageId's storage
- *		lock, if it does not hold it yet, and the caller takes no new bucket. A
- *		bucket already held covers its row, so it needs no storage lock: a storage
- *		whose rows all hash to held buckets is not locked whole.
- *
- *		The ShareLock may wait, also inside a flush, which otherwise never waits on
- *		a row lock (#2184). It conflicts only with a probe's RowExclusiveLock, which
- *		a probe holds only between its acquire and its release and never while it
- *		waits for anything else, so this wait closes no cycle. A probe queued ahead
- *		of it is a soft edge, which the deadlock detector reorders.
- */
-static bool
-row_lock_past_bound(uint64 storageId, uint32 numBuckets, const LOCKTAG *bucketTag)
-{
-	LOCKTAG		tag;
-
-	if (*row_lock_granted() < (uint64) numBuckets)
-		return false;
-#if PG_VERSION_NUM >= 170000
-	if (LockHeldByMe(bucketTag, ExclusiveLock, false))
-#else
-	if (LockHeldByMe(bucketTag, ExclusiveLock))
-#endif
-		return false;
-
-	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, (uint32) storageId, 0,
-						 PGCOLUMNAR_LOCKCLASS_ROW_STORAGE);
-	(void) LockAcquire(&tag, ShareLock, false /* transaction lock */ ,
-					   false /* wait */ );
-	return true;
 }
 
 /*
@@ -230,6 +178,17 @@ row_identity_lock_key(uint64 storageId, uint64 rowNumber)
 	h ^= h >> 33;
 
 	return h;
+}
+
+/* the advisory tag of a row's bucket (class 104) */
+static void
+row_identity_tag(LOCKTAG *tag, uint64 storageId, uint64 rowNumber)
+{
+	uint32		numBuckets = (uint32) Max(1, pgcolumnar_row_lock_buckets);
+
+	SET_LOCKTAG_ADVISORY(*tag, MyDatabaseId, (uint32) storageId,
+						 (uint32) (row_identity_lock_key(storageId, rowNumber) % numBuckets),
+						 PGCOLUMNAR_LOCKCLASS_ROW_IDENTITY);
 }
 
 /*
@@ -394,10 +353,8 @@ flush_row_groups(uint64 storageId, Snapshot meta, const uint64 *rows, int nrows)
  * PgColumnarSerializeFlushRows
  *		Serialize the rows about to be flushed as deleted (the delete half of every
  *		UPDATE and every DELETE in this flush) against concurrent writers of the
- *		same rows. Take the transaction-scoped advisory lock of each row's
- *		bucket, once, where it is free, then raise a retryable
- *		serialization_failure if any of these rows was committed-deleted by
- *		another transaction. Called from delete_vector_flush_buffer before the
+ *		same rows: raise a retryable serialization_failure if any of these rows
+ *		was committed-deleted by another transaction. Called from delete_vector_flush_buffer before the
  *		delete-vector upsert and after it has taken the chunk-group lock of every
  *		group in the flush, which is what waits out a concurrent writer of these
  *		rows (#2184).
@@ -407,8 +364,6 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 {
 	MemoryContext tmp;
 	MemoryContext old;
-	uint8	   *seen;
-	uint32		numBuckets;
 	Snapshot	meta;
 	List	   *rgList;
 	CommittedGroup *groups;
@@ -426,56 +381,9 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
 	old = MemoryContextSwitchTo(tmp);
 
 	/*
-	 * Take each bucket only if it is free, and never wait for one (#2184). A
-	 * transaction flushes more than once (a DELETE, then an UPDATE), and each
-	 * flush's buckets are held to commit. Two transactions whose rows do not
-	 * overlap still share buckets, and waiting here let the second flush of each
-	 * wait for a bucket the other's first flush held: deadlock_detected between
-	 * writers of unrelated rows (concurrent_diff). Nothing needs this wait: the
-	 * caller already holds the chunk-group lock of every row's group, so a writer
-	 * of these rows has committed and the read below sees it. A bucket taken here
-	 * is what an UPDATE's PgColumnarSerializeRowNow waits on.
-	 *
-	 * The order does not matter, because nothing here waits for a bucket: the
-	 * batch is not sorted, and `seen` asks the lock manager for each bucket once.
-	 * A bucket another transaction holds is skipped, and not asked for again at
-	 * its next row, so a flush can hold fewer buckets than its rows have. The
-	 * chunk-group lock and the committed read below cover those rows (#2588).
-	 * A bulk DELETE has far more rows than there are buckets, and the sort and a
-	 * lock call per row were a quarter of its time (#2587).
-	 */
-	numBuckets = (uint32) Max(1, pgcolumnar_row_lock_buckets);
-	seen = (uint8 *) palloc0(numBuckets / 8 + 1);
-	for (i = 0; i < nrows; i++)
-	{
-		uint32		bucket = (uint32) (row_identity_lock_key(storageId, rows[i]) %
-									   numBuckets);
-		LOCKTAG		tag;
-
-		if (seen[bucket >> 3] & (1 << (bucket & 7)))
-			continue;
-		seen[bucket >> 3] |= (uint8) (1 << (bucket & 7));
-
-		SET_LOCKTAG_ADVISORY(tag, MyDatabaseId,
-							 (uint32) storageId, bucket,
-							 PGCOLUMNAR_LOCKCLASS_ROW_IDENTITY);
-
-		/*
-		 * Past the bound (#2371), the storage lock covers the rest of this batch:
-		 * a probe of any of these rows waits on it.
-		 */
-		if (row_lock_past_bound(storageId, numBuckets, &tag))
-			break;
-
-		if (LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
-						true /* dontWait */ ) == LOCKACQUIRE_OK)
-			(*row_lock_granted())++;
-	}
-
-	/*
-	 * With the locks held, read the latest committed groups once, and the delete
-	 * masks of the groups the flushed rows are in, then classify every row against
-	 * them. GetLatestSnapshot (pushed active, as PG18 asserts for a catalog scan)
+	 * With the chunk-group locks held, read the latest committed groups once, and the
+	 * delete masks of the groups the flushed rows are in, then classify every row
+	 * against them. GetLatestSnapshot (pushed active, as PG18 asserts for a catalog scan)
 	 * sees a delete a concurrent transaction committed after our own snapshot; our
 	 * own not-yet-flushed deletes are in the buffer, not this committed view, so
 	 * they are not self-conflicts.
@@ -523,41 +431,24 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
  * PgColumnarSerializeRowNow
  *		Serialize one row on its identity NOW, during the UPDATE, rather than at
  *		the flush (#1421). Take the row's bucket lock, waiting for a concurrent
- *		writer of the row to finish, then return false if that writer committed
- *		the row as deleted, for the caller to report the row's fate.
+ *		writer that is about to mark the row, then return false if the row was
+ *		committed as deleted, for the caller to report its fate.
  *
- *		WHY NOT WAIT FOR THE FLUSH. An UPDATE of a table with a unique index takes
- *		the new version's unique-key lock before the flush. When a concurrent
- *		transaction updated the same row, its new version holds that key: the
- *		loser waited on it, and when the winner committed the executor's unique
- *		check raised unique_violation (23505), a duplicate the user never wrote,
- *		before the flush that raises 40001 was reached. docs/limitations.md
- *		promises 40001 and says the serialization "needs no unique index".
+ *		WHY NOT WAIT FOR THE FLUSH. An UPDATE of a table with a unique index enters
+ *		the new version in the index before the flush. When a concurrent transaction
+ *		updated the same row, its new version has that key: the loser waited on it,
+ *		and when the winner committed the executor's unique check raised
+ *		unique_violation (23505), a duplicate the user never wrote, before the flush
+ *		that raises 40001 was reached.
  *
- *		Called only for a relation with a unique index, so a table without one
- *		keeps the batched acquisition at flush. The flush still runs and
- *		re-takes this lock, which the lock manager makes a no-op. Taking locks in
- *		row order during the statement can deadlock two multi-row UPDATEs that
- *		reach shared rows in opposite orders (40P01, also retryable), as heap can.
- *
- *		THE BOUND (#2371). The probe runs in three steps, in this order:
- *		  1. take the row's bucket, waiting: a writer of the row inside its
- *		     bound holds it;
- *		  2. take the storage lock in RowExclusiveLock, waiting, and release it at
- *		     once: a writer past its bound holds it in ShareLock and may have
- *		     written the row without a bucket;
- *		  3. past this transaction's own bound, release the bucket taken in 1,
- *		     since its storage lock, taken first, now covers the row. A bucket
- *		     it held already is not past the bound and is kept.
- *		So once a probe returns, its transaction holds the row's bucket or the
- *		storage lock until it ends, and a later probe of the row waits in step 1
- *		or step 2. Two probes of one row at once are ordered by step 1. Step 2
- *		before step 1 would not do: a probe could pass step 2 before the other
- *		transaction went past its bound, then take the bucket after that one
- *		released it in step 3, and wait for neither. pgcolumnar.row_lock_hold_ms
- *		pauses between steps 1 and 2 so a test can show it (#2376). In the right
- *		order, that other transaction instead waits on the bucket, and the probe
- *		then waits on its storage lock: a deadlock, and one of them gets 40P01.
+ *		HELD UNTIL THE MARK IS PUBLISHED, not to commit (#2760). Both callers
+ *		publish the row's mark next, and give the bucket back then
+ *		(PgColumnarSerializeRowGiveBack): a later writer of the row finds the mark
+ *		and waits for this transaction itself. When the shared table of marks is
+ *		full, the mark goes to the catalog instead, and the bucket is what keeps a
+ *		second writer from passing its own check before it is there. That flush
+ *		waits for the group's delete lock (class 101) with the bucket held, so two
+ *		transactions on unrelated rows can deadlock while the table is full.
  *
  *		ONE GROUP, NOT THE LIST. The batch reads every group's committed mask; per
  *		row that would be O(groups). PgColumnarWriteRowLive reads one group's, and
@@ -591,48 +482,19 @@ bool
 PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber, bool *taken)
 {
 	uint64		storageId;
-	uint32		numBuckets;
 	LOCKTAG		tag;
-	LOCKTAG		storageTag;
-	bool		pastBound;
-	bool		fresh = false;
+	bool		fresh;
 
 	*taken = false;
 	if (!pgcolumnar_enable_row_update_lock)
 		return true;
 
 	storageId = PgColumnarStorageId(rel);
-	numBuckets = (uint32) Max(1, pgcolumnar_row_lock_buckets);
-	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, (uint32) storageId,
-						 (uint32) (row_identity_lock_key(storageId, rowNumber) % numBuckets),
-						 PGCOLUMNAR_LOCKCLASS_ROW_IDENTITY);
-	/*
-	 * Counted even past the bound, where step 3 releases it again: the count
-	 * only says whether this transaction has reached the bound, and past it it
-	 * already has, so one more changes nothing. A condition that skipped it
-	 * here would be dead code no test could tell from its absence.
-	 */
-	pastBound = row_lock_past_bound(storageId, numBuckets, &tag);
-	if (LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
-					false /* wait */ ) == LOCKACQUIRE_OK)
-	{
-		(*row_lock_granted())++;
-		fresh = true;
-	}
+	row_identity_tag(&tag, storageId, rowNumber);
+	fresh = LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
+						false /* wait */ ) == LOCKACQUIRE_OK;
 
-	PgColumnarRowLockHold();
-
-	SET_LOCKTAG_ADVISORY(storageTag, MyDatabaseId, (uint32) storageId, 0,
-						 PGCOLUMNAR_LOCKCLASS_ROW_STORAGE);
-	(void) LockAcquire(&storageTag, RowExclusiveLock, false /* transaction lock */ ,
-					   false /* wait */ );
-	LockRelease(&storageTag, RowExclusiveLock, false);
-
-	if (pastBound)
-	{
-		LockRelease(&tag, ExclusiveLock, false);
-		fresh = false;
-	}
+	PgColumnarRowLockHold();	/* a test pauses here */
 
 	/*
 	 * With the lock held, the latest committed state: a delete committed after
@@ -655,22 +517,17 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber, bool *taken)
 
 /*
  * PgColumnarSerializeRowGiveBack
- *		Give back the row's bucket that PgColumnarSerializeRowNow took, for a
- *		writer that then did not write the row (#2471 review, B1 and B3). It
- *		counted against the bound when it was granted, so it is uncounted too.
+ *		Give back the row's bucket that PgColumnarSerializeRowNow took: once the
+ *		writer's mark is published, before it waits for another transaction, and
+ *		when it does not write the row (#2471 review, B1 and B3; #2760).
  */
 void
 PgColumnarSerializeRowGiveBack(Relation rel, uint64 rowNumber)
 {
-	uint64		storageId = PgColumnarStorageId(rel);
-	uint32		numBuckets = (uint32) Max(1, pgcolumnar_row_lock_buckets);
 	LOCKTAG		tag;
 
-	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, (uint32) storageId,
-						 (uint32) (row_identity_lock_key(storageId, rowNumber) % numBuckets),
-						 PGCOLUMNAR_LOCKCLASS_ROW_IDENTITY);
-	if (LockRelease(&tag, ExclusiveLock, false))
-		(*row_lock_granted())--;
+	row_identity_tag(&tag, PgColumnarStorageId(rel), rowNumber);
+	LockRelease(&tag, ExclusiveLock, false);
 }
 
 /* ---------------------------------------------------------------------------
