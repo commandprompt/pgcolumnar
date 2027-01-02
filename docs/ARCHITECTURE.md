@@ -232,7 +232,13 @@ in the `pgcolumnar.delete_vector` entry for the row's row group rather than
 rewriting the group; an update inserts the new row with a fresh row number. Marks
 accumulate in a per-subtransaction in-memory buffer and are applied to the
 catalog in one upsert per row group at flush time. The reader loads a row group's
-delete vector and skips marked rows.
+delete vector and skips marked rows. The flush takes the lock of each row group and
+holds it to commit. So a top-level `UPDATE` or `DELETE` in a transaction block leaves
+a small number of marks in the buffer for the next one, or for the commit, which
+writes the tables and groups in one order (#2760). Any other statement, and every
+utility command, flushes them before it starts. So do the functions of pgColumnar that
+work on a table. An export writes what is pending for its table, as a scan does. This also holds inside another statement: what acts on a table writes
+the marks, so no list of the places that can run code is needed.
 
 ### columnar_cid_registry.c
 Which command of this transaction wrote each row and delete mark that this
@@ -255,7 +261,8 @@ would need the copy, with SQLSTATE 0A000.
 
 ### columnar_row_mark.c
 The shared table of unflushed row marks (#2095). A writer's delete mark stays in
-its own memory until its statement ends, so another backend can't see it. A
+its own memory until its statement ends, or until commit in a transaction block
+(#2760), so another backend can't see it. A
 locker must see it, or it would lock a row that an open UPDATE or DELETE has
 already changed. So a writer publishes each mark here before it tests the row's
 lock tag. When the tag is busy, the writer takes its mark back before it waits,
@@ -751,7 +758,7 @@ Insert:
    `columnar_encoding` and `columnar_compression` encode each column,
    `columnar_storage` writes the pages, and `columnar_metadata` records the
    result.
-5. The remaining buffers flush at the end of the statement and before the
+5. The remaining buffers of new rows flush at the end of the statement and before the
    commit.
 
 Scan:
@@ -773,3 +780,5 @@ Delete or update:
 1. The custom scan supplies the item pointer of each row.
 2. `columnar_delete_vector` marks the old row.
 3. An update also inserts the new row through the writer.
+4. The marks flush at the end of the statement. In a transaction block a few of them
+   wait for the commit, or for the next statement that is not an `UPDATE` or `DELETE`.

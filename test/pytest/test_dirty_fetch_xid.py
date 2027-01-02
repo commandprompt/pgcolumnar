@@ -96,9 +96,9 @@ ARMS = [
      "none|ok|1:2", "none|ok|1:2", "DELETE FROM {t} WHERE id = 2500", "ROLLBACK", U7, {}),
     # the same row group: pinned, the documented delete granularity (class 101)
     ("pinned: an UPDATE of key 7 waits for an open UPDATE of key 8 in the same row group on the delete-vector lock, not on b's transaction",
-     "none|ok|1:2", "advisory:101|ok|1:2", "UPDATE {t} SET v = 1 WHERE id = 8", "ROLLBACK", U7, {}),
+     "none|ok|1:2", "advisory:101|ok|1:2", "UPDATE {t} SET v = 1 WHERE id = 8; SAVEPOINT f", "ROLLBACK", U7, {}),
     ("pinned: an UPDATE of key 7 waits for an open DELETE of key 8 in the same row group on the delete-vector lock, not on b's transaction",
-     "none|ok|1:2", "advisory:101|ok|1:2", "DELETE FROM {t} WHERE id = 8", "ROLLBACK", U7, {}),
+     "none|ok|1:2", "advisory:101|ok|1:2", "DELETE FROM {t} WHERE id = 8; SAVEPOINT f", "ROLLBACK", U7, {}),
     # the same key: a must still wait for b, then end as heap does
     ("an INSERT of key 7 waits for an open DELETE of key 7 and succeeds when it commits",
      "transactionid|ok|1:9", "transactionid|ok|1:9", "DELETE FROM {t} WHERE id = 7", "COMMIT", I7, {}),
@@ -321,6 +321,7 @@ def _vanish(dsn, t, bsql, asql, pre=None, csql=None, post=None, stays=False):
         b.execute("BEGIN")
         for sql in bsql:
             b.execute(sql.format(t=t))
+            b.execute("SAVEPOINT f")    # writes the marks to the catalog (#2760)
         vacuum = threading.Thread(target=run, args=("c", c, "SELECT 1" if stays else f"VACUUM FULL {toast}"), daemon=True)
         vacuum.start()
         waits(c, vacuum)
@@ -379,6 +380,7 @@ def _endpoint(dsn, t):
         b.execute(f"SELECT 1 FROM {t} WHERE id = 1")
         c.execute(f"DELETE FROM {t} WHERE id > 10 AND hashint4(id) % 4 = 1")
         b.execute(f"DELETE FROM {t}b WHERE id > 10 AND hashint4(id) % 2 = 0")
+        b.execute("SAVEPOINT f")    # writes the marks to the catalog (#2760)
         vacuum = threading.Thread(target=run, args=("c", c, f"VACUUM FULL {toast}"), daemon=True)
         vacuum.start()
         waits(c, vacuum)

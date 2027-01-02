@@ -31,6 +31,10 @@ extern bool PgColumnarDeleteVectorBufferedDeleted(Relation rel, uint64 rowNumber
 												  Snapshot snapshot);
 
 extern void PgColumnarFlushAllDeleteVectors(void);
+extern void PgColumnarKeepDeleteVectors(void);
+extern bool PgColumnarFlushKeptDeleteVectors(void);
+extern bool PgColumnarHasKeptDeleteVectors(Oid relid);
+extern bool PgColumnarDeleteVectorsAreFew(void);
 extern void PgColumnarFlushDeleteVectorsOfSubXact(SubTransactionId subid);
 
 extern void PgColumnarDiscardAllDeleteVectors(void);

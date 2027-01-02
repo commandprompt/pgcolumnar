@@ -1516,6 +1516,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	liveValues = palloc(sizeof(Datum) * Max(ncols, 1));
 	liveNulls = palloc(sizeof(bool) * Max(ncols, 1));
 
+	PgColumnarFlushForRead(rel);
 	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
 	readState = PgColumnarBeginRead(rel, snapshot, NULL, NULL, 0, NULL);
 	vgen = PgColumnarVirtualGenBegin(rel);

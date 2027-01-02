@@ -343,12 +343,14 @@ send s1 "SET application_name='cc_s1';"
 send s2 "SET application_name='cc_s2';"
 
 send_wait s1 a_begin "BEGIN;"
-# S1 deletes id=1; its executor-end flush merges the bit and holds the lock.
-send_wait s1 a_del "DELETE FROM t WHERE id = 1;"
+# A session keeps the marks of a top-level UPDATE or DELETE in memory until the next other
+# statement (#2760). The SAVEPOINT here writes them to the catalog, which takes the lock
+# of the row group.
+send_wait s1 a_del "DELETE FROM t WHERE id = 1; SAVEPOINT f;"
 
 send s2 "BEGIN;"
 # S2 deletes id=2 in the same chunk group; the flush blocks behind S1.
-send s2 "DELETE FROM t WHERE id = 2;"
+send s2 "DELETE FROM t WHERE id = 2; SAVEPOINT f;"
 send s2 "\\echo <<a_del2>>"
 wait_blocked cc_s2 || true
 # On the CHUNK-GROUP lock, an advisory lock, and not merely on some lock: with
@@ -379,10 +381,10 @@ ctl_q "CREATE TABLE t2 (id int) USING pgcolumnar;" >/dev/null
 ctl_q "INSERT INTO t2 SELECT g FROM generate_series(1,6) g;" >/dev/null
 
 send_wait s1 b_begin "BEGIN;"
-send_wait s1 b_del "DELETE FROM t2 WHERE id = 1;"
+send_wait s1 b_del "DELETE FROM t2 WHERE id = 1; SAVEPOINT f;"
 
 send s2 "BEGIN;"
-send s2 "DELETE FROM t2 WHERE id = 2;"
+send s2 "DELETE FROM t2 WHERE id = 2; SAVEPOINT f;"
 send s2 "\\echo <<b_del2>>"
 wait_blocked cc_s2 || true
 check "B first-delete second deleter blocks" \
@@ -408,11 +410,11 @@ ctl_q "INSERT INTO t3 SELECT g FROM generate_series(1,4) g;" >/dev/null   # stri
 ctl_q "INSERT INTO t3 SELECT g FROM generate_series(5,8) g;" >/dev/null   # stripe 2
 
 send_wait s1 c_begin "BEGIN;"
-send_wait s1 c_del "DELETE FROM t3 WHERE id = 1;"    # chunk group in stripe 1
+send_wait s1 c_del "DELETE FROM t3 WHERE id = 1; SAVEPOINT f;"    # chunk group in stripe 1
 
 # S2 deletes a row in the other stripe/chunk group; it must NOT block.
 send_wait s2 c_begin "BEGIN;"
-send_wait s2 c_del "DELETE FROM t3 WHERE id = 5;"    # chunk group in stripe 2
+send_wait s2 c_del "DELETE FROM t3 WHERE id = 5; SAVEPOINT f;"    # chunk group in stripe 2
 wait_idle_intx cc_s2
 # Not blocked, AND its DELETE finished in a live transaction. A deleter that did
 # block hits lock_timeout, errors, and then waits on nothing: with deletes to
@@ -735,7 +737,7 @@ send s3 "SET application_name='cc_s3';"
 mark="$(err_mark)"
 serial_before="$(grep -c 'ERROR:  40001: columnar: could not serialize access due to concurrent update or delete of the same row' "$WORKDIR/s2.out")"
 send_wait s3 l_del "BEGIN; DELETE FROM tl WHERE id = 6; SELECT count(*) FROM tl;"
-send s1 "BEGIN; UPDATE tl SET id = id + 100 WHERE id IN (2, 7);"
+send s1 "BEGIN; UPDATE tl SET id = id + 100 WHERE id IN (2, 7); SAVEPOINT f;"
 send s1 "\\echo <<l_upd1>>"
 wait_blocked cc_s1 || true
 check "premise: L s1's UPDATE holds its first group's lock and waits on the second's, which s3 holds" \
@@ -772,7 +774,7 @@ check "premise: M s1's DELETE is an index nested loop driven by the VALUES list"
 	"Delete on|Nested Loop|Values Scan|Index Scan|Index Cond:"
 mark="$(err_mark)"
 send_wait s2 m_del "BEGIN; DELETE FROM tm WHERE id = 10; SELECT count(*) FROM tm;"
-send s1 "BEGIN; $M_SET $M_DEL;"
+send s1 "BEGIN; $M_SET $M_DEL; SAVEPOINT f;"
 send s1 "\\echo <<m_del1>>"
 wait_blocked cc_s1 || true
 check "M s1's DELETE, which visits the third group first, waits for the first group holding no group lock" \
@@ -783,6 +785,66 @@ wait_sentinel s1 m_del1
 send_wait s1 m_c1 "COMMIT;"
 check "M both DELETE transactions commit, and the four rows are gone" \
 	"$(errs_since "$mark")/$(ctl_q "SELECT count(*) FROM tm WHERE id IN (10, 20, 2510, 2520);")" "0/0"
+
+# N: two transactions update rows of their own in the same two row groups, in opposite
+# order. Each statement took its group's lock to commit, so one of them deadlocked.
+ctl_q "CREATE TABLE tn (id int PRIMARY KEY, v int) USING pgcolumnar;" >/dev/null
+opposite() {	# opposite LABEL SCAN -> "<row groups>|<errors>/<the sum of v that the commits left>"
+	local n l="$1" set="SET enable_seqscan = off; SET pgcolumnar.enable_custom_scan = off; SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_$2 = on;" m
+	m="$(err_mark)"
+	# filled again for each scan: an UPDATE of all rows would put them in one row group
+	ctl_q "TRUNCATE tn;" >/dev/null
+	ctl_q "INSERT INTO tn SELECT g, 0 FROM generate_series(1,4) g;" >/dev/null
+	ctl_q "INSERT INTO tn SELECT g, 0 FROM generate_series(5,8) g;" >/dev/null
+	n="$(ctl_q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('tn');")"
+	send_wait s1 "n_1$l" "$set BEGIN; UPDATE tn SET v = 1 WHERE id = 1;"
+	send_wait s2 "n_1$l" "$set BEGIN; UPDATE tn SET v = 1 WHERE id = 5;"
+	# both are open after their second UPDATE, before either commits
+	send s1 "UPDATE tn SET v = 1 WHERE id = 6;"
+	send s1 "\\echo <<n_2$l>>"
+	wait_settled s1 cc_s1 "n_2$l"
+	send s2 "UPDATE tn SET v = 1 WHERE id = 2;"
+	send s2 "\\echo <<n_2$l>>"
+	wait_settled s2 cc_s2 "n_2$l"
+	send s1 "COMMIT;"
+	send s1 "\\echo <<n_3$l>>"
+	send s2 "COMMIT;"
+	send s2 "\\echo <<n_3$l>>"
+	wait_sentinel s1 "n_3$l"
+	wait_sentinel s2 "n_3$l"
+	echo "$n|$(errs_since "$m")/$(ctl_q "SELECT sum(v) FROM tn;")"
+}
+check "N two transactions that update rows of their own in two row groups, in opposite order and through an index scan, both commit (#2760)" \
+	"$(opposite i indexscan)" "2|0/4"
+check "N the same through a bitmap scan (#2760)" \
+	"$(opposite b bitmapscan)" "2|0/4"
+
+# O: a commit writes the marks of its tables in one order, whichever it changed first. s3
+# holds the group lock of to1. s1 changed to2 first. If its commit wrote to2 first, it would
+# hold that lock while it waits for to1, and a transaction in the other order closes a cycle.
+ctl_q "CREATE TABLE to1 (id int PRIMARY KEY, v int) USING pgcolumnar; CREATE TABLE to2 (id int PRIMARY KEY, v int) USING pgcolumnar;" >/dev/null
+ctl_q "INSERT INTO to1 SELECT g, 0 FROM generate_series(1,4) g; INSERT INTO to2 SELECT g, 0 FROM generate_series(1,4) g;" >/dev/null
+mark="$(err_mark)"
+send_wait s3 o_del "BEGIN; DELETE FROM to1 WHERE id = 4; SAVEPOINT f;"
+send s1 "SET enable_bitmapscan = on; BEGIN; UPDATE to2 SET v = 1 WHERE id = 1; UPDATE to1 SET v = 1 WHERE id = 1; COMMIT;"
+send s1 "\\echo <<o_upd1>>"
+wait_blocked cc_s1 || true
+check "O a commit of changes to two tables waits for the group lock of the first one holding no other, though it changed the second one first (#2760)" \
+	"$(lks cc_s1 101)" "ExclusiveLock(waiting)"
+send_wait s3 o_c3 "COMMIT;"
+wait_sentinel s1 o_upd1
+check "O and then it commits both changes (#2760)" \
+	"$(errs_since "$mark")/$(ctl_q "SELECT (SELECT sum(v) FROM to1) || ' ' || (SELECT sum(v) FROM to2);")" "0/1 1"
+send_wait s3 o_del2 "BEGIN; DELETE FROM to1 WHERE id = 3; SAVEPOINT f;"
+# row 2, because the UPDATE above moved row 1 to another row group
+send s1 "BEGIN; UPDATE to2 SET v = 2 WHERE id = 2; UPDATE to1 SET v = 2 WHERE id = 2; SAVEPOINT f;"
+send s1 "\\echo <<o_upd2>>"
+wait_blocked cc_s1 || true
+check "O a SAVEPOINT writes the changes to two tables in the same order as a commit (#2760)" \
+	"$(lks cc_s1 101)" "ExclusiveLock(waiting)"
+send_wait s3 o_c4 "COMMIT;"
+wait_sentinel s1 o_upd2
+send_wait s1 o_c5 "COMMIT;"
 
 send s1 "\\q"
 send s2 "\\q"

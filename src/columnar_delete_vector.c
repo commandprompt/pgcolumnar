@@ -84,15 +84,17 @@ typedef struct DeleteVectorBuffer
 	/*
 	 * Which command made each mark (#2247). Every mark was made by firstCid,
 	 * except the rows listed in otherCids, one DeleteVectorCidRows per other
-	 * command id. Since #2241 every statement that marks a relation first
-	 * flushes that relation's marks, so a buffer almost never holds two
-	 * commands' marks and otherCids stays empty; no bitmap is kept per
-	 * command (review of #2269). firstCid is meaningful while chunks is not
-	 * NIL.
+	 * command id. UPDATEs and DELETEs in a transaction block leave their marks
+	 * here for the next one (#2760), so a buffer can hold the marks of several
+	 * commands. They are few then (PgColumnarDeleteVectorsAreFew); no bitmap is
+	 * kept per command (review of #2269). firstCid is meaningful while chunks
+	 * is not NIL.
 	 */
 	CommandId	firstCid;
 	List	   *otherCids;
 	List	   *chunks;			/* DeleteVectorChunkBuffer*, by startRowNumber */
+	uint32		nMarks;			/* how many rows were marked since the last reset */
+	bool		kept;			/* holds marks of a statement that has ended (#2760) */
 	List	   *rowGroupCache;	/* cached NativeRowGroupMetadata* for resolution */
 	int			foundGroups;	/* how many of them came by hint, one at a time (#2599) */
 
@@ -431,6 +433,7 @@ PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
 	chunk = delete_vector_get_chunk(buf, rg->groupNumber, 0,
 							  startRowNumber, endRowNumber, rg->rowCount);
 	chunk->own = rg->own;
+	buf->nMarks++;
 	bitIndex = rowNumber - startRowNumber;
 	chunk->mask[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
 
@@ -685,6 +688,8 @@ delete_vector_reset_buffer(DeleteVectorBuffer *buf)
 	list_free(buf->otherCids);
 	list_free_deep(buf->rowGroupCache);
 	buf->chunks = NIL;
+	buf->nMarks = 0;
+	buf->kept = false;
 	buf->otherCids = NIL;
 	buf->rowGroupCache = NIL;
 	buf->foundGroups = 0;
@@ -1090,6 +1095,115 @@ PgColumnarFlushDeleteVectorsForRoom(void)
 	}
 }
 
+/* by storage, so that every transaction flushes its tables in one order (#2760) */
+static int
+delete_vector_buffer_cmp(const ListCell *a, const ListCell *b)
+{
+	uint64		x = ((const DeleteVectorBuffer *) lfirst(a))->storageId;
+	uint64		y = ((const DeleteVectorBuffer *) lfirst(b))->storageId;
+
+	return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* The statement ends and leaves its marks in memory: see PgColumnarFlushKeptDeleteVectors. */
+void
+PgColumnarKeepDeleteVectors(void)
+{
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		buf->kept = (buf->chunks != NIL);
+	}
+}
+
+/* does an earlier statement's mark for this table wait in memory? */
+bool
+PgColumnarHasKeptDeleteVectors(Oid relid)
+{
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		if (buf->relid == relid && buf->kept &&
+			buf->flushedUnder == InvalidSubTransactionId)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * PgColumnarFlushForRead
+ *		Write what this backend holds for one table, before a read of its row groups
+ *		that no scan starts, such as an export. First the new rows and then the
+ *		marks, as a scan does: with the marks alone, the read misses a row whose old
+ *		version is marked and whose new one is still in memory (#2760).
+ */
+void
+PgColumnarFlushForRead(Relation rel)
+{
+	PgColumnarFlushWriteStateForRelation(RelationGetRelid(rel));
+	PgColumnarFlushDeleteVectorForRelation(rel);
+}
+
+/*
+ * PgColumnarFlushKeptDeleteVectors
+ *		Write the marks that statements before this one left in memory (#2760).
+ *		-> whether there were any.
+ *
+ *		The marks of a statement that still runs stay, unless they share a buffer
+ *		with kept ones: a trigger for each row would write them row by row. Below
+ *		the block that owns them, the marks are written and also stay, for the case
+ *		that the block here aborts (delete_vector_flush_under).
+ */
+bool
+PgColumnarFlushKeptDeleteVectors(void)
+{
+	SubTransactionId current = GetCurrentSubTransactionId();
+	ListCell   *lc;
+	bool		any = false;
+
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		any |= buf->kept && buf->flushedUnder == InvalidSubTransactionId;
+	}
+	if (!any)
+		return false;
+
+	list_sort(PgColumnarDeleteVectorBuffers, delete_vector_buffer_cmp);
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		if (buf->kept)
+			delete_vector_flush_under(buf, current);
+	}
+	return true;
+}
+
+/*
+ * Are this backend's marks few enough to stay in memory after their statement?
+ * Each has a place in the shared table of row marks. A transaction that kept the
+ * table full made every other writer flush row by row. So all backends together
+ * may keep half of it (#2760).
+ */
+bool
+PgColumnarDeleteVectorsAreFew(void)
+{
+	uint64		n = 0;
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+		n += ((DeleteVectorBuffer *) lfirst(lc))->nMarks;
+	return n <= (uint64) (pgcolumnar_row_lock_marks / (2 * MaxBackends));
+}
+
 /*
  * PgColumnarFlushAllDeleteVectors
  *		Flush every pending delete buffer. Called at transaction pre-commit.
@@ -1099,6 +1213,7 @@ PgColumnarFlushAllDeleteVectors(void)
 {
 	ListCell   *lc;
 
+	list_sort(PgColumnarDeleteVectorBuffers, delete_vector_buffer_cmp);
 	foreach(lc, PgColumnarDeleteVectorBuffers)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
@@ -1119,6 +1234,7 @@ PgColumnarFlushDeleteVectorsOfSubXact(SubTransactionId subid)
 {
 	ListCell   *lc;
 
+	list_sort(PgColumnarDeleteVectorBuffers, delete_vector_buffer_cmp);
 	foreach(lc, PgColumnarDeleteVectorBuffers)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);

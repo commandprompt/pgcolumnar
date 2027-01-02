@@ -727,6 +727,12 @@ PgColumnarBeginReadWithStorage(Relation rel, Snapshot snapshot,
 	MemoryContext readContext;
 	MemoryContext oldContext;
 
+	/*
+	 * Whoever starts a read has written this table's pending rows and marks
+	 * (PgColumnarFlushForRead). An export that did not returned deleted rows (#2760).
+	 */
+	Assert(!PgColumnarHasKeptDeleteVectors(RelationGetRelid(rel)));
+
 	readContext = AllocSetContextCreate(CurrentMemoryContext,
 										"columnar read",
 										ALLOCSET_DEFAULT_SIZES);

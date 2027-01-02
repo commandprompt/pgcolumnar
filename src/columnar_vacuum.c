@@ -1987,6 +1987,7 @@ cluster_verb(FunctionCallInfo fcinfo, const char *curve)
 Datum
 pgcolumnar_recluster(PG_FUNCTION_ARGS)
 {
+	PgColumnarWriteKeptMarks();
 	PG_RETURN_INT64(recluster_verb(fcinfo, NULL));
 }
 
@@ -2003,6 +2004,7 @@ pgcolumnar_recluster(PG_FUNCTION_ARGS)
 Datum
 pgcolumnar_recluster_hilbert(PG_FUNCTION_ARGS)
 {
+	PgColumnarWriteKeptMarks();
 	PG_RETURN_INT64(recluster_verb(fcinfo, COLUMNAR_CURVE_HILBERT));
 }
 
@@ -2042,6 +2044,8 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
 	Relation	rel;
 	int64		rewritten;
 	OwnerSwitch sw;
+
+	PgColumnarWriteKeptMarks();
 
 	if (PG_ARGISNULL(0))
 		ereport(ERROR,
@@ -2376,6 +2380,8 @@ pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
 	Relation	rel;
 	int64		retired;
 	OwnerSwitch sw;
+
+	PgColumnarWriteKeptMarks();
 
 	if (PG_ARGISNULL(0))
 		ereport(ERROR,
@@ -3638,6 +3644,8 @@ pgcolumnar_vacuum(PG_FUNCTION_ARGS)
 	Oid			relid = PG_GETARG_OID(0);
 	Relation	rel;
 
+	PgColumnarWriteKeptMarks();
+
 	/*
 	 * stripe_count is refused rather than honoured (#560).
 	 *
@@ -3847,6 +3855,8 @@ pgcolumnar_vacuum_sorted(PG_FUNCTION_ARGS)
 	int			i;
 	ListCell   *lc;
 
+	PgColumnarWriteKeptMarks();
+
 	if (PG_ARGISNULL(0))
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
@@ -4033,6 +4043,7 @@ pgcolumnar_vacuum_sorted(PG_FUNCTION_ARGS)
 Datum
 pgcolumnar_cluster(PG_FUNCTION_ARGS)
 {
+	PgColumnarWriteKeptMarks();
 	cluster_verb(fcinfo, NULL);
 	PG_RETURN_VOID();
 }
@@ -4053,6 +4064,7 @@ pgcolumnar_cluster(PG_FUNCTION_ARGS)
 Datum
 pgcolumnar_cluster_hilbert(PG_FUNCTION_ARGS)
 {
+	PgColumnarWriteKeptMarks();
 	cluster_verb(fcinfo, COLUMNAR_CURVE_HILBERT);
 	PG_RETURN_VOID();
 }
@@ -4132,6 +4144,8 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	uint64	   *liveRecords = NULL;
 	int			nLiveRecords = 0;
 	int			i;
+
+	PgColumnarWriteKeptMarks();
 
 	PgColumnarRequireTableOwnerByOid(relid);
 
@@ -4597,6 +4611,8 @@ pgcolumnar_compact(PG_FUNCTION_ARGS)
 	Relation	rel;
 	int64		retired;
 
+	PgColumnarWriteKeptMarks();
+
 	if (PG_ARGISNULL(0))
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
@@ -4807,6 +4823,8 @@ pgcolumnar_truncate(PG_FUNCTION_ARGS)
 	Oid			relid;
 	Relation	rel;
 	int64		result = 0;
+
+	PgColumnarWriteKeptMarks();
 
 	if (PG_ARGISNULL(0))
 		ereport(ERROR,

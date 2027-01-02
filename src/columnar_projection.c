@@ -407,6 +407,8 @@ pgcolumnar_add_projection(PG_FUNCTION_ARGS)
 	ArrayType  *sortArr;
 	Relation	rel;
 
+	PgColumnarWriteKeptMarks();
+
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
@@ -828,6 +830,8 @@ pgcolumnar_drop_projection(PG_FUNCTION_ARGS)
 	int			targetId = -1;
 	uint64		targetStorageId = 0;
 
+	PgColumnarWriteKeptMarks();
+
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
@@ -1110,6 +1114,8 @@ pgcolumnar_read_projection(PG_FUNCTION_ARGS)
 	bool	   *rnulls;
 	uint64		projRowNum;
 
+	PgColumnarWriteKeptMarks();
+
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
@@ -1330,6 +1336,8 @@ pgcolumnar_reconstruct_via_projection(PG_FUNCTION_ARGS)
 	bool	   *basenulls;
 	Bitmapset  *uncovered = NULL;
 	uint64		projRowNum;
+
+	PgColumnarWriteKeptMarks();
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR,

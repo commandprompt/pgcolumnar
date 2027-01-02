@@ -211,9 +211,9 @@ both "control: an UPDATE of key 7 does not wait for an open DELETE in another ro
 # waits there at its statement-end flush. Before #2390 it waited earlier, in the unique
 # check, on b's transaction id.
 both "pinned: an UPDATE of key 7 waits for an open UPDATE of key 8 in the same row group on the delete-vector lock, not on b's transaction" \
-	"none|ok|1:2" "advisory:101|ok|1:2" "UPDATE %s SET v = 1 WHERE id = 8;" ROLLBACK "$U7"
+	"none|ok|1:2" "advisory:101|ok|1:2" "UPDATE %s SET v = 1 WHERE id = 8; SAVEPOINT f;" ROLLBACK "$U7"
 both "pinned: an UPDATE of key 7 waits for an open DELETE of key 8 in the same row group on the delete-vector lock, not on b's transaction" \
-	"none|ok|1:2" "advisory:101|ok|1:2" "DELETE FROM %s WHERE id = 8;" ROLLBACK "$U7"
+	"none|ok|1:2" "advisory:101|ok|1:2" "DELETE FROM %s WHERE id = 8; SAVEPOINT f;" ROLLBACK "$U7"
 
 # ---- the same key: a must still wait for b, then end as heap does -----------------------
 both "an INSERT of key 7 waits for an open DELETE of key 7 and succeeds when it commits" \
@@ -331,7 +331,8 @@ vanish() {
 	sess_sync a "p$N" >/dev/null
 	[ -n "${4:-}" ] && { send c "${4//%s/$t}"; sess_sync c "c$N" >/dev/null; }
 	send b "\\echo <<b$N>>"
-	send b "BEGIN; ${1//%s/$t}"
+	w="${1//%s/$t}"
+	send b "BEGIN; ${w//;/; SAVEPOINT f;}"	# each savepoint writes the marks to the catalog (#2760)
 	sess_sync b "bd$N" >/dev/null
 	send c "\\echo <<cv$N>>"
 	[ -n "${6:-}" ] || send c "VACUUM FULL $TOAST;"
@@ -396,7 +397,7 @@ psql_run "CREATE TABLE v$N (id int PRIMARY KEY, v int) USING pgcolumnar; CREATE 
 send b "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 FROM v$N WHERE id = 1;"
 sess_sync b "bo$N" >/dev/null
 psql_run "DELETE FROM v$N WHERE id > 10 AND hashint4(id) % 4 = 1;" >/dev/null
-send b "DELETE FROM v${N}b WHERE id > 10 AND hashint4(id) % 2 = 0;"
+send b "DELETE FROM v${N}b WHERE id > 10 AND hashint4(id) % 2 = 0; SAVEPOINT f;"
 sess_sync b "bd$N" >/dev/null
 send c "\\echo <<cv$N>>"
 send c "VACUUM FULL $TOAST;"

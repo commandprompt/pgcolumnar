@@ -2244,6 +2244,7 @@ pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
 						RelationGetRelationName(rel))));
 	}
 
+	PgColumnarFlushForRead(rel);
 	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
 	total = PgColumnarWriteParquetFileWith(rel, snapshot, path, NULL, 0, cfgp, &opts);
 

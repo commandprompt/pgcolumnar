@@ -341,6 +341,151 @@ check "heap control: after a transaction undoes DROP and CREATE EXTENSION, the t
 check "after a transaction undoes DROP and CREATE EXTENSION, the table it changed before them still has its changes" \
 	"$(undropped pgcolumnar)" "rows=2984 changed=1"
 
+# A top-level UPDATE or DELETE in a transaction block keeps its marks in memory (#2760). A
+# command that is not one of these writes them first, or it would work on the old rows.
+ORPHANS="SELECT count(*) FROM pgcolumnar.delete_vector d WHERE NOT EXISTS
+	(SELECT 1 FROM pgcolumnar.row_group r WHERE r.storage_id = d.storage_id AND r.group_number = d.group_number)"
+kept() {	# kept SQL -> what it returns, after a DELETE and an UPDATE in its transaction
+	q "DROP TABLE IF EXISTS omk; CREATE TABLE omk (id int PRIMARY KEY, v int${KEPT_CHECK:-}) USING ${KEPT_AM:-pgcolumnar};
+	   INSERT INTO omk SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+	q "BEGIN; ${KEPT_FIRST:-} DELETE FROM omk WHERE id = 3000; UPDATE omk SET v = 1 WHERE id = 2999; $1" 2>&1 | grep -E '^got |ERROR' | sed 's/^got //' | paste -sd' '
+}
+check "a CLUSTER after a DELETE and an UPDATE in its transaction keeps each row once" \
+	"$(kept "CLUSTER omk USING omk_pkey; COMMIT; SELECT 'got ' || count(*) || ' ' || sum(v) FROM omk;")" "2999 1"
+# Kept marks take places in the shared table of marks. One transaction that kept it full made
+# a DELETE of another session 250 times slower. So a transaction keeps a few. Once the marks
+# are in the catalog, it holds the delete lock of their row group.
+dlocks() { q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'oms_a' AND l.locktype = 'advisory' AND l.objsubid = 101"; }
+kept "COMMIT;" >/dev/null	# a new omk, in one row group
+send "BEGIN; DELETE FROM omk WHERE id = 1; UPDATE omk SET v = 2 WHERE id = 2;"
+sync; few="$(dlocks)"
+send "DELETE FROM omk WHERE id BETWEEN 11 AND 2510;"
+sync; many="$(dlocks)"
+send "COMMIT;"; sync
+check "a transaction keeps the delete marks of 2 rows in memory, and has written them when it has deleted 2500 more" \
+	"$few $many $(q "SELECT count(*) || ' ' || sum(v) FROM omk")" "0 1 498 3"
+# An UPDATE that calls a function, or whose table has a trigger, can run any code. So it
+# writes the marks of the statements before it, and that code finds them in the catalog.
+q "CREATE TABLE omu (id int, n text); CREATE FUNCTION omu_t() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN
+	NEW.n := (SELECT sum(deletedrows) FROM pgcolumnar.stats('omk')) || ' ' || pgcolumnar.compact_rewrite('omk', 0.0, 0); RETURN NEW; END \$\$;" >/dev/null
+calls() {	# calls SET -> what an UPDATE ... SET, after kept marks, put in omu
+	kept "UPDATE omu SET $1; COMMIT; SELECT 'got ' || n || ' ' || (SELECT count(*) FROM omk) FROM omu;"
+}
+q "INSERT INTO omu VALUES (1, '');" >/dev/null
+check "an UPDATE that calls stats and compact_rewrite after a DELETE and an UPDATE in its transaction counts their rows and rewrites their group" \
+	"$(calls "n = (SELECT sum(deletedrows) FROM pgcolumnar.stats('omk')) || ' ' || pgcolumnar.compact_rewrite('omk', 0.0, 0)")" "2 1 2999"
+q "CREATE TRIGGER omu_b BEFORE UPDATE ON omu FOR EACH ROW EXECUTE FUNCTION omu_t();" >/dev/null
+check "an UPDATE whose trigger calls them does the same" "$(calls "id = 1")" "2 1 2999"
+# The UPDATE cannot know of this trigger, so it keeps the marks, and the CLUSTER writes them.
+q "CREATE TABLE omp (p int) PARTITION BY LIST (p); CREATE TABLE omp1 PARTITION OF omp FOR VALUES IN (1); CREATE TABLE omp2 PARTITION OF omp FOR VALUES IN (2);
+	INSERT INTO omp VALUES (1); CREATE FUNCTION omp_t() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN CLUSTER omk USING omk_pkey; RETURN NEW; END \$\$;
+	CREATE TRIGGER omp_b BEFORE INSERT ON omp2 FOR EACH ROW EXECUTE FUNCTION omp_t();" >/dev/null
+check "a CLUSTER in a trigger that only the partition has to which an UPDATE moves a row keeps each row once" \
+	"$(kept "UPDATE omp SET p = 2; COMMIT; SELECT 'got ' || count(*) || ' ' || sum(v) || ' ' || (SELECT p FROM omp) FROM omk;")" "2999 1 2"
+# Other code also runs in an UPDATE that keeps the marks of the statements before it: by a CHECK,
+# an index expression, a generated column, a partition key, a trigger of one partition, a
+# built-in function that runs a query, and a deferred trigger at commit. Whatever it starts
+# writes the marks first. At its first red, TRUNCATE failed with 40001 and the others saw 0 rows.
+q "CREATE TABLE omr_log (n bigint);
+CREATE FUNCTION omr_do() RETURNS int LANGUAGE plpgsql AS \$\$
+DECLARE a text := current_setting('oms.act', true); n bigint := 0;
+BEGIN
+	IF a = 'truncate' THEN TRUNCATE omk;
+	ELSIF a = 'caught' THEN
+		BEGIN TRUNCATE omk; RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN n := 0; END;
+	ELSIF a = 'stats' THEN SELECT sum(deletedrows) INTO n FROM pgcolumnar.stats('omk');
+	ELSIF a = 'rewrite' THEN n := pgcolumnar.compact_rewrite('omk', 0.0, 0);
+	ELSIF a = 'parquet' THEN n := pgcolumnar.export_parquet('omk', current_setting('data_directory') || '/omk.parquet');
+	ELSIF a = 'arrow' THEN n := pgcolumnar.export_arrow('omk', current_setting('data_directory') || '/omk.arrow');
+	END IF;
+	IF a <> '' THEN INSERT INTO omr_log VALUES (n); END IF;
+	RETURN 0;
+END \$\$;
+CREATE FUNCTION omr_fx(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS \$\$ BEGIN RETURN i + omr_do(); END \$\$;
+CREATE FUNCTION omr_t() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN NEW.v := NEW.v + omr_do(); RETURN NEW; END \$\$;
+CREATE TABLE omr_check (v int CHECK (omr_fx(v) < 100));
+CREATE TABLE omr_index (v int);
+CREATE INDEX ON omr_index (omr_fx(v));
+CREATE TABLE omr_gen (v int, g int GENERATED ALWAYS AS (omr_fx(v)) STORED);
+CREATE TABLE omr_key (v int) PARTITION BY RANGE (omr_fx(v));
+CREATE TABLE omr_key1 PARTITION OF omr_key FOR VALUES FROM (0) TO (100);
+CREATE TABLE omr_part (v int) PARTITION BY RANGE (v);
+CREATE TABLE omr_part1 PARTITION OF omr_part FOR VALUES FROM (0) TO (10);
+CREATE TABLE omr_part2 PARTITION OF omr_part FOR VALUES FROM (10) TO (100);
+CREATE TRIGGER omr_part_b BEFORE INSERT ON omr_part2 FOR EACH ROW EXECUTE FUNCTION omr_t();
+CREATE TABLE omr_query (v int);
+CREATE TABLE omr_late (v int);
+CREATE CONSTRAINT TRIGGER omr_late_a AFTER UPDATE ON omr_late DEFERRABLE INITIALLY DEFERRED
+	FOR EACH ROW EXECUTE FUNCTION omr_t();
+" >/dev/null
+# routes ACT -> for each route: what the code got, and the rows and sum left in omk. ACT is set
+# before the transaction, because a SET in it would write the marks.
+routes() {
+	local r cond upd first out=""
+	for r in check index gen key part query late; do
+		cond="v = 1"
+		[ "$r" = query ] && cond="(SELECT count(*) FROM ts_stat('SELECT to_tsvector(omr_do()::text)')) > 0"
+		upd="UPDATE omr_$r SET v = 20 WHERE $cond;"; first=""
+		# the deferred trigger is queued before the marks are made
+		[ "$r" = late ] && { first="$upd"; upd=""; }
+		q "TRUNCATE omr_log, omr_$r; INSERT INTO omr_$r VALUES (1);" >/dev/null
+		out="$out$(PGOPTIONS="-c oms.act=$1" KEPT_FIRST="$first" kept "$upd COMMIT;
+			SELECT 'got ' || (SELECT max(n) FROM omr_log) || ' ' || count(*) || ' ' || coalesce(sum(v)::text, '_') FROM omk;"),"
+	done
+	echo "$out"
+}
+seven() { printf "$1,%.0s" 1 2 3 4 5 6 7; }
+check "heap control: code that an UPDATE of another table runs by seven routes, after a DELETE and an UPDATE, truncates the table, also in a block that fails" \
+	"$(KEPT_AM=heap routes truncate) $(KEPT_AM=heap routes caught)" "$(seven "0 0 _") $(seven "0 2999 1")"
+check "code that an UPDATE of another table runs by seven routes, after a DELETE and an UPDATE, truncates the table" \
+	"$(routes truncate)" "$(seven "0 0 _")"
+check "the same code truncates the table in a block that fails, and the rows are as before" \
+	"$(routes caught)" "$(seven "0 2999 1")"
+check "the same code finds the deleted rows in pgcolumnar.stats" \
+	"$(routes stats)" "$(seven "2 2999 1")"
+check "the same code rewrites the group of the deleted rows with compact_rewrite" \
+	"$(routes rewrite)" "$(seven "1 2999 1")"
+check "the same code exports the table with export_parquet, without the deleted rows and the old versions" \
+	"$(routes parquet)" "$(seven "2999 2999 1")"
+check "the same code exports the table with export_arrow, without the deleted rows and the old versions" \
+	"$(routes arrow)" "$(seven "2999 2999 1")"
+# The export is before the count, which writes all that it needs. The result goes to a setting,
+# because an INSERT would write the marks too. An export that saw the delete marks of the
+# UPDATE and not its new versions had 2998 rows for the second row.
+q "CREATE FUNCTION omr_e(i int) RETURNS int LANGUAGE plpgsql AS \$\$ DECLARE n bigint; m bigint; t text; BEGIN
+	IF i = 2 THEN
+		BEGIN n := pgcolumnar.export_parquet('omk', current_setting('data_directory') || '/omk.parquet');
+			m := (SELECT count(*) FROM omk); RAISE division_by_zero;
+		EXCEPTION WHEN division_by_zero THEN
+			t := set_config('oms.log', current_setting('oms.log', true) || n || '=' || m || ' ', false);
+		END;
+	END IF;
+	RETURN i;
+END \$\$;" >/dev/null
+each() {	# each SQL -> the exported rows and the count, for each row that SQL changes
+	PGOPTIONS="-c oms.log=" KEPT_CHECK=", CHECK (omr_e(v) >= 0)" kept "$1; COMMIT; SELECT 'got ' || current_setting('oms.log');"
+}
+check "an export that an UPDATE or DELETE of the same table runs for each row, in a block that fails, sees what a count there sees" \
+	"$(each "UPDATE omk SET v = 2 WHERE id IN (7, 8, 9)")/ $(each "DELETE FROM omk WHERE id IN (7, 8, 9) AND omr_e(2) = 2")" \
+	"2999=2999 2999=2999 2999=2999 / 2999=2999 2998=2998 2997=2997 "
+# A query of an IMMUTABLE function shares the snapshot of the UPDATE around it. It writes the
+# marks too, but must not move that snapshot on, or the UPDATE would find its own new rows.
+q "CREATE FUNCTION omr_q(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS \$\$ BEGIN RETURN i + (SELECT count(*) FROM omr_log WHERE n < 0); END \$\$;
+	CREATE TABLE omr_same (v int CHECK (omr_q(v) < 100)); INSERT INTO omr_same SELECT 1 FROM generate_series(1, 2000);" >/dev/null
+check "an UPDATE whose CHECK runs a query under the same snapshot, after a DELETE and an UPDATE, changes each row once" \
+	"$(kept "UPDATE omr_same SET v = v + 1; COMMIT; SELECT 'got ' || count(*) || ' ' || min(v) || ' ' || max(v) FROM omr_same;")" "2000 2 2"
+# The statement that writes the kept marks has to see them in the catalog itself.
+STATS="SELECT 'got ' || sum(deletedrows) FROM pgcolumnar.stats('omk')"
+check "pgcolumnar.stats counts the rows that a DELETE and an UPDATE just before it in the transaction marked, in a SELECT and in an EXECUTE" \
+	"$(kept "$STATS; COMMIT;") $(kept "PREPARE oms_st AS $STATS; DELETE FROM omk WHERE id = 1; EXECUTE oms_st; COMMIT;")" "2 3"
+orphans="$(q "$ORPHANS")"
+check "a TRUNCATE after a DELETE and an UPDATE in its transaction leaves no delete mark of the old rows" \
+	"$(kept "TRUNCATE omk; COMMIT; SELECT 'got ' || (($ORPHANS) - $orphans);")" "0"
+check "in a DO block after a DELETE in its transaction, a compact_rewrite takes the group that the block deleted from" \
+	"$(kept "CREATE TEMP TABLE omn (n int); DO \$\$ BEGIN DELETE FROM omk WHERE id <= 2000;
+		INSERT INTO omn SELECT pgcolumnar.compact_rewrite('omk', 0.5, 0); END \$\$; COMMIT;
+		SELECT 'got ' || n || ' ' || (SELECT count(*) FROM omk) FROM omn;")" "1 999"
+
 send "\\q"
 exec {AFD}>&-
 wait "$APID" 2>/dev/null
