@@ -289,15 +289,17 @@ is the last check, at flush. At delete-vector flush, the flush first takes the
 chunk-group lock of every group it marks, held to commit, so any other writer of
 those rows has finished. It then rereads the latest committed state. A row that
 a concurrent transaction already deleted raises a retryable
-`serialization_failure`. The flushed rows' bucketed advisory locks are taken
-only when free, never waited for: a transaction flushes more than once, and
-waiting let writers of unrelated rows that share buckets deadlock (#2184). An
-`UPDATE` on a table with a unique index waits on its row's bucket during the
-statement (#1421). `pgcolumnar.enable_row_update_lock` turns it on, and
-`pgcolumnar.row_lock_buckets` sets the number of lock buckets, and also the
-most buckets one transaction takes over all storages. Past that it takes one
-storage-wide lock per further storage it writes, which a same-row wait also
-checks (#2371).
+`serialization_failure`. The flush takes no lock for a single row (#2760). An
+`UPDATE` on a table with a unique index, and a `DELETE` that moves a row to another
+partition, take an advisory lock on the row's bucket during the statement (#1421).
+They hold it from the check of the row until its mark is published, and then give it
+back. A later writer finds the mark and waits for the transaction. When the shared
+table of marks is full, the mark goes to the catalog, and the bucket keeps a second
+writer out until it is there. A writer that has to wait for the end of another
+transaction, or for the pin of a row group, gives its bucket back first. Buckets are
+shared by unrelated rows, and holding them to commit made transactions deadlock that
+shared no row. `pgcolumnar.enable_row_update_lock` turns the serialization on, and
+`pgcolumnar.row_lock_buckets` sets the number of buckets.
 
 ### columnar_customscan.c
 Planner and executor integration. A `set_rel_pathlist_hook` replaces a columnar
@@ -426,7 +428,11 @@ and probes the index lock in `RowShareLock`. Holding one before probing the othe
 orders two inserters of one key across the two paths (#2377). Past the budget, an
 insert never waits on a bucket while holding the index lock: it first holds the
 buckets of the keys that lock covered, gives it back, and takes it again for its
-next key (#2396). Valid unique
+next key (#2396). An `UPDATE` that changes no key column skips the lock for a valid
+unique index on plain columns (#2760): the old version is in the index with the same
+key, and its mark is published, so it guards the key. An index that is ready but not
+yet valid is no such case, because the concurrent build may not have inserted the old
+version yet. Valid unique
 indexes, immediate or deferrable, are handled, including multi-column, partial
 (predicate evaluated per row), and expression indexes; an index whose operator
 class is not provably the type default, or whose key type has no hash proc, falls

@@ -571,10 +571,10 @@ check "F all three INSERTs took effect" \
 # writers stopped waiting for each other on 102, two transactions that each ran a
 # DELETE and then an UPDATE of their own rows deadlocked in concurrent_diff: each
 # flush took its rows' buckets, held to commit, and the second flush of each
-# waited for a bucket the other's first flush held. A flush now takes a bucket
-# only if it is free; the chunk-group locks it already holds are what make a
-# writer of the same rows finish first. s1 deletes 39999 rows, so it holds every
-# bucket, and s2 then deletes rows of another row group.
+# waited for a bucket the other's first flush held. #2184 made a flush take a bucket
+# only if it was free, and since #2760 it takes none: the chunk-group locks it already
+# holds are what make a writer of the same rows finish first. s1 deletes 39999 rows,
+# enough to share a bucket with any row, and s2 then deletes rows of another row group.
 ctl_q "CREATE TABLE t7 (id int) USING pgcolumnar;" >/dev/null
 ctl_q "INSERT INTO t7 SELECT g FROM generate_series(1,40000) g;" >/dev/null
 ctl_q "INSERT INTO t7 SELECT g FROM generate_series(40001,40004) g;" >/dev/null
@@ -585,8 +585,8 @@ buckets() {
 mark="$(err_mark)"
 send_wait s1 g_begin "BEGIN;"
 send_wait s1 g_del "DELETE FROM t7 WHERE id BETWEEN 2 AND 40000; SELECT count(*) FROM t7;"
-check "G s1's DELETE of 39999 rows takes every row-identity bucket, all free, and holds them" \
-	"$(buckets cc_s1)" "1024/1024"
+check "G s1's DELETE of 39999 rows is open and holds no row-identity bucket (#2760)" \
+	"$(buckets cc_s1)" "0/1024"
 send_wait s2 g_del "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM t7 WHERE id = 40001; SELECT count(*) FROM t7;"
 check "G s2's DELETE in another row group, with a 2 s lock_timeout, returns holding its group lock and no bucket" \
 	"$(errs_since "$mark")/$(lks cc_s2 101)/$(lks cc_s2 104)" "0/ExclusiveLock/<none>"

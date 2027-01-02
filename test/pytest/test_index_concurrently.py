@@ -327,6 +327,58 @@ def _race(dsn, t):
             s.close()
 
 
+def _poll(dsn, sql, tenths=300):
+    """The first value sql returns that is not null or empty, within tenths, else None."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for _ in range(tenths):
+            row = conn.execute(sql).fetchone()
+            if row is not None and row[0]:
+                return row[0]
+            time.sleep(0.1)
+    return None
+
+
+def _kept_key(dsn, t):
+    """An UPDATE that keeps the key, racing validate (#2760): the shell's keptkey(). w1
+    commits two rows of key 9001 after the build's snapshot. t1 updates the second and is
+    held before its statement ends. Validate inserts the first: on columnar only t1's key
+    lock says that the new version, still in t1's memory, is there. h stops validate
+    between the two rows. Each row t1 updates is in a row group of its own, because a
+    columnar scan computes the new values of a group before it writes one. On heap the new version is in the old one's HOT chain, so
+    validate stops at h and finds the chain live afterwards."""
+    o, cic, w1, w2, hd, t1, h = (Sess(dsn, n) for n in ("o", "cic", "w1", "w2", "hd", "t1", "h"))
+    try:
+        o.run(f"BEGIN; INSERT INTO {t} VALUES (8001, 0)")
+        cic.start(f"CREATE UNIQUE INDEX CONCURRENTLY {t}_u ON {t} (k)")
+        h1 = _waiting(dsn, "vxid", "cic")
+        w1.run(f"BEGIN; INSERT INTO {t} VALUES (9001, -10), (9500, -11)")
+        w1.run(f"INSERT INTO {t} VALUES (9001, -12)")
+        w1.run(f"INSERT INTO {t} VALUES (9600, -14)")
+        w2.run(f"BEGIN; INSERT INTO {t} VALUES (8002, 0)")
+        o.run("COMMIT")
+        h2 = _poll(dsn, f"SELECT 'ready' FROM pg_index WHERE indexrelid = to_regclass('{t}_u') "
+                        "AND indisready") or "not ready"
+        w1.run("COMMIT")
+        hd.run("SELECT pg_advisory_lock(2100)")
+        t1.start(f"UPDATE {t} SET v = CASE WHEN k = 9001 THEN -13 ELSE cic_hold(-15) END WHERE v = -12 OR k = 9600")
+        h3 = _waiting(dsn, "hold", "t1")
+        h.run(f"BEGIN; INSERT INTO {t} VALUES (9500, -50)")
+        w2.run("COMMIT")
+        by = _poll(dsn, "SELECT substr(b.application_name, 5) FROM pg_stat_activity a "
+                        "JOIN pg_stat_activity b ON b.pid = ANY (pg_blocking_pids(a.pid)) "
+                        "WHERE a.application_name = 'cic_cic' "
+                        "AND b.application_name IN ('cic_t1', 'cic_h')") or "nobody"
+        hd.run("SELECT pg_advisory_unlock(2100)")
+        t1.join()
+        h.run("ROLLBACK")
+        cic.join()
+        return (f"{by}|{cic.outcome()}|{_indexes_of(dsn, t)}|"
+                f"{_one(dsn, f'SELECT count(*) FROM {t} WHERE k + 0 = 9001')}|{h1}|{h2}|{h3}|{t1.outcome()}")
+    finally:
+        for s in (o, cic, w1, w2, hd, t1, h):
+            s.close()
+
+
 def _held(dsn, name, tenths=300):
     """"held" once connection cic_<name> waits on wait event Extension: the validate
     pass's developer pause (pgcolumnar.validate_hold_ms), the only such wait on its path."""
@@ -887,6 +939,8 @@ def ic(pgc_cluster):
         for am in ("heap", "pgcolumnar"):
             _fresh(dsn, f"uv_{am}", am, 5000)
             r[("uv", am)] = _race(dsn, f"uv_{am}")
+            _fresh(dsn, f"kk_{am}", am, 100)
+            r[("kk", am)] = _kept_key(dsn, f"kk_{am}")
         for am in ("heap", "pgcolumnar"):
             _fresh(dsn, f"lo_{am}", am, 5000)
             r[("lo", am)] = _lockorder(dsn, f"lo_{am}")
@@ -1200,6 +1254,16 @@ def test_validate_race_heap_control(ic, expect):
 def test_validate_race_columnar(ic, expect):
     expect.text(ic[("uv", "pgcolumnar")], "waiting|23505|uv_pgcolumnar_u:false|2|waiting|waiting|waiting|waiting|ok",
                 "validate inserting a key that a mid-statement inserter holds waits for it, then fails (23505), as heap does")
+
+
+def test_kept_key_heap_control(ic, expect):
+    expect.text(ic[("kk", "heap")], "h|23505|kk_heap_u:false|2|waiting|ready|waiting|ok",
+                "heap control: CIC UNIQUE over two rows of one key, one of which an UPDATE that keeps the key replaces while validate runs, fails (23505)")
+
+
+def test_kept_key_columnar(ic, expect):
+    expect.text(ic[("kk", "pgcolumnar")], "t1|23505|kk_pgcolumnar_u:false|2|waiting|ready|waiting|ok",
+                "CIC UNIQUE over two rows of one key, one of which an UPDATE that keeps the key replaces while validate runs, waits for the UPDATE and fails (23505), and never leaves a valid index over both")
 
 
 def test_lock_order_heap_control(ic, expect):

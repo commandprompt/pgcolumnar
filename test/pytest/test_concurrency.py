@@ -659,9 +659,9 @@ def test_f_all_three_took_effect(cc, expect):
     expect.text(str(cc["F ids"]), "1,2,3", "F all three INSERTs took effect")
 
 
-def test_g_s1_holds_every_bucket(cc, expect):
-    expect.text(str(cc["G s1 buckets"]), "1024/1024",
-                "G s1's DELETE of 39999 rows takes every row-identity bucket, all free, and holds them")
+def test_g_s1_holds_no_bucket(cc, expect):
+    expect.text(str(cc["G s1 buckets"]), "0/1024",
+                "G s1's DELETE of 39999 rows is open and holds no row-identity bucket (#2760)")
 
 
 def test_g_delete_in_other_group_returns(cc, expect):

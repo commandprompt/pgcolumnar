@@ -3,6 +3,9 @@
 # A bulk INSERT or UPDATE over many columnar partitions with a unique index must not
 # fill the shared lock table with unique-key locks (#2377).
 #
+# An UPDATE that keeps its keys takes none of these locks since #2760: the row's old
+# version, which is in the index, guards the key.
+#
 # Each insert into a table with a unique index takes the key's bucket (advisory class
 # 103) and holds it to commit, up to pgcolumnar.unique_lock_buckets (128) per index.
 # The bound was per index, so a statement over P partitions with a primary key held up
@@ -112,6 +115,16 @@ psql_run "CREATE TABLE pada (c1 int UNIQUE, c2 int UNIQUE, c3 int UNIQUE, c4 int
           INSERT INTO hku7 VALUES (0, 0);
           CREATE TABLE kprobe (id int PRIMARY KEY) USING pgcolumnar;
           INSERT INTO kprobe VALUES (-1);
+          CREATE TABLE kch (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO kch SELECT g, 0 FROM generate_series(1, 2000) g;
+          CREATE TABLE kpart (k int, v int) USING pgcolumnar;
+          CREATE UNIQUE INDEX ON kpart (k) WHERE v > 0;
+          INSERT INTO kpart VALUES (1, 0);
+          CREATE TABLE kexpr (k int, v int) USING pgcolumnar;
+          CREATE UNIQUE INDEX ON kexpr ((k + v));
+          INSERT INTO kexpr VALUES (1, 0);
+          CREATE TABLE kexcl (r int4range, v int, EXCLUDE USING gist (r WITH &&)) USING pgcolumnar;
+          INSERT INTO kexcl VALUES ('[1,2)', 0);
           CREATE TABLE kc (k int, v int) USING pgcolumnar;
           INSERT INTO kc SELECT g, 0 FROM generate_series(1, 200) g;
           CREATE FUNCTION ult_gate(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS \$f\$
@@ -227,8 +240,19 @@ check "an UPDATE over 64 columnar partitions with a primary key succeeds" \
 # buckets, not one more.
 check "the bulk INSERT holds 1024 buckets, an index lock in each of the 56 partitions past them, and nothing else" \
 	"$(sql "BEGIN; INSERT INTO ki SELECT g, g FROM generate_series(0, $((TOTAL - 1))) g; $HELD; ROLLBACK;")" "1024|56|0"
-check "the bulk UPDATE, whose new row versions take the same locks, holds the same" \
-	"$(sql "BEGIN; UPDATE pk SET v = v + 1; $HELD; ROLLBACK;")" "1024|56|0"
+check "the bulk UPDATE, which keeps every key, takes no bucket and no index lock (#2760)" \
+	"$(sql "BEGIN; UPDATE pk SET v = v + 1; $HELD; ROLLBACK;")" "0|0|0"
+check "an UPDATE that changes the key takes the new keys' buckets, as an INSERT does" \
+	"$(sql "BEGIN; UPDATE kch SET id = id + 100000; $HELD; ROLLBACK;")" "128|0|0"
+# What "keeps its keys" compares is the plain unique indexes' columns. A partial index,
+# one on an expression and an exclusion constraint are not among them, so an UPDATE of
+# another column takes their locks as before.
+check "an UPDATE that changes only the column a partial unique index tests takes that index's key lock, for the row can enter the index" \
+	"$(sql "BEGIN; UPDATE kpart SET v = 1; $HELD; ROLLBACK;")" "1|0|0"
+check "an UPDATE that changes only a column inside a unique index's expression takes that index's key lock" \
+	"$(sql "BEGIN; UPDATE kexpr SET v = 1; $HELD; ROLLBACK;")" "1|0|0"
+check "an UPDATE of any column takes the lock of an exclusion constraint" \
+	"$(sql "BEGIN; UPDATE kexcl SET v = 1; $HELD; ROLLBACK;")" "1|0|0"
 check "the next transaction in the same session gets the whole budget again" \
 	"$(sql "BEGIN; INSERT INTO ki SELECT g, g FROM generate_series(0, $((TOTAL - 1))) g; ROLLBACK;
 	        BEGIN; INSERT INTO ki SELECT g, g FROM generate_series(0, $((9 * ROWS - 1))) g; $HELD; ROLLBACK;")" "1024|1|0"

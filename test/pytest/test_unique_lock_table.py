@@ -2,6 +2,9 @@
 fill the shared lock table with unique-key locks (#2377): the pytest twin of
 `test/unique_lock_table.sh`, with the same check names.
 
+An UPDATE that keeps its keys takes none of these locks since #2760: the row's old
+version, which is in the index, guards the key.
+
 Each insert into a table with a unique index takes the key's bucket (advisory class 103)
 and holds it to commit, up to pgcolumnar.unique_lock_buckets (128) per index, so a
 statement over P partitions with a primary key held up to 128 x P of them: at default
@@ -672,6 +675,16 @@ def ult(pgc_cluster):
                       "WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 103 "
                       "AND classid = 'kprobe_pkey'::regclass::oid; RAISE EXCEPTION 'undo'; "
                       "EXCEPTION WHEN raise_exception THEN RETURN b; END; END $f$")
+            c.execute("CREATE TABLE kch (id int PRIMARY KEY, v int) USING pgcolumnar")
+            c.execute("INSERT INTO kch SELECT g, 0 FROM generate_series(1, 2000) g")
+            c.execute("CREATE TABLE kpart (k int, v int) USING pgcolumnar")
+            c.execute("CREATE UNIQUE INDEX ON kpart (k) WHERE v > 0")
+            c.execute("INSERT INTO kpart VALUES (1, 0)")
+            c.execute("CREATE TABLE kexpr (k int, v int) USING pgcolumnar")
+            c.execute("CREATE UNIQUE INDEX ON kexpr ((k + v))")
+            c.execute("INSERT INTO kexpr VALUES (1, 0)")
+            c.execute("CREATE TABLE kexcl (r int4range, v int, EXCLUDE USING gist (r WITH &&)) USING pgcolumnar")
+            c.execute("INSERT INTO kexcl VALUES ('[1,2)', 0)")
             c.execute("CREATE TABLE kc (k int, v int) USING pgcolumnar")
             c.execute("INSERT INTO kc SELECT g, 0 FROM generate_series(1, 200) g")
             c.execute("CREATE FUNCTION ult_gate(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$ BEGIN "
@@ -732,6 +745,10 @@ def ult(pgc_cluster):
                                      "SELECT count(*) FROM u", "ROLLBACK"])
             r["held insert"] = _run(dsn, ["BEGIN", ins_all, HELD, "ROLLBACK"])
             r["held update"] = _run(dsn, ["BEGIN", "UPDATE pk SET v = v + 1", HELD, "ROLLBACK"])
+            r["held key update"] = _run(dsn, ["BEGIN", "UPDATE kch SET id = id + 100000", HELD, "ROLLBACK"])
+            r["held partial"] = _run(dsn, ["BEGIN", "UPDATE kpart SET v = 1", HELD, "ROLLBACK"])
+            r["held expression"] = _run(dsn, ["BEGIN", "UPDATE kexpr SET v = 1", HELD, "ROLLBACK"])
+            r["held exclusion"] = _run(dsn, ["BEGIN", "UPDATE kexcl SET v = 1", HELD, "ROLLBACK"])
             r["next xact"] = _run(dsn, ["BEGIN", ins_all, "ROLLBACK", "BEGIN",
                                         f"INSERT INTO ki SELECT g, g FROM generate_series(0, {9 * ROWS - 1}) g",
                                         HELD, "ROLLBACK"])
@@ -893,8 +910,28 @@ def test_budget_insert(ult, expect):
 
 
 def test_budget_update(ult, expect):
-    expect.text(ult["held update"], "1024|56|0",
-                "the bulk UPDATE, whose new row versions take the same locks, holds the same")
+    expect.text(ult["held update"], "0|0|0",
+                "the bulk UPDATE, which keeps every key, takes no bucket and no index lock (#2760)")
+
+
+def test_budget_key_update(ult, expect):
+    expect.text(ult["held key update"], "128|0|0",
+                "an UPDATE that changes the key takes the new keys' buckets, as an INSERT does")
+
+
+def test_update_locks_partial_index(ult, expect):
+    expect.text(ult["held partial"], "1|0|0",
+                "an UPDATE that changes only the column a partial unique index tests takes that index's key lock, for the row can enter the index")
+
+
+def test_update_locks_expression_index(ult, expect):
+    expect.text(ult["held expression"], "1|0|0",
+                "an UPDATE that changes only a column inside a unique index's expression takes that index's key lock")
+
+
+def test_update_locks_exclusion_constraint(ult, expect):
+    expect.text(ult["held exclusion"], "1|0|0",
+                "an UPDATE of any column takes the lock of an exclusion constraint")
 
 
 def test_budget_next_transaction(ult, expect):

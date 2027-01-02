@@ -891,28 +891,13 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   deadlock. One of them then gets `deadlock_detected` (40P01), which is also
   retryable. The GUC
   `pgcolumnar.enable_row_update_lock` (default on) controls this serialization.
-  The GUC `pgcolumnar.row_lock_buckets` (default 1024) bounds the buckets a
-  transaction holds, over all the tables and partitions it writes. Past that, it
-  takes one lock for each further storage it writes, and no more buckets there.
-  So a bulk `UPDATE` or `DELETE` over many partitions holds at most 1024 of these
-  locks plus one per partition (#2371). Before, the bound applied per storage, and
-  a statement over 14 partitions at default settings failed with
-  `out of shared memory`. Take a table with a unique index. A transaction past
-  its bound serializes the other transactions' `UPDATE`s of each further
-  partition it wrote, until it ends. They wait for it even on rows it did not
-  touch. Measured: transaction B has updated a row of a partition and is still
-  open. Transaction A, past its bound, updates another row there without waiting
-  for B (#2390). B then updates a third row, which A never touched, and B waits
-  until A commits. Before #2390, A also waited for B, and B got
-  `deadlock_detected` (40P01), which is retryable (#2376). With the
-  bound per storage, B did not wait, and both succeeded. Unrelated rows may
-  share a bucket. At the end of a statement a writer skips a bucket another
-  transaction holds. It waits only on the row groups it deletes from, so writers
-  of disjoint row groups never wait for each other there (#2184). An `UPDATE` on a
-  table with a unique index waits on each row's bucket as it reaches it. So two
-  multi-statement transactions that run such `UPDATE`s can rarely deadlock, even
-  on disjoint rows, when their buckets collide in opposite statement order.
-  Retry resolves it, as with any serialization failure.
+  What a second writer of the row waits for is the first writer's transaction, which
+  has published its mark of the row. So it never waits because of a row that the
+  first writer did not touch. On a table with a unique index, an `UPDATE` also takes
+  a short lock on the row's bucket. It holds it from its check of the row until its
+  mark. `pgcolumnar.row_lock_buckets` (default 1024) sets the number of buckets. Before #2760, a writer kept
+  that lock until its transaction ended. Unrelated rows share a bucket, so
+  transactions that each updated several rows of their own often deadlocked (40P01).
 - A writer keeps its delete marks in memory until it writes them to the catalog.
   It writes them at the end of each statement. It also writes them when a nested
   statement that names the table starts, such as a trigger that reads it (#2169).
@@ -1003,9 +988,8 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `unique_violation`. Both results refuse the duplicate. Turn the serialization off with
   `pgcolumnar.enable_unique_insert_lock = off`. The locks use the shared lock
   table. One statement that inserts into many partitions, each with a unique
-  index, took up to `unique_lock_buckets` of them in each partition. So did an
-  `UPDATE`, whose new row versions take them too.
-  At default settings an `UPDATE` over 105 partitions with a primary key failed
+  index, took up to `unique_lock_buckets` of them in each partition.
+  At default settings a statement over 105 partitions with a primary key failed
   with `out of shared memory` (#2377). A transaction now takes at most the larger
   of `unique_lock_buckets` and `row_lock_buckets` of these buckets in all, 1024 at
   default settings. Past that, an insert into a further unique index takes one
@@ -1025,6 +1009,11 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   holder then inserts into the first index. Two inserts into one index can already deadlock
   when their keys share buckets. Retry on 40P01. Both results still refuse a
   duplicate.
+  An `UPDATE` that changes no key column takes none of these locks for a valid
+  unique index on plain columns (#2760). The row's old version is in the index and
+  has the same key, so it guards the key. An `UPDATE` still takes them when it changes
+  a key column. It also takes them for a partial index, an expression index, an
+  exclusion constraint, and an index that is still being built concurrently.
 - A writer holds the delete lock of each row group it deletes from until
   commit. Two transactions can touch the same two row groups in opposite order,
   in separate statements. They can then deadlock on those locks, and one gets

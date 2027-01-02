@@ -90,6 +90,7 @@ typedef struct UniqueIndexEntry
 	int			nKeyCols;		/* indnkeyatts: key columns, excludes INCLUDE */
 	bool		nullsNotDistinct;	/* PG15+ NULLS NOT DISTINCT */
 	bool		coarse;			/* single-bucket lock (hash not provably safe) */
+	bool		plain;			/* an UPDATE that keeps the key needs no lock (#2760) */
 	UniqueKeyCol *cols;			/* [nKeyCols]; unused when coarse */
 } UniqueIndexEntry;
 
@@ -312,6 +313,18 @@ pgcolumnar_unique_build(Relation rel)
 		 * constraints, at the cost of serializing inserts of different keys.
 		 */
 		uidx->coarse = idxForm->indisexclusion;
+
+		/*
+		 * Columns alone and every row, as INDEX_ATTR_BITMAP_KEY has it, which is
+		 * what the caller of PgColumnarLockUniqueKeys compared. And valid: the
+		 * validate scan of a concurrent build waits for a row that is still in a
+		 * writer's memory through that writer's key lock (PgColumnarWaitUniqueKey).
+		 * The build may not have the row's old version in the index yet, so the
+		 * old version does not guard the key there.
+		 */
+		uidx->plain = idxForm->indisunique && idxForm->indisvalid &&
+			!idxForm->indisexclusion && uidx->predicate == NULL &&
+			uidx->indexInfo->ii_Expressions == NIL;
 		uidx->cols = (UniqueKeyCol *)
 			palloc0(uidx->nKeyCols * sizeof(UniqueKeyCol));
 
@@ -846,9 +859,19 @@ pgcolumnar_unique_bucket(RelUniqueCacheEntry *entry, UniqueIndexEntry *uidx,
  *		RelationGetIndexList's order), the same in every backend, so two
  *		inserters whose rows share keys in several unique indexes wait for one
  *		another instead of deadlocking (#2099).
+ *
+ *		keyKept: the row is the new version of an UPDATE that changed no key column
+ *		(#2760). A valid unique index on columns alone then takes no lock. The old
+ *		version has the same key and is in the index, and this transaction has
+ *		published its mark of it. Another inserter of the key meets the old version
+ *		first: live while the mark is not flushed, which is a violation, and after
+ *		that marked by a transaction in progress, which it waits for. The lock
+ *		covered only a few unrelated keys: its bucket is one of
+ *		unique_lock_buckets, held to commit, so transactions that each updated
+ *		several rows of their own deadlocked.
  */
 void
-PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot)
+PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot, bool keyKept)
 {
 	RelUniqueCacheEntry *entry;
 	RelUniqueCacheEntry e;
@@ -883,6 +906,8 @@ PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot)
 			UniqueIndexEntry *uidx = &e.indexes[i];
 			uint32		bucket;
 
+			if (keyKept && uidx->plain)
+				continue;
 			if (pgcolumnar_unique_bucket(&e, uidx, numBuckets, slot, econtext,
 										 &bucket))
 				pgcolumnar_acquire_key_lock(uidx->indexOid, bucket);

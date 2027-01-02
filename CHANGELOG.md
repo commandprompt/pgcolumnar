@@ -2056,6 +2056,13 @@ true until the next version shipped.
   and the older versions are reached through the upgrade chain.
 
 ### Fixed
+- Transactions that each update several rows of their own, one by one, no longer deadlock
+  with each other (`40P01`) because unrelated rows share a lock (#2760). On a table with a
+  primary key, each `UPDATE` kept two such locks until its transaction ended. With eight
+  sessions and five rows per transaction, 49% failed and 4 per second committed. Now none
+  fail and about 70 per second commit. They can still deadlock when they update rows of the
+  same row groups in a different order. A bulk `UPDATE` or `DELETE` also no longer makes
+  other transactions wait for rows that it did not touch.
 - A query by key no longer fails now and then with `missing chunk number 0 for toast value ...`
   (`XX001`) while it is planned (#2759). No data was damaged, and the query worked when it ran
   again. It happened when a vacuum removed an old version of the delete marks that the planner
