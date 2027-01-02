@@ -10,6 +10,7 @@
  *-------------------------------------------------------------------------
  */
 #include "columnar.h"
+#include "columnar_write_state.h"
 
 #include "columnar_cid_registry.h"
 #include "columnar_metadata.h"
@@ -6757,6 +6758,51 @@ row_group_hint_add(uint64 storageId, uint64 groupNumber, uint64 firstRowNumber,
 	s->n++;
 }
 
+/* the hint whose range holds rowNumber, or NULL */
+static const RowGroupHint *
+row_group_hint_find(uint64 storageId, uint64 rowNumber)
+{
+	RowGroupHints *s = row_group_hint_slot(storageId, false);
+	int			lo = 0;
+	int			hi = s == NULL ? 0 : s->n;
+
+	while (lo < hi)				/* the first entry that starts after rowNumber */
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (s->h[mid].firstRowNumber <= rowNumber)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == 0 || rowNumber - s->h[lo - 1].firstRowNumber >= s->h[lo - 1].rowCount)
+		return NULL;
+	return &s->h[lo - 1];
+}
+
+/* learn the storage's groups, and report nothing of that read to SSI */
+static void
+row_group_hint_refresh(uint64 storageId, Snapshot snapshot)
+{
+	MemoryContext cx = AllocSetContextCreate(CurrentMemoryContext,
+											 "columnar row group hints",
+											 ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcx = MemoryContextSwitchTo(cx);
+	bool		before = PgColumnarCatalogQuiet(true);
+
+	PG_TRY();
+	{
+		(void) read_row_groups(storageId, NULL, snapshot);
+	}
+	PG_FINALLY();
+	{
+		PgColumnarCatalogQuiet(before);
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcx);
+	MemoryContextDelete(cx);
+}
+
 /*
  * PgColumnarFindRowGroup
  *		The group holding rowNumber, visible to snapshot, found through a hint and
@@ -6771,35 +6817,34 @@ row_group_hint_add(uint64 storageId, uint64 groupNumber, uint64 firstRowNumber,
 NativeRowGroupMetadata *
 PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 {
-	RowGroupHints *s = row_group_hint_slot(storageId, false);
+	const RowGroupHint *h = row_group_hint_find(storageId, rowNumber);
 	NativeRowGroupMetadata *rg = NULL;
 	Relation	rel;
 	ScanKeyData key[2];
 	SysScanDesc scan;
 	HeapTuple	tuple;
 	Oid			rgIdx;
-	int			lo = 0;
-	int			hi;
 
-	if (s == NULL || s->n == 0)
-		return NULL;
-	hi = s->n;
-	while (lo < hi)				/* the first entry that starts after rowNumber */
+	/*
+	 * The caller's read of the list would report every writer that the snapshot
+	 * does not see. So learn the groups with a read that reports nothing. The one
+	 * row read below reports for the group. A row in no group that the snapshot
+	 * sees still gets the caller's read (#2766).
+	 */
+	if (h == NULL && IsolationIsSerializable() && snapshot != NULL &&
+		snapshot->snapshot_type == SNAPSHOT_MVCC &&
+		!PgColumnarStorageRowIsBuffered(storageId, rowNumber))
 	{
-		int			mid = lo + (hi - lo) / 2;
-
-		if (s->h[mid].firstRowNumber <= rowNumber)
-			lo = mid + 1;
-		else
-			hi = mid;
+		row_group_hint_refresh(storageId, snapshot);
+		h = row_group_hint_find(storageId, rowNumber);
 	}
-	if (lo == 0 || rowNumber - s->h[lo - 1].firstRowNumber >= s->h[lo - 1].rowCount)
+	if (h == NULL)
 		return NULL;
 
 	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
 	ScanKeyInit(&key[1], Anum_row_group_group_number, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum((int64) s->h[lo - 1].groupNumber));
+				F_INT8EQ, Int64GetDatum((int64) h->groupNumber));
 	rel = open_columnar_table("row_group", AccessShareLock);
 	rgIdx = pgcolumnar_index_oid("row_group_pkey");
 	catalogReplacedSeen = false;

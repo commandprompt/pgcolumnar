@@ -1293,3 +1293,69 @@ def test_serializable_analyze(pgc_cluster, pgc_conn, expect):
     expect.text("  ".join(out), "0 locks, 3000 rows  0 locks, 3000 rows",
                 "ANALYZE in a SERIALIZABLE transaction counts the rows and takes no predicate lock on the "
                 "table, as on heap (#2769)")
+
+
+def _ranges(pgc_cluster, conn, stem, when, first, last, row, write=False):
+    """A reads first..last by key, or with `write` updates them, and B updates `row`,
+    or inserts it when that is 7000. -> the errors and the sum, columnar and heap.
+
+    Rows 11 to 30 were updated one by one, so each is in a row group of its own. B read the row
+    that A writes. `when` says whether A knows the row groups: with "cold" it never read the
+    table, and with "before" or "after" it read it before or after those updates. A prepares
+    its read, because planning a query reads the list too (#2766)."""
+    schema = _one(conn, "SELECT current_schema()")
+    begin, out = "BEGIN ISOLATION LEVEL SERIALIZABLE", []
+    for am in AMS:
+        t = f"{stem}_{am}"
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 6000) g")
+        conn.execute(f"ANALYZE {t}")
+        know = [("a", "EXECUTE r(5000, 5000)")]
+        verb = f"UPDATE {t} SET v = v + 1" if write else f"SELECT sum(v) FROM {t}"
+        prepare = [("a", f"PREPARE r AS {verb} WHERE id BETWEEN $1 AND $2")]
+        steps = [("d", f"UPDATE {t} SET v = v + 1 WHERE id = {i}") for i in range(11, 31)]
+        steps = {"before": know + steps, "after": steps + know, "cold": steps}[when]
+        errs = _two(pgc_cluster, schema, NOT_BY_KEY, prepare + steps + [
+            ("a", begin), ("a", "SELECT count(*) FROM pg_am"), ("b", begin), ("b", f"SELECT v FROM {t} WHERE id = 3000"),
+            ("b", f"INSERT INTO {t} VALUES (7000, 1)" if row == 7000 else f"UPDATE {t} SET v = v + 1 WHERE id = {row}"),
+            ("b", "COMMIT"),
+            ("a", f"EXECUTE r({first}, {last})"),
+            ("a", f"UPDATE {t} SET v = v + 1 WHERE id = 3000"), ("a", "COMMIT")])
+        out.append(f"{errs or 'all commit'} {_one(conn, f'SELECT sum(v) FROM {t}')}")
+    return "  ".join(out)
+
+
+def test_serializable_range_over_many_row_groups(pgc_cluster, pgc_conn, expect):
+    expect.text(_ranges(pgc_cluster, pgc_conn, "ra", "after", 11, 30, 4000), "all commit 22  all commit 22",
+                "a SERIALIZABLE read by key of 20 rows in 20 row groups does not conflict with a writer of "
+                "another row, as on heap (#2766)")
+
+
+def test_serializable_range_over_many_row_groups_cold(pgc_cluster, pgc_conn, expect):
+    expect.text(_ranges(pgc_cluster, pgc_conn, "rb", "cold", 11, 30, 4000), "all commit 22  all commit 22",
+                "the same in a session that never read the table (#2766)")
+
+
+def test_serializable_row_group_of_another_session(pgc_cluster, pgc_conn, expect):
+    expect.text(_ranges(pgc_cluster, pgc_conn, "rc", "before", 15, 15, 4000), "all commit 22  all commit 22",
+                "the same for one row, in a row group that another session wrote after this one read the "
+                "table (#2766)")
+
+
+def test_serializable_update_over_many_row_groups(pgc_cluster, pgc_conn, expect):
+    expect.text(_ranges(pgc_cluster, pgc_conn, "re", "cold", 11, 30, 4000, write=True), "all commit 42  all commit 42",
+                "the same when it updates the 20 rows by key (#2766)")
+
+
+def test_serializable_range_over_many_row_groups_real_conflict(pgc_cluster, pgc_conn, expect):
+    got = [_ranges(pgc_cluster, pgc_conn, f"rd{when}", when, 11, 30, 30) for when in ("after", "cold", "before")]
+    expect.text("/".join(got), "/".join(["a:40001:ssi 21  a:40001:ssi 21"] * 3),
+                "and when the writer updated the last of the 20 rows, SSI refuses the reader with 40001, as on "
+                "heap (#2766)")
+
+
+def test_serializable_lookup_of_a_row_the_snapshot_does_not_see(pgc_cluster, pgc_conn, expect):
+    got = [_ranges(pgc_cluster, pgc_conn, f"rf{when}", when, 7000, 7000, 7000) for when in ("after", "cold", "before")]
+    expect.text("/".join(got), "/".join(["a:40001:ssi 21  a:40001:ssi 21"] * 3),
+                "and when the writer inserted the row that the reader looks up by key and does not see, SSI "
+                "refuses the reader with 40001, as on heap (#2766)")
