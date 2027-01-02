@@ -1006,6 +1006,11 @@ true until the next version shipped.
 - An index scan reads a row group's delete record once, and not twice for every row
   it fetches (#2602). Fetching 20,000 rows through an index took 94 ms and now takes
   32 ms. The planner's charge for a fetched row went down to match.
+- A lookup by key no longer becomes a full scan now and then on a table with many small row
+  groups (#2764). When other sessions wrote to the table at the same moment, or after a few
+  `INSERT`s had failed, the planner charged the lookup for every page of the table. At
+  `SERIALIZABLE` such a scan locks the table, and other transactions then failed with
+  `40001`.
 - The planner uses the index for a lookup in a small columnar table (#2599). It
   charged each fetch for a full row group of 150,000 rows, however few the table
   held, so a table smaller than that was scanned. A one-row `SELECT` by primary key

@@ -3441,5 +3441,6 @@ guard_tests 982
 # #2759, jdatcmd: 12102 + 1 (test_dirty_fetch_xid.py: a replaced version of the marks that is vacuumed) = 12103.
 # restated by jdatcmd onto ba04de1a: 12103 + 3 (this branch's tests) = 12106.
 # #2745, jdatcmd: 12106 + 1 (test_native_fetch_group_memo.py: two cursors with their own snapshots) = 12107.
-# #2769, jdatcmd: 12107 + 1 (test_serializable.py: ANALYZE at SERIALIZABLE) = 12108.
+# restated by jdatcmd onto b148b98e: 12107 + 0 (this branch's tests) = 12107.
+# restated by jdatcmd onto a526f327: 12107 + 1 (this branch's tests) = 12108.
 cluster_tests 12108
