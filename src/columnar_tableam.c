@@ -3006,13 +3006,13 @@ pgcolumnar_moved_to(Relation rel, uint64 rowNumber)
  * pgcolumnar_serializable_lock_row
  *		Take the predicate lock of a serializable read of one row (#2724).
  *
- * An online rewrite can have moved the row since this snapshot. A writer then
- * marks the row at its new place, and does not check the lock on the old one. So
- * lock the table when a rewrite moved the row. The order closes the race: a
- * rewrite writes its map first, and moves the predicate locks to the table after
- * (rewrite_map_end). So it finds the lock taken here, or this finds its map, which
- * a dirty snapshot shows before the rewrite commits. An older installed SQL has no
- * map, so nothing says whether the row moved: lock the table there.
+ * The lock names the row's own number, as heap's names its ctid. An online rewrite
+ * gives the row a new number, and a later write names that one. The rewrite retires
+ * the row's group, and then turns the locks on the rows into one on the table
+ * (rewrite_map_end). So the caller, which reads the group's catalog row after this,
+ * either finds the group retired, and that read locks the table (report_all_writers,
+ * #2742), or it took this lock before, and the rewrite finds it. Nothing asks here
+ * whether the row moved: that read every update pointer of the group (#2768).
  */
 static inline void
 pgcolumnar_serializable_lock_row(Relation rel, uint64 rowNumber, Snapshot snapshot)
@@ -3024,8 +3024,6 @@ pgcolumnar_serializable_lock_row(Relation rel, uint64 rowNumber, Snapshot snapsh
 		return;
 	PgColumnarRowNumberToItemPointer(rowNumber, &tid);
 	PredicateLockTID(rel, &tid, snapshot, InvalidTransactionId);
-	if (!PgColumnarRowForwardPresent() || pgcolumnar_moved_to(rel, rowNumber) != 0)
-		PredicateLockRelation(rel, snapshot);
 }
 
 /*

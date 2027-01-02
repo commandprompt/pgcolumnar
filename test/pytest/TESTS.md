@@ -8187,6 +8187,8 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | `test_serializable_update_over_many_row_groups` | the same for an update of the 20 rows (#2766) |
 | `test_serializable_range_over_many_row_groups_real_conflict` | a writer of one of the 20 rows still makes SSI refuse one of the two with 40001 (#2766) |
 | `test_serializable_lookup_of_a_row_the_snapshot_does_not_see` | the same for a row that the writer inserted and the reader looks up by key (#2766) |
+| `test_serializable_read_does_not_walk_the_update_pointers` | a read by key of 500 rows does not read the 200 update pointers of their row group for each row (#2768) |
+| `test_serializable_read_by_ctid_during_an_open_rewrite` | a read by ctid of a row that an open online rewrite has moved, and a later delete of the row at its new place: one fails (#2768) |
 | `test_serializable_writers_of_separate_rows_all_commit` | three transactions that each read and update a row of their own all commit, also when other writers merge the column bounds in between (#2724) |
 | `test_serializable_reports_after_a_commit_that_failed` | a commit that fails in the upkeep of the column bounds leaves the session's reports on: a write skew is refused after it (#2724) |
 | `test_serializable_read_of_a_row_with_many_old_versions` | two transactions that each read and update a row of their own both commit, also after 40 `SERIALIZABLE` updates of each row; red when such a read marks no index entry as dead (#2724) |
