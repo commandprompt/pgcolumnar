@@ -333,6 +333,34 @@ echo "-- under an AFTER ROW trigger, 300 rows into 6 partitions read ${six:-none
 check "under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each" \
 	"$([ -n "$six" ] && [ "$six" -lt 300 ] && echo yes || echo "no (${six:-none})")" "yes"
 
+# At SERIALIZABLE a lookup without a hint learns the storage's whole list first (#2775). When
+# a backend kept the hints of 4 storages, rows that go to 6 partitions in turn found none,
+# and each read a list. The key table gives the order.
+psql_run "CREATE TABLE ugs_ser (p int, id int, v int, PRIMARY KEY (p, id)) PARTITION BY LIST (p);
+	DO \$\$ BEGIN FOR p IN 0..5 LOOP
+		EXECUTE format('CREATE TABLE ugs_ser_%s PARTITION OF ugs_ser FOR VALUES IN (%s) USING pgcolumnar', p, p);
+		FOR i IN 1..40 LOOP EXECUTE format('INSERT INTO ugs_ser VALUES (%s, %s, 0)', p, i); END LOOP;
+	END LOOP; END \$\$;
+	CREATE TABLE ugs_key AS SELECT p, i FROM generate_series(1, 40) i, generate_series(0, 5) p ORDER BY i, p;" >/dev/null
+ser() {	# ser STATEMENT -> what it returns or counts, and the row_group tuples it reads
+	q "$IDX SET enable_hashjoin = off; SET enable_mergejoin = off;
+	   BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 'a ' || $READS;
+	   $1; SELECT 'b ' || $READS; COMMIT;" | awk '{r[$1] = $2} END {print r["got"], r["b"] - r["a"]}'
+}
+read -r ser_got ser_read <<<"$(ser "SELECT 'got ' || count(x.v) FROM ugs_key k, LATERAL (SELECT v FROM ugs_ser s WHERE s.p = k.p AND s.id = k.i OFFSET 0) x")"
+q "$IDX SET enable_hashjoin = off; SET enable_mergejoin = off;
+   BEGIN; UPDATE ugs_ser s SET v = v + 1 FROM ugs_key k WHERE s.p = k.p AND s.id = k.i; ROLLBACK;" >/dev/null
+read -r ser_dead ser_again <<<"$(ser "SELECT 'got ' || count(x.v) FROM ugs_key k, LATERAL (SELECT v FROM ugs_ser s WHERE s.p = k.p AND s.id = k.i OFFSET 0) x")"
+read -r ser_upd ser_wrote <<<"$(ser "WITH u AS (UPDATE ugs_ser s SET v = v + 1 FROM ugs_key k WHERE s.p = k.p AND s.id = k.i RETURNING 1) SELECT 'got ' || count(*) FROM u")"
+echo "-- at SERIALIZABLE, 240 rows of 6 partitions read ${ser_read:-none} row_group tuples in lookups, ${ser_again:-none} after an UPDATE that rolled back, and ${ser_wrote:-none} in an UPDATE"
+check "at SERIALIZABLE, 240 lookups by key that go round 6 partitions of 40 row groups read fewer than 2400 row-group catalog rows" \
+	"$([ "${ser_got:-0}" = 240 ] && [ -n "$ser_read" ] && [ "$ser_read" -lt 2400 ] && echo yes || echo "no (${ser_got:-none} rows, ${ser_read:-none} read)")" "yes"
+# Each row then has an index entry of a row in no row group. It costs one read of the list, not two.
+check "at SERIALIZABLE, after an UPDATE of the 240 rows that rolled back, the lookups read the row-group list once for each, not twice" \
+	"$([ "${ser_dead:-0}" = 240 ] && [ -n "$ser_again" ] && [ "$ser_again" -lt 15000 ] && echo yes || echo "no (${ser_dead:-none} rows, ${ser_again:-none} read)")" "yes"
+check "at SERIALIZABLE, an UPDATE by key of the 240 rows after that reads fewer than 25000 row-group catalog rows" \
+	"$([ "${ser_upd:-0}" = 240 ] && [ -n "$ser_wrote" ] && [ "$ser_wrote" -lt 25000 ] && echo yes || echo "no (${ser_upd:-none} rows, ${ser_wrote:-none} read)")" "yes"
+
 # An online rewrite gives each row a new index entry, in a row group that an older snapshot
 # does not see (#2745). Each lookup that met one read the whole list again. OFFSET 0 keeps
 # the lookup from stopping at the row's first entry.

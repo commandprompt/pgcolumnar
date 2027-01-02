@@ -18996,6 +18996,9 @@ Removal proof, PG 18, both harnesses. Treating every group as the transaction's 
 | `test_update_of_a_row_its_function_deleted_heap` | heap control: an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row |
 | `test_update_of_a_row_its_function_deleted` | an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row |
 | `test_after_row_trigger_reads_over_six_partitions` | under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each |
+| `test_serializable_lookups_over_six_partitions` | at SERIALIZABLE, 240 lookups by key that go round 6 partitions of 40 row groups read fewer than 2400 row-group catalog rows |
+| `test_serializable_lookups_after_a_rollback` | at SERIALIZABLE, after an UPDATE of the 240 rows that rolled back, the lookups read the row-group list once for each, not twice |
+| `test_serializable_update_over_six_partitions` | at SERIALIZABLE, an UPDATE by key of the 240 rows after that reads fewer than 25000 row-group catalog rows |
 
 ## 420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row
 

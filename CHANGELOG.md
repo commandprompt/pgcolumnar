@@ -2104,6 +2104,9 @@ true until the next version shipped.
   A one-row `DELETE` or `UPDATE` in a row group with many deleted rows is also faster, at any
   isolation level. A read or an update by key of rows in more than 8 row groups depended on
   every writer of the table. It now depends only on the writers of its own rows (#2766).
+  Reads and updates by key that go round more than 4 partitions are also faster at this level,
+  and so are those that meet rows which rolled back: each row read the table's list of row
+  groups again, up to three times (#2775).
   A scan, also a bitmap scan, still locks the table. A `SERIALIZABLE`
   read of a columnar table no longer conflicts with a transaction that only changes its
   options.
