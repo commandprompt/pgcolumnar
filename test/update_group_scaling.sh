@@ -333,6 +333,34 @@ echo "-- under an AFTER ROW trigger, 300 rows into 6 partitions read ${six:-none
 check "under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each" \
 	"$([ -n "$six" ] && [ "$six" -lt 300 ] && echo yes || echo "no (${six:-none})")" "yes"
 
+# An online rewrite gives each row a new index entry, in a row group that an older snapshot
+# does not see (#2745). Each lookup that met one read the whole list again. OFFSET 0 keeps
+# the lookup from stopping at the row's first entry.
+old_snapshot() {	# old_snapshot AM -> the row_group tuples that 200 lookups read, and "rows/sum" of their values
+	local other="$PGC_BINDIR/psql -h 127.0.0.1 -p $PGC_PORT -U postgres -qAtX -d $PGC_DB" t="ugs_old_$1" rw=""
+	[ "$1" = pgcolumnar ] && rw="SELECT 'rewrote ' || pgcolumnar.compact_rewrite('$t', 0.0, 0);"
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $1; SET pgcolumnar.stripe_row_limit = $GROUP;
+		SET pgcolumnar.chunk_group_row_limit = $GROUP; INSERT INTO $t SELECT g, 1 FROM generate_series(1, $LARGE) g;
+		DELETE FROM $t WHERE id % 1000 = 1; ANALYZE $t;" >/dev/null
+	script "$PGC_DB" <<-SQL | awk '{r[$1] = $2} END {print r["after"] - r["before"], r["got"], r["rewrote"]}'
+		$IDX
+		BEGIN ISOLATION LEVEL REPEATABLE READ;
+		SELECT 'snapshot ' || count(*) FROM pg_am;
+		\\! $other -c "$rw UPDATE $t SET v = 5 WHERE id % 320 = 7"
+		SELECT 'before ' || $READS;
+		SELECT 'got ' || count(z.v) || '/' || sum(z.v) FROM generate_series(1, 200) g CROSS JOIN LATERAL (SELECT v FROM $t WHERE id = g * 320 - 313 OFFSET 0) z;
+		SELECT 'after ' || $READS;
+		COMMIT;
+	SQL
+}
+read -r old_reads old_got old_rw <<<"$(old_snapshot pgcolumnar)"
+read -r _ old_heap _ <<<"$(old_snapshot heap)"
+echo "-- 200 lookups under a snapshot older than a rewrite of ${old_rw:-no} groups read ${old_reads:-none} row_group tuples"
+check "a transaction older than compact_rewrite reads fewer than 600 row-group catalog rows for 200 lookups by key with 64 groups" \
+	"$([ "${old_rw:-0}" = 64 ] && [ "${old_reads:-0}" -gt 0 ] && [ "$old_reads" -lt 600 ] && echo yes || echo "no (${old_rw:-none}, ${old_reads:-none})")" "yes"
+check "heap control: a transaction reads the old values of 200 rows by key that another session updated since" "$old_heap" "200/200"
+check "a transaction older than compact_rewrite reads the old values of 200 rows by key that another session updated since" "$old_got" "200/200"
+
 # Every table numbers its rows from 1, and each later row group starts at a multiple of 291.
 # The first partition's new rows, from 2328, are in the write buffer while the second
 # one's old rows are fetched. A statement finds the first eight groups one at a time. It
