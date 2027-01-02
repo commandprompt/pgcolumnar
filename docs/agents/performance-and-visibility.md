@@ -66,6 +66,8 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 - When a mutant survives and the counters do not change either, that code does nothing useful. Ask what harm it can do.
 - When a review finds a fault, run its new test on the faulty version. The first test for #2626 passed there, because a later flush cleaned up.
 - Try the same steps on main too. It can have an older form of the fault, as it did for #2626.
+- Count what a check reads for each row with `pg_stat_get_xact_tuples_returned()` on the catalog's index. In #2768, a read of 500 rows at `SERIALIZABLE` read 120,000 entries.
+- When you see one speed difference in a path that the change does not touch, run both builds again in the opposite order. It was noise in #2768.
 
 ## Testing a visibility change
 
@@ -100,6 +102,12 @@ The suites are not enough for these changes. Run each check on the base as well 
 - **One more catalog read for each row.** Run `row_lock_count` after any change to row fetches or conflict checks. It limits the catalog scans, and it stopped the first version of #2725 with 6,002 scans where 4,500 are allowed. Do not raise the limit: find a way not to read.
 - **Which keys to time.** Time new keys, and existing keys with and without delete marks. Time one row with many old versions, and keys that were just rolled back. The last kind was missed in #2728, and became slower.
 - **A probe that tests nothing.** A stress run with 0 faults proves nothing until it fails on the base. Count the event that you depend on, and stop when it did not occur. One run for #2723 showed 0 faults because `compact_rewrite` had moved no row. It rewrites only a group that has both deleted and live rows.
+- **A control that must fail.** Race a build without the protection beside the fix. In #2768 the control missed no conflict in three versions of the probe, so those versions tested nothing. An `UPDATE` adds an index entry, and the lock on the index page found the conflict. A `DELETE` adds none. It also moved no row until each group held a deleted one. Then the control missed 460 conflicts and the fix none.
+- **The order of two steps.** Build each order with a pause between the steps, and let the other session read there. Read by `ctid` as well as by key. By key, the index already has the row's new entry, and its lock hides the fault (#2768).
+- **A mutant that survives in a guard.** Ask whether another guard does the same work. In #2768 it did, and removing the older check was simpler and faster than repairing it.
+- **An `UPDATE` that is still running.** Its marks are in shared memory and not in the catalog, so a dirty read calls the row live. Insert the same key from another session during the statement, and compare with heap. Then let the first session delete the row. The first version of #2771 gave 23505 at once, where heap waits and succeeds. A race that looks only for duplicate keys does not show a needless error.
+- **A fallback that reads a whole list.** At `SERIALIZABLE` it reports every writer that the snapshot does not see. Transactions then fail with no real conflict (#2766). Planning reads the list silently and hides the fallback. Use a prepared statement with a generic plan.
+- **A read without a snapshot.** `ANALYZE` reads with none. It crashed the server at `SERIALIZABLE` (#2769). After a change to how a read starts, run each maintenance command with `default_transaction_isolation = serializable`.
 - **A mutant that crashes.** Find out why before you set it aside. One such crash led to #2727, which was already in main and in 1.0-alpha6.
 - **The whole pytest set.** Run all of it, not only the suites you chose. The shell suites open a new session for each query, so they cannot catch a cache that lives too long in one session.
 
