@@ -321,6 +321,14 @@ def wgp(pgc_cluster):
 
         for am in ("heap", "pgcolumnar"):
             w, rw, waited = _across(dsn, am)
+            # A commit gives its locks back one lock partition after the other, so the recluster
+            # can get the delete lock before the writer's pin is free, and then it skips the
+            # group, as it may (#2777). Try that again on a new table. A recluster that always
+            # skips a group after a wait fails all the tries.
+            for _ in range(7):
+                if am != "pgcolumnar" or w != "ok" or not waited or rw not in ("0", "1", "2"):
+                    break
+                w, rw, waited = _across(dsn, am)
             r[("across", am)] = (w, rw, waited, f"{_rowk(dsn, f'pa_{am}', 7)}|{_rowk(dsn, f'pa_{am}', 1500)}")
         for am in ("heap", "pgcolumnar"):
             w, rw, paused = _premark(dsn, am)

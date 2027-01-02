@@ -304,6 +304,15 @@ got="$(across heap)"
 check "heap control: a writer across two statements, VACUUM beside it: the writer commits" \
 	"${got%%|*}|$(rowk wa_heap 7)|$(rowk wa_heap 1500)" "ok|1:1|1:1"
 got="$(across pgcolumnar)"
+# A commit gives its locks back one lock partition after the other. So the recluster can get
+# the delete lock before the writer's pin is free, and then it skips the group, as it may
+# (#2777). Which comes first depends on the table's storage id, so try that again on a new
+# table. A recluster that always skips a group after a wait fails all the tries.
+for i in 1 2 3 4 5 6 7; do
+	case "$got" in "ok|"[012]"|1") ;; *) break ;; esac
+	echo "-- the recluster that waited took ${got:3:1} of 3 row groups, try $i: again on a new table" >&2
+	got="$(across pgcolumnar)"
+done
 check "premise: the recluster waited for the writer's delete lock while the writer was at its gate" \
 	"${got##*|}" "1"
 check "a writer that holds its row group's pin across two statements, beside a recluster that waits for it, commits" \
