@@ -29,7 +29,7 @@ documentation, and tests. A feature deferred past beta 1 waits for 2.0.
 | `1.0-alpha3` | 2026-09-02 | feature complete: retention, load deduplication, sort reporting, more skipping |
 | `1.0-alpha4` | 2026-09-17 | layout, skipping, and join acceleration |
 | `1.0-alpha5` | not released | encoding, as measured; ships in `1.0-alpha6` |
-| `1.0-alpha6` | next release | row locks and heap parity, time series, more Parquet, Arrow and Iceberg |
+| `1.0-alpha6` | 2026-12-28 | row locks and heap parity, time series, more Parquet, Arrow and Iceberg |
 | `1.0-beta1` | after alpha6, date not set | feature freeze |
 
 Alpha4 carries join acceleration because that work finished inside its cycle

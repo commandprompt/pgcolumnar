@@ -19007,6 +19007,10 @@ Removal proof, PG 18, both harnesses. Treating every group as the transaction's 
 | `test_serializable_lookups_after_a_rollback` | at SERIALIZABLE, after an UPDATE of the 240 rows that rolled back, the lookups read the row-group list once for each, not twice |
 | `test_serializable_update_over_six_partitions` | at SERIALIZABLE, an UPDATE by key of the 240 rows after that reads fewer than 25000 row-group catalog rows |
 
+No check goes over the limit of 262,144 kept ranges, since that needs about 180,000 row
+groups (#2775). The mutant that allows almost none runs the code that drops a table's ranges.
+OffgridwithJD ran a normal build over the limit, and found no wrong row (#2776).
+
 ## 420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row
 
 The twin of `test/iceberg_pos_delete_memory.sh` (#2126). Over 2,000,000 position deletes generated at test time by `test/fixtures/iceberg/gen_posdel_memory.py`, the scan's peak memory above a delete-free control over the same data file stays under 24 bytes a delete row, and under 4 when every delete names a data file outside the snapshot. Small tables check that the grouped deletes still apply by path and sequence number: interleaved, unsorted and duplicated rows across six delete files, paths that differ only in their last character, deletion vectors mixed with position deletes, a data file listed twice, and FDW pruning. A delete arm whose peak is below the control's is not a measurement (#2199): the two memory tests then decline as `UNMET_PRECONDITION`. Without pyarrow every test declines under the shell's skip name before it asks for the module fixture; until #2417 the fixture was a parameter, so it ran first and every test errored at setup.
