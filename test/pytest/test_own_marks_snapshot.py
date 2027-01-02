@@ -399,6 +399,8 @@ BEGIN
 		BEGIN TRUNCATE omk; RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN n := 0; END;
 	ELSIF a = 'stats' THEN SELECT sum(deletedrows) INTO n FROM pgcolumnar.stats('omk');
 	ELSIF a = 'rewrite' THEN n := pgcolumnar.compact_rewrite('omk', 0.0, 0);
+	ELSIF a = 'parquet' THEN n := pgcolumnar.export_parquet('omk', current_setting('data_directory') || '/omk.parquet');
+	ELSIF a = 'arrow' THEN n := pgcolumnar.export_arrow('omk', current_setting('data_directory') || '/omk.arrow');
 	END IF;
 	IF a <> '' THEN INSERT INTO omr_log VALUES (n); END IF;
 	RETURN 0;
@@ -445,7 +447,8 @@ def _kept_marks(a, b):
     r = {"few": _kept_few(a, b), "stats": _kept_stats(a), "calls": _kept_calls(a),
          "partition": _kept_partition(a)}
     a.execute(ROUTES)
-    r["routes"] = {act: _kept_routes(a, act) for act in ("truncate", "caught", "stats", "rewrite")}
+    r["routes"] = {act: _kept_routes(a, act)
+                   for act in ("truncate", "caught", "stats", "rewrite", "parquet", "arrow")}
     r["routes"]["heap"] = _kept_routes(a, "truncate", "heap") + _kept_routes(a, "caught", "heap")
     # a query of an IMMUTABLE function shares the snapshot of the UPDATE around it
     a.execute("CREATE FUNCTION omr_q(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN "
@@ -669,6 +672,16 @@ def test_own_marks_routes_stats(oms, expect):
 def test_own_marks_routes_rewrite(oms, expect):
     expect.text(", ".join(oms["kept"]["routes"]["rewrite"]), ", ".join(["1 2999 1"] * 7),
                  "the same code rewrites the group of the deleted rows with compact_rewrite")
+
+
+def test_own_marks_routes_parquet(oms, expect):
+    expect.text(", ".join(oms["kept"]["routes"]["parquet"]), ", ".join(["2999 2999 1"] * 7),
+                "the same code exports the table with export_parquet, without the deleted rows and the old versions")
+
+
+def test_own_marks_routes_arrow(oms, expect):
+    expect.text(", ".join(oms["kept"]["routes"]["arrow"]), ", ".join(["2999 2999 1"] * 7),
+                "the same code exports the table with export_arrow, without the deleted rows and the old versions")
 
 
 def test_own_marks_and_a_query_under_one_snapshot(oms, expect):

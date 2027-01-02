@@ -395,6 +395,8 @@ BEGIN
 		BEGIN TRUNCATE omk; RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN n := 0; END;
 	ELSIF a = 'stats' THEN SELECT sum(deletedrows) INTO n FROM pgcolumnar.stats('omk');
 	ELSIF a = 'rewrite' THEN n := pgcolumnar.compact_rewrite('omk', 0.0, 0);
+	ELSIF a = 'parquet' THEN n := pgcolumnar.export_parquet('omk', current_setting('data_directory') || '/omk.parquet');
+	ELSIF a = 'arrow' THEN n := pgcolumnar.export_arrow('omk', current_setting('data_directory') || '/omk.arrow');
 	END IF;
 	IF a <> '' THEN INSERT INTO omr_log VALUES (n); END IF;
 	RETURN 0;
@@ -443,6 +445,10 @@ check "the same code finds the deleted rows in pgcolumnar.stats" \
 	"$(routes stats)" "$(seven "2 2999 1")"
 check "the same code rewrites the group of the deleted rows with compact_rewrite" \
 	"$(routes rewrite)" "$(seven "1 2999 1")"
+check "the same code exports the table with export_parquet, without the deleted rows and the old versions" \
+	"$(routes parquet)" "$(seven "2999 2999 1")"
+check "the same code exports the table with export_arrow, without the deleted rows and the old versions" \
+	"$(routes arrow)" "$(seven "2999 2999 1")"
 # A query of an IMMUTABLE function shares the snapshot of the UPDATE around it. It writes the
 # marks too, but must not move that snapshot on, or the UPDATE would find its own new rows.
 q "CREATE FUNCTION omr_q(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS \$\$ BEGIN RETURN i + (SELECT count(*) FROM omr_log WHERE n < 0); END \$\$;

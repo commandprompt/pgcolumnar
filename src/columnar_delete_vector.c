@@ -1121,8 +1121,8 @@ PgColumnarKeepDeleteVectors(void)
 
 /*
  * PgColumnarFlushKeptDeleteVectors
- *		Write the marks that statements before this one left in memory (#2760).
- *		-> whether there were any.
+ *		Write the marks that statements before this one left in memory (#2760), of
+ *		one table, or of all with InvalidOid. -> whether there were any.
  *
  *		The marks of a statement that still runs stay, unless they share a buffer
  *		with kept ones: a trigger for each row would write them row by row. Below
@@ -1130,7 +1130,7 @@ PgColumnarKeepDeleteVectors(void)
  *		that the block here aborts (delete_vector_flush_under).
  */
 bool
-PgColumnarFlushKeptDeleteVectors(void)
+PgColumnarFlushKeptDeleteVectors(Oid relid)
 {
 	SubTransactionId current = GetCurrentSubTransactionId();
 	ListCell   *lc;
@@ -1140,7 +1140,8 @@ PgColumnarFlushKeptDeleteVectors(void)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
 
-		any |= buf->kept && buf->flushedUnder == InvalidSubTransactionId;
+		any |= buf->kept && buf->flushedUnder == InvalidSubTransactionId &&
+			(!OidIsValid(relid) || buf->relid == relid);
 	}
 	if (!any)
 		return false;
@@ -1150,7 +1151,7 @@ PgColumnarFlushKeptDeleteVectors(void)
 	{
 		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
 
-		if (buf->kept)
+		if (buf->kept && (!OidIsValid(relid) || buf->relid == relid))
 			delete_vector_flush_under(buf, current);
 	}
 	return true;

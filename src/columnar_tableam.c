@@ -8030,7 +8030,7 @@ PgColumnarWriteKeptMarks(void)
 {
 	Snapshot	snapshot;
 
-	if (!PgColumnarFlushKeptDeleteVectors())
+	if (!PgColumnarFlushKeptDeleteVectors(InvalidOid))
 		return;
 	/* a rewrite that the statement calls writes the same catalog rows */
 	CommandCounterIncrement();
