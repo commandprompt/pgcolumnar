@@ -68,6 +68,10 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 - Try the same steps on main too. It can have an older form of the fault, as it did for #2626.
 - Count what a check reads for each row with `pg_stat_get_xact_tuples_returned()` on the catalog's index. In #2768, a read of 500 rows at `SERIALIZABLE` read 120,000 entries.
 - When you see one speed difference in a path that the change does not touch, run both builds again in the opposite order. It was noise in #2768.
+- Measure a changed lookup after an `UPDATE` that rolled back too. Also let rows go round more partitions than a cache has places. #2772 passed every check and was slower in both cases (#2775).
+- Run a count of catalog reads on PG 15 to 19. In #2775 an `UPDATE` met the rolled back index entries only on PG 15, and the first fix failed only there.
+- When two kinds of snapshot fill one cache in turn, each can undo what the other kept. Trace who reads, with `errbacktrace()` in a scratch build. The cause in #2775 was not the one that I had guessed.
+- Compare timings in the order old, new, new, old, and read the load average. A busy machine doubled some times in #2775 and hid a real slowdown of 30%.
 
 ## Testing a visibility change
 
@@ -106,6 +110,7 @@ The suites are not enough for these changes. Run each check on the base as well 
 - **The order of two steps.** Build each order with a pause between the steps, and let the other session read there. Read by `ctid` as well as by key. By key, the index already has the row's new entry, and its lock hides the fault (#2768).
 - **A mutant that survives in a guard.** Ask whether another guard does the same work. In #2768 it did, and removing the older check was simpler and faster than repairing it.
 - **An `UPDATE` that is still running.** Its marks are in shared memory and not in the catalog, so a dirty read calls the row live. Insert the same key from another session during the statement, and compare with heap. Then let the first session delete the row. The first version of #2771 gave 23505 at once, where heap waits and succeeds. A race that looks only for duplicate keys does not show a needless error.
+- **A row that is lost without an error.** Compare the whole result with heap, not only the errors. On main, `INSERT ... ON CONFLICT DO NOTHING` skipped its row while another session's `UPDATE` of the key was running. That session then deleted its row, and the key was gone. OffgridwithJD found it by comparing 392 cases (#2771).
 - **A fallback that reads a whole list.** At `SERIALIZABLE` it reports every writer that the snapshot does not see. Transactions then fail with no real conflict (#2766). Planning reads the list silently and hides the fallback. Use a prepared statement with a generic plan.
 - **A read without a snapshot.** `ANALYZE` reads with none. It crashed the server at `SERIALIZABLE` (#2769). After a change to how a read starts, run each maintenance command with `default_transaction_isolation = serializable`.
 - **A mutant that crashes.** Find out why before you set it aside. One such crash led to #2727, which was already in main and in 1.0-alpha6.
