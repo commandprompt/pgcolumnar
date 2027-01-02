@@ -2085,8 +2085,10 @@ dv_toast_read(struct varlena *attr)
  *		it was judged, so also one that a committed writer has replaced or deleted.
  *		Once the last snapshot that sees it ends, a vacuum can remove its TOAST
  *		while it is read here. NULL then too: the version that replaced it holds its
- *		marks. A writer that is still open at this look is not before the caller's
- *		own snapshot, which then keeps the TOAST.
+ *		marks. When an online rewrite retired the row group, the version was deleted
+ *		and nothing replaced it. To skip it is right there as well, since this look
+ *		only feeds an estimate. A writer that is still open at this look is not
+ *		before the caller's own snapshot, which then keeps the TOAST.
  */
 static bytea *
 dv_mask(HeapTuple tuple, Datum mask, bool endpoint)
