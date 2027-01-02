@@ -206,6 +206,47 @@ def _six_partitions(conn):
     return read if rows == "300" else f"the trigger got {rows} rows"
 
 
+def _round_partitions(dsn):
+    """#2775. At SERIALIZABLE a lookup without a row group hint learns the storage's whole list
+    first. A backend kept the hints of 4 storages, so rows that go to 6 partitions in turn
+    found none. After an UPDATE that rolled back, each row also has an index entry of a row in
+    no row group, and that must cost one read of the list. -> for each statement the rows it
+    counted and the row_group tuples it read."""
+    got = {}
+    look = ("SELECT count(x.v) FROM ugs_key k, LATERAL "
+            "(SELECT v FROM ugs_ser s WHERE s.p = k.p AND s.id = k.i OFFSET 0) x")
+    upd = "UPDATE ugs_ser s SET v = v + 1 FROM ugs_key k WHERE s.p = k.p AND s.id = k.i"
+
+    def session(statement, level="SERIALIZABLE", end="COMMIT"):
+        with psycopg.connect(dsn, autocommit=True, prepare_threshold=None) as conn:
+            conn.execute(INDEX_ONLY)
+            conn.execute("SET enable_hashjoin = off")
+            conn.execute("SET enable_mergejoin = off")
+            conn.execute(f"BEGIN ISOLATION LEVEL {level}")
+            before = conn.execute(WORK).fetchone()[0]
+            rows = conn.execute(statement).fetchone()[0]
+            read = int(conn.execute(WORK).fetchone()[0] - before)
+            conn.execute(end)
+        return rows, read
+
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("CREATE TABLE ugs_ser (p int, id int, v int, PRIMARY KEY (p, id)) PARTITION BY LIST (p)")
+        for p in range(6):
+            conn.execute(f"CREATE TABLE ugs_ser_{p} PARTITION OF ugs_ser FOR VALUES IN ({p}) USING pgcolumnar")
+            for i in range(1, 41):
+                conn.execute(f"INSERT INTO ugs_ser VALUES ({p}, {i}, 0)")
+        conn.execute("CREATE TABLE ugs_key AS SELECT p, i FROM generate_series(1, 40) i, "
+                     "generate_series(0, 5) p ORDER BY i, p")
+    counted = f"WITH u AS ({upd} RETURNING 1) SELECT count(*) FROM u"
+    got["clean"] = session(look)
+    session(counted, "READ COMMITTED", "ROLLBACK")
+    got["rolled back"] = session(look)
+    got["update"] = session(counted)
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("DROP TABLE ugs_ser, ugs_key")
+    return got
+
+
 def _old_snapshot(dsn, am):
     """An online rewrite gives each row a new index entry, in a row group that an older
     snapshot does not see (#2745). Each lookup that met one read the whole list again.
@@ -540,14 +581,14 @@ def _block_contexts(dsn):
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute("CREATE TABLE ugs_blkp (id int, v int) USING pgcolumnar")
         conn.execute("SELECT pgcolumnar.add_projection('ugs_blkp', 'p1', ARRAY['v', 'id'], ARRAY['v'])")
-        for n in (20, 200):
+        for n in (1, 20, 200):  # the first makes what a session keeps once
             with conn.transaction():
                 conn.execute(f"DO $$ BEGIN FOR i IN 1..{n} LOOP BEGIN INSERT INTO ugs_blkp VALUES ({n} * 1000 + i, i); "
                              "EXCEPTION WHEN division_by_zero THEN NULL; END; END LOOP; END $$")
                 got.append(conn.execute("SELECT count(*) FROM pg_backend_memory_contexts "
                                         "WHERE name LIKE 'columnar%'").fetchone()[0])
         conn.execute("DROP TABLE ugs_blkp")
-    return got
+    return got[1:]
 
 
 def _buffer_bytes(dsn):
@@ -744,6 +785,7 @@ def ugs(pgc_cluster):
     r["reuse"] = _reused_storage_id(dsn)
     r["steps 256"], r["steps 1024"] = _steps(dsn, 256), _steps(dsn, 1024)
     r["reverse"] = {am: _reverse(dsn, am) for am in ("heap", "pgcolumnar")}
+    r["round"] = _round_partitions(dsn)
     r["after row"] = {am: _after_row(dsn, am) for am in ("heap", "pgcolumnar")}
     r["old snapshot"] = {am: _old_snapshot(dsn, am) for am in ("heap", "pgcolumnar")}
     r["two parts"] = {am: _two_parts(dsn, am) for am in ("heap", "pgcolumnar")}
@@ -1022,6 +1064,27 @@ def test_after_row_trigger_reads_over_six_partitions(ugs, expect):
     read = ugs["after row"]["pgcolumnar"][0][2]
     expect.text("yes" if isinstance(read, int) and read < 300 else f"no ({read})", "yes",
                 "under an AFTER ROW trigger, an INSERT of 300 rows into 6 partitions reads fewer than 300 row-group catalog rows with 20 groups in each")
+
+
+def test_serializable_lookups_over_six_partitions(ugs, expect):
+    rows, read = ugs["round"]["clean"]
+    print(f"-- at SERIALIZABLE, {rows} rows of 6 partitions (clean) read {read} row_group tuples")
+    expect.text("yes" if rows == 240 and read < 2400 else f"no ({rows} rows, {read} read)", "yes",
+                "at SERIALIZABLE, 240 lookups by key that go round 6 partitions of 40 row groups read fewer than 2400 row-group catalog rows")
+
+
+def test_serializable_lookups_after_a_rollback(ugs, expect):
+    rows, read = ugs["round"]["rolled back"]
+    print(f"-- at SERIALIZABLE, {rows} rows of 6 partitions (rolled back) read {read} row_group tuples")
+    expect.text("yes" if rows == 240 and read < 15000 else f"no ({rows} rows, {read} read)", "yes",
+                "at SERIALIZABLE, after an UPDATE of the 240 rows that rolled back, the lookups read the row-group list once for each, not twice")
+
+
+def test_serializable_update_over_six_partitions(ugs, expect):
+    rows, read = ugs["round"]["update"]
+    print(f"-- at SERIALIZABLE, {rows} rows of 6 partitions (update) read {read} row_group tuples")
+    expect.text("yes" if rows == 240 and read < 25000 else f"no ({rows} rows, {read} read)", "yes",
+                "at SERIALIZABLE, an UPDATE by key of the 240 rows after that reads fewer than 25000 row-group catalog rows")
 
 
 def test_deletes_in_exception_blocks(ugs, expect):
