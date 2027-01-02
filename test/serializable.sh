@@ -732,6 +732,17 @@ sx="$(trio "a $KEY" "b $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT v
 check "three SERIALIZABLE transactions that each read and update a row of their own by key, far apart, all commit: the upkeep of the column bounds at commit is no read of theirs (#2724)" \
 	"$sx, $(q "SELECT sum(v) FROM sx") updates" "all commit, 82 updates"
 
+# A range of five rows is one lock on their page. Two rows that were deleted long ago are on
+# those pages too, one on each. A writer's flush merges their marks into its own, and has to
+# check for readers of the rows it marked alone. Checking all of them, A and B each found
+# the other one.
+psql_run "CREATE TABLE sr (id int PRIMARY KEY, v int) USING pgcolumnar; INSERT INTO sr SELECT g, 0 FROM generate_series(1, 6000) g; ANALYZE sr; DELETE FROM sr WHERE id IN (20, 3020);" >/dev/null
+sr="$(trio "a $KEY" "b $KEY" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT sum(v) FROM sr WHERE id BETWEEN 10 AND 14;" \
+	"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT sum(v) FROM sr WHERE id BETWEEN 3010 AND 3014;" \
+	"a UPDATE sr SET v = v + 1 WHERE id = 10;" "a COMMIT;" "b UPDATE sr SET v = v + 1 WHERE id = 3010;" "b COMMIT;")"
+check "two SERIALIZABLE transactions that each read five rows by key and update one of them, far apart in one row group, both commit: a writer conflicts with no reader of a row that others deleted before (#2724)" \
+	"$sr, $(q "SELECT sum(v) FROM sr") updates" "all commit, 2 updates"
+
 # A's commit fails in that upkeep. A report that stayed off would lose the next conflict of
 # the session, so A reads with a scan what B wrote, and B read what A writes.
 psql_run "CREATE TABLE er (id int PRIMARY KEY, v int) USING pgcolumnar; INSERT INTO er SELECT g, 1 FROM generate_series(1, 6000) g;" >/dev/null

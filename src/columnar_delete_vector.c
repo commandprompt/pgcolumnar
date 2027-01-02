@@ -886,7 +886,8 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		rm.groupNumber = chunk->stripeId;
 		rm.ownGroup = chunk->own;
 		rm.deletedCount = (int) pg_popcount(chunk->mask, (int) chunk->maskLen);
-		rm.bitmap = chunk->mask;
+		rm.bitmap = palloc(chunk->maskLen);
+		memcpy(rm.bitmap, chunk->mask, chunk->maskLen);
 		rm.bitmapLen = chunk->maskLen;
 		rm.updated = chunk->updated;
 		rm.moved = chunk->moved;
@@ -894,14 +895,14 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		rm.dirtyXmin = InvalidTransactionId;
 
 		/*
-		 * The upsert merges the stored bits into rm.bitmap in place. A kept mask
-		 * must stay the owner's marks alone: merged, it would carry marks the
+		 * The upsert merges the stored bits into rm.bitmap in place, so it gets a
+		 * copy: the loop below is about the rows marked here, and not about every
+		 * row of the group that anybody deleted before (#2724). A kept chunk must
+		 * stay the owner's marks alone too: merged, it would carry marks the
 		 * aborting subtransaction made itself, and write them again after it.
 		 */
 		if (keep)
 		{
-			rm.bitmap = palloc(chunk->maskLen);
-			memcpy(rm.bitmap, chunk->mask, chunk->maskLen);
 			if (chunk->updated != NULL)
 			{
 				rm.updated = palloc(chunk->maskLen);
@@ -926,6 +927,7 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		delete_vector_register_chunk(buf, chunk);
 
 		PgColumnarUpsertDeleteVector(buf->storageId, &rm);
+		pfree(rm.bitmap);
 
 		/*
 		 * The forward pointers, before the shared entries go below. A kept
@@ -970,7 +972,7 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 			uint64		lastBlock = PG_UINT64_MAX;
 			uint64		bitIndex;
 
-			/* only the marked rows' blocks, once each, as the mark cleared them */
+			/* only the blocks of the rows marked here, once each, as the mark cleared them */
 			for (bitIndex = dv_next_marked(chunk->mask, chunk->maskLen, 0);
 				 bitIndex < chunk->rowCount;
 				 bitIndex = dv_next_marked(chunk->mask, chunk->maskLen, bitIndex + 1))

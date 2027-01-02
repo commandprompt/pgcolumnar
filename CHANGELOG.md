@@ -2072,7 +2072,11 @@ true until the next version shipped.
   writer depend on the others. A row that many `SERIALIZABLE` transactions have updated no
   longer makes them fail: a read of it by key locked each old version, and after about 30
   updates the whole table. They can still fail when their new index entries share a
-  page, as on heap for an update that is not HOT.
+  page, as on heap for an update that is not HOT. A transaction that read three or more rows
+  by key and changed one failed most of the time, because a writer looked for readers of every
+  deleted row of the row group. It now looks only for readers of the rows it deletes itself.
+  A one-row `DELETE` or `UPDATE` in a row group with many deleted rows is also faster, at any
+  isolation level.
   A scan, also a bitmap scan, still locks the table. A `SERIALIZABLE`
   read of a columnar table no longer conflicts with a transaction that only changes its
   options.
