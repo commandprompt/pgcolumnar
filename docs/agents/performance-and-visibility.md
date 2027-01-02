@@ -30,6 +30,9 @@ The slow paths shared one cause: work done once per row that belongs once per gr
 - Go past each limit. A test that stays below 65,536 marks or 4 row groups shows nothing.
 - Time planning and execution separately before you name a cause. #2622 first looked like slow reading, and it was planning.
 - State the trigger only after you have varied it. #2619 first looked like a limit of about 70 partitions, and the trigger was the number of rows.
+- **Ordinary loads.** Before you call a slowdown fixed, run other common loads beside heap, not only the one in the report. With #2724 thought done, a range read of three keys still failed 80% of the time.
+- **A cause that you can change.** Change the limit or the setting that you blame, and measure again. If nothing moves, the cause is another one. Then vary one size in small steps and look for the jump.
+- **A buffer that a callee changes.** `PgColumnarUpsertDeleteVector` merges the stored marks into the mask it gets. Code that reads the mask after the call then works on every deleted row of the row group.
 
 ## Letting PostgreSQL remove something for good
 
@@ -76,6 +79,7 @@ The suites are not enough for these changes. Run each check on the base as well 
 - **Who is reported.** Code that reports only the writer of one row can name the wrong writer and still pass simple tests. Let several random transactions write rows of one group, and compute from their order which reader must conflict. Then count missed and needless conflicts apart. For #2748, a mutant that took the first writer passed every suite and missed 35 of 271.
 - **A version that goes while you read.** A writer that rolls back can have its catalog versions vacuumed at once, all of them. They also held the marks of earlier writers. Code that made a list of versions must drop such a version and search again, not stop. Only a build that waits between the two steps shows this, unless the marks are in TOAST: see the next point (#2748). Test it with one version and with three.
 - **A writer that rolls back while its marks are read.** This needs no special build when the marks are in TOAST (#2753). `VACUUM FULL` of the TOAST table of `pgcolumnar.delete_vector` queues behind the open writer. The reader has looked at the writer, and its read of TOAST then queues behind the vacuum. After `ROLLBACK`, the rows are gone first. Check that the reader waits for a `relation` lock, because small marks stay out of TOAST and then nothing is tested. Also check that the older versions are small, or the reader waits too early. `test/dirty_fetch_xid.sh` does this.
+- **The planner's look at an index end.** Its snapshot also returns versions that a committed writer has replaced (#2759). Nothing keeps their TOAST once the last old snapshot ends. An old snapshot that ends at the right moment, and `VACUUM FULL` of the TOAST table, show it every time.
 - **A full mark table.** Repeat with partitions and a small `pgcolumnar.row_lock_marks`.
 - **Several versions of one record.** One transaction can have made many versions of a group's delete record. Decide which of them your snapshot may use, and test it.
 - **Hidden conflicts.** Other snapshot reads can catch a conflict that the changed code misses, and hide the bug. Planning, aggregates and any read before the transaction has an id all do this. Use a prepared statement with `plan_cache_mode = force_generic_plan`, call `pg_current_xact_id()` first, and let the other transaction commit before the read (#2615).

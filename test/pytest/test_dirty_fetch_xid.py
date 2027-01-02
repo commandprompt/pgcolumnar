@@ -341,6 +341,60 @@ def _vanish(dsn, t, bsql, asql, pre=None, csql=None, post=None, stays=False):
             conn.close()
 
 
+def _endpoint(dsn, t):
+    """The planner looks up the end of an index for a range that reaches past the histogram.
+    It reads every version of the marks that a vacuum could not remove yet, so also one that
+    a later DELETE replaced (#2759). b's old snapshot keeps that version, and a looks at it.
+    Then b ends, and c's queued VACUUM FULL removes its TOAST before a reads it."""
+    toast = _one(dsn, "SELECT reltoastrelid::regclass FROM pg_class WHERE oid = 'pgcolumnar.delete_vector'::regclass")
+    got = {}
+
+    def run(who, conn, sql):
+        try:
+            conn.execute(sql)
+            got[who] = "ok"
+        except psycopg.Error as exc:
+            got[who] = _err(exc)
+
+    def waits(conn, th):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if not th.is_alive():
+                return "none"
+            held = watch.execute(LOCKS, (conn.info.backend_pid,)).fetchone()[0]
+            if held:
+                return held
+            time.sleep(0.05)
+        return "timeout"
+
+    a, b, c, watch = (psycopg.connect(dsn, autocommit=True) for _ in range(4))
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        for name in (t, f"{t}b"):
+            c.execute(f"CREATE TABLE {name} (id int PRIMARY KEY, v int) USING pgcolumnar")
+            c.execute(f"INSERT INTO {name} SELECT g, 0 FROM generate_series(1, 24000) g")
+        c.execute(f"ANALYZE {t}")
+        c.execute(f"DELETE FROM {t} WHERE id > 23990 OR (id > 10 AND hashint4(id) % 4 = 0)")
+        b.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        b.execute(f"SELECT 1 FROM {t} WHERE id = 1")
+        c.execute(f"DELETE FROM {t} WHERE id > 10 AND hashint4(id) % 4 = 1")
+        b.execute(f"DELETE FROM {t}b WHERE id > 10 AND hashint4(id) % 2 = 0")
+        vacuum = threading.Thread(target=run, args=("c", c, f"VACUUM FULL {toast}"), daemon=True)
+        vacuum.start()
+        waits(c, vacuum)
+        reader = threading.Thread(target=run, daemon=True, args=(
+            "a", a, f"SELECT count(*) FROM {t} WHERE id > 23980 AND id < 24100"))
+        reader.start()
+        wait = waits(a, reader)
+        b.execute("COMMIT")
+        vacuum.join(60)
+        reader.join(60)
+        return f"{wait}|{got.get('a')}|{got.get('c')}"
+    finally:
+        for conn in (a, b, c, watch):
+            conn.close()
+
+
 def _moves(dsn):
     """compact_rewrite in an open transaction: groups rewritten | did key 8 move"""
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -407,6 +461,7 @@ def dfx(pgc_cluster):
         r["gone kind"] = _vanish(dsn, "v2", ["UPDATE {t} SET v = 1, id = CASE WHEN id > 10 AND hashint4(id) % 2 = 0 "
                                              "THEN -id ELSE id END"],
                                  "SELECT v FROM {t} WHERE id = 7 FOR KEY SHARE")
+        r["gone endpoint"] = _endpoint(dsn, "vend")
         r["gone ssi"] = _vanish(
             dsn, "v3", [f"DELETE FROM {{t}} WHERE id > 10 AND hashint4(id) % 4 = {i}" for i in range(3)],
             "SELECT 1 FROM {t} WHERE id = 7",
@@ -488,6 +543,13 @@ def test_serializable_fetch_marks_gone_with_their_writer(dfx, expect):
     expect.text(dfx["gone ssi"], "relation|40001|0:-1",
                 "SERIALIZABLE: a read by key of a row that another transaction deleted fails with 40001 when "
                 "a later writer of the row group rolls back and the TOAST of its three versions is gone (#2753)")
+
+
+def test_planner_endpoint_marks_replaced_and_vacuumed(dfx, expect):
+    """The look at the end of an index skips a replaced version whose TOAST is gone (#2759)."""
+    expect.text(dfx["gone endpoint"], "relation|ok|ok",
+                "a SELECT whose planning looks up the end of the index succeeds when the marks of a replaced "
+                "version lose their TOAST before it reads them (#2759)")
 
 
 def test_dirty_fetch_no_backend_crashed(dfx, expect):
