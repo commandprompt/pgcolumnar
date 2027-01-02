@@ -16798,6 +16798,8 @@ update_group_scaling	update_group_scaling	a loop that reads by index 1600 rows t
 update_group_scaling	update_group_scaling	a new table with a dropped table's storage id is read by its own row groups	15;16;17;18;19	2026-12-29	mutant HRANGE: the hinted group's own row range is not checked (#2599)
 update_group_scaling	update_group_scaling	a prepared one-row SELECT of a row this session just moved reads as many row-group catalog rows with 64 groups as with 16	15;16;17;18;19	2026-12-29	mutant HNOADD: a group this backend writes is not added to the known ranges (#2599)
 update_group_scaling	update_group_scaling	a prepared one-row UPDATE by key reads as many row-group catalog rows with 64 groups as with 16	15;16;17;18;19	2026-12-29	mutants HMEMO, HDELV, HFLUSH: the group memo, the delete buffer or the flush reads the whole list again (#2599)
+update_group_scaling	update_group_scaling	a transaction older than compact_rewrite reads fewer than 600 row-group catalog rows for 200 lookups by key with 64 groups	15;16;17;18;19	2027-01-01	pgcolumnar_lookup_row_group reads the whole list again for a row that no group holds (columnar_reader.c)
+update_group_scaling	update_group_scaling	a transaction older than compact_rewrite reads the old values of 200 rows by key that another session updated since	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	after 40 UPDATEs of one row in a transaction, the transaction holds one row-group lock, for the group that was there before	15;16;17;18;19	2026-12-30	each UPDATE locks the group that the one before it wrote (#2694)
 update_group_scaling	update_group_scaling	after UPDATE, the ids are the original ones	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote	15;16;17;18;19	never	-
@@ -16812,6 +16814,7 @@ update_group_scaling	update_group_scaling	cursors opened between INSERTs whose f
 update_group_scaling	update_group_scaling	heap control: a block that commits inside one that fails gives back every row its DELETEs took	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: a cursor opened after TRUNCATE emptied a new table in place, and before an INSERT, sees no row	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: a cursor opened before another session's INSERT does not return its rows, though a later lookup found their group	15;16;17;18;19	never	-
+update_group_scaling	update_group_scaling	heap control: a transaction reads the old values of 200 rows by key that another session updated since	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: an AFTER ROW trigger gets the old and new values of the 300 rows that an INSERT and an UPDATE wrote	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: an UPDATE of a row that its own function deleted fails, for a DELETE of 100 rows and one of a single row	15;16;17;18;19	never	-
 update_group_scaling	update_group_scaling	heap control: an UPDATE of two partitions changes every row, while the first one's new rows have row numbers of the second one's old rows	15;16;17;18;19	never	-

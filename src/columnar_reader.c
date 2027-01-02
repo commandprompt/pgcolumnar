@@ -5247,6 +5247,7 @@ typedef struct PgColumnarGroupMemo
 	Snapshot	snap;			/* content copy incl. xip/subxip, in cx */
 	List	   *groups;			/* NativeRowGroupMetadata nodes, in cx */
 	bool		complete;		/* groups is the whole list, not a few found by hint */
+	uint64		listGeneration; /* columnarSelfMemoGeneration at the list's read (#2745) */
 	NativeRowGroupMetadata *lastGroup;	/* last hit, into groups */
 	MemoryContext dvcx;			/* child of cx: the cached delete_vector rows */
 	bool		dvValid;
@@ -5262,6 +5263,9 @@ typedef struct PgColumnarGroupMemo
 
 static PgColumnarGroupMemo columnarGroupMemo[COLUMNAR_GROUP_MEMO_ENTRIES];
 static uint64 columnarGroupMemoClock = 0;
+
+/* moves when this backend changes row_group or delete_vector: see the SnapshotSelf memo */
+static uint64 columnarSelfMemoGeneration = 0;
 
 /*
  * PgColumnarGroupMemoReset
@@ -5371,6 +5375,7 @@ pgcolumnar_group_memo_fill(PgColumnarGroupMemo *m, uint64 storageId,
 	m->anyRead = metaSnapshot->snapshot_type == SNAPSHOT_ANY;
 	m->snap = m->anyRead ? NULL :
 		pgcolumnar_snapshot_content_copy(metaSnapshot, m->cx);
+	m->listGeneration = columnarSelfMemoGeneration;
 	m->groups = readList ? PgColumnarReadRowGroupList(storageId, metaSnapshot) : NIL;
 	m->complete = readList;
 	m->lastGroup = NULL;
@@ -5487,8 +5492,6 @@ typedef struct PgColumnarSelfMemo
 
 static PgColumnarSelfMemo columnarSelfMemo[COLUMNAR_SELF_MEMO_ENTRIES];
 static uint64 columnarSelfMemoClock = 0;
-
-static uint64 columnarSelfMemoGeneration = 0;
 
 /*
  * PgColumnarSelfMemoInvalidate
@@ -5874,9 +5877,17 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 		 * Refresh once: the row may be in a group flushed after this memo was
 		 * built, in this very command. The re-read is the exact read the
 		 * unmemoized path performs, under the same snapshot the key was
-		 * computed from. A row still absent (deleted, nonexistent) costs one
-		 * read per fetch -- the old cost, no worse.
+		 * computed from.
+		 *
+		 * Not when the memo holds the whole list and this backend wrote no row
+		 * group and no mark since: the same read would find the same groups. An
+		 * index has an entry in a group that the snapshot does not see for every
+		 * row that an online rewrite moved since, and each read the list (#2745).
+		 * SnapshotAny sees a group that another transaction adds, so it reads.
 		 */
+		if (m->complete && !m->anyRead &&
+			m->listGeneration == columnarSelfMemoGeneration)
+			return NULL;
 		MemoryContextReset(m->cx);
 		pgcolumnar_group_memo_fill(m, storageId, cid, metaSnapshot, true);
 		return pgcolumnar_group_memo_walk(m, rowNumber);
