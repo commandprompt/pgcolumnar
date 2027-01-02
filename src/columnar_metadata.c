@@ -2078,20 +2078,32 @@ dv_toast_read(struct varlena *attr)
  *		remove that before or while it is read here, and the version itself can
  *		outlive it. So let chunks be missing, and ask how the writer ended after the
  *		read: to ask before it is too early. A version like that was never there.
+ *
+ *		With endpoint, the caller is the planner's look at the end of an index
+ *		(#2759). Its snapshot returns each version that no vacuum could remove when
+ *		it was judged, so also one that a committed writer has replaced or deleted.
+ *		Once the last snapshot that sees it ends, a vacuum can remove its TOAST
+ *		while it is read here. NULL then too: the version that replaced it holds its
+ *		marks. A writer that is still open at this look is not before the caller's
+ *		own snapshot, which then keeps the TOAST.
  */
 static bytea *
-dv_mask(HeapTuple tuple, Datum mask)
+dv_mask(HeapTuple tuple, Datum mask, bool endpoint)
 {
 	struct varlena *attr = (struct varlena *) DatumGetPointer(mask);
 	TransactionId xmin = HeapTupleHeaderGetXmin(tuple->t_data);
 	struct varlena *stored;
 	bytea	   *result;
+	bool		replaced = endpoint &&
+		!(tuple->t_data->t_infomask & HEAP_XMAX_INVALID) &&
+		!HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask) &&
+		TransactionIdDidCommit(HeapTupleHeaderGetUpdateXid(tuple->t_data));
 
 	if (!VARATT_IS_EXTERNAL_ONDISK(attr) || TransactionIdIsCurrentTransactionId(xmin) ||
-		TransactionIdDidCommit(xmin))
+		(!replaced && TransactionIdDidCommit(xmin)))
 		return DatumGetByteaP(mask);
 	stored = dv_toast_read(attr);
-	if (TransactionIdDidAbort(xmin))
+	if (TransactionIdDidAbort(xmin) || (stored == NULL && replaced))
 		return NULL;
 	if (stored == NULL)
 		return DatumGetByteaP(mask);	/* damaged: let core say so */
@@ -2103,10 +2115,11 @@ dv_mask(HeapTuple tuple, Datum mask)
 
 /*
  * One delete_vector tuple as DeleteVectorMetadata, palloc'd. NULL when its writer
- * has rolled back, which can only be for a writer that the caller saw as open.
+ * has rolled back, which can only be for a writer that the caller saw as open, and,
+ * with endpoint, when a vacuum removed a replaced version (dv_mask).
  */
 static DeleteVectorMetadata *
-dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
+dv_tuple_meta_ex(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId, bool endpoint)
 {
 	DeleteVectorMetadata *rm = palloc0(sizeof(DeleteVectorMetadata));
 	bool		isnull;
@@ -2119,7 +2132,7 @@ dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
 	bitmapDatum = heap_getattr(tuple, Anum_delete_vector_bitmap, tupdesc, &isnull);
 	if (!isnull)
 	{
-		bytea	   *bitmapb = dv_mask(tuple, bitmapDatum);
+		bytea	   *bitmapb = dv_mask(tuple, bitmapDatum, endpoint);
 
 		if (bitmapb == NULL)
 		{
@@ -2139,6 +2152,12 @@ dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
 		rm->bitmapLen = 0;
 	}
 	return rm;
+}
+
+static DeleteVectorMetadata *
+dv_tuple_meta(HeapTuple tuple, TupleDesc tupdesc, uint64 stripeId)
+{
+	return dv_tuple_meta_ex(tuple, tupdesc, stripeId, false);
 }
 
 static bool
@@ -2614,10 +2633,12 @@ reread:
 		ItemPointerSetInvalid(&scan->iscan->xs_heaptid);	/* not set by core */
 	while (HeapTupleIsValid(tuple = dv_getnext(scan)))
 	{
-		DeleteVectorMetadata *rm = dv_tuple_meta(tuple, tupdesc, stripeId);
+		DeleteVectorMetadata *rm = dv_tuple_meta_ex(tuple, tupdesc, stripeId,
+													snapshot != NULL &&
+													snapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE);
 
 		if (rm == NULL)
-			continue;			/* its writer rolled back meanwhile (#2753) */
+			continue;			/* gone meanwhile (#2753, #2759) */
 
 		/*
 		 * HeapTupleSatisfiesDirty judged this tuple just now and left its
@@ -3592,7 +3613,7 @@ PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
 					break;		/* no bitmap: nothing is marked */
 				continue;
 			}
-			b = dv_mask(tuple, d);
+			b = dv_mask(tuple, d, false);
 			if (b == NULL)
 			{
 				/* its writer rolled back meanwhile: no mark of it counts (#2753) */

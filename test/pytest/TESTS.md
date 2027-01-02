@@ -19285,6 +19285,7 @@ Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `
 | `test_dirty_fetch_reads_open_marks_from_toast` | an `INSERT` reads the marks of a `DELETE` that stays open from TOAST, plain and compressed, and waits for it (#2753) |
 | `test_dirty_fetch_kind_gone_with_its_writer` | a `FOR KEY SHARE` reads how an open `UPDATE` marked the row, and the TOAST of that is gone (#2753) |
 | `test_serializable_fetch_marks_gone_with_their_writer` | `SERIALIZABLE`: a read by key still reports the earlier writer of its row when the TOAST of a later writer's three versions is gone (#2753) |
+| `test_planner_endpoint_marks_replaced_and_vacuumed` | a `SELECT` whose planning looks up the end of the index meets a version of the marks that a later `DELETE` replaced, and whose TOAST a vacuum removes before it is read; red with `XX001` before #2759 |
 | `test_dirty_fetch_no_backend_crashed` | no backend was terminated by a signal |
 
 ## 427. test_zlib_optional.py: zlib is optional, and a build without it refuses what needs inflating and still checks every CRC

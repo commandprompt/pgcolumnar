@@ -3438,5 +3438,6 @@ guard_tests 982
 # #2724, OffgridwithJD: 12097 + 2 (test_serializable.py: one report serves later reads; it is for one table and one transaction) = 12099.
 # #2724, OffgridwithJD: 12099 + 2 (test_serializable.py: a row with many old versions; the reads after an old index entry) = 12101.
 # #2724, jdatcmd: 12101 + 1 (test_serializable.py: range readers of separate rows) = 12102.
-# #2745, OffgridwithJD: 12102 + 3 (test_update_group_scaling.py: lookups under a snapshot older than a rewrite) = 12105.
-cluster_tests 12105
+# #2759, jdatcmd: 12102 + 1 (test_dirty_fetch_xid.py: a replaced version of the marks that is vacuumed) = 12103.
+# restated by jdatcmd onto ba04de1a: 12103 + 3 (this branch's tests) = 12106.
+cluster_tests 12106
