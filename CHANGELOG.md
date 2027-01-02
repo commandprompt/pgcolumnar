@@ -2072,6 +2072,9 @@ true until the next version shipped.
 - Single `INSERT ... ON CONFLICT DO UPDATE` statements for the same rows no longer deadlock
   with each other, or with an `UPDATE` of those rows (#2736). Now and then one of them failed
   with `40P01`. No update was lost.
+- At `SERIALIZABLE`, reads and updates by key are much faster after many updates of rows in
+  one row group (#2768). For each row they read every update pointer of its row group. With
+  5,000 updates, an index read of those 5,000 rows took 11 s and now takes 0.15 s.
 - `ANALYZE` and `VACUUM ANALYZE` of a columnar table no longer crash the server at
   `SERIALIZABLE` (#2769). This also happened when `default_transaction_isolation` was
   `serializable`. `1.0-alpha6` is affected: run them at `READ COMMITTED` there.

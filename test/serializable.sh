@@ -272,6 +272,7 @@ check "at REPEATABLE READ both deleting transactions commit and no one stays on 
 #
 # trio STEP... -> the errors, or "all commit". A STEP is "a SQL", "b SQL", "d SQL"
 # (on a connection of its own), or "B SQL": sent to b, and done once b waits on a lock.
+# "c SQL" goes to a session that the caller has opened on descriptor 9, writing to to3.
 trio() {
 	rm -f "$W/tk1" "$W/tk2"
 	mkfifo "$W/tk1" "$W/tk2"
@@ -286,6 +287,7 @@ trio() {
 		case "$who" in
 			d) psql_run "$sql" >/dev/null; continue ;;
 			a) fd=7; out="$W/to1" ;;
+			c) fd=9; out="$W/to3" ;;
 			*) fd=8; out="$W/to2" ;;
 		esac
 		echo "$sql" >&"$fd"; echo "\\echo m$n" >&"$fd"
@@ -457,6 +459,29 @@ oldplace() {	# oldplace STEM -> "<A read the old place> <row moved> <errors>"
 }
 check "a read by key of a row at its old place, after an online recluster moved it, and a delete of the row at its new place: SSI refuses one with 40001 (#2724)" \
 	"$(oldplace ol)" "1 1 a:40001:ssi"
+# The same while the rewrite is open: it has turned the row locks into one on the table
+# before the read takes its lock. By ctid, as an index has the row's new entry by then.
+openmove() {	# openmove STEM -> "<A read the old place> <row moved> <errors>"
+	local t=$1_pgcolumnar o=$1o at r p3
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING pgcolumnar;
+	          INSERT INTO $t SELECT g, -g FROM generate_series(1, 3000) g;
+	          CREATE TABLE $o (x int); ANALYZE $t;" >/dev/null
+	psql_run "DELETE FROM $t WHERE id = 3;" >/dev/null
+	rm -f "$W/tk3"; mkfifo "$W/tk3"
+	session <"$W/tk3" >"$W/to3" 2>&1 & p3=$!
+	exec 9>"$W/tk3"
+	at="$(q "SELECT ctid FROM $t WHERE id = 1500")"
+	r="$(trio "c BEGIN;" "c SELECT pgcolumnar.compact_rewrite('$t', 0.0, 0);" \
+		"a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT 'read=' || ctid || v FROM $t WHERE ctid = '$at';" "c COMMIT;" \
+		"d CREATE TABLE $1at AS SELECT ctid::text AS c FROM $t WHERE id = 1500;" \
+		"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT count(*) FROM $o;" \
+		"b DELETE FROM $t WHERE id = 1500;" "b COMMIT;" "a INSERT INTO $o VALUES (1);" "a COMMIT;")"
+	exec 9>&-
+	wait "$p3"
+	echo "$(grep -cxF "read=$at-1500" "$W/to1") $(q "SELECT count(*) FROM $1at WHERE c <> '$at'") $r"
+}
+check "a read by ctid of a row that an open online rewrite has moved, and a delete of the row at its new place after the rewrite commits: SSI refuses one with 40001 (#2768)" \
+	"$(openmove om)" "1 1 a:40001:ssi"
 # The write commits first. It is on the new address, so the read has to look at the whole
 # table for writers. Planning does that too, so A runs a plan made before.
 # With COMPACT the group has marks before, and compact_rewrite moves it.
@@ -827,6 +852,15 @@ check "and when the writer updated the last of the 20 rows, SSI refuses the read
 check "and when the writer inserted the row that the reader looks up by key and does not see, SSI refuses the reader with 40001, as on heap (#2766)" \
 	"$(for w in after cold before; do ranges "rf$w" "$w" 7000 7000 7000; done | paste -sd'/')" \
 	"$(for w in after cold before; do echo "a:40001:ssi 21  a:40001:ssi 21"; done | paste -sd'/')"
+
+# A SERIALIZABLE read by key asks for each row whether a rewrite moved it. The answer is in
+# row_forward, where each UPDATE leaves a pointer too, and it read all those of the row group.
+psql_run "CREATE TABLE mv (id int PRIMARY KEY, v int) USING pgcolumnar; INSERT INTO mv SELECT g, 0 FROM generate_series(1, 2000) g; ANALYZE mv;" >/dev/null
+psql_run "DO \$\$ BEGIN FOR i IN 1..200 LOOP COMMIT; UPDATE mv SET v = 1 WHERE id = i; END LOOP; END \$\$" >/dev/null
+mv="$(q "$KEY BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 'sum', sum(v), count(*) FROM mv WHERE id BETWEEN 101 AND 600;
+	SELECT 'read', pg_stat_get_xact_tuples_returned('pgcolumnar.row_forward_idx'::regclass); COMMIT;" | awk -F'|' '$1 == "sum" { printf "sum %s of %s rows, ", $2, $3 } $1 == "read" { print ($2 ~ /^[0-9]+$/ && $2 + 0 <= 1000 ? "few" : $2) " pointers read" }')"
+check "a SERIALIZABLE read by key of 500 rows does not read the 200 update pointers of their row group for each row (#2768)" \
+	"$mv, $(q "SELECT count(*) FROM pgcolumnar.row_forward WHERE storage_id = pgcolumnar.get_storage_id('mv'::regclass)") there" "sum 100 of 500 rows, few pointers read, 200 there"
 
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so
