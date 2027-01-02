@@ -312,15 +312,16 @@ ORPHANS = ("SELECT count(*) FROM pgcolumnar.delete_vector d WHERE NOT EXISTS (SE
            "WHERE r.storage_id = d.storage_id AND r.group_number = d.group_number)")
 
 
-def _kept(a, *sqls):
+def _kept(a, *sqls, am="pgcolumnar", first=()):
     """Run sqls after a DELETE and an UPDATE in their transaction, which keep their marks in
     memory (#2760); -> None, or the error."""
     a.execute("DROP TABLE IF EXISTS omk")
-    a.execute("CREATE TABLE omk (id int PRIMARY KEY, v int) USING pgcolumnar")
+    a.execute(f"CREATE TABLE omk (id int PRIMARY KEY, v int) USING {am}")
     a.execute("INSERT INTO omk SELECT g, 0 FROM generate_series(1, 3000) g")
     a.execute("BEGIN")
     try:
-        for sql in ("DELETE FROM omk WHERE id = 3000", "UPDATE omk SET v = 1 WHERE id = 2999") + sqls:
+        for sql in (*first, "DELETE FROM omk WHERE id = 3000",
+                    "UPDATE omk SET v = 1 WHERE id = 2999", *sqls):
             a.execute(sql)
         a.execute("COMMIT")
     except psycopg.Error as e:
@@ -387,9 +388,72 @@ def _kept_partition(a):
             or _one(a, "SELECT count(*) || ' ' || sum(v) || ' ' || (SELECT p FROM omp) FROM omk"))
 
 
+# Code that an UPDATE runs without a function or trigger that it could know of (#2760)
+ROUTES = """
+CREATE TABLE omr_log (n bigint);
+CREATE FUNCTION omr_do() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE a text := current_setting('oms.act', true); n bigint := 0;
+BEGIN
+	IF a = 'truncate' THEN TRUNCATE omk;
+	ELSIF a = 'caught' THEN
+		BEGIN TRUNCATE omk; RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN n := 0; END;
+	ELSIF a = 'stats' THEN SELECT sum(deletedrows) INTO n FROM pgcolumnar.stats('omk');
+	ELSIF a = 'rewrite' THEN n := pgcolumnar.compact_rewrite('omk', 0.0, 0);
+	END IF;
+	IF a <> '' THEN INSERT INTO omr_log VALUES (n); END IF;
+	RETURN 0;
+END $$;
+CREATE FUNCTION omr_fx(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN RETURN i + omr_do(); END $$;
+CREATE FUNCTION omr_t() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v + omr_do(); RETURN NEW; END $$;
+CREATE TABLE omr_check (v int CHECK (omr_fx(v) < 100));
+CREATE TABLE omr_index (v int);
+CREATE INDEX ON omr_index (omr_fx(v));
+CREATE TABLE omr_gen (v int, g int GENERATED ALWAYS AS (omr_fx(v)) STORED);
+CREATE TABLE omr_key (v int) PARTITION BY RANGE (omr_fx(v));
+CREATE TABLE omr_key1 PARTITION OF omr_key FOR VALUES FROM (0) TO (100);
+CREATE TABLE omr_part (v int) PARTITION BY RANGE (v);
+CREATE TABLE omr_part1 PARTITION OF omr_part FOR VALUES FROM (0) TO (10);
+CREATE TABLE omr_part2 PARTITION OF omr_part FOR VALUES FROM (10) TO (100);
+CREATE TRIGGER omr_part_b BEFORE INSERT ON omr_part2 FOR EACH ROW EXECUTE FUNCTION omr_t();
+CREATE TABLE omr_query (v int);
+CREATE TABLE omr_late (v int);
+CREATE CONSTRAINT TRIGGER omr_late_a AFTER UPDATE ON omr_late DEFERRABLE INITIALLY DEFERRED
+	FOR EACH ROW EXECUTE FUNCTION omr_t();
+"""
+
+
+def _kept_routes(a, act, am="pgcolumnar"):
+    """-> for each route: what the code got, and the rows and the sum left in omk"""
+    out = []
+    for r in ("check", "index", "gen", "key", "part", "query", "late"):
+        cond = "v = 1"
+        if r == "query":
+            cond = "(SELECT count(*) FROM ts_stat('SELECT to_tsvector(omr_do()::text)')) > 0"
+        a.execute(f"TRUNCATE omr_log, omr_{r}")
+        a.execute(f"INSERT INTO omr_{r} VALUES (1)")
+        a.execute(f"SET oms.act = '{act}'")     # a SET in the transaction would write the marks
+        upd = (f"UPDATE omr_{r} SET v = 20 WHERE {cond}",)
+        # the deferred trigger is queued before the marks are made
+        out.append((_kept(a, am=am, first=upd) if r == "late" else _kept(a, *upd, am=am))
+                   or _one(a, "SELECT (SELECT max(n) FROM omr_log) || ' ' || count(*) || ' ' || "
+                              "coalesce(sum(v)::text, '_') FROM omk"))
+        a.execute("RESET oms.act")
+    return out
+
+
 def _kept_marks(a, b):
     r = {"few": _kept_few(a, b), "stats": _kept_stats(a), "calls": _kept_calls(a),
          "partition": _kept_partition(a)}
+    a.execute(ROUTES)
+    r["routes"] = {act: _kept_routes(a, act) for act in ("truncate", "caught", "stats", "rewrite")}
+    r["routes"]["heap"] = _kept_routes(a, "truncate", "heap") + _kept_routes(a, "caught", "heap")
+    # a query of an IMMUTABLE function shares the snapshot of the UPDATE around it
+    a.execute("CREATE FUNCTION omr_q(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN "
+              "RETURN i + (SELECT count(*) FROM omr_log WHERE n < 0); END $$")
+    a.execute("CREATE TABLE omr_same (v int CHECK (omr_q(v) < 100))")
+    a.execute("INSERT INTO omr_same SELECT 1 FROM generate_series(1, 2000)")
+    r["same"] = (_kept(a, "UPDATE omr_same SET v = v + 1")
+                 or _one(a, "SELECT count(*) || ' ' || min(v) || ' ' || max(v) FROM omr_same"))
     r["cluster"] = (_kept(a, "CLUSTER omk USING omk_pkey")
                     or _one(a, "SELECT count(*) || ' ' || sum(v) FROM omk"))
     before = _one(a, ORPHANS)
@@ -580,6 +644,36 @@ def test_own_marks_and_a_trigger_of_an_update(oms, expect):
 def test_own_marks_and_a_trigger_of_one_partition(oms, expect):
     expect.text(oms["kept"]["partition"], "2999 1 2",
                 "a CLUSTER in a trigger that only the partition has to which an UPDATE moves a row keeps each row once")
+
+
+def test_own_marks_routes_heap_control(oms, expect):
+    expect.text(", ".join(oms["kept"]["routes"]["heap"]), ", ".join(["0 0 _"] * 7 + ["0 2999 1"] * 7),
+                 "heap control: code that an UPDATE of another table runs by seven routes, after a DELETE and an UPDATE, truncates the table, also in a block that fails")
+
+
+def test_own_marks_routes_truncate(oms, expect):
+    expect.text(", ".join(oms["kept"]["routes"]["truncate"]), ", ".join(["0 0 _"] * 7),
+                 "code that an UPDATE of another table runs by seven routes, after a DELETE and an UPDATE, truncates the table")
+
+
+def test_own_marks_routes_caught(oms, expect):
+    expect.text(", ".join(oms["kept"]["routes"]["caught"]), ", ".join(["0 2999 1"] * 7),
+                 "the same code truncates the table in a block that fails, and the rows are as before")
+
+
+def test_own_marks_routes_stats(oms, expect):
+    expect.text(", ".join(oms["kept"]["routes"]["stats"]), ", ".join(["2 2999 1"] * 7),
+                 "the same code finds the deleted rows in pgcolumnar.stats")
+
+
+def test_own_marks_routes_rewrite(oms, expect):
+    expect.text(", ".join(oms["kept"]["routes"]["rewrite"]), ", ".join(["1 2999 1"] * 7),
+                 "the same code rewrites the group of the deleted rows with compact_rewrite")
+
+
+def test_own_marks_and_a_query_under_one_snapshot(oms, expect):
+    expect.text(oms["kept"]["same"], "2000 2 2",
+                "an UPDATE whose CHECK runs a query under the same snapshot, after a DELETE and an UPDATE, changes each row once")
 
 
 def test_own_marks_before_a_truncate(oms, expect):

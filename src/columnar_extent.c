@@ -549,6 +549,8 @@ pgcolumnar_column_extent(PG_FUNCTION_ARGS)
 				mx = (Datum) 0;
 	bool		hasValues;
 
+	PgColumnarWriteKeptMarks();
+
 	InitMaterializedSRF(fcinfo, 0);
 
 	/*

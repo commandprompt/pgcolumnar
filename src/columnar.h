@@ -1027,6 +1027,7 @@ extern void PgColumnarDropProjectionsOnColumn(Relation rel, AttrNumber attnum,
 extern void PgColumnarFlushDeleteVectorForRelation(Relation rel);
 extern void PgColumnarFlushDeleteVectorForRelid(Oid relid);
 extern void PgColumnarFlushDeleteVectorsForRoom(void);
+extern void PgColumnarWriteKeptMarks(void);
 
 /* -------------------------------------------------------------------------
  * reader (pgcolumnar_reader.c)

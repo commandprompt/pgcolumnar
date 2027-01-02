@@ -904,8 +904,11 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   also a `SAVEPOINT` or a `SELECT`. So does a statement that reads the table and
   changes another one. An `UPDATE` or `DELETE` that calls a function which is not built
   in, or whose table has a trigger, also writes them first. Triggers of foreign keys do
-  not count. So does a nested statement that names the table, such as a
-  trigger that reads it (#2169). Outside a transaction block, and inside a function,
+  not count. Other code can still start a query, a command or a `pgcolumnar` function
+  while the `UPDATE` runs, for example in a `CHECK` constraint. Then that writes them
+  first. But a query in a `STABLE` or `IMMUTABLE` function there does not yet see them in
+  `pgcolumnar.stats`. A nested statement that names the table, such as a
+  trigger that reads it, writes them too (#2169). Outside a transaction block, and inside a function,
   they are written at the end of each statement. They are also written there when the
   transaction has marked more rows than it may keep. That limit is
   `pgcolumnar.row_lock_marks` divided by twice the number of server processes, about
@@ -1037,8 +1040,9 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   a `SELECT`, an `INSERT`, a `SAVEPOINT`, or a change through SQL `EXECUTE`. It can
   also happen when the transaction changes more rows than it may keep in memory. The same is
   true when an `UPDATE` or `DELETE` scans the whole table or runs in a function. It is
-  true too when it calls a function, or when its table has a trigger. To avoid it, run the changes one after the other at the end of the
-  transaction, or change the rows in the same order everywhere. Retry on 40P01.
+  true too when it calls a function, or when its table has a trigger. A query in a
+  `CHECK` constraint or an index expression has the same effect. To avoid it, run the
+  changes one after the other at the end of the transaction, or change the rows in the same order everywhere. Retry on 40P01.
 - An online rewrite (`compact_rewrite`, `recluster` or `merge_small_groups`) does not
   wait for a transaction that has only deleted rows and still has the marks in
   memory. It skips the row groups of those rows.

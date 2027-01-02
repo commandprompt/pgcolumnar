@@ -236,7 +236,9 @@ delete vector and skips marked rows. The flush takes the lock of each row group 
 holds it to commit. So a top-level `UPDATE` or `DELETE` in a transaction block leaves
 a small number of marks in the buffer for the next one, or for the commit, which
 writes the tables and groups in one order (#2760). Any other statement, and every
-utility command, flushes them before it starts.
+utility command, flushes them before it starts. So do the functions of pgColumnar that
+work on a table. This also holds inside another statement: what acts on a table writes
+the marks, so no list of the places that can run code is needed.
 
 ### columnar_cid_registry.c
 Which command of this transaction wrote each row and delete mark that this

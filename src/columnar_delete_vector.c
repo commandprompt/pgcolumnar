@@ -94,6 +94,7 @@ typedef struct DeleteVectorBuffer
 	List	   *otherCids;
 	List	   *chunks;			/* DeleteVectorChunkBuffer*, by startRowNumber */
 	uint32		nMarks;			/* how many rows were marked since the last reset */
+	bool		kept;			/* holds marks of a statement that has ended (#2760) */
 	List	   *rowGroupCache;	/* cached NativeRowGroupMetadata* for resolution */
 	int			foundGroups;	/* how many of them came by hint, one at a time (#2599) */
 
@@ -688,6 +689,7 @@ delete_vector_reset_buffer(DeleteVectorBuffer *buf)
 	list_free_deep(buf->rowGroupCache);
 	buf->chunks = NIL;
 	buf->nMarks = 0;
+	buf->kept = false;
 	buf->otherCids = NIL;
 	buf->rowGroupCache = NIL;
 	buf->foundGroups = 0;
@@ -1103,16 +1105,55 @@ delete_vector_buffer_cmp(const ListCell *a, const ListCell *b)
 	return x < y ? -1 : (x > y ? 1 : 0);
 }
 
-/* does this backend hold a mark that is not in the catalog? */
-bool
-PgColumnarHaveDeleteVectors(void)
+/* The statement ends and leaves its marks in memory: see PgColumnarFlushKeptDeleteVectors. */
+void
+PgColumnarKeepDeleteVectors(void)
 {
 	ListCell   *lc;
 
 	foreach(lc, PgColumnarDeleteVectorBuffers)
-		if (((DeleteVectorBuffer *) lfirst(lc))->chunks != NIL)
-			return true;
-	return false;
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		buf->kept = (buf->chunks != NIL);
+	}
+}
+
+/*
+ * PgColumnarFlushKeptDeleteVectors
+ *		Write the marks that statements before this one left in memory (#2760).
+ *		-> whether there were any.
+ *
+ *		The marks of a statement that still runs stay, unless they share a buffer
+ *		with kept ones: a trigger for each row would write them row by row. Below
+ *		the block that owns them, the marks are written and also stay, for the case
+ *		that the block here aborts (delete_vector_flush_under).
+ */
+bool
+PgColumnarFlushKeptDeleteVectors(void)
+{
+	SubTransactionId current = GetCurrentSubTransactionId();
+	ListCell   *lc;
+	bool		any = false;
+
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		any |= buf->kept && buf->flushedUnder == InvalidSubTransactionId;
+	}
+	if (!any)
+		return false;
+
+	list_sort(PgColumnarDeleteVectorBuffers, delete_vector_buffer_cmp);
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+
+		if (buf->kept)
+			delete_vector_flush_under(buf, current);
+	}
+	return true;
 }
 
 /*

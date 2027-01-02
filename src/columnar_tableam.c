@@ -6430,16 +6430,6 @@ pgcolumnar_relation_copy_for_cluster(COLUMNAR_COPY_FOR_CLUSTER_ARGS)
 				 errmsg("columnar: REPACK (CONCURRENTLY) is not supported")));
 #endif
 
-	/*
-	 * Marks still in memory name rows of the old storage, and the copy would keep
-	 * those rows. A trigger that only one partition has can get here with some (#2760).
-	 */
-	if (PgColumnarHaveDeleteVectors())
-	{
-		PgColumnarFlushDeleteVectorForRelation(OldTable);
-		CommandCounterIncrement();
-	}
-
 	PgColumnarCopyForCluster(OldTable, NewTable, OldIndex, num_tuples,
 							 tups_vacuumed);
 	*tups_recently_dead = 0;
@@ -8023,24 +8013,33 @@ pgcolumnar_prepare_bitmap_scans(PlanState *ps, void *context)
 }
 
 /*
- * Write the marks that earlier UPDATEs and DELETEs of the transaction kept, before
- * a top-level statement that does not keep them (#2760). Its snapshot is older than
- * that write. So it gets the new command id, or what it reads of the catalog, such
- * as pgcolumnar.stats, would miss the marks. The snapshot is the statement's own
- * copy, and nothing has run under it yet.
+ * PgColumnarWriteKeptMarks
+ *		Write the marks that earlier UPDATEs and DELETEs of the transaction kept
+ *		(#2760). Everything that may look for them in the catalog, or work on a
+ *		table's rows, calls this when it starts: each statement that does not keep
+ *		marks and each utility command, also inside another statement, and each
+ *		function of ours that PL/pgSQL can call without a statement.
+ *
+ *		The snapshot of the caller is older than that write. So it gets the new
+ *		command id, or what it reads of the catalog, such as pgcolumnar.stats, would
+ *		miss the marks. Not when a statement around this one uses the same snapshot,
+ *		as with a STABLE function: that one would then see its own changes.
  */
-static void
-pgcolumnar_write_kept_marks(void)
+void
+PgColumnarWriteKeptMarks(void)
 {
 	Snapshot	snapshot;
 
-	PgColumnarFlushDeleteVectorsOfSubXact(GetCurrentSubTransactionId());
+	if (!PgColumnarFlushKeptDeleteVectors())
+		return;
 	/* a rewrite that the statement calls writes the same catalog rows */
 	CommandCounterIncrement();
 	if (!ActiveSnapshotSet())
 		return;
 	snapshot = GetActiveSnapshot();
-	if (snapshot->snapshot_type == SNAPSHOT_MVCC && snapshot->copied)
+	if (snapshot->snapshot_type == SNAPSHOT_MVCC && snapshot->copied &&
+		(pgcolumnar_exec_depth == 0 ||
+		 (snapshot->active_count <= 1 && snapshot->regd_count <= 1)))
 		snapshot->curcid = GetCurrentCommandId(false);
 }
 
@@ -8060,6 +8059,11 @@ pgcolumnar_is_result_relation(PlannedStmt *stmt, int rti)
  * as pgcolumnar.stats does, or rewrite a table. The planner lists each function that
  * is not built in, and each domain, in invalItems. A foreign key's trigger is
  * internal and only reads rows.
+ *
+ * It cannot tell for a CHECK constraint, an index expression and others. Code that runs
+ * there writes the marks itself when it starts something (PgColumnarWriteKeptMarks).
+ * This is for a STABLE function in the statement: it shares the statement's snapshot,
+ * which can move on only before the statement starts.
  */
 static bool
 pgcolumnar_runs_other_code(PlannedStmt *stmt)
@@ -8151,8 +8155,8 @@ pgcolumnar_executor_start(QueryDesc *queryDesc, int eflags)
 	 * only for another one. Anything else starts with every mark in the catalog.
 	 */
 	keeps = pgcolumnar_keeps_marks(queryDesc);
-	if (!keeps && pgcolumnar_exec_depth == 0 && PgColumnarHaveDeleteVectors())
-		pgcolumnar_write_kept_marks();
+	if (!keeps)
+		PgColumnarWriteKeptMarks();
 
 	/*
 	 * An entry that is not a table has no marks, whatever its relid. A statement
@@ -8299,8 +8303,10 @@ pgcolumnar_executor_end(QueryDesc *queryDesc)
 	 * leaves its marks here for the next statement, or for the commit. Outside a
 	 * block the commit follows at once, so there is nothing to gain.
 	 */
-	if (!(pgcolumnar_keeps_marks(queryDesc) && IsTransactionBlock() &&
-		  PgColumnarDeleteVectorsAreFew()))
+	if (pgcolumnar_keeps_marks(queryDesc) && IsTransactionBlock() &&
+		PgColumnarDeleteVectorsAreFew())
+		PgColumnarKeepDeleteVectors();
+	else
 		PgColumnarFlushDeleteVectorsOfSubXact(GetCurrentSubTransactionId());
 
 	/*
@@ -9380,10 +9386,9 @@ pgcolumnar_process_utility_counted(PlannedStmt *pstmt, const char *queryString,
 	 * catalog (#2760). A commit and a prepare write them in the pre-commit
 	 * callback, and a rollback has no use for them.
 	 */
-	if (pgcolumnar_exec_depth == 0 && PgColumnarHaveDeleteVectors() &&
-		!IsAbortedTransactionBlockState() &&
+	if (!IsAbortedTransactionBlockState() &&
 		!pgcolumnar_ends_transaction(pstmt->utilityStmt))
-		pgcolumnar_write_kept_marks();
+		PgColumnarWriteKeptMarks();
 
 	pgcolumnar_exec_depth++;
 	PG_TRY();

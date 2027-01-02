@@ -346,9 +346,9 @@ check "after a transaction undoes DROP and CREATE EXTENSION, the table it change
 ORPHANS="SELECT count(*) FROM pgcolumnar.delete_vector d WHERE NOT EXISTS
 	(SELECT 1 FROM pgcolumnar.row_group r WHERE r.storage_id = d.storage_id AND r.group_number = d.group_number)"
 kept() {	# kept SQL -> what it returns, after a DELETE and an UPDATE in its transaction
-	q "DROP TABLE IF EXISTS omk; CREATE TABLE omk (id int PRIMARY KEY, v int) USING pgcolumnar;
+	q "DROP TABLE IF EXISTS omk; CREATE TABLE omk (id int PRIMARY KEY, v int) USING ${KEPT_AM:-pgcolumnar};
 	   INSERT INTO omk SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
-	q "BEGIN; DELETE FROM omk WHERE id = 3000; UPDATE omk SET v = 1 WHERE id = 2999; $1" 2>&1 | grep -E '^got |ERROR' | sed 's/^got //' | paste -sd' '
+	q "BEGIN; ${KEPT_FIRST:-} DELETE FROM omk WHERE id = 3000; UPDATE omk SET v = 1 WHERE id = 2999; $1" 2>&1 | grep -E '^got |ERROR' | sed 's/^got //' | paste -sd' '
 }
 check "a CLUSTER after a DELETE and an UPDATE in its transaction keeps each row once" \
 	"$(kept "CLUSTER omk USING omk_pkey; COMMIT; SELECT 'got ' || count(*) || ' ' || sum(v) FROM omk;")" "2999 1"
@@ -382,6 +382,73 @@ q "CREATE TABLE omp (p int) PARTITION BY LIST (p); CREATE TABLE omp1 PARTITION O
 	CREATE TRIGGER omp_b BEFORE INSERT ON omp2 FOR EACH ROW EXECUTE FUNCTION omp_t();" >/dev/null
 check "a CLUSTER in a trigger that only the partition has to which an UPDATE moves a row keeps each row once" \
 	"$(kept "UPDATE omp SET p = 2; COMMIT; SELECT 'got ' || count(*) || ' ' || sum(v) || ' ' || (SELECT p FROM omp) FROM omk;")" "2999 1 2"
+# Other code also runs in an UPDATE that keeps the marks of the statements before it: by a CHECK,
+# an index expression, a generated column, a partition key, a trigger of one partition, a
+# built-in function that runs a query, and a deferred trigger at commit. Whatever it starts
+# writes the marks first. At its first red, TRUNCATE failed with 40001 and the others saw 0 rows.
+q "CREATE TABLE omr_log (n bigint);
+CREATE FUNCTION omr_do() RETURNS int LANGUAGE plpgsql AS \$\$
+DECLARE a text := current_setting('oms.act', true); n bigint := 0;
+BEGIN
+	IF a = 'truncate' THEN TRUNCATE omk;
+	ELSIF a = 'caught' THEN
+		BEGIN TRUNCATE omk; RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN n := 0; END;
+	ELSIF a = 'stats' THEN SELECT sum(deletedrows) INTO n FROM pgcolumnar.stats('omk');
+	ELSIF a = 'rewrite' THEN n := pgcolumnar.compact_rewrite('omk', 0.0, 0);
+	END IF;
+	IF a <> '' THEN INSERT INTO omr_log VALUES (n); END IF;
+	RETURN 0;
+END \$\$;
+CREATE FUNCTION omr_fx(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS \$\$ BEGIN RETURN i + omr_do(); END \$\$;
+CREATE FUNCTION omr_t() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN NEW.v := NEW.v + omr_do(); RETURN NEW; END \$\$;
+CREATE TABLE omr_check (v int CHECK (omr_fx(v) < 100));
+CREATE TABLE omr_index (v int);
+CREATE INDEX ON omr_index (omr_fx(v));
+CREATE TABLE omr_gen (v int, g int GENERATED ALWAYS AS (omr_fx(v)) STORED);
+CREATE TABLE omr_key (v int) PARTITION BY RANGE (omr_fx(v));
+CREATE TABLE omr_key1 PARTITION OF omr_key FOR VALUES FROM (0) TO (100);
+CREATE TABLE omr_part (v int) PARTITION BY RANGE (v);
+CREATE TABLE omr_part1 PARTITION OF omr_part FOR VALUES FROM (0) TO (10);
+CREATE TABLE omr_part2 PARTITION OF omr_part FOR VALUES FROM (10) TO (100);
+CREATE TRIGGER omr_part_b BEFORE INSERT ON omr_part2 FOR EACH ROW EXECUTE FUNCTION omr_t();
+CREATE TABLE omr_query (v int);
+CREATE TABLE omr_late (v int);
+CREATE CONSTRAINT TRIGGER omr_late_a AFTER UPDATE ON omr_late DEFERRABLE INITIALLY DEFERRED
+	FOR EACH ROW EXECUTE FUNCTION omr_t();
+" >/dev/null
+# routes ACT -> for each route: what the code got, and the rows and sum left in omk. ACT is set
+# before the transaction, because a SET in it would write the marks.
+routes() {
+	local r cond upd first out=""
+	for r in check index gen key part query late; do
+		cond="v = 1"
+		[ "$r" = query ] && cond="(SELECT count(*) FROM ts_stat('SELECT to_tsvector(omr_do()::text)')) > 0"
+		upd="UPDATE omr_$r SET v = 20 WHERE $cond;"; first=""
+		# the deferred trigger is queued before the marks are made
+		[ "$r" = late ] && { first="$upd"; upd=""; }
+		q "TRUNCATE omr_log, omr_$r; INSERT INTO omr_$r VALUES (1);" >/dev/null
+		out="$out$(PGOPTIONS="-c oms.act=$1" KEPT_FIRST="$first" kept "$upd COMMIT;
+			SELECT 'got ' || (SELECT max(n) FROM omr_log) || ' ' || count(*) || ' ' || coalesce(sum(v)::text, '_') FROM omk;"),"
+	done
+	echo "$out"
+}
+seven() { printf "$1,%.0s" 1 2 3 4 5 6 7; }
+check "heap control: code that an UPDATE of another table runs by seven routes, after a DELETE and an UPDATE, truncates the table, also in a block that fails" \
+	"$(KEPT_AM=heap routes truncate) $(KEPT_AM=heap routes caught)" "$(seven "0 0 _") $(seven "0 2999 1")"
+check "code that an UPDATE of another table runs by seven routes, after a DELETE and an UPDATE, truncates the table" \
+	"$(routes truncate)" "$(seven "0 0 _")"
+check "the same code truncates the table in a block that fails, and the rows are as before" \
+	"$(routes caught)" "$(seven "0 2999 1")"
+check "the same code finds the deleted rows in pgcolumnar.stats" \
+	"$(routes stats)" "$(seven "2 2999 1")"
+check "the same code rewrites the group of the deleted rows with compact_rewrite" \
+	"$(routes rewrite)" "$(seven "1 2999 1")"
+# A query of an IMMUTABLE function shares the snapshot of the UPDATE around it. It writes the
+# marks too, but must not move that snapshot on, or the UPDATE would find its own new rows.
+q "CREATE FUNCTION omr_q(i int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS \$\$ BEGIN RETURN i + (SELECT count(*) FROM omr_log WHERE n < 0); END \$\$;
+	CREATE TABLE omr_same (v int CHECK (omr_q(v) < 100)); INSERT INTO omr_same SELECT 1 FROM generate_series(1, 2000);" >/dev/null
+check "an UPDATE whose CHECK runs a query under the same snapshot, after a DELETE and an UPDATE, changes each row once" \
+	"$(kept "UPDATE omr_same SET v = v + 1; COMMIT; SELECT 'got ' || count(*) || ' ' || min(v) || ' ' || max(v) FROM omr_same;")" "2000 2 2"
 # The statement that writes the kept marks has to see them in the catalog itself.
 STATS="SELECT 'got ' || sum(deletedrows) FROM pgcolumnar.stats('omk')"
 check "pgcolumnar.stats counts the rows that a DELETE and an UPDATE just before it in the transaction marked, in a SELECT and in an EXECUTE" \
