@@ -776,6 +776,14 @@ extern List *PgColumnarReadOneRowGroup(uint64 storageId, uint64 groupNumber,
  * before it reads the storage's whole list instead (#2599).
  */
 #define PGCOLUMNAR_FIND_GROUPS_MAX 8
+
+/*
+ * May a caller that took n groups one at a time take one more that way? At
+ * SERIALIZABLE always: the list reports to SSI every writer of the table that the
+ * snapshot does not see, and one group only its own (#2766).
+ */
+#define PgColumnarFindOneMoreGroup(n) \
+	((n) < PGCOLUMNAR_FIND_GROUPS_MAX || IsolationIsSerializable())
 extern bool PgColumnarRowGroupStillThere(const NativeRowGroupMetadata *rg);
 extern NativeRowGroupMetadata *PgColumnarFindRowGroup(uint64 storageId, uint64 rowNumber,
 													  Snapshot snapshot);

@@ -8180,6 +8180,12 @@ The last two arms of #2733 run a prepared plan, because planning reads the catal
 | `test_serializable_later_fetch_with_unchanged_marks` | the second fetch of a statement reports its own writer when the marks did not change since the first (#2724) |
 | `test_serializable_fetch_of_a_row_the_later_writer_deleted` | a fetch names the second of two writers when that one deleted its row (#2724) |
 | `test_serializable_fetches_that_change_the_row_group` | fetches that go from one row group to another and back do not read every version of the marks (#2724) |
+| `test_serializable_range_over_many_row_groups` | a read by key of 20 rows in 20 row groups does not conflict with a writer of another row, as on heap (#2766) |
+| `test_serializable_range_over_many_row_groups_cold` | the same in a session that never read the table (#2766) |
+| `test_serializable_row_group_of_another_session` | the same for one row in a row group that another session wrote after the reader read the table (#2766) |
+| `test_serializable_update_over_many_row_groups` | the same for an update of the 20 rows (#2766) |
+| `test_serializable_range_over_many_row_groups_real_conflict` | a writer of one of the 20 rows still makes SSI refuse one of the two with 40001 (#2766) |
+| `test_serializable_lookup_of_a_row_the_snapshot_does_not_see` | the same for a row that the writer inserted and the reader looks up by key (#2766) |
 | `test_serializable_writers_of_separate_rows_all_commit` | three transactions that each read and update a row of their own all commit, also when other writers merge the column bounds in between (#2724) |
 | `test_serializable_reports_after_a_commit_that_failed` | a commit that fails in the upkeep of the column bounds leaves the session's reports on: a write skew is refused after it (#2724) |
 | `test_serializable_read_of_a_row_with_many_old_versions` | two transactions that each read and update a row of their own both commit, also after 40 `SERIALIZABLE` updates of each row; red when such a read marks no index entry as dead (#2724) |

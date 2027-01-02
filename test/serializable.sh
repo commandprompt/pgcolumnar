@@ -779,6 +779,44 @@ check "a SERIALIZABLE transaction that met an index entry of an old version stil
 			"a SELECT count(*) FROM hq_$am WHERE v = 3;" "a INSERT INTO hq_$am VALUES (3001, 2);" "a COMMIT;"
 	done | paste -sd'~' | sed 's/~/  /g')" "$REFUSED"
 
+# Twenty updated rows are in twenty row groups. A read of more than a few row groups by key
+# took the table's whole list of them, and so did the read of a row group that another session
+# wrote. That reports every writer that the snapshot does not see. Here B writes a row that A
+# does not read, and B read the row that A writes: no conflict, as on heap. WHEN says whether A
+# knows the row groups: "cold" A never read the table, "before" and "after" it read it then.
+# A prepares its read, because planning a query reads the list too.
+ranges() {	# ranges STEM WHEN FIRST LAST ROW [WRITE] -> "<columnar>  <heap>": A reads FIRST..LAST, or updates them too with WRITE, B updates ROW, and inserts it when that is 7000
+	local am t up
+	for am in pgcolumnar heap; do
+		t="$1_$am"
+		up="d DO \$\$ BEGIN FOR i IN 11..30 LOOP UPDATE $t SET v = v + 1 WHERE id = i; COMMIT; END LOOP; END \$\$"
+		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am; INSERT INTO $t SELECT g, 0 FROM generate_series(1, 6000) g; ANALYZE $t;" >/dev/null
+		local st=("a $KEY" "b $KEY" "a SET plan_cache_mode = force_generic_plan;" "a PREPARE r AS $([ -n "${6:-}" ] && echo "UPDATE $t SET v = v + 1" || echo "SELECT sum(v) FROM $t") WHERE id BETWEEN \$1 AND \$2;")
+		[ "$2" = before ] && st+=("a EXECUTE r(5000, 5000);")
+		st+=("$up")
+		[ "$2" = after ] && st+=("a EXECUTE r(5000, 5000);")
+		trio "${st[@]}" "a BEGIN ISOLATION LEVEL SERIALIZABLE;" "a SELECT count(*) FROM pg_am;" \
+			"b BEGIN ISOLATION LEVEL SERIALIZABLE;" "b SELECT v FROM $t WHERE id = 3000;" "b $([ "$5" = 7000 ] && echo "INSERT INTO $t VALUES (7000, 1)" || echo "UPDATE $t SET v = v + 1 WHERE id = $5");" "b COMMIT;" \
+			"a EXECUTE r($3, $4);" "a UPDATE $t SET v = v + 1 WHERE id = 3000;" "a COMMIT;"
+		q "SELECT sum(v) FROM $t"
+	done | paste -sd' ' | sed 's/\([0-9]\) /\1  /'
+}
+check "a SERIALIZABLE read by key of 20 rows in 20 row groups does not conflict with a writer of another row, as on heap (#2766)" \
+	"$(ranges ra after 11 30 4000)" "all commit 22  all commit 22"
+check "the same in a session that never read the table (#2766)" \
+	"$(ranges rb cold 11 30 4000)" "all commit 22  all commit 22"
+check "the same for one row, in a row group that another session wrote after this one read the table (#2766)" \
+	"$(ranges rc before 15 15 4000)" "all commit 22  all commit 22"
+check "the same when it updates the 20 rows by key (#2766)" \
+	"$(ranges re cold 11 30 4000 write)" "all commit 42  all commit 42"
+check "and when the writer updated the last of the 20 rows, SSI refuses the reader with 40001, as on heap (#2766)" \
+	"$(for w in after cold before; do ranges "rd$w" "$w" 11 30 30; done | paste -sd'/')" \
+	"$(for w in after cold before; do echo "a:40001:ssi 21  a:40001:ssi 21"; done | paste -sd'/')"
+
+check "and when the writer inserted the row that the reader looks up by key and does not see, SSI refuses the reader with 40001, as on heap (#2766)" \
+	"$(for w in after cold before; do ranges "rf$w" "$w" 7000 7000 7000; done | paste -sd'/')" \
+	"$(for w in after cold before; do echo "a:40001:ssi 21  a:40001:ssi 21"; done | paste -sd'/')"
+
 # ---- the control: REPEATABLE READ lets both commit --------------------------------
 # Snapshot isolation without SSI allows the write skew, on heap and on columnar, so
 # both transactions commit and the invariant breaks. A 40001 above that came from

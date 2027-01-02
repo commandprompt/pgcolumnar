@@ -5350,7 +5350,7 @@ pgcolumnar_group_memo_find(PgColumnarGroupMemo *m, uint64 rowNumber,
 	MemoryContext oldcx;
 	NativeRowGroupMetadata *rg;
 
-	if (m->complete || list_length(m->groups) >= PGCOLUMNAR_FIND_GROUPS_MAX)
+	if (m->complete || !PgColumnarFindOneMoreGroup(list_length(m->groups)))
 		return NULL;
 	oldcx = MemoryContextSwitchTo(m->cx);
 	rg = PgColumnarFindRowGroup(m->storageId, rowNumber, metaSnapshot);
