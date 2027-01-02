@@ -13182,6 +13182,7 @@ Every test makes one check under the shell's name, on a private database built o
 | `test_fgm_writes_beside_an_overflowed_snapshot` | and so do an UPDATE and a DELETE by key, and the read after them |
 | `test_fgm_group_memo_answers_beside_an_overflowed_snapshot` | 500 fetches beside an overflowed snapshot read row_group at most 20 times |
 | `test_fgm_record_cache_answers_beside_an_overflowed_snapshot` | a DELETE of 500 rows beside it looks for lock records, and at most 20 times |
+| `test_fgm_two_cursors_each_read_their_own_snapshot` | two cursors of one transaction take turns, and another session adds a row group between them; red when the memo does not compare the snapshots |
 | `test_fgm_backend_alive` | backend alive |
 
 ## 296. test_parallel_copy_dedup.py: pgcolumnar.parallel_copy can refuse a load it has already done
