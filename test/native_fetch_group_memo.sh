@@ -328,6 +328,30 @@ check_text "a DELETE of 500 rows beside it looks for lock records, and at most 2
 q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'ovf_holder';" >/dev/null
 for p in $ovf_pids; do wait "$p" 2>/dev/null; done
 
+# Two cursors of one transaction have the same command id and different snapshots, and take
+# turns. Another session adds a row group between them. The list that the first cursor read
+# lacks that group, so the second one must not use it, nor the first one the second's list.
+q "SET pgcolumnar.stripe_row_limit = 1000;
+   CREATE TABLE tc (id int, v int) USING pgcolumnar;
+   INSERT INTO tc SELECT g, 1 FROM generate_series(1, 20000) g;
+   CREATE INDEX tc_id ON tc (id);" >/dev/null
+TCQ="SELECT g, x.v FROM generate_series(1, 21) g, LATERAL (SELECT v FROM tc WHERE tc.id = CASE g WHEN 21 THEN 90001 ELSE g * 1000 - 500 END OFFSET 0) x"
+two_cursors="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX 2>&1 <<-SQL | paste -sd' '
+	$FORCE
+	BEGIN;
+	DECLARE older CURSOR FOR $TCQ;
+	MOVE 15 IN older;
+	\\! PATH="$PGC_BINDIR:\$PATH" psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -qAtX -c "INSERT INTO tc VALUES (90001, 2)"
+	DECLARE newer CURSOR FOR $TCQ;
+	MOVE 19 IN newer;
+	FETCH ALL FROM newer;
+	FETCH ALL FROM older;
+	COMMIT;
+SQL
+)"
+check_text "two cursors of one transaction that take turns each read the row groups of their own snapshot, and only the newer one finds a row added in between" \
+	"$two_cursors" "20|1 21|2 16|1 17|1 18|1 19|1 20|1"
+
 check "backend alive" "$(survived "$CRASHES_BEFORE")" "1"
 
 pgc_summary

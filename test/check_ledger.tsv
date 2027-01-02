@@ -7683,6 +7683,7 @@ native_fetch_group_memo	native_fetch_group_memo	scattered index-fetched values a
 native_fetch_group_memo	native_fetch_group_memo	the fetch count is exact (3000 rows found)	15;16;17;18;19	2026-10-22	columnar_reader.c: the memo's last-group fast path serves rows up to 1000 past that group's end
 native_fetch_group_memo	native_fetch_group_memo	the measured plan is a nested loop of index probes (fetch path engaged)	15;16;17;18;19	never	-
 native_fetch_group_memo	native_fetch_group_memo	the table is exact after the in-statement rewrite	15;16;17;18;19	never	-
+native_fetch_group_memo	native_fetch_group_memo	two cursors of one transaction that take turns each read the row groups of their own snapshot, and only the newer one finds a row added in between	15;16;17;18;19	2027-01-02	pgcolumnar_group_memo_matches does not compare the snapshots (columnar_reader.c)
 native_fetch_interrupt	native_fetch_interrupt	pgcolumnar_fetch_row carries an interrupt check	15;16;17;18;19	2026-10-22	columnar_reader.c: pgcolumnar_fetch_row's CHECK_FOR_INTERRUPTS commented out where it stood
 native_fetch_interrupt	native_fetch_interrupt	the interrupt check precedes the row-group resolution	15;16;17;18;19	2026-10-22	columnar_reader.c: pgcolumnar_fetch_row's CHECK_FOR_INTERRUPTS commented out where it stood
 native_fetch_interrupt	native_fetch_interrupt	the row-group resolution is where the catalog read lives	15;16;17;18;19	2026-10-22	columnar_reader.c: pgcolumnar_lookup_row_group's uncached path no longer reads the row-group list, a comment naming the read
